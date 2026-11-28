@@ -433,7 +433,7 @@ fn package(
         }
     };
     let runner = work.join("runner");
-    let mut plan = if dev {
+    let mut plan = if dev || config.updater_json.is_some() {
         prune::Plan::full()
     } else {
         match linked {
