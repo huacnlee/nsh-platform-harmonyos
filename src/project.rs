@@ -30,6 +30,27 @@ pub(crate) struct ProjectOutput {
     pub(crate) signed: bool,
 }
 
+/// Background layer of an explicit HarmonyOS layered icon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IconBackground {
+    /// A PNG file relative to the app root.
+    Image(PathBuf),
+    /// Solid RGBA color (`#RRGGBB` or `#RRGGBBAA`).
+    Color([u8; 4]),
+}
+
+/// App icon configuration resolved from `nsh.json` `"icon"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AppIcon {
+    /// A single PNG (`"icon": "icon.png"` or `"icon": { "harmonyos": "icon.png" }`).
+    Single(PathBuf),
+    /// Explicit HarmonyOS layered icon (`"icon": { "harmonyos": { "foreground": "...", "background": "..." } }`).
+    Layered {
+        foreground: PathBuf,
+        background: IconBackground,
+    },
+}
+
 /// What the project takes from the app's `nsh.json`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct AppConfig {
@@ -41,8 +62,8 @@ pub(crate) struct AppConfig {
     pub(crate) version: String,
     /// `"build"`: the version code.
     pub(crate) build: u64,
-    /// `"icon"`: a PNG, relative to the app.
-    pub(crate) icon: Option<PathBuf>,
+    /// `"icon"`: a single PNG or HarmonyOS `{ foreground, background }` layered icon.
+    pub(crate) icon: Option<AppIcon>,
     /// `"schemes"`: URL schemes that open the app (`myapp://...`).
     pub(crate) schemes: Vec<String>,
     /// `"links"`: verified HTTPS domains and paths that open the app (`https://...`).
@@ -102,20 +123,6 @@ fn sanitize_bundle_segment(raw: &str) -> String {
     }
 }
 
-fn parse_icon_path(app: &Path, raw: &Value) -> Option<PathBuf> {
-    let rel = raw.as_str().or_else(|| {
-        raw.as_object().and_then(|obj| {
-            obj.get("harmonyos")
-                .and_then(Value::as_str)
-                .or_else(|| obj.get("default").and_then(Value::as_str))
-        })
-    })?;
-    let path = join_relative(app, rel);
-    path.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
-        .then_some(path)
-}
-
 fn build_updater_config_bytes(
     json: &Value,
     id: &str,
@@ -150,6 +157,111 @@ fn web_media(json: &Value, kind: &str) -> bool {
     json.pointer("/capabilities/webview/media")
         .and_then(Value::as_array)
         .is_some_and(|m| m.iter().any(|k| k.as_str() == Some(kind)))
+}
+
+fn png_icon_path(app: &Path, raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = join_relative(app, trimmed);
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+        .then_some(path)
+}
+
+fn parse_hex_rgba(raw: &str) -> Option<[u8; 4]> {
+    let hex = raw.trim().strip_prefix('#')?;
+    match hex.len() {
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some([r, g, b, 255])
+        }
+        8 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            Some([r, g, b, a])
+        }
+        _ => None,
+    }
+}
+
+fn parse_app_icon(app: &Path, raw: Option<&Value>) -> anyhow::Result<Option<AppIcon>> {
+    let Some(raw) = raw.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    if let Some(path_str) = raw.as_str() {
+        return Ok(png_icon_path(app, path_str).map(AppIcon::Single));
+    }
+    let Some(map) = raw.as_object() else {
+        return Ok(None);
+    };
+    let Some(entry) = map
+        .get("harmonyos")
+        .or_else(|| map.get("default"))
+        .filter(|v| !v.is_null())
+    else {
+        return Ok(None);
+    };
+    if let Some(path_str) = entry.as_str() {
+        return Ok(png_icon_path(app, path_str).map(AppIcon::Single));
+    }
+    let nsh_json = app.join("nsh.json");
+    let obj = entry.as_object().with_context(|| {
+        format!(
+            "{}: `icon.harmonyos` must be a PNG path or `{{ foreground, background }}` object",
+            nsh_json.display()
+        )
+    })?;
+    let fg_raw = obj
+        .get("foreground")
+        .and_then(Value::as_str)
+        .with_context(|| {
+            format!(
+                "{}: `icon.harmonyos.foreground` must be a `.png` path string",
+                nsh_json.display()
+            )
+        })?;
+    let foreground = png_icon_path(app, fg_raw).with_context(|| {
+        format!(
+            "{}: `icon.harmonyos.foreground` (`{fg_raw}`) must be a `.png` file",
+            nsh_json.display()
+        )
+    })?;
+    let bg_raw = obj
+        .get("background")
+        .and_then(Value::as_str)
+        .with_context(|| {
+            format!(
+                "{}: `icon.harmonyos.background` must be a `.png` path or `#RRGGBB` color",
+                nsh_json.display()
+            )
+        })?;
+    let background = if bg_raw.trim_start().starts_with('#') {
+        let rgba = parse_hex_rgba(bg_raw).with_context(|| {
+            format!(
+                "{}: `icon.harmonyos.background` (`{bg_raw}`) must be `#RRGGBB` or `#RRGGBBAA`",
+                nsh_json.display()
+            )
+        })?;
+        IconBackground::Color(rgba)
+    } else {
+        let bg_path = png_icon_path(app, bg_raw).with_context(|| {
+            format!(
+                "{}: `icon.harmonyos.background` (`{bg_raw}`) must be a `.png` file or `#RRGGBB` color",
+                nsh_json.display()
+            )
+        })?;
+        IconBackground::Image(bg_path)
+    };
+    Ok(Some(AppIcon::Layered {
+        foreground,
+        background,
+    }))
 }
 
 impl AppConfig {
@@ -204,6 +316,7 @@ impl AppConfig {
                 app.join("nsh.json").display()
             ),
         };
+        let icon = parse_app_icon(app, json.get("icon"))?;
         let harmonyos = HarmonyMeta::from_app_json(app, json)?;
         let name = json["name"]
             .as_str()
@@ -224,7 +337,7 @@ impl AppConfig {
             id,
             version,
             build,
-            icon: parse_icon_path(app, &json["icon"]),
+            icon,
             schemes,
             links,
             file_types,
@@ -1082,18 +1195,140 @@ fn ability_skills_value(
     Ok((Value::Array(skills), file_artifacts))
 }
 
+const LAYERED_IMAGE_JSON: &str = "{\n  \"layered-image\": {\n    \"background\": \"$media:app_icon_background\",\n    \"foreground\": \"$media:app_icon_foreground\"\n  }\n}\n";
+
+struct StagedIcon {
+    app_icon_ref: &'static str,
+    files: Vec<(&'static str, Vec<u8>)>,
+}
+
+fn encode_png(img: &image::RgbaImage) -> anyhow::Result<Vec<u8>> {
+    let mut buf = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut buf, image::ImageFormat::Png)
+        .context("encoding generated HarmonyOS icon PNG")?;
+    Ok(buf.into_inner())
+}
+
+fn opaque_corner_dimensions(png_bytes: &[u8]) -> Option<(u32, u32)> {
+    let img = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)
+        .ok()?
+        .into_rgba8();
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)]
+        .into_iter()
+        .all(|(x, y)| img.get_pixel(x, y).0[3] == 255)
+        .then_some((w, h))
+}
+
+fn stage_app_icon(icon: Option<&AppIcon>) -> anyhow::Result<StagedIcon> {
+    let Some(icon) = icon else {
+        return Ok(StagedIcon {
+            app_icon_ref: "$media:app_icon",
+            files: Vec::new(),
+        });
+    };
+    match icon {
+        AppIcon::Single(path) => {
+            let bytes =
+                fs::read(path).with_context(|| format!("reading the icon {}", path.display()))?;
+            if let Some((w, h)) = opaque_corner_dimensions(&bytes) {
+                // Full-bleed opaque icons are staged as a HarmonyOS layered-image
+                // (`background` + transparent `foreground`) so HarmonyOS NEXT and
+                // HarmonyOS PC (`2in1`) mask them edge-to-edge instead of shrinking
+                // a single-layer icon onto a white legacy backing plate.
+                let transparent_fg = encode_png(&image::RgbaImage::new(w, h))?;
+                Ok(StagedIcon {
+                    app_icon_ref: "$media:layered_image",
+                    files: vec![
+                        ("app_icon.png", bytes.clone()),
+                        ("app_icon_background.png", bytes),
+                        ("app_icon_foreground.png", transparent_fg),
+                        ("layered_image.json", LAYERED_IMAGE_JSON.as_bytes().to_vec()),
+                    ],
+                })
+            } else {
+                Ok(StagedIcon {
+                    app_icon_ref: "$media:app_icon",
+                    files: vec![("app_icon.png", bytes)],
+                })
+            }
+        }
+        AppIcon::Layered {
+            foreground,
+            background,
+        } => {
+            let fg_bytes = fs::read(foreground)
+                .with_context(|| format!("reading foreground icon {}", foreground.display()))?;
+            let fg_img = image::load_from_memory_with_format(&fg_bytes, image::ImageFormat::Png)
+                .with_context(|| format!("decoding foreground icon {}", foreground.display()))?
+                .into_rgba8();
+            let (fw, fh) = fg_img.dimensions();
+            if fw == 0 || fh == 0 {
+                bail!(
+                    "foreground icon {} has zero dimensions",
+                    foreground.display()
+                );
+            }
+            let (bg_bytes, mut flat) = match background {
+                IconBackground::Image(bg_path) => {
+                    let bytes = fs::read(bg_path).with_context(|| {
+                        format!("reading background icon {}", bg_path.display())
+                    })?;
+                    let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                        .with_context(|| format!("decoding background icon {}", bg_path.display()))?
+                        .into_rgba8();
+                    if img.width() == 0 || img.height() == 0 {
+                        bail!("background icon {} has zero dimensions", bg_path.display());
+                    }
+                    (bytes, img)
+                }
+                IconBackground::Color(rgba) => {
+                    let img = image::RgbaImage::from_pixel(fw, fh, image::Rgba(*rgba));
+                    let bytes = encode_png(&img)?;
+                    (bytes, img)
+                }
+            };
+            if flat.dimensions() == (fw, fh) {
+                image::imageops::overlay(&mut flat, &fg_img, 0, 0);
+            } else {
+                let resized = image::imageops::resize(
+                    &fg_img,
+                    flat.width(),
+                    flat.height(),
+                    image::imageops::FilterType::Lanczos3,
+                );
+                image::imageops::overlay(&mut flat, &resized, 0, 0);
+            }
+            let start_bytes = encode_png(&flat)?;
+            Ok(StagedIcon {
+                app_icon_ref: "$media:layered_image",
+                files: vec![
+                    ("app_icon.png", start_bytes),
+                    ("app_icon_background.png", bg_bytes),
+                    ("app_icon_foreground.png", fg_bytes),
+                    ("layered_image.json", LAYERED_IMAGE_JSON.as_bytes().to_vec()),
+                ],
+            })
+        }
+    }
+}
+
 fn build_abilities(
     bundle_id: &str,
     schemes: &[String],
     links: &[nsh_core::url_scheme::WebLink],
     file_types: &[nsh_core::file_type::FileType],
     extra: &[Map<String, Value>],
+    app_icon_ref: &str,
 ) -> anyhow::Result<(String, FileTypeArtifacts)> {
     let (skills, file_artifacts) = ability_skills_value(bundle_id, schemes, links, file_types)?;
     let mut abilities = vec![json!({
         "name": "EntryAbility",
         "srcEntry": "./ets/entryability/EntryAbility.ets",
-        "icon": "$media:app_icon",
+        "icon": app_icon_ref,
         "label": "$string:app_name",
         "startWindowIcon": "$media:app_icon",
         "startWindowBackground": "$color:start_window_background",
@@ -1103,7 +1338,7 @@ fn build_abilities(
     for ability in extra {
         let mut obj = ability.clone();
         obj.entry("icon".to_owned())
-            .or_insert_with(|| Value::String("$media:app_icon".to_owned()));
+            .or_insert_with(|| Value::String(app_icon_ref.to_owned()));
         obj.entry("label".to_owned())
             .or_insert_with(|| Value::String("$string:app_name".to_owned()));
         obj.entry("startWindowIcon".to_owned())
@@ -1481,12 +1716,14 @@ pub(crate) fn write(
     // BEFORE removing any previously generated directories or files.
     let profile_path = out.join("build-profile.json5");
     let preserved_signing = read_preserved_signing(&profile_path, "default")?;
+    let staged_icon = stage_app_icon(config.icon.as_ref())?;
     let (abilities, file_artifacts) = build_abilities(
         &config.id,
         &config.schemes,
         &config.links,
         &config.file_types,
         &config.harmonyos.abilities,
+        staged_icon.app_icon_ref,
     )?;
     validate_ohpm_dependencies(&config.harmonyos)?;
     validate_platform_providers(&config.harmonyos)?;
@@ -1540,6 +1777,7 @@ pub(crate) fn write(
         ("{{bundleName}}", json_text(&config.id)),
         ("{{vendor}}", json_text(&config.name)),
         ("{{appName}}", json_text(&config.name)),
+        ("{{appIcon}}", staged_icon.app_icon_ref.to_owned()),
         ("{{versionName}}", json_text(&config.version)),
         ("{{versionCode}}", config.build.to_string()),
         ("{{sdkVersions}}", sdk_versions),
@@ -1622,15 +1860,9 @@ pub(crate) fn write(
             .with_context(|| format!("reading ability source {}", src_file.display()))?;
         write_file(&dest, &bytes)?;
     }
-    if let Some(icon) = &config.icon {
-        let target = join_all(
-            out,
-            ["AppScope", "resources", "base", "media", "app_icon.png"],
-        );
-        write_file(
-            &target,
-            &fs::read(icon).with_context(|| format!("reading the icon {}", icon.display()))?,
-        )?;
+    for (name, bytes) in &staged_icon.files {
+        let target = join_all(out, ["AppScope", "resources", "base", "media", name]);
+        write_file(&target, bytes)?;
     }
     let nsh_dir = out.join("nsh");
     for (path, bytes) in crate::embedded::ARKTS {
@@ -1826,7 +2058,10 @@ mod tests {
         assert_eq!(config.id, "com.example.counter");
         assert_eq!(config.version, "2.1.0");
         assert_eq!(config.build, 7);
-        assert_eq!(config.icon, Some(app_root.join("assets").join("icon.png")));
+        assert_eq!(
+            config.icon,
+            Some(AppIcon::Single(app_root.join("assets").join("icon.png")))
+        );
         assert_eq!(config.schemes, vec!["myapp", "my-app.2+x"]);
         assert_eq!(config.links.len(), 2);
         assert_eq!(config.links[0].host(), "example.com");
@@ -3330,7 +3565,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(dark_config.id, "com.example.my_music_2");
-        assert_eq!(dark_config.icon, Some(assets_dir.join("hm-icon.png")));
+        assert_eq!(
+            dark_config.icon,
+            Some(AppIcon::Single(assets_dir.join("hm-icon.png")))
+        );
 
         let fallback_icon_cfg = AppConfig::from_json(
             &dir.join("2048-game"),
@@ -3345,11 +3583,11 @@ mod tests {
         assert_eq!(fallback_icon_cfg.id, "com.example.app_2048_game");
         assert_eq!(
             fallback_icon_cfg.icon,
-            Some(
+            Some(AppIcon::Single(
                 dir.join("2048-game")
                     .join("assets")
                     .join("default-icon.png")
-            )
+            ))
         );
 
         let out = dir.join("out");
@@ -3457,6 +3695,159 @@ mod tests {
             )
             .exists()
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stages_harmonyos_layered_and_platform_icons_from_nsh_json() {
+        let dir = std::env::temp_dir().join(format!("nsh-hm-icons-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let app_dir = dir.join("app");
+        let assets = app_dir.join("assets");
+        let build = dir.join("build");
+        fs::create_dir_all(&assets).unwrap();
+        fs::create_dir_all(&build).unwrap();
+        fs::write(build.join("bundle.js"), "export default 1;").unwrap();
+        let library = dir.join("lib.so");
+        fs::write(&library, b"\x7fELF").unwrap();
+
+        // Write 3 test PNGs:
+        // 1. opaque.png (32x32 full-bleed coral red, alpha=255 at all corners)
+        let opaque_img = image::RgbaImage::from_pixel(32, 32, image::Rgba([242, 71, 65, 255]));
+        opaque_img.save(assets.join("opaque.png")).unwrap();
+        // 2. squircle.png (32x32 with transparent corners and opaque center)
+        let mut squircle_img = image::RgbaImage::from_pixel(32, 32, image::Rgba([0, 0, 0, 0]));
+        for y in 4..28 {
+            for x in 4..28 {
+                squircle_img.put_pixel(x, y, image::Rgba([242, 71, 65, 255]));
+            }
+        }
+        squircle_img.save(assets.join("squircle.png")).unwrap();
+        // 3. fg.png (32x32 transparent with white center glyph)
+        let mut fg_img = image::RgbaImage::from_pixel(32, 32, image::Rgba([0, 0, 0, 0]));
+        for y in 10..22 {
+            for x in 10..22 {
+                fg_img.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+            }
+        }
+        fg_img.save(assets.join("fg.png")).unwrap();
+
+        let contents = Contents {
+            arch: Arch::Arm64,
+            library: &library,
+            build: &build,
+            release: true,
+            runtime_os: RuntimeOs::HarmonyOs,
+            min_api: ApiLevel::Api20,
+            compile_api: MIN_API,
+        };
+        let out = dir.join("project");
+        let media = join_all(&out, ["AppScope", "resources", "base", "media"]);
+
+        // Mode A: Per-platform object without `harmonyos` or `default` -> `icon: None` (`app_icon.svg`).
+        let no_hmos = AppConfig::from_json(
+            &app_dir,
+            &json!({
+                "name": "Music",
+                "id": "com.example.music",
+                "icon": { "macos": "assets/squircle.png" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(no_hmos.icon, None);
+        write(&out, &no_hmos, &contents).unwrap();
+        assert!(media.join("app_icon.svg").is_file());
+        assert!(!media.join("layered_image.json").exists());
+
+        // Mode B: Transparent-corner single PNG (`icon.harmonyos` string) -> flat `$media:app_icon`.
+        let transparent_cfg = AppConfig::from_json(
+            &app_dir,
+            &json!({
+                "name": "Music",
+                "id": "com.example.music",
+                "icon": { "harmonyos": "assets/squircle.png" }
+            }),
+        )
+        .unwrap();
+        write(&out, &transparent_cfg, &contents).unwrap();
+        assert!(media.join("app_icon.png").is_file());
+        assert!(!media.join("app_icon.svg").exists());
+        assert!(!media.join("layered_image.json").exists());
+        let app_json: Value =
+            serde_json::from_str(&fs::read_to_string(out.join("AppScope/app.json5")).unwrap())
+                .unwrap();
+        assert_eq!(app_json["app"]["icon"], "$media:app_icon");
+
+        // Mode C: Full-bleed opaque single PNG (`icon.default` fallback) -> automatic `$media:layered_image`.
+        let opaque_cfg = AppConfig::from_json(
+            &app_dir,
+            &json!({
+                "name": "Music",
+                "id": "com.example.music",
+                "icon": { "macos": "assets/squircle.png", "default": "assets/opaque.png" }
+            }),
+        )
+        .unwrap();
+        write(&out, &opaque_cfg, &contents).unwrap();
+        assert!(media.join("app_icon.png").is_file());
+        assert!(media.join("app_icon_background.png").is_file());
+        assert!(media.join("app_icon_foreground.png").is_file());
+        assert!(!media.join("app_icon.svg").exists());
+        let layered: Value =
+            serde_json::from_str(&fs::read_to_string(media.join("layered_image.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            layered["layered-image"]["background"],
+            "$media:app_icon_background"
+        );
+        assert_eq!(
+            layered["layered-image"]["foreground"],
+            "$media:app_icon_foreground"
+        );
+        let app_json: Value =
+            serde_json::from_str(&fs::read_to_string(out.join("AppScope/app.json5")).unwrap())
+                .unwrap();
+        assert_eq!(app_json["app"]["icon"], "$media:layered_image");
+        let mod_json: Value = serde_json::from_str(
+            &fs::read_to_string(out.join("entry/src/main/module.json5")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            mod_json["module"]["abilities"][0]["icon"],
+            "$media:layered_image"
+        );
+        assert_eq!(
+            mod_json["module"]["abilities"][0]["startWindowIcon"],
+            "$media:app_icon"
+        );
+
+        // Mode D: Explicit `{ foreground, background }` layered icon with `#RRGGBB` hex background
+        // and PNG background, compositing `app_icon.png` for `startWindowIcon`.
+        for bg_val in [json!("#1a2b3c"), json!("assets/opaque.png")] {
+            let layered_cfg = AppConfig::from_json(
+                &app_dir,
+                &json!({
+                    "name": "Music",
+                    "id": "com.example.music",
+                    "icon": {
+                        "harmonyos": {
+                            "foreground": "assets/fg.png",
+                            "background": bg_val,
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+            write(&out, &layered_cfg, &contents).unwrap();
+            let composited = image::open(media.join("app_icon.png"))
+                .unwrap()
+                .into_rgba8();
+            // Center pixel has white foreground glyph; corner pixel has opaque background.
+            assert_eq!(composited.get_pixel(16, 16).0, [255, 255, 255, 255]);
+            assert_eq!(composited.get_pixel(0, 0).0[3], 255);
+            assert_ne!(composited.get_pixel(0, 0).0, [255, 255, 255, 255]);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

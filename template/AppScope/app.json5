@@ -4,7 +4,7 @@
     "vendor": "{{vendor}}",
     "versionCode": {{versionCode}},
     "versionName": "{{versionName}}",
-    "icon": "$media:app_icon",
+    "icon": "{{appIcon}}",
     "label": "$string:app_name",
     "configuration": "$profile:configuration"
   }
