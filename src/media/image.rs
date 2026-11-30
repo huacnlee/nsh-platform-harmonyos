@@ -701,6 +701,8 @@ pub(crate) struct ImageView {
     position: Cell<nsh_core::ObjectPosition>,
     container_size: Cell<Size>,
     fitted: Cell<Option<crate::render::geometry::Rect>>,
+    applied_px: Cell<crate::render::geometry::PixelRect>,
+    applied_object_fit: Cell<i32>,
     custom_fit: Cell<bool>,
     source: RefCell<Option<ImageSource>>,
     placeholder: RefCell<Option<ImageSource>>,
@@ -738,6 +740,13 @@ impl ImageView {
             position: Cell::new(nsh_core::ObjectPosition::default()),
             container_size: Cell::new(Size::new(0.0, 0.0)),
             fitted: Cell::new(None),
+            applied_px: Cell::new(crate::render::geometry::PixelRect {
+                x: i32::MIN,
+                y: i32::MIN,
+                width: -1,
+                height: -1,
+            }),
+            applied_object_fit: Cell::new(-1),
             custom_fit: Cell::new(false),
             source: RefCell::new(None),
             placeholder: RefCell::new(None),
@@ -802,17 +811,36 @@ impl ImageView {
         self.container_size.set(size);
         self.sync_layout()
     }
+    pub(crate) fn density_changed(&self) -> Result<()> {
+        self.sync_blur()?;
+        self.sync_layout()
+    }
+    pub(crate) fn measure(
+        &self,
+        event: &ohos_arkui_binding::api::node_custom_event::NodeCustomEvent,
+    ) -> Result<()> {
+        let px = self.applied_px.get();
+        if px.width >= 0 && px.height >= 0 {
+            crate::render::layout::measure_exact_px(
+                event,
+                &self.native.borrow(),
+                px.width,
+                px.height,
+            )
+        } else {
+            crate::render::layout::ChildMeasure::new(event).child(&self.native.borrow())
+        }
+    }
     pub(crate) fn layout(
         &self,
         event: &ohos_arkui_binding::api::node_custom_event::NodeCustomEvent,
-        scale: f32,
+        _scale: f32,
     ) -> Result<()> {
-        let (x, y) = match self.fitted.get() {
-            Some(rect) if self.custom_fit.get() => (
-                (rect.x * scale).round() as i32,
-                (rect.y * scale).round() as i32,
-            ),
-            _ => (0, 0),
+        let px = self.applied_px.get();
+        let (x, y) = if px.width >= 0 && px.height >= 0 {
+            (px.x, px.y)
+        } else {
+            (0, 0)
         };
         event.layout_child(&self.native.borrow(), x, y)?;
         Ok(())
@@ -889,20 +917,42 @@ impl ImageView {
                 ResizeMode::Center => 10,   // ARKUI_OBJECT_FIT_NONE_AND_ALIGN_CENTER
             }
         };
-        let (target_w, target_h) = match fitted {
-            Some(rect) => (rect.width.max(0.0), rect.height.max(0.0)),
-            None => (container.width.max(0.0), container.height.max(0.0)),
+        let (owner_px, scale) = match self.owner.upgrade() {
+            Some(owner) => {
+                let bounds = owner.pixel_bounds();
+                ((bounds.width, bounds.height), owner.scale.get())
+            }
+            None => (
+                (
+                    container.width.max(0.0).round() as i32,
+                    container.height.max(0.0).round() as i32,
+                ),
+                1.0,
+            ),
         };
+        let px_rect = crate::render::geometry::snap_image_rect(fitted, container, owner_px, scale);
         let prev_fitted = self.fitted.replace(fitted);
         let prev_custom = self.custom_fit.replace(custom);
-        {
+        let prev_px = self.applied_px.replace(px_rect);
+        let prev_fit = self.applied_object_fit.replace(object_fit);
+        if prev_px != px_rect || prev_fit != object_fit {
             let native = self.native.borrow();
-            native.set_i32_attribute(A::ImageObjectFit, object_fit)?;
-            native.width(target_w)?;
-            native.height(target_h)?;
+            if prev_fit != object_fit {
+                native.set_i32_attribute(A::ImageObjectFit, object_fit)?;
+            }
+            if prev_px.width != px_rect.width || prev_px.height != px_rect.height {
+                native.set_length_metric_unit(LengthMetricUnit::Px)?;
+                let sized = native
+                    .width(px_rect.width as f32)
+                    .and_then(|()| native.height(px_rect.height as f32));
+                let unit_restored = native.set_length_metric_unit(LengthMetricUnit::Vp);
+                sized?;
+                unit_restored?;
+            }
+            native.set_layout_rect([px_rect.x, px_rect.y, px_rect.width, px_rect.height])?;
         }
         self.sync_radii()?;
-        if (prev_fitted != fitted || prev_custom != custom)
+        if (prev_fitted != fitted || prev_custom != custom || prev_px != px_rect)
             && let Some(owner) = self.owner.upgrade()
         {
             let host = owner.native.borrow();

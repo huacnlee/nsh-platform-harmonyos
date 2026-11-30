@@ -88,7 +88,9 @@ impl Node {
     pub(crate) fn set_frame(&self, raw: Rect) -> Result<()> {
         self.raw_frame.set(raw);
         let frame = self.adjusted_frame(raw);
+        let old_px = self.pixel_bounds();
         let old = self.frame.replace(frame);
+        let new_px = self.pixel_bounds();
         let uninitialized = self.applied_layout_size.get().0 == 0;
         if old == frame && !uninitialized {
             return Ok(());
@@ -123,6 +125,7 @@ impl Node {
         }
         self.invalidate_ink(self.applied.get().ink_outset)?;
         let size_changed = old.width != frame.width || old.height != frame.height;
+        let px_size_changed = old_px.width != new_px.width || old_px.height != new_px.height;
         if size_changed {
             if self.shaders.contains(self.id) {
                 self.animator.request_frame();
@@ -197,10 +200,36 @@ impl Node {
                     let _ = borrowed.mark_dirty(NodeDirtyFlag::NeedRender);
                 }
             }
+        } else if px_size_changed {
+            if let Some(image) = self.image.borrow().as_ref() {
+                image.frame(Size::new(frame.width, frame.height))?;
+            }
+            if self.has_custom_paint() {
+                self.invalidate_paint()?;
+            }
         }
         // Size changes request measure/layout through LayoutRect. Position is a
         // native render property, so moving a node does not measure its subtree.
         Ok(())
+    }
+    pub(crate) fn pixel_bounds(&self) -> crate::render::geometry::PixelRect {
+        let frame = self.frame.get();
+        // Header slots have core-measured sizes, but the native bar owns their
+        // positions. Rewrapping for scene export must preserve that placement.
+        let header_position = (self.kind == ViewKind::HeaderItem)
+            .then(|| self.parent_node.borrow().upgrade())
+            .flatten()
+            .and_then(|parent| parent.screen.borrow().as_ref()?.item_position(self));
+        let (x, y) = header_position.unwrap_or((frame.x, frame.y));
+        crate::render::geometry::snap_rect(
+            Rect {
+                x,
+                y,
+                width: frame.width,
+                height: frame.height,
+            },
+            self.scale.get(),
+        )
     }
     pub(crate) fn invalidate_mounted_geometry(&self) {
         self.applied_layout_size.set((0, 0, 0));
@@ -218,23 +247,17 @@ impl Node {
             return Ok(());
         }
         self.bounds_deferred.set(false);
-        let frame = self.frame.get();
-        // Header slots have core-measured sizes, but the native bar owns their
-        // positions. Rewrapping for scene export must preserve that placement.
-        let header_position = (self.kind == ViewKind::HeaderItem)
-            .then(|| self.parent_node.borrow().upgrade())
-            .flatten()
-            .and_then(|parent| parent.screen.borrow().as_ref()?.item_position(self));
-        let (x, y) = header_position.unwrap_or((frame.x, frame.y));
-        self.place_bounds(
-            (x * self.scale.get()).round() as i32,
-            (y * self.scale.get()).round() as i32,
-        )
+        let bounds = self.pixel_bounds();
+        self.place_bounds(bounds.x, bounds.y, bounds.width, bounds.height)
     }
-    pub(crate) fn place_bounds(&self, x: i32, y: i32) -> Result<()> {
+    pub(crate) fn place_bounds(
+        &self,
+        x: i32,
+        y: i32,
+        mut width: i32,
+        mut height: i32,
+    ) -> Result<()> {
         let frame = self.frame.get();
-        let mut width = (frame.width * self.scale.get()).round() as i32;
-        let mut height = (frame.height * self.scale.get()).round() as i32;
         if !self.clips_children() && !self.children.borrow().is_empty() {
             width = width.max(1);
             height = height.max(1);
@@ -281,11 +304,9 @@ impl Node {
         Ok(())
     }
     pub(crate) fn place(&self, event: &NodeCustomEvent, x: i32, y: i32) -> Result<()> {
-        let frame = self.frame.get();
-        if x != (frame.x * self.scale.get()).round() as i32
-            || y != (frame.y * self.scale.get()).round() as i32
-        {
-            self.place_bounds(x, y)?;
+        let snapped = self.pixel_bounds();
+        if x != snapped.x || y != snapped.y {
+            self.place_bounds(x, y, snapped.width, snapped.height)?;
         }
         event.layout_child(&self.mounted().borrow(), x, y)?;
         Ok(())
@@ -313,8 +334,9 @@ impl Node {
         // offset and transforms for all descendants, and `A::ResponseRegion`
         // percentages multiply by the measured size. Keep unclipped containers
         // at least 1px in each axis so their geometry and hit regions propagate.
-        let mut width = (frame.width * self.scale.get()).round() as i32;
-        let mut height = (frame.height * self.scale.get()).round() as i32;
+        let bounds = self.pixel_bounds();
+        let mut width = bounds.width;
+        let mut height = bounds.height;
         if !self.clips_children() && !self.children.borrow().is_empty() {
             width = width.max(1);
             height = height.max(1);
@@ -323,7 +345,7 @@ impl Node {
         if let Some(input) = self.input.borrow().as_ref() {
             input.measure(event)?;
         } else if let Some(image) = self.image.borrow().as_ref() {
-            crate::render::layout::ChildMeasure::new(event).child(&image.native.borrow())?;
+            image.measure(event)?;
         } else if let Some(scroll) = self.scroll.borrow().as_ref() {
             crate::render::layout::ChildMeasure::new(event).child(&scroll.mounted().borrow())?;
         } else {

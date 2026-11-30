@@ -29,16 +29,17 @@ impl Node {
     pub(crate) fn compute_drawing_bounds(&self, style: &nsh_core::ViewStyle) -> [i32; 4] {
         let frame = self.frame.get();
         let scale = self.scale.get();
+        let bounds = self.pixel_bounds();
         if has_non_native_outer_shadow(style, scale) {
-            let b = PaintBounds::shadows(style, frame.width, frame.height, scale);
+            let b = PaintBounds::shadows_for_box(
+                style,
+                frame.width,
+                frame.height,
+                (bounds.width, bounds.height),
+            );
             [b.x, b.y, b.width, b.height]
         } else {
-            [
-                0,
-                0,
-                (frame.width * scale).round() as i32,
-                (frame.height * scale).round() as i32,
-            ]
+            [0, 0, bounds.width, bounds.height]
         }
     }
 

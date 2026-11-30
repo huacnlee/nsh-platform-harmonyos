@@ -157,11 +157,8 @@ impl Wrapper {
                     frame.height = size.height;
                     owner.set_frame(frame)?;
                 }
-                let frame = owner.frame.get();
-                event.set_measured_size(
-                    (frame.width * owner.scale.get()).round().max(1.0) as i32,
-                    (frame.height * owner.scale.get()).round().max(1.0) as i32,
-                )?;
+                let bounds = owner.pixel_bounds();
+                event.set_measured_size(bounds.width.max(1), bounds.height.max(1))?;
                 if let Some(wrapper) = owner.wrapper.borrow().as_ref() {
                     crate::render::layout::ChildMeasure::new(event)
                         .child(&wrapper.content.borrow())?;

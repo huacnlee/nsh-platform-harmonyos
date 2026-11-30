@@ -105,19 +105,34 @@ pub(crate) struct PaintBounds {
     pub(crate) height: i32,
 }
 impl PaintBounds {
+    #[allow(dead_code)]
     pub(crate) fn shadows(style: &ViewStyle, width: f32, height: f32, scale: f32) -> Self {
-        if width <= 0.0 || height <= 0.0 {
+        Self::shadows_for_box(
+            style,
+            width,
+            height,
+            (
+                (width * scale).round() as i32,
+                (height * scale).round() as i32,
+            ),
+        )
+    }
+
+    pub(crate) fn shadows_for_box(
+        style: &ViewStyle,
+        width: f32,
+        height: f32,
+        box_px: (i32, i32),
+    ) -> Self {
+        if width <= 0.0 || height <= 0.0 || box_px.0 <= 0 || box_px.1 <= 0 {
             return Self::default();
         }
         // Match the snapped border box used by Decoration::shadows.
-        let sx = (width * scale).round().max(1.0) / width;
-        let sy = (height * scale).round().max(1.0) / height;
-        let mut rect = [
-            0.0_f32,
-            0.0,
-            (width * scale).round(),
-            (height * scale).round(),
-        ];
+        let snapped_w = (box_px.0 as f32).max(1.0);
+        let snapped_h = (box_px.1 as f32).max(1.0);
+        let sx = snapped_w / width;
+        let sy = snapped_h / height;
+        let mut rect = [0.0_f32, 0.0, snapped_w, snapped_h];
         let mut visible = false;
         for s in style
             .effects
