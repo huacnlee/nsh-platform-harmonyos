@@ -30,6 +30,28 @@ pub(crate) fn has_non_native_outer_shadow(style: &ViewStyle, scale: f32) -> bool
             .is_some_and(|e| e.box_shadows.iter().any(|s| !s.inset && s.is_visible()))
 }
 
+/// Whether a node's uniform CSS border should paint in front of its children via
+/// the foreground overlay (`z_index = i32::MAX`) instead of on `self.native`
+/// (which draws behind child `FrameNode`s in ArkUI/Rosen).
+#[allow(dead_code)]
+pub(crate) fn needs_foreground_clipped_border(
+    style: &ViewStyle,
+    clips_children: bool,
+    has_clipped_content: bool,
+    is_scroll: bool,
+) -> bool {
+    if !clips_children || !has_clipped_content || is_scroll {
+        return false;
+    }
+    let widths = style.borders.widths.to_array().map(|v| v.0);
+    let bw = widths[0];
+    if bw <= 0.0 || widths.iter().any(|&w| (w - bw).abs() > 1e-4) {
+        return false;
+    }
+    let color = style.borders.colors[0];
+    !color.is_transparent() && style.borders.colors.iter().all(|&c| c == color)
+}
+
 pub(crate) fn uniform_gradient_color(gradient: &Gradient) -> Option<Color> {
     let first = gradient.stops.first()?.color;
     gradient
@@ -352,5 +374,38 @@ mod tests {
             assert!((native_radius(sigma) / 3.0_f32.sqrt() + 0.5 - sigma).abs() < 0.00001);
         }
         assert_eq!(native_radius(0.0), 0.0);
+    }
+
+    #[test]
+    fn foreground_clipped_border_activates_only_for_clipped_uniform_containers() {
+        let mut s = ViewStyle::default();
+        s.borders.widths = nsh_core::Edges::all(Points(1.0));
+        s.borders.colors = [Color(0x22334480); 4];
+
+        // Clipped non-scrolling container with child/image content -> foreground border.
+        assert!(needs_foreground_clipped_border(&s, true, true, false));
+        // Unclipped container -> stays behind children as in CSS/macOS.
+        assert!(!needs_foreground_clipped_border(&s, false, true, false));
+        // Empty leaf container -> native border suffices.
+        assert!(!needs_foreground_clipped_border(&s, true, false, false));
+        // Scroll container -> native border stays on outer scroll host.
+        assert!(!needs_foreground_clipped_border(&s, true, true, true));
+
+        // Non-uniform single-side divider stays on native ApplyFourLine path.
+        let mut divider = s.clone();
+        divider.borders.widths.top = Points(0.0);
+        assert!(!needs_foreground_clipped_border(
+            &divider, true, true, false
+        ));
+
+        // Transparent border paints nothing.
+        let mut transparent = s;
+        transparent.borders.colors = [Color::TRANSPARENT; 4];
+        assert!(!needs_foreground_clipped_border(
+            &transparent,
+            true,
+            true,
+            false
+        ));
     }
 }

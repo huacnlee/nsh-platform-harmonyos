@@ -2243,8 +2243,11 @@ impl Mounter {
                 Self::attribute(node.restore_style());
             }
             if !parent_dying {
-                if parent.children.borrow().is_empty() && !parent.clips_children() {
-                    Self::attribute(parent.update_layout_bounds());
+                if parent.children.borrow().is_empty() {
+                    if !parent.clips_children() {
+                        Self::attribute(parent.update_layout_bounds());
+                    }
+                    Self::attribute(parent.sync_border_layering());
                 }
                 if let Some(scroll) = parent.scroll.borrow().as_ref() {
                     Self::attribute(scroll.sync_inferred_size());
@@ -2706,8 +2709,11 @@ impl Mounter {
                             .children
                             .borrow_mut()
                             .insert(index, Rc::downgrade(node));
-                        if was_empty && !parent.clips_children() {
-                            Self::attribute(parent.update_layout_bounds());
+                        if was_empty {
+                            if !parent.clips_children() {
+                                Self::attribute(parent.update_layout_bounds());
+                            }
+                            Self::attribute(parent.sync_border_layering());
                         }
                         if let Some(scroll) = parent.scroll.borrow().as_ref() {
                             Self::attribute(scroll.sync_inferred_size());

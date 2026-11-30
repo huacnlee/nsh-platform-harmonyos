@@ -430,6 +430,37 @@ impl Decoration {
         canvas.detach_pen();
         canvas.restore();
     }
+
+    pub(crate) fn foreground_border(
+        &self,
+        canvas: &Canvas,
+        style: &ViewStyle,
+        size: Size,
+        box_px: (i32, i32),
+        scale: f32,
+    ) {
+        if size.width <= 0.0 || size.height <= 0.0 {
+            return;
+        }
+        let color = argb(style.borders.colors[0]);
+        if style.borders.widths.top.0 <= 0.0 || (color >> 24) == 0 {
+            return;
+        }
+        let sx = if box_px.0 > 0 {
+            box_px.0 as f32 / size.width
+        } else {
+            pixel_scale(size, scale).0
+        };
+        let sy = if box_px.1 > 0 {
+            box_px.1 as f32 / size.height
+        } else {
+            pixel_scale(size, scale).1
+        };
+        canvas.save();
+        canvas.scale(sx, sy);
+        draw_uniform_border(canvas, style, color, size);
+        canvas.restore();
+    }
 }
 
 fn pixel_scale(size: Size, scale: f32) -> (f32, f32) {
@@ -742,8 +773,13 @@ pub(crate) fn draw_direct_box(
     }
 
     // 5. Uniform border
+    draw_uniform_border(canvas, style, border_colors[0], size);
+
+    canvas.restore();
+}
+
+fn draw_uniform_border(canvas: &Canvas, style: &ViewStyle, color: u32, size: Size) {
     let bw = style.borders.widths.top.0;
-    let color = border_colors[0];
     if bw > 0.0 && (color >> 24) != 0 {
         match style.borders.style {
             BorderStyle::Solid => {
@@ -780,8 +816,6 @@ pub(crate) fn draw_direct_box(
             }
         }
     }
-
-    canvas.restore();
 }
 
 pub(crate) fn drawing_blend(mode: nsh_core::BlendMode) -> ohos_drawing_binding::BlendMode {

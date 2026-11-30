@@ -92,8 +92,32 @@ impl Node {
             && self.live.borrow().is_none()
             && !self.effects_plan_for(style).requires_texture
     }
+    pub(crate) fn uses_foreground_clipped_border(&self, style: &ViewStyle) -> bool {
+        let has_clipped_content =
+            !self.children.borrow().is_empty() || self.image.borrow().is_some();
+        crate::render::shadow_geometry::needs_foreground_clipped_border(
+            style,
+            self.clips_children(),
+            has_clipped_content,
+            self.scroll.borrow().is_some(),
+        )
+    }
+    pub(crate) fn sync_border_layering(&self) -> Result<()> {
+        if self.style_deferred.get() || !self.styled.get() {
+            return Ok(());
+        }
+        let style = self.style.borrow().clone();
+        self.ensure_outlined_paint(&style)?;
+        self.apply_borders(&style)?;
+        if self.outlined.borrow().is_some() {
+            self.invalidate_paint()?;
+        }
+        Ok(())
+    }
     fn ensure_outlined_paint(&self, style: &ViewStyle) -> Result<()> {
-        if style.outline.width.0 > 0.0 && self.outlined.borrow().is_none() {
+        let needs_outlined =
+            style.outline.width.0 > 0.0 || self.uses_foreground_clipped_border(style);
+        if needs_outlined && self.outlined.borrow().is_none() {
             if self.drawing.borrow().is_some() {
                 self.promote_direct_paint()?;
             }
@@ -112,12 +136,20 @@ impl Node {
                         canvas.save();
                         canvas.translate(outset, outset);
                         let frame = node.frame.get();
-                        node.decoration.outline(
-                            canvas,
-                            &node.style.borrow(),
-                            Size::new(frame.width, frame.height),
-                            node.scale.get(),
-                        );
+                        let style = node.style.borrow();
+                        let size = Size::new(frame.width, frame.height);
+                        let scale = node.scale.get();
+                        if node.uses_foreground_clipped_border(&style) {
+                            let bounds = node.pixel_bounds();
+                            node.decoration.foreground_border(
+                                canvas,
+                                &style,
+                                size,
+                                (bounds.width, bounds.height),
+                                scale,
+                            );
+                        }
+                        node.decoration.outline(canvas, &style, size, scale);
                         canvas.restore();
                     }
                 },
@@ -156,13 +188,17 @@ impl Node {
             let prev = self.style.borrow();
             let dirty = prev.effects != target.effects
                 || prev.outline != target.outline
+                || prev.borders != target.borders
+                || prev.overflow_hidden != target.overflow_hidden
                 || ((prev.border_radius != target.border_radius
                     || prev.corner_radius != target.corner_radius
                     || prev.borders.widths != target.borders.widths)
                     && (prev.effects.is_some()
                         || target.effects.is_some()
                         || prev.outline.is_visible()
-                        || target.outline.is_visible()));
+                        || target.outline.is_visible()
+                        || prev.borders.widths.any(|v| v.0 > 0.0)
+                        || target.borders.widths.any(|v| v.0 > 0.0)));
             (dirty, prev.effects.is_some(), prev.hidden != target.hidden)
         };
         let has_effects = target.effects.is_some();
@@ -535,17 +571,19 @@ impl Node {
             }
         }
         let frame = self.frame.get();
-        if frame.width > 0.0 && frame.height > 0.0 {
-            let short = frame.width.min(frame.height);
-            let half = short * 0.5;
-            let snapped_half = ((short * self.scale.get()).round() * 0.5) / self.scale.get();
-            for r in &mut radius {
-                if *r >= half - 1e-4 && *r < snapped_half {
-                    *r = snapped_half;
-                }
-            }
-        }
+        let bounds = self.pixel_bounds();
+        radius = crate::render::geometry::clamp_border_radii(
+            radius,
+            Size::new(frame.width, frame.height),
+            Some((bounds.width, bounds.height)),
+            self.scale.get(),
+        );
         let widths = style.borders.widths.to_array().map(|v| v.0);
+        let native_widths = if self.uses_foreground_clipped_border(style) {
+            [0.0; 4]
+        } else {
+            widths
+        };
         let mut colors = style.borders.colors.map(argb);
         // Rosen's `RSBorder::ApplyFourLine` fast path requires uniform color
         // across all 4 slots (`colors_.size() == 1`); otherwise `DrawBorderBase`
@@ -568,10 +606,10 @@ impl Node {
             node.set_number_slice_attribute(Attribute::BorderRadius, &values)?;
             applied.border_radius = radius;
         }
-        if applied.border_width != widths {
-            let values = widths.map(Number::Float);
+        if applied.border_width != native_widths {
+            let values = native_widths.map(Number::Float);
             node.set_number_slice_attribute(Attribute::BorderWidth, &values)?;
-            applied.border_width = widths;
+            applied.border_width = native_widths;
         }
         if applied.border_color != colors {
             let values = colors.map(Number::Uint);

@@ -215,6 +215,43 @@ pub(crate) fn snap_rect(rect: Rect, scale: f32) -> PixelRect {
     }
 }
 
+/// Clamps corner radii `[top_left, top_right, bottom_left, bottom_right]` in
+/// `vp` so circular/pill radii (`>= min(width, height) / 2`, such as `999.0` or
+/// `rounded_full()`'s `9999.0`) resolve to the pixel-snapped half-short-side
+/// rather than reaching ArkUI unclamped.
+#[allow(dead_code)]
+pub(crate) fn clamp_border_radii(
+    mut radii: [f32; 4],
+    size: Size,
+    snapped_px: Option<(i32, i32)>,
+    scale: f32,
+) -> [f32; 4] {
+    for r in &mut radii {
+        if !r.is_finite() || *r < 0.0 {
+            *r = 0.0;
+        }
+    }
+    if size.width > 0.0 && size.height > 0.0 {
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let short = size.width.min(size.height);
+        let half = short * 0.5;
+        let short_px = snapped_px
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .map_or_else(|| (short * scale).round(), |(w, h)| w.min(h) as f32);
+        let snapped_half = (short_px * 0.5) / scale;
+        for r in &mut radii {
+            if *r >= half - 1e-4 {
+                *r = snapped_half;
+            }
+        }
+    }
+    radii
+}
+
 /// Snaps an `ImageView`'s fitted child rectangle into the owner's physical
 /// pixel box `owner_px`, guaranteeing that any axis logically covering the
 /// container (`[0..container]`) spans `[0..owner_px]` with zero `1px` edge
@@ -327,8 +364,8 @@ pub(crate) fn image_fit(
 #[cfg(test)]
 mod tests {
     use super::{
-        PixelRect, Rect, Size, WindowRect, full_window_matches, image_fit, local_point, page_point,
-        snap_image_rect, snap_rect, visual_insets, window_avoid_insets,
+        PixelRect, Rect, Size, WindowRect, clamp_border_radii, full_window_matches, image_fit,
+        local_point, page_point, snap_image_rect, snap_rect, visual_insets, window_avoid_insets,
     };
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> WindowRect {
@@ -739,5 +776,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn clamp_border_radii_clamps_pill_values_and_preserves_smaller_corners() {
+        // Large pill values (`999.0`, `9999.0`) clamp to pixel-snapped half short side.
+        assert_eq!(
+            clamp_border_radii([9999.0; 4], Size::new(28.0, 28.0), Some((35, 35)), 1.25),
+            [14.0; 4]
+        );
+        // 26vp at 1.25x snaps to 33px -> snapped_half = 16.5 / 1.25 = 13.2vp.
+        assert_eq!(
+            clamp_border_radii([999.0; 4], Size::new(26.0, 26.0), Some((33, 33)), 1.25),
+            [13.2; 4]
+        );
+        // Rectangular pill clamps by the short axis (`32vp` -> `16vp`).
+        assert_eq!(
+            clamp_border_radii([9999.0; 4], Size::new(120.0, 32.0), Some((180, 48)), 1.5),
+            [16.0; 4]
+        );
+        // Radii smaller than `half` stay untouched; negative / NaN sanitize to 0.
+        assert_eq!(
+            clamp_border_radii(
+                [8.0, 12.0, -4.0, f32::NAN],
+                Size::new(40.0, 40.0),
+                Some((80, 80)),
+                2.0,
+            ),
+            [8.0, 12.0, 0.0, 0.0]
+        );
+        // Unmeasured 0x0 frame keeps positive explicit radii until laid out.
+        assert_eq!(
+            clamp_border_radii([999.0; 4], Size::new(0.0, 0.0), None, 1.5),
+            [999.0; 4]
+        );
     }
 }

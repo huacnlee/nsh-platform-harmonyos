@@ -83,13 +83,13 @@ impl Node {
             paint.invalidate()?;
         }
         if let Some(paint) = self.outlined.borrow().as_ref() {
-            let frame = self.frame.get();
+            let bounds = self.pixel_bounds();
             let pad = (self.applied.get().ink_outset * self.scale.get()).ceil() as i32;
             paint.bounds([
                 -pad,
                 -pad,
-                (frame.width * self.scale.get()).ceil() as i32 + pad * 2,
-                (frame.height * self.scale.get()).ceil() as i32 + pad * 2,
+                bounds.width.max(0) + pad * 2,
+                bounds.height.max(0) + pad * 2,
             ])?;
             paint.invalidate()?;
         }

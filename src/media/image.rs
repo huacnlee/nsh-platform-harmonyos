@@ -884,7 +884,10 @@ impl ImageView {
                     && (r.height - container.height).abs() <= 0.5)
         });
         let desired = if fills_container {
-            self.radii.get()
+            let scale = self.owner.upgrade().map_or(1.0, |owner| owner.scale.get());
+            let px = self.applied_px.get();
+            let snapped = (px.width > 0 && px.height > 0).then_some((px.width, px.height));
+            crate::render::geometry::clamp_border_radii(self.radii.get(), container, snapped, scale)
         } else {
             [0.0; 4]
         };
