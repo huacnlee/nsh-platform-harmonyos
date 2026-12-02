@@ -2012,7 +2012,7 @@ class EditorEntry {
       }
       this.selection(0, end);
     } else if (command.kind === "insert") {
-      this.insertText(command.text ?? "");
+      this.insertText(command.text ?? "", true);
     } else if (command.kind === "paste-insert") {
       this.applyingPaste = true;
       try {

@@ -3943,27 +3943,24 @@ pub(crate) fn window_avoid_environment(
         width: rect.width as f64,
         height: rect.height as f64,
     };
-    let ([top, right, bottom, left], keyboard_height) = super::geometry::window_avoid_insets(
-        viewport,
-        scale,
-        visual.into_iter().filter(|area| area.visible).map(|area| {
+    let visual_rects = visual.map(|area| {
+        (
+            area.visible,
             [
                 rect(area.top_rect),
                 rect(area.right_rect),
                 rect(area.bottom_rect),
                 rect(area.left_rect),
-            ]
-        }),
+            ],
+        )
+    });
+    let ([top, right, bottom, left], keyboard_height) = super::geometry::window_avoid_insets(
+        viewport,
+        scale,
+        super::geometry::window_visual_avoid_areas(visual_rects),
         keyboard.visible.then(|| rect(keyboard.bottom_rect)),
     );
-    let cutout = visual[1].visible.then(|| {
-        [
-            rect(visual[1].top_rect),
-            rect(visual[1].right_rect),
-            rect(visual[1].bottom_rect),
-            rect(visual[1].left_rect),
-        ]
-    });
+    let cutout = Some(visual_rects[1].1);
     let crease_rects: Vec<super::geometry::WindowRect> =
         creases.iter().copied().map(rect).collect();
     let reserved_regions =

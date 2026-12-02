@@ -123,7 +123,12 @@ impl Node {
             })
     }
     pub(crate) fn press(&self, event: EventKind, x: f32, y: f32) {
-        if !self.touches.borrow().press_allowed(self.id) {
+        let allowed = if event == EventKind::LongPress {
+            self.touches.borrow().long_press_allowed(self.id)
+        } else {
+            self.touches.borrow().press_allowed(self.id)
+        };
+        if !allowed {
             return;
         }
         let target = self.text_link_at(event, x, y);

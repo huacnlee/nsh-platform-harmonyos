@@ -19,8 +19,12 @@ struct Finger {
 struct KeyboardTap {
     finger: u32,
     start: (f32, f32),
+    started_at: f64,
     input: Weak<Node>,
+    consumes: bool,
+    suppressed: Vec<nsh_core::NodeId>,
 }
+const KEYBOARD_TAP_HOLD_MS: f64 = 400.0;
 struct LastTap {
     time_ms: f64,
     window: (f32, f32),
@@ -124,6 +128,7 @@ pub(crate) struct Touches {
     modifiers: nsh_core::keymap::Modifiers,
     keyboard_tap: Option<KeyboardTap>,
     suppressed_presses: Vec<nsh_core::NodeId>,
+    suppressed_keyboard_presses: Vec<nsh_core::NodeId>,
     back: Option<BackSwipe>,
     primary: Option<u32>,
     selection: Option<SelectionDrag>,
@@ -239,6 +244,7 @@ impl Touches {
         }
         self.keyboard_tap = None;
         self.suppressed_presses.clear();
+        self.suppressed_keyboard_presses.clear();
         if !self.fingers.is_empty() {
             let points = self
                 .fingers
@@ -283,6 +289,7 @@ impl Touches {
             self.keyboard_tap = None;
             if count == 1 {
                 self.suppressed_presses.clear();
+                self.suppressed_keyboard_presses.clear();
             }
         }
         let changed = if matches!(phase, TouchPhase::Start | TouchPhase::End) {
@@ -347,15 +354,19 @@ impl Touches {
                 let Some(node) = hit(root, local, &nsh_core::Matrix::IDENTITY)? else {
                     continue;
                 };
-                let consumes = count == 1 && self.start_keyboard_tap(&surface, &node, id, page);
+                if count == 1 {
+                    self.start_keyboard_tap(&surface, &node, id, page);
+                }
                 let mut parent = Some(node.clone());
                 let mut path = Vec::new();
                 let mut pans = Vec::new();
                 let mut tracker_candidates = Vec::new();
                 let sf = surface.frame.get();
                 while let Some(node) = parent {
-                    if consumes {
-                        self.suppressed_presses.push(node.id);
+                    if let Some(tap) = self.keyboard_tap.as_mut()
+                        && tap.consumes
+                    {
+                        tap.suppressed.push(node.id);
                     }
                     if node.interaction.mask().contains(EventKind::Touch) {
                         path.push(node.id);
@@ -377,11 +388,9 @@ impl Touches {
                     }
                     parent = node.parent_node.borrow().upgrade();
                 }
-                if !consumes {
-                    self.pan_tracker
-                        .down(id, page, (sf.width, sf.height), tracker_candidates);
-                }
-                if !path.is_empty() && !consumes {
+                self.pan_tracker
+                    .down(id, page, (sf.width, sf.height), tracker_candidates);
+                if !path.is_empty() {
                     self.fingers.push(Finger {
                         point: TouchPoint {
                             id,
@@ -498,16 +507,26 @@ impl Touches {
         if phase == TouchPhase::Cancel {
             self.keyboard_tap = None;
         }
+        let mut keyboard_dismissed_tap = false;
         if phase == TouchPhase::End
             && self
                 .keyboard_tap
                 .as_ref()
                 .is_some_and(|tap| Some(tap.finger) == changed)
             && let Some(tap) = self.keyboard_tap.take()
-            && let Some(node) = tap.input.upgrade()
-            && let Some(input) = node.input.borrow().as_ref()
         {
-            input.focus(false)?;
+            let elapsed = self.timestamp - tap.started_at;
+            if elapsed < KEYBOARD_TAP_HOLD_MS {
+                if let Some(node) = tap.input.upgrade()
+                    && let Some(input) = node.input.borrow().as_ref()
+                {
+                    input.focus(false)?;
+                }
+                if tap.consumes {
+                    self.suppressed_keyboard_presses = tap.suppressed;
+                    keyboard_dismissed_tap = true;
+                }
+            }
         }
         let mut activated = None;
         for finger in &mut self.fingers {
@@ -542,11 +561,16 @@ impl Touches {
             }
         }
         if !self.fingers.is_empty() {
+            let dispatch_phase = if keyboard_dismissed_tap {
+                TouchPhase::Cancel
+            } else {
+                phase
+            };
             root.control.dispatch_event(
                 nsh_core::ROOT_ID,
                 EventKind::Touch,
                 EventPayload::Touch(Box::new(TouchEvent {
-                    phase,
+                    phase: dispatch_phase,
                     timestamp: self.timestamp,
                     modifiers: self.modifiers,
                     points: self.fingers.iter().map(|f| f.point.clone()).collect(),
@@ -573,6 +597,18 @@ impl Touches {
     }
     pub(crate) fn press_allowed(&self, id: nsh_core::NodeId) -> bool {
         !self.suppressed_presses.contains(&id)
+            && !self.suppressed_keyboard_presses.contains(&id)
+            && !self
+                .keyboard_tap
+                .as_ref()
+                .is_some_and(|tap| tap.consumes && tap.suppressed.contains(&id))
+    }
+    pub(crate) fn long_press_allowed(&self, id: nsh_core::NodeId) -> bool {
+        !self.suppressed_presses.contains(&id)
+    }
+    pub(crate) fn cancel_keyboard_tap(&mut self) {
+        self.keyboard_tap = None;
+        self.suppressed_keyboard_presses.clear();
     }
     pub(crate) fn start_window_resize(
         &mut self,
@@ -1190,12 +1226,17 @@ impl Touches {
         else {
             return false;
         };
+        let consumes =
+            policy == Some(KeyboardTaps::Never) && root.platform.get().keyboard_height.0 > 0.0;
         self.keyboard_tap = Some(KeyboardTap {
             finger,
             start,
+            started_at: self.timestamp,
             input: Rc::downgrade(&input),
+            consumes,
+            suppressed: Vec::new(),
         });
-        policy == Some(KeyboardTaps::Never) && root.platform.get().keyboard_height.0 > 0.0
+        consumes
     }
 }
 fn find(root: &Rc<Node>, id: nsh_core::NodeId) -> Option<Rc<Node>> {

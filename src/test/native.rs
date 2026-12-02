@@ -427,8 +427,30 @@ fn key_codes(keys: &str) -> Result<Vec<u32>, String> {
             "down" | "arrowdown" => 2013,
             "left" | "arrowleft" => 2014,
             "right" | "arrowright" => 2015,
+            "pageup" => 2068,
+            "pagedown" => 2069,
             "home" => 2081,
             "end" => 2082,
+            "comma" | "," => 2043,
+            "period" | "." => 2044,
+            "minus" | "-" => 2057,
+            "equal" | "equals" | "=" => 2058,
+            "slash" | "/" => 2064,
+            "f1" => 2090,
+            "f2" => 2091,
+            "f3" => 2092,
+            "f4" => 2093,
+            "f5" => 2094,
+            "f6" => 2095,
+            "f7" => 2096,
+            "f8" => 2097,
+            "f9" => 2098,
+            "f10" => 2099,
+            "f11" => 2100,
+            "f12" => 2101,
+            text if text.len() == 1 && text.as_bytes()[0].is_ascii_digit() => {
+                2000 + (text.as_bytes()[0] - b'0') as u32
+            }
             text if text.len() == 1 && text.as_bytes()[0].is_ascii_lowercase() => {
                 2017 + (text.as_bytes()[0] - b'a') as u32
             }
@@ -464,6 +486,14 @@ mod tests {
     fn unsupported_hardware_keys_are_reported() {
         assert_eq!(key_codes("mod+a").unwrap(), [2072, 2017]);
         assert_eq!(key_codes("Enter").unwrap(), [2054]);
+        assert_eq!(key_codes("pageup").unwrap(), [2068]);
+        assert_eq!(key_codes("pagedown").unwrap(), [2069]);
+        assert_eq!(key_codes("0").unwrap(), [2000]);
+        assert_eq!(key_codes("9").unwrap(), [2009]);
+        assert_eq!(key_codes("f1").unwrap(), [2090]);
+        assert_eq!(key_codes("f12").unwrap(), [2101]);
+        assert_eq!(key_codes(".").unwrap(), [2044]);
+        assert_eq!(key_codes("-").unwrap(), [2057]);
         assert!(key_codes("unknown").is_err());
     }
 }

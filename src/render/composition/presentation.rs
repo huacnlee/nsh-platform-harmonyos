@@ -91,9 +91,8 @@ impl FrameCapture {
         if screen_effect {
             *self.animation.borrow_mut() = owner.animator.hold_presented_animation();
         }
-        match parent
-            .borrow()
-            .snapshot()
+        let snapshot = parent.borrow().snapshot();
+        match snapshot
             .map_err(crate::render::node::Error::from)
             .and_then(|pixels| NativeFrame::from_pixels(parent, owner, pixels))
         {

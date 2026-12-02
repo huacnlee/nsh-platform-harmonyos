@@ -285,6 +285,11 @@ impl Area {
                 if let Some(ends) = ends {
                     fields.extend(end_fields(ends));
                 }
+                if !self.model.is_empty()
+                    && let Some(bounds) = self.selection_bounds(root)?
+                {
+                    fields.push(("bounds", nsh_core::PayloadValue::Bounds(bounds)));
+                }
                 root.emit(
                     nsh_core::EventKind::SelectionChange,
                     nsh_core::EventPayload::Map(fields),
@@ -318,6 +323,41 @@ impl Area {
     }
     pub(crate) fn area_root(&self) -> Option<Rc<Node>> {
         self.root.upgrade()
+    }
+    fn selection_bounds(&self, root: &Rc<Node>) -> Result<Option<nsh_core::Bounds<Points>>> {
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for node in self.members.iter().filter_map(Weak::upgrade) {
+            let Some(matrix) = node.input_in_root(root)? else {
+                continue;
+            };
+            let content = node.content.get();
+            let geometry = node.selection.geometry.borrow();
+            for &[left, top, right, bottom] in &geometry.rectangles {
+                for corner in [
+                    (content.x + left, content.y + top),
+                    (content.x + right, content.y + top),
+                    (content.x + right, content.y + bottom),
+                    (content.x + left, content.y + bottom),
+                ] {
+                    let pt = project(matrix, corner);
+                    min_x = min_x.min(pt.x.0);
+                    min_y = min_y.min(pt.y.0);
+                    max_x = max_x.max(pt.x.0);
+                    max_y = max_y.max(pt.y.0);
+                }
+            }
+        }
+        if min_x.is_finite() && min_y.is_finite() && max_x > min_x && max_y > min_y {
+            Ok(Some(nsh_core::Bounds::new(
+                Point::new(Points(min_x), Points(min_y)),
+                nsh_core::Size::new(Points(max_x - min_x), Points(max_y - min_y)),
+            )))
+        } else {
+            Ok(None)
+        }
     }
     pub(crate) fn clear(&mut self, owner: &Node) -> Result<()> {
         self.model.clear();

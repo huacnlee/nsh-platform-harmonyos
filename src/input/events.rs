@@ -809,6 +809,7 @@ impl Interaction {
                             return;
                         }
                         owner.interaction.long_fired.set(true);
+                        owner.touches.borrow_mut().cancel_keyboard_tap();
                         owner.press(EventKind::LongPress, x, y);
                         callback(|| {
                             owner.selection_begin(x, y)?;

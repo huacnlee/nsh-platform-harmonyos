@@ -12,8 +12,14 @@ use std::{
 use nsh_core::{Command, EventKind, EventPayload, PayloadValue, WebProps, WebSource};
 use nsh_engine::{Access, EngineControl};
 use ohos_arkui_binding::{
-    component::{attribute::ArkUICommonAttribute, built_in_component::Custom},
-    types::advanced::{LengthMetricUnit, NodeDirtyFlag},
+    component::{
+        attribute::{ArkUICommonAttribute, ArkUIEvent},
+        built_in_component::Custom,
+    },
+    types::{
+        advanced::{LengthMetricUnit, NodeDirtyFlag},
+        event::NodeEventType,
+    },
 };
 use ohos_web_binding::{
     ArkWebResponse, CustomProtocol, CustomProtocolHandler, CustomProtocolOption, ResourceHandle,
@@ -338,6 +344,27 @@ pub(crate) struct WebView {
     closed: Cell<bool>,
 }
 
+fn webview_blocks_keyboard_tap(owner: &Node) -> bool {
+    if owner.platform.get().keyboard_height.0 <= 0.0 {
+        return false;
+    }
+    let has_focused_input = owner
+        .dispatcher
+        .upgrade()
+        .is_some_and(|route| route.keyboard.lock().unwrap().input.is_some());
+    if !has_focused_input {
+        return false;
+    }
+    let mut parent = owner.parent_node.borrow().upgrade();
+    while let Some(node) = parent {
+        if let Some(scroll) = node.scroll.borrow().as_ref() {
+            return scroll.keyboard_taps() == nsh_core::KeyboardTaps::Never;
+        }
+        parent = node.parent_node.borrow().upgrade();
+    }
+    false
+}
+
 impl WebView {
     pub(crate) fn new(node: Weak<Node>) -> Result<Self> {
         let owner = node.upgrade().ok_or(Error::InvalidNode(0))?;
@@ -345,6 +372,24 @@ impl WebView {
         native
             .borrow()
             .set_length_metric_unit(LengthMetricUnit::Vp)?;
+        {
+            let weak = node.clone();
+            native
+                .borrow_mut()
+                .on_event(NodeEventType::OnTouchIntercept, move |event| {
+                    let Some(owner) = weak.upgrade() else {
+                        return;
+                    };
+                    let Some(input) = event.input_event() else {
+                        return;
+                    };
+                    if webview_blocks_keyboard_tap(&owner) {
+                        let _ = input.pointer_set_intercept_hit_test_mode(
+                            ohos_arkui_binding::arkui_input_binding::HitTest::BlockDescendants,
+                        );
+                    }
+                });
+        }
         owner.native.borrow_mut().insert_child(native.clone(), 0)?;
         let evaluations = {
             let control = owner.control.clone();

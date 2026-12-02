@@ -221,32 +221,66 @@ impl Animator {
                 *self.selection.borrow_mut() = Weak::new();
             }
         }
-        self.scrolls
-            .borrow_mut()
-            .try_retain(|weak| -> Result<bool> {
-                let active = if let Some(owner) = weak.upgrade()
-                    && let Some(scroll) = owner.scroll.borrow().as_ref()
-                {
-                    scroll.tick(now)?
-                } else {
-                    false
-                };
-                demand = demand.merge(UiDemand::from_animation(active, None));
-                Ok(active)
-            })?;
-        self.motion
-            .borrow_mut()
-            .try_retain(|weak| -> Result<bool> {
-                let Some(owner) = weak.upgrade() else {
-                    return Ok(false);
-                };
-                let (motion_demand, removed) = owner.tick_transition(now)?;
-                demand = demand.merge(motion_demand);
-                if removed {
-                    self.removals.borrow_mut().push(owner.id);
+        let scrolls = std::mem::take(&mut *self.scrolls.borrow_mut());
+        let mut scroll_error = None;
+        for weak in scrolls.iter() {
+            let Some(owner) = weak.upgrade() else {
+                continue;
+            };
+            let result = if let Some(scroll) = owner.scroll.borrow().as_ref() {
+                scroll.tick(now)
+            } else {
+                Ok(false)
+            };
+            match result {
+                Ok(active) => {
+                    demand = demand.merge(UiDemand::from_animation(active, None));
+                    if active {
+                        self.scrolls
+                            .borrow_mut()
+                            .insert(owner.id, Rc::downgrade(&owner));
+                    }
                 }
-                Ok(motion_demand != UiDemand::Idle)
-            })?;
+                Err(error) => {
+                    self.scrolls
+                        .borrow_mut()
+                        .insert(owner.id, Rc::downgrade(&owner));
+                    scroll_error.get_or_insert(error);
+                }
+            }
+        }
+        if let Some(error) = scroll_error {
+            return Err(error);
+        }
+        let motions = std::mem::take(&mut *self.motion.borrow_mut());
+        let mut motion_error = None;
+        for weak in motions.iter() {
+            let Some(owner) = weak.upgrade() else {
+                continue;
+            };
+            match owner.tick_transition(now) {
+                Ok((motion_demand, removed)) => {
+                    demand = demand.merge(motion_demand);
+                    if removed {
+                        self.removals.borrow_mut().push(owner.id);
+                    }
+                    if motion_demand != UiDemand::Idle {
+                        self.motion
+                            .borrow_mut()
+                            .insert(owner.id, Rc::downgrade(&owner));
+                    }
+                }
+                Err(error) => {
+                    self.motion
+                        .borrow_mut()
+                        .insert(owner.id, Rc::downgrade(&owner));
+                    motion_error.get_or_insert(error);
+                }
+            }
+        }
+        if let Some(error) = motion_error {
+            return Err(error);
+        }
         if changed || self.dirty.get() {
             self.write()?;
         } else {
