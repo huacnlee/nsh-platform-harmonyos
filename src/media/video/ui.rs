@@ -6,7 +6,7 @@ use std::{
     rc::{Rc, Weak},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -15,7 +15,7 @@ use ohos_arkui_binding::{
     common::{attribute::ArkUINodeAttributeNumber as N, node_registry},
     component::{
         attribute::{ArkUICommonAttribute, ArkUIEvent},
-        built_in_component::{Row, Slider, Stack, Text, XComponent},
+        built_in_component::{Image, Row, Slider, Stack, Text, XComponent},
     },
     types::{
         advanced::{LengthMetricUnit, NodeDirtyFlag},
@@ -23,6 +23,7 @@ use ohos_arkui_binding::{
         attribute::ArkUINodeAttributeType as A,
         event::NodeEventType as E,
         node_type::ArkUINodeType,
+        view::HitTestMode,
     },
 };
 use ohos_native_window_binding::NativeWindow;
@@ -51,6 +52,7 @@ thread_local! {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct UiState {
     pub(crate) playing: bool,
+    pub(crate) first_frame: bool,
     pub(crate) time: i32,
     pub(crate) duration: i32,
     pub(crate) width: i32,
@@ -67,6 +69,7 @@ pub(super) struct Ui {
     host: Arc<Services>,
     route: std::sync::Weak<Dispatcher>,
     surface: NativeNode,
+    poster: NativeNode,
     xcomponent: NativeXComponent,
     row: NativeNode,
     /// Play / pause: a drawn glyph ([`super::icon`]), as the system's.
@@ -90,6 +93,13 @@ pub(super) struct Ui {
     updating_slider: Rc<Cell<bool>>,
     /// The user holds the slider's thumb (Begin to End).
     scrubbing: Rc<Cell<bool>>,
+    source_uri: RefCell<Option<Arc<str>>>,
+    poster_uri: RefCell<Option<Arc<str>>>,
+    poster_generation: Cell<u64>,
+    poster_job: RefCell<Option<Arc<AtomicBool>>>,
+    poster_decoded: RefCell<Option<crate::media::image::NativeImage>>,
+    poster_has_image: Cell<bool>,
+    poster_hidden: Cell<bool>,
 }
 #[derive(Default)]
 struct Construction {
@@ -144,6 +154,7 @@ impl Ui {
         let mut construction = Construction::default();
         let native = construction.own(Stack::new()?.into_node());
         let surface = construction.own(XComponent::new()?.into_node());
+        let poster = construction.own(Image::new()?.into_node());
         let row = construction.own(Row::new()?.into_node());
         let toggle = construction.own(Stack::new()?.into_node());
         let fullscreen_toggle = construction.own(Stack::new()?.into_node());
@@ -153,6 +164,7 @@ impl Ui {
         for node in [
             &native,
             &surface,
+            &poster,
             &row,
             &toggle,
             &fullscreen_toggle,
@@ -161,6 +173,12 @@ impl Ui {
             &slider,
         ] {
             node.borrow().set_length_metric_unit(LengthMetricUnit::Vp)?;
+        }
+        {
+            let poster = poster.borrow();
+            poster.set_i32_attribute(A::HitTestBehavior, HitTestMode::None.into())?;
+            poster.set_i32_attribute(A::ImageObjectFit, 0)?;
+            poster.set_i32_attribute(A::Visibility, 2)?;
         }
         native
             .borrow()
@@ -261,6 +279,7 @@ impl Ui {
             row.borrow_mut().add_child((*child).clone())?;
         }
         native.borrow_mut().add_child(surface.clone())?;
+        native.borrow_mut().add_child(poster.clone())?;
         let xcomponent = surface
             .borrow()
             .native_xcomponent()
@@ -318,6 +337,7 @@ impl Ui {
             host: owner.host.clone(),
             route: owner.dispatcher.clone(),
             surface,
+            poster,
             xcomponent,
             row,
             toggle,
@@ -338,6 +358,13 @@ impl Ui {
             scale: Cell::new(owner.scale.get()),
             updating_slider,
             scrubbing,
+            source_uri: RefCell::default(),
+            poster_uri: RefCell::default(),
+            poster_generation: Cell::new(0),
+            poster_job: RefCell::default(),
+            poster_decoded: RefCell::default(),
+            poster_has_image: Cell::new(false),
+            poster_hidden: Cell::new(false),
         });
         let weak = Rc::downgrade(&ui);
         ui.fullscreen_toggle
@@ -397,12 +424,25 @@ impl Ui {
         if !props.controls || props.source.is_none() {
             self.set_fullscreen(false)?;
         }
+        if *self.source_uri.borrow() != props.source {
+            *self.source_uri.borrow_mut() = props.source.clone();
+            self.poster_hidden.set(false);
+        }
         self.mode.set(props.resize_mode);
+        self.configure_poster(props.poster.as_ref())?;
         if self.controls.get() != props.controls {
             if props.controls {
                 self.native.borrow_mut().add_child(self.row.clone())?;
             } else {
-                self.native.borrow_mut().remove_child(1)?;
+                let index = self
+                    .native
+                    .borrow()
+                    .children()
+                    .iter()
+                    .position(|child| Rc::ptr_eq(child, &self.row));
+                if let Some(index) = index {
+                    self.native.borrow_mut().remove_child(index)?;
+                }
             }
             self.controls.set(props.controls);
             if props.controls {
@@ -413,7 +453,80 @@ impl Ui {
             self.schedule_controls_hide();
         }
         self.apply_visibility()?;
+        self.sync_poster_visibility()?;
         self.layout()
+    }
+    fn cancel_poster_job(&self) {
+        if let Some(job) = self.poster_job.borrow_mut().take() {
+            job.store(true, Ordering::Relaxed);
+        }
+    }
+    fn configure_poster(&self, poster: Option<&Arc<str>>) -> Result<()> {
+        if self.poster_uri.borrow().as_ref() == poster {
+            return Ok(());
+        }
+        *self.poster_uri.borrow_mut() = poster.cloned();
+        self.cancel_poster_job();
+        let generation = self.poster_generation.get().wrapping_add(1);
+        self.poster_generation.set(generation);
+        self.poster_has_image.set(false);
+        if self.poster_decoded.borrow().is_some() {
+            self.poster.borrow().reset_attribute(A::ImageSrc)?;
+            *self.poster_decoded.borrow_mut() = None;
+        }
+        let Some(uri) = poster else {
+            return Ok(());
+        };
+        let Some(owner) = self.owner.upgrade() else {
+            return Ok(());
+        };
+        match owner.images.load_or_cached(
+            crate::media::image::Target::VideoPoster {
+                id: owner.id,
+                generation,
+            },
+            uri.to_string(),
+            None,
+        ) {
+            crate::media::image::LoadResult::Ready(result) => {
+                self.poster_ready(generation, result)?;
+            }
+            crate::media::image::LoadResult::Pending(job) => {
+                *self.poster_job.borrow_mut() = Some(job);
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn poster_ready(
+        &self,
+        generation: u64,
+        result: std::result::Result<Arc<crate::media::image::Data>, String>,
+    ) -> Result<()> {
+        if self.closed.get() || generation != self.poster_generation.get() {
+            return Ok(());
+        }
+        match result.and_then(|data| crate::media::image::NativeImage::new(&data)) {
+            Ok(decoded) => {
+                self.poster
+                    .borrow()
+                    .set_attribute(A::ImageSrc, (&decoded.descriptor).into())?;
+                *self.poster_decoded.borrow_mut() = Some(decoded);
+                self.poster_has_image.set(true);
+            }
+            Err(error) => {
+                log::warn!("OHOS video poster load failed: {error}");
+                self.poster_has_image.set(false);
+            }
+        }
+        self.sync_poster_visibility()
+    }
+    fn sync_poster_visibility(&self) -> Result<()> {
+        let show = !self.poster_hidden.get() && self.poster_has_image.get();
+        // ArkUI Visibility: 0 = Visible, 2 = None.
+        self.poster
+            .borrow()
+            .set_i32_attribute(A::Visibility, if show { 0 } else { 2 })?;
+        Ok(())
     }
     pub(super) fn density_changed(&self, scale: f32) -> Result<()> {
         if (self.scale.replace(scale) - scale).abs() > f32::EPSILON {
@@ -627,18 +740,34 @@ impl Ui {
             self.size.get()
         };
         let state = self.state.get();
+        let fit_mode = if fullscreen {
+            ResizeMode::Contain
+        } else {
+            self.mode.get()
+        };
         let (width, height) = picture(
             size,
             (state.width, state.height),
-            if fullscreen {
-                ResizeMode::Contain
-            } else {
-                self.mode.get()
-            },
+            fit_mode,
             self.scale.get(),
         );
         self.surface.borrow().width(width)?;
         self.surface.borrow().height(height)?;
+        {
+            let poster = self.poster.borrow();
+            poster.width(size.width)?;
+            poster.height(size.height)?;
+            poster.set_i32_attribute(
+                A::ImageObjectFit,
+                match fit_mode {
+                    ResizeMode::Contain => 0,
+                    ResizeMode::Cover => 1,
+                    ResizeMode::Stretch => 3,
+                    ResizeMode::ScaleDown => 4,
+                    ResizeMode::Center => 10,
+                },
+            )?;
+        }
         self.row.borrow().width(size.width)?;
         self.row.borrow().height(BAR)?;
         self.row
@@ -674,6 +803,15 @@ impl Ui {
     }
     fn complete_retirement(&self) -> Result<()> {
         self.cancel_hide_timer();
+        self.cancel_poster_job();
+        if self.poster.borrow().is_owned() && self.poster_decoded.borrow().is_some() {
+            if let Err(error) = self.poster.borrow().reset_attribute(A::ImageSrc) {
+                log::error!("Video poster reset failed; retaining descriptor: {error}");
+                std::mem::forget(self.poster_decoded.borrow_mut().take());
+            } else {
+                *self.poster_decoded.borrow_mut() = None;
+            }
+        }
         if self.fullscreen.replace(false) {
             callback(|| {
                 self.host.video_fullscreen(self.route.clone(), false)?;
@@ -722,6 +860,7 @@ impl Ui {
             (&self.row, &self.total),
             (&self.row, &self.slider),
             (&self.native, &self.surface),
+            (&self.native, &self.poster),
             (&self.native, &self.row),
         ] {
             if node.borrow().is_owned() {
@@ -739,6 +878,7 @@ impl Ui {
         // parent disposal and controls currently detached from the native Stack.
         for node in [
             &self.surface,
+            &self.poster,
             &self.row,
             &self.toggle,
             &self.fullscreen_toggle,
@@ -774,6 +914,9 @@ pub(crate) fn update(token: u64, state: UiState) {
             let prev = ui.state.replace(state);
             let was_playing = prev.playing;
             let dimensions_changed = prev.width != state.width || prev.height != state.height;
+            if state.first_frame && !ui.poster_hidden.replace(true) {
+                ui.sync_poster_visibility()?;
+            }
             if was_playing != state.playing {
                 let mut visibility = ui.visibility.get();
                 visibility.show(state.playing, ui.now());

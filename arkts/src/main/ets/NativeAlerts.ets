@@ -28,6 +28,7 @@ export interface NativeAlertOptions {
   message: string;
   autoCancel: boolean;
   sheet: boolean;
+  desktop?: boolean;
   appearance?: string;
   input?: NativeAlertInput;
   buttons?: NativeAlertButton[];
@@ -369,6 +370,7 @@ export function showNativeAlert(options: NativeAlertOptions): () => void {
       : prompt.openCustomDialog(view, {
           autoCancel: options.autoCancel,
           keyboardAvoidMode: KeyboardAvoidMode.DEFAULT,
+          maskColor: options.desktop === true ? Color.Transparent : undefined,
           onWillDismiss: (event: DismissDialogAction): void => {
             if (allowDismiss()) {
               event.dismiss();

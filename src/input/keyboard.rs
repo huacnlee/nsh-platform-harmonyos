@@ -498,17 +498,18 @@ impl KeyboardWindow {
                     && let Some(id) = snapshot.selection
                 {
                     use crate::text::selection::controller::Command;
-                    let command = match stroke.key {
+                    use nsh_core::selection::{Direction, Movement};
+                    let (command, repeatable) = match stroke.key {
                         Key::Escape if stroke.modifiers == Modifiers::default() => {
-                            Some(Command::Clear)
+                            (Some(Command::Clear), false)
                         }
-                        Key::Char('c')
+                        Key::Char('c') | Key::Insert
                             if stroke.modifiers.ctrl
                                 && !stroke.modifiers.alt
                                 && !stroke.modifiers.shift
                                 && !stroke.modifiers.cmd =>
                         {
-                            Some(Command::Copy)
+                            (Some(Command::Copy), false)
                         }
                         Key::Char('a')
                             if stroke.modifiers.ctrl
@@ -516,12 +517,43 @@ impl KeyboardWindow {
                                 && !stroke.modifiers.shift
                                 && !stroke.modifiers.cmd =>
                         {
-                            Some(Command::SelectAll)
+                            (Some(Command::SelectAll), false)
                         }
-                        _ => None,
+                        key if stroke.modifiers.shift
+                            && !stroke.modifiers.alt
+                            && !stroke.modifiers.cmd =>
+                        {
+                            let ext = match (key, stroke.modifiers.ctrl) {
+                                (Key::Left, false) => {
+                                    Some((Movement::Character, Direction::Backward))
+                                }
+                                (Key::Right, false) => {
+                                    Some((Movement::Character, Direction::Forward))
+                                }
+                                (Key::Left, true) => Some((Movement::Word, Direction::Backward)),
+                                (Key::Right, true) => Some((Movement::Word, Direction::Forward)),
+                                (Key::Home, false) => {
+                                    Some((Movement::LineEdge, Direction::Backward))
+                                }
+                                (Key::End, false) => Some((Movement::LineEdge, Direction::Forward)),
+                                (Key::Home, true) => {
+                                    Some((Movement::Document, Direction::Backward))
+                                }
+                                (Key::End, true) => Some((Movement::Document, Direction::Forward)),
+                                (Key::Up, false) => Some((Movement::Line, Direction::Backward)),
+                                (Key::Down, false) => Some((Movement::Line, Direction::Forward)),
+                                (Key::Up, true) => Some((Movement::Paragraph, Direction::Backward)),
+                                (Key::Down, true) => {
+                                    Some((Movement::Paragraph, Direction::Forward))
+                                }
+                                _ => None,
+                            };
+                            (ext.map(|(m, d)| Command::Extend(m, d)), true)
+                        }
+                        _ => (None, false),
                     };
                     if let Some(command) = command {
-                        if !repeat {
+                        if !repeat || repeatable {
                             route.send(crate::app::runtime::Message::TextSelection(id, command));
                         }
                         consumed = true;

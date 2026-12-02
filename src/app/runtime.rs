@@ -134,6 +134,7 @@ pub(crate) enum Message {
     HostWindow(
         [crate::app::session::AvoidArea; 3],
         crate::app::session::AvoidArea,
+        Vec<crate::app::session::AvoidRect>,
     ),
     HostDesktop(crate::services::desktop::DesktopEvent),
     DesktopMenuBar(crate::services::desktop::MenuBarKeyAction),
@@ -593,12 +594,12 @@ impl State {
                 self.mounter.as_ref().unwrap().invalidate_canvases()?;
                 self.request_frame()?;
             }
-            Message::HostWindow(visual, keyboard) if self.laid_out => {
+            Message::HostWindow(visual, keyboard, creases) if self.laid_out => {
                 let changes = self
                     .mounter
                     .as_ref()
                     .unwrap()
-                    .window_environment(visual, keyboard)?;
+                    .window_environment(visual, keyboard, &creases)?;
                 self.update_environment(changes)?;
             }
             Message::HostWindow(..) => {}
@@ -1083,6 +1084,8 @@ pub(crate) struct App {
     pub(crate) assets: Arc<dyn crate::services::assets::StreamAssets>,
     pub(crate) chunks: Option<Arc<crate::app::chunks::ResourceChunks>>,
     #[cfg(feature = "dev")]
+    pub(crate) limits: Option<nsh_engine::Limits>,
+    #[cfg(feature = "dev")]
     pub(crate) reload: Option<(u64, std::sync::Weak<crate::app::surface::Queue>)>,
 }
 impl App {
@@ -1103,6 +1106,8 @@ impl App {
             app: app.into(),
             assets,
             chunks: None,
+            #[cfg(feature = "dev")]
+            limits: None,
             #[cfg(feature = "dev")]
             reload: None,
         }
@@ -1157,11 +1162,9 @@ impl BootedEngine {
             clipboard_write_result: true,
             canvas_render: true,
             webview_requests: true,
-            auth_session: true,
             web_input: true,
             web_evaluate: true,
             notifications: true,
-            share: config.host.share_available,
             file_requests: true,
             audio: true,
             pixel_ratio: scale,
@@ -1177,7 +1180,8 @@ impl BootedEngine {
         );
         let apply_window_avoid =
             assume_full_window || full_window_matches(viewport_px, config.host.window_size());
-        if apply_window_avoid && let Some((visual, keyboard)) = config.host.window_areas() {
+        if apply_window_avoid && let Some((visual, keyboard, creases)) = config.host.window_areas()
+        {
             let avoid = window_avoid_environment(
                 WindowRect {
                     x: 0.0,
@@ -1188,6 +1192,7 @@ impl BootedEngine {
                 scale as f64,
                 visual,
                 keyboard,
+                &creases,
             );
             environment = avoid.apply(environment)?;
         }
@@ -1255,7 +1260,16 @@ impl BootedEngine {
             assets: Some(engine_assets),
             environment,
             header_heights: crate::services::desktop::header_heights_for_os(os),
-            limits: config.limits,
+            limits: {
+                #[cfg(feature = "dev")]
+                {
+                    app.limits.unwrap_or(config.limits)
+                }
+                #[cfg(not(feature = "dev"))]
+                {
+                    config.limits
+                }
+            },
             ui_sets: crate::ui_sets(),
             runtime: None,
             support_dir: Some(host_data_dir.clone()),
@@ -1942,7 +1956,9 @@ impl Runtime {
             mounter
                 .host
                 .window_areas()
-                .map(|(visual, keyboard)| mounter.window_environment(visual, keyboard))
+                .map(|(visual, keyboard, creases)| {
+                    mounter.window_environment(visual, keyboard, &creases)
+                })
                 .transpose()
                 .map_err(napi_error)?
         } else {

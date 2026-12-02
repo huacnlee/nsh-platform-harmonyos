@@ -212,6 +212,12 @@ struct WebViewHost {
       .onRenderExited(() => {
         this.entry.onRenderExited();
       })
+      .onFullScreenEnter((event) => {
+        this.entry.onFullScreenEnter(event);
+      })
+      .onFullScreenExit(() => {
+        this.entry.onFullScreenExit();
+      })
       .onTouch((event: TouchEvent): void => {
         this.entry.onTouch(event);
       });
@@ -258,6 +264,7 @@ class WebEntry {
   private appliedLoadGeneration: number = 0;
   private pendingCommands: WebCommand[] = [];
   private inputCommands: Promise<void> = Promise.resolve();
+  private fullScreenHandler?: FullScreenExitHandler;
   private fileSelectors: Set<FileSelectorResult> = new Set();
   private permissionRequests: Set<PermissionRequest> = new Set();
   private downloads: Map<string, webview.WebDownloadItem> = new Map();
@@ -812,10 +819,19 @@ class WebEntry {
   }
 
   onRenderExited(): void {
+    this.fullScreenHandler = undefined;
     this.loading = false;
     this.sourceApplied = false;
     this.viewState.revealed = false;
     this.emit("render-exited");
+  }
+
+  onFullScreenEnter(event: FullScreenEnterEvent): void {
+    this.fullScreenHandler = event.handler;
+  }
+
+  onFullScreenExit(): void {
+    this.fullScreenHandler = undefined;
   }
 
   emit(phase: string, message?: string, code?: number, explicitUrl?: string): void {
@@ -1268,6 +1284,12 @@ class WebEntry {
   }
 
   dispose(cleanup: NshRuntimeContext = this.context): void {
+    if (this.fullScreenHandler !== undefined) {
+      try {
+        this.fullScreenHandler.exitFullScreen();
+      } catch {}
+      this.fullScreenHandler = undefined;
+    }
     for (const result of this.fileSelectors) {
       try {
         result.handleFileList([]);

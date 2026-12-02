@@ -31,7 +31,7 @@ pub use napi_ohos;
 
 pub use app::{
     NshCacheOptions, NshCapabilities, NshEnvironment, NshOptions, NshPackage, NshPackageInfo,
-    NshScrollHandle, NshSurface, NshTrust, get_capabilities, init_logging,
+    NshReservedRegion, NshScrollHandle, NshSurface, NshTrust, get_capabilities, init_logging,
 };
 pub use extensions::{
     AbilityError, AbilityResult, AbilityWantEvent, AbilityWantKind, ExtensionError, UiThread, Want,

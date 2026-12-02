@@ -193,6 +193,7 @@ impl Hosts {
                 AppInfo {
                     capabilities: built.capabilities.clone(),
                     id: built.id.clone(),
+                    url_schemes: built.url_schemes.clone(),
                     window: built.window.clone(),
                     application: built.application.clone(),
                 },
@@ -233,6 +234,9 @@ impl Hosts {
                     .collect()
             })
             .unwrap_or_else(|| vec!["nsh/base".into()]);
+        let url_schemes = nsh_core::url_scheme::AppLinks::from_json(&metadata)
+            .schemes()
+            .to_vec();
         let built = Arc::new(Build {
             source: if root {
                 String::new()
@@ -242,6 +246,7 @@ impl Hosts {
             map: Build::optional_text(&out.join("bundle.js.map"))?,
             capabilities: Build::optional_text(&out.join("capabilities.json"))?,
             id: metadata["id"].as_str().map(str::to_owned),
+            url_schemes,
             window: metadata.get("window").map(ToString::to_string),
             application: metadata.get("application").map(ToString::to_string),
             ui_sets,
@@ -257,6 +262,7 @@ struct Build {
     map: Option<String>,
     capabilities: Option<String>,
     id: Option<String>,
+    url_schemes: Vec<String>,
     window: Option<String>,
     application: Option<String>,
     ui_sets: Vec<String>,

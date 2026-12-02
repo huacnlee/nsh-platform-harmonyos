@@ -595,4 +595,12 @@ mod tests {
             UiRegistration::Parts(vec!["core", "editor", "diff", "plot"])
         );
     }
+
+    #[test]
+    fn menu_bar_from_nsh_base_is_discovered_by_part_table() {
+        let plan = analyze_code(r#"import { MenuBar } from "nsh/base"; MenuBar;"#);
+        assert!(!plan.full_backend);
+        assert_eq!(plan.backend_features(), vec!["js"]);
+        assert!(matches!(plan.ui, UiRegistration::Parts(ref parts) if parts.contains(&"core")));
+    }
 }

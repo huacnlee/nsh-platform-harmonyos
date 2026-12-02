@@ -194,7 +194,7 @@ existing HarmonyOS project; [docs/architecture.md](docs/architecture.md) describ
 
 ## Following NSH
 
-The platform builds against NSH's released `0.7` crates on crates.io (to test a local NSH checkout, add a
+The platform builds against NSH's released `0.8` crates on crates.io (to test a local NSH checkout, add a
 `[patch.crates-io]` section pointing at it). Mount items, the text engine and events are NSH's protocol and grow
 with each release; a new NSH may add mount items this backend skips until it handles them (`render/mount.rs`).
 

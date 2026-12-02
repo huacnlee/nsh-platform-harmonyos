@@ -33,6 +33,7 @@ interface WireCommand extends TrayCommand {
   frame?: string;
   minSize?: WireSize | null;
   maxSize?: WireSize | null;
+  aspectRatio?: number | null;
   resizable?: boolean;
   movable?: boolean;
   minimizable?: boolean;
@@ -67,6 +68,95 @@ interface WireCommand extends TrayCommand {
   icon?: WireTrayIcon;
   id?: number;
   hasOpenSubWindows?: boolean;
+  touchable?: boolean;
+  rects?: WireBoundsPayload[];
+}
+
+interface AspectRatioWindow {
+  setContentAspectRatio?: (
+    ratio: number,
+    isPersistent?: boolean,
+    needUpdateRect?: boolean,
+  ) => Promise<void>;
+  setAspectRatio?: (ratio: number) => Promise<void>;
+  resetAspectRatio?: () => Promise<void>;
+}
+
+interface TouchableAreasWindow {
+  setTouchableAreas?: (rects: Array<window.Rect>) => Promise<void>;
+}
+
+function applyMainAspectRatio(win: window.Window, ratio: number | null): void {
+  const target = win as AspectRatioWindow;
+  if (ratio === null) {
+    if (typeof target.resetAspectRatio === "function") {
+      try {
+        target.resetAspectRatio().catch((): void => {});
+      } catch {}
+    }
+    return;
+  }
+  if (!Number.isFinite(ratio) || ratio <= 0) {
+    return;
+  }
+  if (deviceInfo.sdkApiVersion >= 21 && typeof target.setContentAspectRatio === "function") {
+    try {
+      target.setContentAspectRatio(ratio, false, true).catch((): void => {});
+      return;
+    } catch {}
+  }
+  if (typeof target.setAspectRatio === "function") {
+    try {
+      target.setAspectRatio(ratio).catch((): void => {});
+    } catch {}
+  }
+}
+
+async function applyWindowTouchableAreas(
+  win: window.Window,
+  touchable: boolean,
+  rects: WireBoundsPayload[],
+  ui: UIContext,
+): Promise<void> {
+  try {
+    await win.setWindowTouchable(touchable);
+  } catch {}
+  if (!touchable || rects.length === 0 || deviceInfo.sdkApiVersion < 26) {
+    return;
+  }
+  const target = win as TouchableAreasWindow;
+  if (typeof target.setTouchableAreas !== "function") {
+    return;
+  }
+  try {
+    const props = win.getWindowProperties();
+    const scale = resolveScaleFactor(props.displayId, ui);
+    const maxW = Math.max(1, props.windowRect.width);
+    const maxH = Math.max(1, props.windowRect.height);
+    const nativeRects: window.Rect[] = [];
+    const limit = Math.min(rects.length, 10);
+    for (let i = 0; i < limit; i++) {
+      const r = rects[i];
+      const left = Math.max(0, Math.min(maxW, Math.round(r.x * scale)));
+      const top = Math.max(0, Math.min(maxH, Math.round(r.y * scale)));
+      const right = Math.max(left, Math.min(maxW, Math.round((r.x + r.width) * scale)));
+      const bottom = Math.max(top, Math.min(maxH, Math.round((r.y + r.height) * scale)));
+      if (right > left && bottom > top) {
+        nativeRects.push({
+          left,
+          top,
+          width: right - left,
+          height: bottom - top,
+        });
+      }
+    }
+    if (nativeRects.length > 0) {
+      await target.setTouchableAreas(nativeRects);
+    }
+  } catch {
+    // `setTouchableAreas` requires `ohos.permission.SET_WINDOW_TOUCH_AREAS`;
+    // degrade gracefully to whole-window touchability when unavailable.
+  }
 }
 
 interface WireBoundsPayload {
@@ -713,6 +803,8 @@ class SubWindowHost {
   private flushingBounds: boolean = false;
   private pendingFocusId?: string;
   private defaultLimits?: window.WindowLimits;
+  private aspectRatio?: number;
+  private adjustingAspect: boolean = false;
 
   private readonly onRectChange = (data: window.RectChangeOptions): void => {
     if (this.destroyed) {
@@ -725,6 +817,16 @@ class SubWindowHost {
       data.reason === window.RectChangeReason.MOVE
     ) {
       this.userPositioned = true;
+    }
+    if (
+      this.aspectRatio !== undefined &&
+      this.mode === "normal" &&
+      !this.adjustingAspect &&
+      data.reason === window.RectChangeReason.DRAG_END
+    ) {
+      this.enqueue(async (): Promise<void> => {
+        await this.enforceAspectRatioInternal();
+      });
     }
     this.syncState();
     syncActiveEditorImeCursor();
@@ -978,6 +1080,48 @@ class SubWindowHost {
       }
       await this.applyAttributesInternal(cmd);
     });
+  }
+
+  setTouchableAreas(touchable: boolean, rects: WireBoundsPayload[]): void {
+    this.enqueue(async (): Promise<void> => {
+      if (this.destroyed || !this.win) {
+        return;
+      }
+      await applyWindowTouchableAreas(
+        this.win,
+        touchable,
+        rects,
+        this.ui ?? this.owner.mainUiContext(),
+      );
+    });
+  }
+
+  private async enforceAspectRatioInternal(): Promise<void> {
+    const sub = this.win;
+    const ratio = this.aspectRatio;
+    if (!sub || this.destroyed || ratio === undefined || this.mode !== "normal") {
+      return;
+    }
+    try {
+      const props = sub.getWindowProperties();
+      const rect = props.windowRect;
+      const drawable = props.drawableRect;
+      const chromeW = drawable.width > 0 ? Math.max(0, rect.width - drawable.width) : 0;
+      const chromeH = drawable.height > 0 ? Math.max(0, rect.height - drawable.height) : 0;
+      const contentW = Math.max(1, rect.width - chromeW);
+      const contentH = Math.max(1, rect.height - chromeH);
+      const targetContentH = Math.max(1, Math.round(contentW / ratio));
+      if (Math.abs(targetContentH - contentH) <= 2) {
+        return;
+      }
+      this.adjustingAspect = true;
+      try {
+        await sub.resize(contentW + chromeW, targetContentH + chromeH);
+      } finally {
+        this.adjustingAspect = false;
+      }
+      this.syncState();
+    } catch {}
   }
 
   request(cmd: WireCommand): void {
@@ -1485,7 +1629,17 @@ class SubWindowHost {
       } catch {}
     }
 
-    if (cmd.pointerEvents !== undefined) {
+    if (cmd.aspectRatio !== undefined) {
+      this.aspectRatio =
+        cmd.aspectRatio !== null && Number.isFinite(cmd.aspectRatio) && cmd.aspectRatio > 0
+          ? cmd.aspectRatio
+          : undefined;
+      if (this.aspectRatio !== undefined && this.mode === "normal") {
+        await this.enforceAspectRatioInternal();
+      }
+    }
+
+    if (cmd.pointerEvents !== undefined && cmd.pointerEvents !== "box-none") {
       try {
         await sub.setWindowTouchable(cmd.pointerEvents !== "none");
       } catch {}
@@ -2361,6 +2515,20 @@ export class NativeDesktop {
       case "removeTray":
         this.tray.enqueueRemove();
         break;
+      case "setTouchableAreas":
+        if (cmd.windowId !== undefined) {
+          this.subWindows.get(cmd.windowId)?.setTouchableAreas(
+            cmd.touchable === true,
+            cmd.rects ?? [],
+          );
+        } else {
+          const touchable = cmd.touchable === true;
+          const rects = cmd.rects ?? [];
+          this.enqueueMain(async (): Promise<void> => {
+            await applyWindowTouchableAreas(this.mainWindow, touchable, rects, this.ui);
+          });
+        }
+        break;
       case "startMoving":
         if (cmd.windowId !== undefined) {
           this.subWindows.get(cmd.windowId)?.startMoving();
@@ -2788,7 +2956,11 @@ export class NativeDesktop {
       } catch {}
     }
 
-    if (cmd.pointerEvents !== undefined) {
+    if (cmd.aspectRatio !== undefined) {
+      applyMainAspectRatio(this.mainWindow, cmd.aspectRatio);
+    }
+
+    if (cmd.pointerEvents !== undefined && cmd.pointerEvents !== "box-none") {
       try {
         this.mainWindow.setWindowTouchable(cmd.pointerEvents !== "none").catch((): void => {});
       } catch {}
@@ -3377,6 +3549,7 @@ export class NativeDesktop {
       try {
         await this.mainWindow.setWindowTitle("");
       } catch {}
+      applyMainAspectRatio(this.mainWindow, null);
       try {
         this.mainWindow.setWindowDecorVisible(true);
       } catch {}

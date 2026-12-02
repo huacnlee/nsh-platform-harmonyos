@@ -61,6 +61,10 @@ pub(crate) enum Target {
         id: u32,
         index: usize,
     },
+    VideoPoster {
+        id: u32,
+        generation: u64,
+    },
 }
 pub(crate) struct Ready {
     pub(crate) target: Target,
@@ -272,7 +276,10 @@ impl Loader {
         } else {
             uri
         };
-        let key = (uri.clone(), matches!(target, Target::View { .. }));
+        let key = (
+            uri.clone(),
+            matches!(target, Target::View { .. } | Target::VideoPoster { .. }),
+        );
         if let Some((decoded, lease)) = self.cache.get(&key) {
             return LoadResult::Ready(Ok(Arc::new(Data {
                 decoded,
@@ -576,14 +583,14 @@ impl PixelFrames {
     }
 }
 
-struct NativeImage {
-    descriptor: ohos_arkui_binding::api::attribute_option::DrawableDescriptor,
+pub(crate) struct NativeImage {
+    pub(crate) descriptor: ohos_arkui_binding::api::attribute_option::DrawableDescriptor,
     // Descriptors borrow their pixel handles. Each view owns playback state.
     _svg_pixels: Option<ohos_image_native_binding::PixelMap>,
     _data: Arc<Data>,
 }
 impl NativeImage {
-    fn new(data: &Arc<Data>) -> std::result::Result<Self, String> {
+    pub(crate) fn new(data: &Arc<Data>) -> std::result::Result<Self, String> {
         use ohos_image_native_binding::{
             PixelMap, PixelMapInitializationOptions,
             types::{PixelFormat, PixelMapAlphaType},

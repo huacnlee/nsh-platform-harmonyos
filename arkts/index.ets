@@ -9,6 +9,7 @@ export {
   NshOptions,
   NshPackage,
   NshPackageInfo,
+  NshReservedRegion,
   NshScrollHandle,
   NshSurface,
   NshTrust,

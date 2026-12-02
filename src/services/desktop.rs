@@ -84,6 +84,31 @@ pub(crate) fn menu_bar_initial_index(items: &[WireMenuItem], initial: char) -> O
     })
 }
 
+/// Completes an application menu bar with the standard non-macOS Edit menu and
+/// Quit item, then titles synthesized submenus with `labels`.
+pub(crate) fn complete_application_menu(items: &[MenuItem], labels: &MenuLabels) -> Vec<MenuItem> {
+    let mut bar = nsh_core::desktop::menu_bar(items, false);
+    labels.title_menus(&mut bar);
+    bar
+}
+
+/// Returns whether `role` is macOS-only and omitted on HarmonyOS desktop,
+/// logging a one-time warning per unsupported role.
+pub(crate) fn is_unsupported_menu_role(role: Option<MenuRole>) -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    let bit = match role {
+        Some(MenuRole::HideOthers) => 1u8,
+        Some(MenuRole::ShowAll) => 2u8,
+        _ => return false,
+    };
+    static WARNED: AtomicU8 = AtomicU8::new(0);
+    if WARNED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        let name = role.map(role_name).unwrap_or_default();
+        log::warn!("menu role `{name}` is not supported on HarmonyOS desktop and was omitted");
+    }
+    true
+}
+
 /// Whether `items` (after inline expansion) has an enabled top-level menu bar
 /// entry whose resolved label starts with `initial` (ASCII case-insensitive).
 pub(crate) fn menu_bar_has_initial(items: &[MenuItem], initial: char, labels: &MenuLabels) -> bool {
@@ -96,7 +121,9 @@ pub(crate) fn menu_bar_has_initial(items: &[MenuItem], initial: char, labels: &M
                 enabled: true,
                 ..
             } => label.as_str(),
-            MenuItem::Action(action) if action.enabled => {
+            MenuItem::Action(action)
+                if action.enabled && !is_unsupported_menu_role(action.role) =>
+            {
                 if !action.label.is_empty() {
                     action.label.as_str()
                 } else if let Some(role) = action.role {
@@ -241,24 +268,37 @@ fn default_true() -> bool {
     true
 }
 
-/// Expands inline sections and converts menu items into the ArkTS wire format.
+/// Expands inline sections, omits macOS-only menu roles, and converts menu items
+/// into the ArkTS wire format.
 pub(crate) fn serialize_menu_items(items: &[MenuItem], labels: &MenuLabels) -> Vec<WireMenuItem> {
     fn convert(items: &[MenuItem], labels: &MenuLabels) -> Vec<WireMenuItem> {
-        let mut out = Vec::with_capacity(items.len());
+        let mut out: Vec<WireMenuItem> = Vec::with_capacity(items.len());
+        let mut omitted_after_last = false;
         for item in items {
             match item {
-                MenuItem::Separator => out.push(WireMenuItem {
-                    kind: "separator".into(),
-                    id: 0,
-                    label: String::new(),
-                    enabled: true,
-                    checked: None,
-                    shortcut: None,
-                    role: None,
-                    destructive: false,
-                    items: Vec::new(),
-                }),
+                MenuItem::Separator => {
+                    if !omitted_after_last || out.last().is_none_or(|last| last.kind != "separator")
+                    {
+                        out.push(WireMenuItem {
+                            kind: "separator".into(),
+                            id: 0,
+                            label: String::new(),
+                            enabled: true,
+                            checked: None,
+                            shortcut: None,
+                            role: None,
+                            destructive: false,
+                            items: Vec::new(),
+                        });
+                    }
+                    omitted_after_last = false;
+                }
                 MenuItem::Action(action) => {
+                    if is_unsupported_menu_role(action.role) {
+                        omitted_after_last = true;
+                        continue;
+                    }
+                    omitted_after_last = false;
                     let label = if !action.label.is_empty() {
                         action.label.clone()
                     } else if let Some(role) = action.role {
@@ -287,17 +327,25 @@ pub(crate) fn serialize_menu_items(items: &[MenuItem], labels: &MenuLabels) -> V
                     enabled,
                     items,
                     ..
-                } => out.push(WireMenuItem {
-                    kind: "submenu".into(),
-                    id: 0,
-                    label: label.clone(),
-                    enabled: *enabled,
-                    checked: None,
-                    shortcut: None,
-                    role: None,
-                    destructive: false,
-                    items: convert(items, labels),
-                }),
+                } => {
+                    omitted_after_last = false;
+                    out.push(WireMenuItem {
+                        kind: "submenu".into(),
+                        id: 0,
+                        label: label.clone(),
+                        enabled: *enabled,
+                        checked: None,
+                        shortcut: None,
+                        role: None,
+                        destructive: false,
+                        items: convert(items, labels),
+                    });
+                }
+            }
+        }
+        if omitted_after_last {
+            while out.last().is_some_and(|last| last.kind == "separator") {
+                out.pop();
             }
         }
         out
@@ -382,6 +430,8 @@ pub(crate) enum WireCommand {
         #[serde(skip_serializing_if = "Option::is_none")]
         max_size: Option<Option<WireSize>>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        aspect_ratio: Option<Option<f32>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         resizable: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         movable: Option<bool>,
@@ -430,6 +480,8 @@ pub(crate) enum WireCommand {
         min_size: Option<Option<WireSize>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         max_size: Option<Option<WireSize>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        aspect_ratio: Option<Option<f32>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         resizable: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -513,6 +565,13 @@ pub(crate) enum WireCommand {
         items: Vec<WireMenuItem>,
     },
     RemoveTray,
+    #[serde(rename_all = "camelCase")]
+    SetTouchableAreas {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        window_id: Option<u32>,
+        touchable: bool,
+        rects: Vec<WireBounds>,
+    },
     #[serde(rename_all = "camelCase")]
     StartMoving {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -619,6 +678,7 @@ pub(crate) fn wire_attributes_for(window_id: Option<u32>, attrs: &WindowAttribut
                 height: s.height.0,
             })
         }),
+        aspect_ratio: attrs.aspect_ratio,
         resizable: attrs.resizable,
         movable: attrs.movable,
         minimizable: attrs.minimizable,
@@ -637,6 +697,7 @@ pub(crate) fn wire_attributes_for(window_id: Option<u32>, attrs: &WindowAttribut
         pointer_events: attrs.pointer_events.map(|pe| match pe {
             WindowPointerEvents::Auto => "auto",
             WindowPointerEvents::None => "none",
+            WindowPointerEvents::BoxNone => "box-none",
         }),
         transparent: attrs.transparent,
         backdrop: attrs.backdrop.map(backdrop_name),
@@ -722,6 +783,7 @@ pub(crate) fn wire_open_sub_window_for(
                 height: s.height.0,
             })
         }),
+        aspect_ratio: attrs.aspect_ratio,
         resizable: attrs.resizable,
         movable: attrs.movable,
         minimizable: attrs.minimizable,
@@ -740,6 +802,7 @@ pub(crate) fn wire_open_sub_window_for(
         pointer_events: attrs.pointer_events.map(|pe| match pe {
             WindowPointerEvents::Auto => "auto",
             WindowPointerEvents::None => "none",
+            WindowPointerEvents::BoxNone => "box-none",
         }),
         transparent: attrs.transparent,
         backdrop: attrs.backdrop.map(backdrop_name),
@@ -761,25 +824,43 @@ pub(crate) fn default_sub_window_size(kind: WindowKind) -> (f32, f32) {
     }
 }
 
-/// Clamps `size` (vp) to explicit `min_size` / `max_size` window attributes without imposing an
-/// artificial platform floor (HarmonyOS enforces system window minimums via `WindowLimits`).
+/// Clamps `size` (vp) to explicit `min_size` / `max_size` / `aspect_ratio` window attributes
+/// without imposing an artificial platform floor (HarmonyOS enforces system window minimums via
+/// `WindowLimits`).
 pub(crate) fn clamp_window_size(size: (f32, f32), attrs: &WindowAttributes) -> (f32, f32) {
     let (mut w, mut h) = size;
+    let mut min_w = 1.0f32;
+    let mut min_h = 1.0f32;
+    let mut max_w = f32::INFINITY;
+    let mut max_h = f32::INFINITY;
     if let Some(Some(min)) = attrs.min_size {
         if min.width.0.is_finite() && min.width.0 > 0.0 {
-            w = w.max(min.width.0);
+            min_w = min_w.max(min.width.0);
         }
         if min.height.0.is_finite() && min.height.0 > 0.0 {
-            h = h.max(min.height.0);
+            min_h = min_h.max(min.height.0);
         }
     }
     if let Some(Some(max)) = attrs.max_size {
         if max.width.0.is_finite() && max.width.0 > 0.0 {
-            w = w.min(max.width.0);
+            max_w = max.width.0.max(min_w);
         }
         if max.height.0.is_finite() && max.height.0 > 0.0 {
-            h = h.min(max.height.0);
+            max_h = max.height.0.max(min_h);
         }
+    }
+    w = w.clamp(min_w, max_w);
+    h = h.clamp(min_h, max_h);
+    if let Some(Some(ratio)) = attrs.aspect_ratio
+        && ratio.is_finite()
+        && ratio > 0.0
+    {
+        let w_lo = min_w.max(min_h * ratio);
+        let w_hi = max_w.min(max_h * ratio);
+        if w_lo <= w_hi {
+            w = w.clamp(w_lo, w_hi);
+        }
+        h = (w / ratio).clamp(min_h, max_h);
     }
     (w.max(1.0), h.max(1.0))
 }
@@ -1487,6 +1568,7 @@ pub(crate) fn resize_edge_cursor(edge: ResizeEdge) -> nsh_core::Cursor {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_resize_delta(
     edge: ResizeEdge,
     origin: (f32, f32),
@@ -1495,6 +1577,7 @@ pub(crate) fn apply_resize_delta(
     dy: f32,
     min_size: (f32, f32),
     max_size: (Option<f32>, Option<f32>),
+    aspect_ratio: Option<f32>,
 ) -> ((f32, f32), (f32, f32)) {
     let (mut x, mut y) = origin;
     let (mut w, mut h) = size;
@@ -1527,6 +1610,45 @@ pub(crate) fn apply_resize_delta(
             h = (bottom - y).clamp(min_h, max_h);
         }
         ResizeEdge::Left | ResizeEdge::Right => {}
+    }
+
+    if let Some(ratio) = aspect_ratio.filter(|r| r.is_finite() && *r > 0.0) {
+        let right = origin.0 + size.0;
+        let bottom = origin.1 + size.1;
+        if matches!(edge, ResizeEdge::Top | ResizeEdge::Bottom) {
+            let h_lo = min_h.max(min_w / ratio);
+            let h_hi = max_h.min(max_w / ratio);
+            if h_lo <= h_hi {
+                h = h.clamp(h_lo, h_hi);
+            }
+            w = (h * ratio).max(1.0);
+            if edge == ResizeEdge::Top {
+                y = (bottom - h).max(0.0);
+                h = (bottom - y).max(1.0);
+                w = (h * ratio).max(1.0);
+            }
+        } else {
+            let w_lo = min_w.max(min_h * ratio);
+            let w_hi = max_w.min(max_h * ratio);
+            if w_lo <= w_hi {
+                w = w.clamp(w_lo, w_hi);
+            }
+            h = (w / ratio).max(1.0);
+            if matches!(
+                edge,
+                ResizeEdge::Left | ResizeEdge::TopLeft | ResizeEdge::BottomLeft
+            ) {
+                x = right - w;
+            }
+            if matches!(edge, ResizeEdge::TopLeft | ResizeEdge::TopRight) {
+                y = (bottom - h).max(0.0);
+                h = (bottom - y).max(1.0);
+                w = (h * ratio).max(1.0);
+                if edge == ResizeEdge::TopLeft {
+                    x = right - w;
+                }
+            }
+        }
     }
 
     ((x, y), (w, h))
@@ -1620,6 +1742,8 @@ pub(crate) struct MainWindowState {
     pub(crate) title_bar_hidden: bool,
     pub(crate) min_size: Option<Size<Points>>,
     pub(crate) max_size: Option<Size<Points>>,
+    pub(crate) aspect_ratio: Option<f32>,
+    pub(crate) pointer_events: WindowPointerEvents,
     pub(crate) size_to_content: SizeToContent,
     pub(crate) backdrop: Backdrop,
 }
@@ -1636,6 +1760,8 @@ impl Default for MainWindowState {
             title_bar_hidden: false,
             min_size: None,
             max_size: None,
+            aspect_ratio: None,
+            pointer_events: WindowPointerEvents::Auto,
             size_to_content: SizeToContent::Off,
             backdrop: Backdrop::None,
         }
@@ -1671,6 +1797,12 @@ impl MainWindowState {
         }
         if let Some(max_size) = attrs.max_size {
             self.max_size = max_size;
+        }
+        if let Some(aspect_ratio) = attrs.aspect_ratio {
+            self.aspect_ratio = aspect_ratio.filter(|r| r.is_finite() && *r > 0.0);
+        }
+        if let Some(pointer_events) = attrs.pointer_events {
+            self.pointer_events = pointer_events;
         }
         if let Some(size_to_content) = attrs.size_to_content {
             self.size_to_content = size_to_content;
@@ -1873,6 +2005,7 @@ mod ohos {
 
     pub(crate) struct DesktopState {
         pub(crate) labels: MenuLabels,
+        pub(crate) menu_source: Option<std::sync::Arc<[MenuItem]>>,
         pub(crate) menu: Option<std::sync::Arc<[MenuItem]>>,
         pub(crate) menu_bar_mode: MenuBarMode,
         pub(crate) menu_bar_alt_shown: bool,
@@ -1891,6 +2024,8 @@ mod ohos {
         pub(crate) main_window_parked: bool,
         pub(crate) main_window_launch_applied: bool,
         pub(crate) main_window_activated: std::cell::Cell<bool>,
+        pub(crate) main_touchable_areas: Option<(bool, Vec<super::WireBounds>)>,
+        pub(crate) sub_touchable_areas: FxHashMap<u32, (bool, Vec<super::WireBounds>)>,
         pub(crate) hotkeys: FxHashMap<u32, HotkeyMonitor>,
     }
 
@@ -1898,6 +2033,7 @@ mod ohos {
         fn default() -> Self {
             Self {
                 labels: MenuLabels::default(),
+                menu_source: None,
                 menu: None,
                 menu_bar_mode: MenuBarMode::Shown,
                 menu_bar_alt_shown: false,
@@ -1913,6 +2049,8 @@ mod ohos {
                 main_window_parked: false,
                 main_window_launch_applied: false,
                 main_window_activated: std::cell::Cell::new(false),
+                main_touchable_areas: None,
+                sub_touchable_areas: FxHashMap::default(),
                 hotkeys: FxHashMap::default(),
             }
         }
@@ -2494,6 +2632,7 @@ mod tests {
             0.0,
             (200.0, 150.0),
             (Some(800.0), Some(600.0)),
+            None,
         );
         assert_eq!(origin, (150.0, 50.0));
         assert_eq!(size, (350.0, 300.0));
@@ -2507,6 +2646,7 @@ mod tests {
             0.0,
             (200.0, 150.0),
             (Some(800.0), Some(600.0)),
+            None,
         );
         assert_eq!(origin, (300.0, 50.0));
         assert_eq!(size, (200.0, 300.0));
@@ -2520,6 +2660,7 @@ mod tests {
             -20.0,
             (1.0, 1.0),
             (None, None),
+            None,
         );
         assert_eq!(origin, (100.0, 50.0));
         assert_eq!(size, (440.0, 280.0));
@@ -2836,5 +2977,117 @@ mod tests {
         assert!(minimized.minimized);
         assert!(!minimized.visible);
         assert!(!minimized.focused);
+    }
+
+    #[test]
+    fn application_menu_completes_standard_items_and_omits_macos_only_roles() {
+        let role_action = |id: u32, role: MenuRole| {
+            MenuItem::Action(MenuAction {
+                id,
+                label: String::new(),
+                shortcut: None,
+                enabled: true,
+                checked: None,
+                role: Some(role),
+                when: When::Always,
+                icon: None,
+                symbol: None,
+                destructive: false,
+            })
+        };
+        let items = vec![MenuItem::Submenu {
+            label: "File".into(),
+            enabled: true,
+            inline: false,
+            icon: None,
+            symbol: None,
+            items: vec![
+                role_action(10, MenuRole::About),
+                MenuItem::Separator,
+                role_action(11, MenuRole::HideOthers),
+                role_action(12, MenuRole::ShowAll),
+            ],
+        }];
+        let labels = MenuLabels::default();
+        let completed = complete_application_menu(&items, &labels);
+        let wire = serialize_menu_items(&completed, &labels);
+        assert!(wire.len() >= 2, "synthesized Edit submenu should be added");
+        let file = &wire[0];
+        assert_eq!(file.label, "File");
+        // About stays, HideOthers/ShowAll are omitted, and trailing separator is trimmed.
+        assert!(
+            file.items
+                .iter()
+                .any(|i| i.role.as_deref() == Some("about"))
+        );
+        assert!(
+            file.items
+                .iter()
+                .all(|i| { !matches!(i.role.as_deref(), Some("hideOthers" | "showAll")) })
+        );
+        assert!(file.items.last().is_some_and(|i| i.kind != "separator"));
+        // Completed bar includes synthesized Quit action.
+        let has_quit = wire
+            .iter()
+            .flat_map(|s| s.items.iter())
+            .any(|i| i.role.as_deref() == Some("quit"));
+        assert!(has_quit);
+    }
+
+    #[test]
+    fn aspect_ratio_clamping_resizing_and_box_none_wire_commands() {
+        let mut attrs = WindowAttributes::default();
+        attrs.min_size = Some(Some(Size::new(Points(300.0), Points(300.0))));
+        attrs.aspect_ratio = Some(Some(2.0));
+        attrs.pointer_events = Some(WindowPointerEvents::BoxNone);
+        assert_eq!(clamp_window_size((400.0, 400.0), &attrs), (600.0, 300.0));
+
+        let wire_attrs = serde_json::to_value(wire_attributes(&attrs)).unwrap();
+        assert_eq!(wire_attrs["aspectRatio"], 2.0);
+        assert_eq!(wire_attrs["pointerEvents"], "box-none");
+
+        // Dragging right edge keeps ratio 2:1 and respects min_h = 300 -> min_w = 600.
+        let (origin, size) = apply_resize_delta(
+            ResizeEdge::Right,
+            (100.0, 50.0),
+            (800.0, 400.0),
+            -600.0,
+            0.0,
+            (300.0, 300.0),
+            (None, None),
+            Some(2.0),
+        );
+        assert_eq!(origin, (100.0, 50.0));
+        assert_eq!(size, (600.0, 300.0));
+
+        // Dragging top edge anchors bottom edge (50 + 400 = 450).
+        let (origin, size) = apply_resize_delta(
+            ResizeEdge::Top,
+            (100.0, 50.0),
+            (800.0, 400.0),
+            0.0,
+            100.0,
+            (1.0, 1.0),
+            (None, None),
+            Some(2.0),
+        );
+        assert_eq!(origin, (100.0, 150.0));
+        assert_eq!(size, (600.0, 300.0));
+
+        let touchable = serde_json::to_value(WireCommand::SetTouchableAreas {
+            window_id: Some(7),
+            touchable: true,
+            rects: vec![WireBounds {
+                x: 10.0,
+                y: 20.0,
+                width: 100.0,
+                height: 40.0,
+            }],
+        })
+        .unwrap();
+        assert_eq!(touchable["op"], "setTouchableAreas");
+        assert_eq!(touchable["windowId"], 7);
+        assert_eq!(touchable["touchable"], true);
+        assert_eq!(touchable["rects"].as_array().unwrap().len(), 1);
     }
 }

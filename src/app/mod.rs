@@ -17,7 +17,7 @@ pub(crate) mod trust;
 
 pub use crate::scroll::NshScrollHandle;
 pub use entry::{NshCapabilities, get_capabilities};
-pub use environment::NshEnvironment;
+pub use environment::{NshEnvironment, NshReservedRegion};
 pub use options::{NshCacheOptions, NshOptions};
 pub use surface::{NshSurface, init_logging};
 pub use trust::{NshPackage, NshPackageInfo, NshTrust};

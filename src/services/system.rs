@@ -81,10 +81,14 @@ pub(crate) struct System {
 
 #[cfg(target_env = "ohos")]
 impl System {
-    /// Writes plain text to the system clipboard on the serialized worker
+    /// Writes plain text (and optional HTML) to the system clipboard on the serialized worker
     /// without emitting a `ClipboardWrite` receipt to core.
-    pub(crate) fn copy_clipboard(&self, text: String) -> napi_ohos::Result<()> {
-        self.clipboard.copy_text(text)
+    pub(crate) fn copy_clipboard(
+        &self,
+        text: String,
+        html: Option<String>,
+    ) -> napi_ohos::Result<()> {
+        self.clipboard.copy_text(text, html)
     }
 
     pub(crate) fn command(
@@ -166,97 +170,6 @@ impl System {
                 };
                 (EventKind::Notification, id, stream, data)
             }
-            Command::AuthSession { id, page } => {
-                // One auth session runs at a time per route; cancel any prior pending entry
-                // and deliver a cancellation reply so its JS Promise does not hang.
-                let previous: Vec<(u32, Request<Dispatcher>)> = {
-                    let mut requests = self.requests.lock().unwrap();
-                    let keys: Vec<u32> = requests
-                        .iter()
-                        .filter_map(|(&key, r)| {
-                            (r.kind == EventKind::AuthSession && Weak::ptr_eq(&r.route, &route))
-                                .then_some(key)
-                        })
-                        .collect();
-                    keys.into_iter()
-                        .filter_map(|key| requests.remove(&key).map(|req| (key, req)))
-                        .collect()
-                };
-                for (key, req) in previous {
-                    Self::deliver(
-                        req,
-                        SystemEvent {
-                            phase: Some("cancelled".into()),
-                            ..Default::default()
-                        },
-                    );
-                    let _ = host.send_host_command(HostCommand {
-                        kind: "system".into(),
-                        open_id: Some(key),
-                        system: Some(SystemCommand {
-                            op: "auth-session-close".into(),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    });
-                }
-                (
-                    EventKind::AuthSession,
-                    id,
-                    false,
-                    SystemCommand {
-                        op: "auth-session-open".into(),
-                        uri: Some(page.url),
-                        name: Some(page.callback_scheme),
-                        ephemeral: Some(page.ephemeral),
-                        ..Default::default()
-                    },
-                )
-            }
-            Command::CloseAuthSession(id) => {
-                let removed = {
-                    let mut requests = self.requests.lock().unwrap();
-                    let key = requests.iter().find_map(|(&key, r)| {
-                        (r.kind == EventKind::AuthSession
-                            && r.id == id
-                            && Weak::ptr_eq(&r.route, &route))
-                        .then_some(key)
-                    });
-                    key.and_then(|key| requests.remove(&key).map(|req| (key, req)))
-                };
-                if let Some((key, req)) = removed {
-                    Self::deliver(
-                        req,
-                        SystemEvent {
-                            phase: Some("cancelled".into()),
-                            ..Default::default()
-                        },
-                    );
-                    host.send_host_command(HostCommand {
-                        kind: "system".into(),
-                        open_id: Some(key),
-                        system: Some(SystemCommand {
-                            op: "auth-session-close".into(),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    })?;
-                }
-                return Ok(());
-            }
-            Command::Share { id, sheet } => (
-                EventKind::Share,
-                id,
-                false,
-                SystemCommand {
-                    op: "share".into(),
-                    text: sheet.text,
-                    uri: sheet.url,
-                    title: sheet.title,
-                    paths: Some(sheet.files),
-                    ..Default::default()
-                },
-            ),
             _ => return Err(napi_ohos::Error::from_reason("unsupported system command")),
         };
         let answer = !matches!(
@@ -536,17 +449,7 @@ impl System {
             }
             return;
         }
-        let payload = if request.kind == EventKind::AuthSession {
-            auth_session_payload(request.id, value)
-        } else if request.kind == EventKind::Share {
-            if let Some(message) = value.error {
-                nsh_core::share::ShareError::failed(message).payload(request.id)
-            } else if value.phase.as_deref() == Some("shared") {
-                nsh_core::share::ShareOutcome::shared(value.text).payload(request.id)
-            } else {
-                nsh_core::share::ShareOutcome::dismissed().payload(request.id)
-            }
-        } else if request.kind == EventKind::FileRequest {
+        let payload = if request.kind == EventKind::FileRequest {
             match value.error {
                 Some(error) => EventPayload::file_failed(request.id, error),
                 None => EventPayload::file_answer(
@@ -998,22 +901,6 @@ pub(crate) fn parse_file_request_paths(files: Option<&str>) -> Vec<std::path::Pa
         .collect()
 }
 
-/// Converts a `NativeAuthSession` reply into the `EventKind::AuthSession` payload.
-pub(crate) fn auth_session_payload(id: u32, value: SystemEvent) -> nsh_core::EventPayload {
-    use nsh_core::auth_session::{AuthSessionError, AuthSessionOutcome};
-    if let Some(message) = value.error.filter(|s| !s.is_empty()) {
-        let mut error = AuthSessionError::failed(message);
-        error.code = value.code.filter(|s| !s.is_empty());
-        return error.payload(id);
-    }
-    if value.phase.as_deref() == Some("completed")
-        && let Some(url) = value.uri.filter(|s| !s.is_empty())
-    {
-        return AuthSessionOutcome::Completed(url).payload(id);
-    }
-    AuthSessionOutcome::Cancelled.payload(id)
-}
-
 /// Converts a `NativeClipboard` reply into the `EventKind::Clipboard` payload.
 /// User dismissal or read errors resolve as `denied: true` instead of surfacing
 /// as an uncaught host error overlay.
@@ -1141,7 +1028,7 @@ mod tests {
         let owner = std::sync::Arc::new(());
         let mut requests = BTreeMap::new();
         for (key, kind, stream) in [
-            (1, EventKind::AuthSession, true),
+            (1, EventKind::Clipboard, true),
             (2, EventKind::Notification, false),
             (3, EventKind::Notification, true),
             (4, EventKind::Notification, true),
@@ -1207,68 +1094,6 @@ mod tests {
             ))
             .is_err()
         );
-    }
-
-    #[test]
-    fn auth_session_payload_maps_completed_cancelled_and_error_outcomes() {
-        let completed = auth_session_payload(
-            7,
-            SystemEvent {
-                phase: Some("completed".into()),
-                uri: Some("myapp://callback?code=abc".into()),
-                ..Default::default()
-            },
-        );
-        let EventPayload::Map(fields) = completed else {
-            panic!("expected Map payload");
-        };
-        assert!(fields.contains(&("id", PayloadValue::Number(7.0))));
-        assert!(fields.contains(&("url", PayloadValue::Str("myapp://callback?code=abc".into()))));
-
-        let cancelled = auth_session_payload(
-            8,
-            SystemEvent {
-                phase: Some("cancelled".into()),
-                ..Default::default()
-            },
-        );
-        let EventPayload::Map(fields) = cancelled else {
-            panic!("expected Map payload");
-        };
-        assert!(fields.contains(&("id", PayloadValue::Number(8.0))));
-        assert!(fields.contains(&("action", PayloadValue::Str("cancelled".into()))));
-
-        let failed = auth_session_payload(
-            9,
-            SystemEvent {
-                error: Some("dialog failed".into()),
-                ..Default::default()
-            },
-        );
-        let EventPayload::Map(fields) = failed else {
-            panic!("expected Map payload");
-        };
-        assert!(fields.contains(&("id", PayloadValue::Number(9.0))));
-        assert!(fields.contains(&("error", PayloadValue::Str("dialog failed".into()))));
-        assert!(!fields.iter().any(|(key, _)| *key == "code"));
-
-        let unavailable = auth_session_payload(
-            10,
-            SystemEvent {
-                error: Some("no browser".into()),
-                code: Some("ERR_FEATURE_UNAVAILABLE_ON_PLATFORM".into()),
-                ..Default::default()
-            },
-        );
-        let EventPayload::Map(fields) = unavailable else {
-            panic!("expected Map payload");
-        };
-        assert!(fields.contains(&("id", PayloadValue::Number(10.0))));
-        assert!(fields.contains(&("error", PayloadValue::Str("no browser".into()))));
-        assert!(fields.contains(&(
-            "code",
-            PayloadValue::Str("ERR_FEATURE_UNAVAILABLE_ON_PLATFORM".into())
-        )));
     }
 
     #[test]

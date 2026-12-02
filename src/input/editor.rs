@@ -694,11 +694,17 @@ impl Input {
             auto_focus: config.auto_focus,
         });
     }
-    pub(crate) fn value(&self, text: String, count: u32) -> Result<()> {
-        if self.state.borrow_mut().controlled(text, count) {
+    pub(crate) fn value(&self, text: String, count: u32) -> Result<bool> {
+        let mut state = self.state.borrow_mut();
+        if state.is_stale(count) {
+            return Ok(false);
+        }
+        let changed = state.controlled(text, count);
+        drop(state);
+        if changed {
             self.update();
         }
-        Ok(())
+        Ok(true)
     }
     pub(crate) fn content(&self, content: Rect) -> Result<()> {
         if self.content.replace(content) != content {

@@ -37,6 +37,7 @@ const NSH_CRATES: &[&str] = &[
     "nsh-bundler",
     "nsh-i18n",
     "nsh-updater",
+    "nsh-gpu",
     "nsh-platform-harmonyos",
     "nsh-platform-android",
     "nsh-platform-apple",
@@ -202,6 +203,25 @@ struct LockedPackage {
     dir: Option<String>,
     #[serde(default)]
     module: Option<String>,
+    #[serde(default)]
+    dependencies: Vec<String>,
+}
+
+/// Valid `"targets"` entries in `nsh.json` `"dependencies"`, matching `nsh-cli`.
+const TARGET_OSES: &[&str] = &["ios", "android", "macos", "windows", "linux", "web"];
+
+#[derive(Debug, Default)]
+struct DepSpec {
+    features: Vec<String>,
+    targets: Vec<String>,
+}
+
+impl DepSpec {
+    /// HarmonyOS mobile/tablet reports `android` and 2in1 reports `linux`, so a
+    /// single HAP links nshms targeting either OS (or all targets when omitted).
+    fn matches_harmonyos(&self) -> bool {
+        self.targets.is_empty() || self.targets.iter().any(|t| t == "android" || t == "linux")
+    }
 }
 
 /// Resolves all Rust crates to link for a TSX app in `app`:
@@ -242,18 +262,36 @@ fn resolve_tsx_crates_with_root(
         crates.push(LinkedCrate::path(package, dir.clone()));
     }
 
-    let dep_features = read_dependency_features(&json)?;
+    let dep_specs = read_dependency_specs(&json)?;
     let mut patches = Vec::new();
     if let Some(lock) = read_lock(app)? {
+        for (name, spec) in &dep_specs {
+            if !spec.targets.is_empty()
+                && lock
+                    .packages
+                    .iter()
+                    .find(|p| p.name == *name)
+                    .is_some_and(|p| p.module.is_none())
+            {
+                bail!(
+                    "nsh.json: dependencies: {name}: \"targets\" chooses where an nshm's Rust is \
+                     linked, and {name} has none: its TSX is part of the bundle on every target"
+                );
+            }
+        }
+        let linked = linked_for_harmonyos(&dep_specs, &lock.packages);
         for pkg in lock.packages {
             // Only Rust nshms (those with `#[native_module]`) link into native hosts.
             // TSX-only nshms and platform nshms without a native module leave `module` unset.
-            if pkg.module.is_none() {
+            if pkg.module.is_none() || !linked.contains(&pkg.name) {
                 continue;
             }
             let dir = resolve_locked_dir(app, installed_root, &pkg)?;
             let package = read_package_name(&dir).unwrap_or_else(|_| pkg.name.clone());
-            let features = dep_features.get(&pkg.name).cloned().unwrap_or_default();
+            let features = dep_specs
+                .get(&pkg.name)
+                .map(|s| s.features.clone())
+                .unwrap_or_default();
 
             if let Some(table) = patch_table_of(pkg.source.as_deref()) {
                 patches.push(PatchEntry {
@@ -378,39 +416,107 @@ fn read_lock(app: &Path) -> anyhow::Result<Option<LockFile>> {
     }
 }
 
-fn read_dependency_features(config: &Value) -> anyhow::Result<BTreeMap<String, Vec<String>>> {
+/// Package names from `packages` linked for HarmonyOS: direct dependencies
+/// targeting `android` or `linux` (or all targets when `"targets"` is omitted)
+/// plus every transitive dependency reachable via `LockedPackage::dependencies`.
+/// When `dep_specs` has no entries (e.g. lock-only fixtures), all locked packages
+/// remain linked for backwards compatibility.
+fn linked_for_harmonyos(
+    dep_specs: &BTreeMap<String, DepSpec>,
+    packages: &[LockedPackage],
+) -> HashSet<String> {
+    if dep_specs.is_empty() {
+        return packages.iter().map(|p| p.name.clone()).collect();
+    }
+    let mut linked = HashSet::new();
+    let mut queue: Vec<&str> = dep_specs
+        .iter()
+        .filter(|(_, spec)| spec.matches_harmonyos())
+        .map(|(name, _)| name.as_str())
+        .collect();
+    // Preserve packages present in `nsh.lock` without a matching `nsh.json`
+    // entry unless they are explicitly excluded by a direct `"targets"` filter.
+    for pkg in packages {
+        if !dep_specs.contains_key(&pkg.name)
+            && !packages
+                .iter()
+                .any(|other| other.dependencies.iter().any(|d| d == &pkg.name))
+        {
+            queue.push(pkg.name.as_str());
+        }
+    }
+    while let Some(name) = queue.pop() {
+        if !linked.insert(name.to_owned()) {
+            continue;
+        }
+        if let Some(pkg) = packages.iter().find(|p| p.name == name) {
+            queue.extend(pkg.dependencies.iter().map(String::as_str));
+        }
+    }
+    linked
+}
+
+fn read_dependency_specs(config: &Value) -> anyhow::Result<BTreeMap<String, DepSpec>> {
     let mut out = BTreeMap::new();
     let Some(deps) = config.get("dependencies").and_then(Value::as_object) else {
         return Ok(out);
     };
     for (name, spec) in deps {
-        let Some(features) = spec.get("features") else {
-            continue;
-        };
-        let list = features
-            .as_array()
-            .and_then(|arr| {
-                arr.iter()
-                    .map(|v| v.as_str().map(str::to_owned))
-                    .collect::<Option<Vec<_>>>()
-            })
-            .with_context(|| {
-                format!("nsh.json: dependencies.{name}.features must be an array of strings")
-            })?;
-        for feat in &list {
-            if feat.is_empty()
-                || !feat.bytes().all(|b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'.' | b'+')
+        let mut parsed = DepSpec::default();
+        if let Some(features) = spec.get("features") {
+            let list = features
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter()
+                        .map(|v| v.as_str().map(str::to_owned))
+                        .collect::<Option<Vec<_>>>()
                 })
-            {
+                .with_context(|| {
+                    format!("nsh.json: dependencies.{name}.features must be an array of strings")
+                })?;
+            for feat in &list {
+                if feat.is_empty()
+                    || !feat.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'.' | b'+')
+                    })
+                {
+                    bail!(
+                        "nsh.json: dependencies.{name}.features contains invalid feature name {feat:?}"
+                    );
+                }
+            }
+            parsed.features = list;
+        }
+        if let Some(targets) = spec.get("targets") {
+            let list = targets
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter()
+                        .map(|v| v.as_str().map(str::to_owned))
+                        .collect::<Option<Vec<_>>>()
+                })
+                .with_context(|| {
+                    format!("nsh.json: dependencies.{name}.targets must be an array of strings")
+                })?;
+            if list.is_empty() {
                 bail!(
-                    "nsh.json: dependencies.{name}.features contains invalid feature name {feat:?}"
+                    "nsh.json: dependencies.{name}.targets names the targets it is linked for; \
+                     leave it out to link it for every target"
                 );
             }
+            for target in &list {
+                if !TARGET_OSES.contains(&target.as_str()) {
+                    bail!(
+                        "nsh.json: dependencies.{name}.targets: {target:?} is not a target ({})",
+                        TARGET_OSES.join(", ")
+                    );
+                }
+                if !parsed.targets.contains(target) {
+                    parsed.targets.push(target.clone());
+                }
+            }
         }
-        if !list.is_empty() {
-            out.insert(name.clone(), list);
-        }
+        out.insert(name.clone(), parsed);
     }
     Ok(out)
 }
@@ -1040,6 +1146,83 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("foo-bar") && err.contains("foo_bar"), "{err}");
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn filters_dependencies_by_targets_and_keeps_transitive_deps() {
+        assert!(NSH_CRATES.contains(&"nsh-gpu"));
+
+        let base = env::temp_dir().join(format!("nsh-hm-nshm-targets-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let app = base.join("app");
+        let nshms = base.join("nshms");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&nshms).unwrap();
+
+        let mac_only = app.join("mac-only");
+        let and_dep = app.join("and-dep");
+        let shared = app.join("shared");
+        write_crate(&mac_only, "mac-only", Some("acme/mac"));
+        write_crate(&and_dep, "and-dep", Some("acme/android"));
+        write_crate(&shared, "shared-dep", Some("acme/shared"));
+
+        fs::write(
+            app.join("nsh.json"),
+            r#"{
+              "dependencies": {
+                "mac-only": { "path": "mac-only", "targets": ["macos", "ios"] },
+                "and-dep": { "path": "and-dep", "targets": ["android"] },
+                "shared-dep": { "path": "shared", "targets": ["web"] }
+              }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            app.join("nsh.lock"),
+            r#"{
+              "version": 2,
+              "packages": [
+                { "name": "mac-only", "path": "mac-only", "module": "acme/mac" },
+                { "name": "and-dep", "path": "and-dep", "module": "acme/android", "dependencies": ["shared-dep"] },
+                { "name": "shared-dep", "path": "shared", "module": "acme/shared" },
+                { "name": "tsx-only", "path": "shared" }
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        let resolved = resolve_tsx_crates_with_root(&app, Some(&nshms), None).unwrap();
+        let names: Vec<&str> = resolved.crates.iter().map(|c| c.package.as_str()).collect();
+        assert_eq!(names, vec!["and-dep", "shared-dep"]);
+
+        // Reject empty targets list.
+        fs::write(
+            app.join("nsh.json"),
+            r#"{ "dependencies": { "and-dep": { "path": "and-dep", "targets": [] } } }"#,
+        )
+        .unwrap();
+        assert!(resolve_tsx_crates_with_root(&app, Some(&nshms), None).is_err());
+
+        // Reject unknown target name.
+        fs::write(
+            app.join("nsh.json"),
+            r#"{ "dependencies": { "and-dep": { "path": "and-dep", "targets": ["beos"] } } }"#,
+        )
+        .unwrap();
+        assert!(resolve_tsx_crates_with_root(&app, Some(&nshms), None).is_err());
+
+        // Reject targets on a TSX-only nshm (no module).
+        fs::write(
+            app.join("nsh.json"),
+            r#"{ "dependencies": { "tsx-only": { "path": "shared", "targets": ["android"] } } }"#,
+        )
+        .unwrap();
+        let err = resolve_tsx_crates_with_root(&app, Some(&nshms), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("tsx-only") && err.contains("targets"), "{err}");
 
         fs::remove_dir_all(&base).unwrap();
     }

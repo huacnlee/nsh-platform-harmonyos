@@ -120,11 +120,11 @@ impl Clipboard {
         self.write_text_inner(Some(route), text, html)
     }
 
-    /// Writes internal native selection copy on the same serialized worker
-    /// without emitting a `ClipboardWrite` receipt (which would shift core's
-    /// FIFO pending promise queue).
-    pub(crate) fn copy_text(&self, text: String) -> napi_ohos::Result<()> {
-        self.write_text_inner(None, text, None)
+    /// Writes internal native selection copy (plain text + optional HTML) on the
+    /// same serialized worker without emitting a `ClipboardWrite` receipt (which
+    /// would shift core's FIFO pending promise queue).
+    pub(crate) fn copy_text(&self, text: String, html: Option<String>) -> napi_ohos::Result<()> {
+        self.write_text_inner(None, text, html)
     }
 
     pub(crate) fn write_image(&self, uri: String) -> napi_ohos::Result<()> {

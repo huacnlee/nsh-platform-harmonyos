@@ -4,6 +4,7 @@
 
 use std::{
     cell::RefCell,
+    ffi::{CString, c_char, c_int, c_void},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU32, AtomicUsize, Ordering},
@@ -12,7 +13,7 @@ use std::{
 
 use nsh_core::{
     AttachmentAlignments, AttributedText, Color, FontExtent, Point, Points, Size, TextAlign,
-    TextEngine, TextLayout, VerticalAlign,
+    TextEngine, TextLayout, TextOptions, VerticalAlign,
 };
 use ohos_drawing_binding::{
     Canvas, DrawingFontMetrics, FontSlant, FontStyle, FontWeight, FontWidth, TextDirection,
@@ -22,6 +23,91 @@ use unicode_segmentation::UnicodeSegmentation;
 
 pub(crate) fn argb(color: Color) -> u32 {
     color.0.rotate_right(8)
+}
+
+unsafe extern "C" {
+    fn OH_Drawing_SetTypographyTextUseLineStyle(style: *mut c_void, use_line_style: bool);
+    fn OH_Drawing_SetTypographyTextLineStyleFontWeight(style: *mut c_void, weight: c_int);
+    fn OH_Drawing_SetTypographyTextLineStyleFontStyle(style: *mut c_void, font_style: c_int);
+    fn OH_Drawing_SetTypographyTextLineStyleFontFamilies(
+        style: *mut c_void,
+        font_families_number: c_int,
+        font_families: *mut *const c_char,
+    );
+    fn OH_Drawing_SetTypographyTextLineStyleFontSize(style: *mut c_void, font_size: f64);
+    fn OH_Drawing_SetTypographyTextLineStyleFontHeight(style: *mut c_void, font_height: f64);
+    fn OH_Drawing_SetTypographyTextLineStyleHalfLeading(style: *mut c_void, half_leading: bool);
+    fn OH_Drawing_SetTypographyTextLineStyleOnly(style: *mut c_void, line_style_only: bool);
+    fn OH_Drawing_TypographySetIndents(
+        typography: *mut c_void,
+        indents_number: c_int,
+        indents: *const f32,
+    );
+    fn OH_Drawing_TypographyGetLongestLineWithIndent(typography: *mut c_void) -> f64;
+}
+
+fn apply_paragraph_strut(style: &mut TypographyStyle, text: &AttributedText) {
+    let strut = text.paragraph_strut_or_first();
+    if strut.font_size.0 <= 0.0 {
+        return;
+    }
+    let needs_strut = strut.line_height.0 > 0.0
+        || text.spans.is_empty()
+        || !text.attachments.is_empty()
+        || text.spans.iter().any(|s| {
+            s.style.font_size != strut.font_size
+                || s.style.line_height != strut.line_height
+                || s.style.font_family != strut.font_family
+                || s.style.font_weight != strut.font_weight
+                || s.style.italic != strut.italic
+        });
+    if !needs_strut {
+        return;
+    }
+    let raw = style.as_ptr().cast::<c_void>();
+    // OH_Drawing_FontWeight: 100..=900 maps to 0..=8.
+    let weight = (((strut.font_weight.clamp(100, 900) + 50) / 100) - 1) as c_int;
+    let slant: c_int = if strut.italic { 1 } else { 0 };
+    // SAFETY: `raw` is a live `OH_Drawing_TypographyStyle` owned by `style`.
+    unsafe {
+        OH_Drawing_SetTypographyTextUseLineStyle(raw, true);
+        OH_Drawing_SetTypographyTextLineStyleOnly(raw, false);
+        OH_Drawing_SetTypographyTextLineStyleFontSize(raw, f64::from(strut.font_size.0));
+        OH_Drawing_SetTypographyTextLineStyleFontWeight(raw, weight);
+        OH_Drawing_SetTypographyTextLineStyleFontStyle(raw, slant);
+        if strut.line_height.0 > 0.0 {
+            OH_Drawing_SetTypographyTextLineStyleHalfLeading(raw, true);
+            OH_Drawing_SetTypographyTextLineStyleFontHeight(
+                raw,
+                f64::from(strut.line_height.0) / f64::from(strut.font_size.0),
+            );
+        }
+        if let Some(family) = strut.font_family {
+            let family_name = family.name();
+            let families = super::fonts::families(&family_name);
+            let c_families: Vec<CString> = families
+                .iter()
+                .filter_map(|f| CString::new(*f).ok())
+                .collect();
+            if !c_families.is_empty() {
+                let mut ptrs: Vec<*const c_char> = c_families.iter().map(|s| s.as_ptr()).collect();
+                OH_Drawing_SetTypographyTextLineStyleFontFamilies(
+                    raw,
+                    ptrs.len() as c_int,
+                    ptrs.as_mut_ptr(),
+                );
+            }
+        }
+    }
+}
+
+fn longest_line(typography: &Typography, indent: Option<Points>) -> f64 {
+    if indent.is_some() {
+        // SAFETY: `typography` is a live laid-out `OH_Drawing_Typography`.
+        unsafe { OH_Drawing_TypographyGetLongestLineWithIndent(typography.as_ptr().cast()) }
+    } else {
+        typography.longest_line()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -49,6 +135,7 @@ pub(crate) struct EngineText {
 pub(crate) struct NativeText {
     pub(crate) source: Arc<AttributedText>,
     alignments: AttachmentAlignments,
+    options: TextOptions,
     layout_width: f64,
     layout_size: (f32, f32),
     pub(crate) origin_y: f32,
@@ -88,7 +175,7 @@ impl NativeText {
                     return None;
                 }
                 let (mut paragraph, _backgrounds, _decorations) =
-                    build_typography(&self.source, &self.alignments, fonts);
+                    build_typography(&self.source, &self.alignments, &self.options, fonts);
                 paragraph.layout(self.layout_width);
                 let layout = crate::text::selection::layout::Layout::new(
                     self.text.clone(),
@@ -195,10 +282,12 @@ type BuiltTypography = (
 fn build_typography(
     text: &AttributedText,
     alignments: &AttachmentAlignments,
+    options: &TextOptions,
     fonts_arc: &Arc<Mutex<super::fonts::Fonts>>,
 ) -> BuiltTypography {
     let rtl = text.writing_direction.unwrap_or(text.rtl);
     let mut style = TypographyStyle::new();
+    apply_paragraph_strut(&mut style, text);
     style.set_text_align(match text.align {
         TextAlign::Auto => ohos_drawing_binding::TextAlign::Start,
         TextAlign::Left => ohos_drawing_binding::TextAlign::Left,
@@ -397,7 +486,22 @@ fn build_typography(
             ));
         }
     }
-    (builder.build(), backgrounds, decorations)
+    let typography = builder.build();
+    if let Some(indent) = options.indent
+        && indent.0.is_finite()
+        && indent.0 > 0.0
+    {
+        let indents = [indent.0, 0.0];
+        // SAFETY: `typography` is a live `OH_Drawing_Typography` and `indents` has 2 elements.
+        unsafe {
+            OH_Drawing_TypographySetIndents(
+                typography.as_ptr().cast(),
+                indents.len() as c_int,
+                indents.as_ptr(),
+            );
+        }
+    }
+    (typography, backgrounds, decorations)
 }
 
 const SELECTION_BUDGET: usize = 256 << 20;
@@ -423,12 +527,12 @@ struct Paragraph {
 unsafe impl Send for Paragraph {}
 
 impl Paragraph {
-    fn fits(&self, width: f64, single_line_ltr: bool) -> bool {
+    fn fits(&self, width: f64, single_line_ltr: bool, indent: f64) -> bool {
         self.width == Some(width)
             || (single_line_ltr
-                && self
-                    .width
-                    .is_some_and(|old| self.native.max_intrinsic_width().ceil() <= old.min(width))
+                && self.width.is_some_and(|old| {
+                    (self.native.max_intrinsic_width() + indent).ceil() <= old.min(width)
+                })
                 && self.native.line_count() <= 1)
     }
     fn lines(&self) -> Vec<RawLine> {
@@ -467,6 +571,7 @@ pub(crate) struct Prepared {
     paragraph: RefCell<Arc<Mutex<Paragraph>>>,
     source: Arc<AttributedText>,
     alignments: AttachmentAlignments,
+    options: TextOptions,
     single_line_ltr: bool,
     has_attachments: bool,
     text: Arc<str>,
@@ -488,17 +593,18 @@ impl Prepared {
         // Measuring needs only dimensions: a complete line has the same size
         // for every alignment while it fits. Only final layout needs to move
         // centered/right-aligned glyphs to a new width (as StaticLayout does).
+        let indent = self.options.indent.map_or(0.0, |i| f64::from(i.0.max(0.0)));
         let mut paragraph = self.paragraph.borrow_mut();
-        if !paragraph
-            .lock()
-            .expect("text paragraph")
-            .fits(width, measuring || self.single_line_ltr)
-        {
+        if !paragraph.lock().expect("text paragraph").fits(
+            width,
+            measuring || self.single_line_ltr,
+            indent,
+        ) {
             // Mounted layouts retain their geometry, as CTFrame/StaticLayout do.
             // Rebuild only when a later constraint really changes that geometry.
             if Arc::strong_count(&paragraph) > 1 {
                 *paragraph = engine
-                    .prepare_aligned(&self.source, &self.alignments)
+                    .prepare_with(&self.source, &self.alignments, &self.options)
                     .paragraph
                     .into_inner();
             }
@@ -644,7 +750,11 @@ impl TextEngine for OhosTextEngine {
     }
 
     fn prepare(&self, text: &AttributedText) -> Prepared {
-        self.prepare_aligned(text, &AttachmentAlignments::default())
+        self.prepare_with(
+            text,
+            &AttachmentAlignments::default(),
+            &TextOptions::default(),
+        )
     }
 
     fn prepare_aligned(
@@ -652,8 +762,18 @@ impl TextEngine for OhosTextEngine {
         text: &AttributedText,
         alignments: &AttachmentAlignments,
     ) -> Prepared {
+        self.prepare_with(text, alignments, &TextOptions::default())
+    }
+
+    fn prepare_with(
+        &self,
+        text: &AttributedText,
+        alignments: &AttachmentAlignments,
+        options: &TextOptions,
+    ) -> Prepared {
         let rtl = text.writing_direction.unwrap_or(text.rtl);
-        let (native, backgrounds, decorations) = build_typography(text, alignments, &self.fonts);
+        let (native, backgrounds, decorations) =
+            build_typography(text, alignments, options, &self.fonts);
         let shared_text: Arc<str> = Arc::from(text.text.as_str());
         Prepared {
             paragraph: RefCell::new(Arc::new(Mutex::new(Paragraph {
@@ -662,6 +782,7 @@ impl TextEngine for OhosTextEngine {
             }))),
             source: Arc::new(text.clone()),
             alignments: alignments.clone(),
+            options: *options,
             single_line_ltr: !rtl && matches!(text.align, TextAlign::Auto | TextAlign::Left),
             has_attachments: !text.attachments.is_empty(),
             selectable: (text.selectable != Some(false)).then(|| shared_text.clone()),
@@ -693,15 +814,22 @@ impl TextEngine for OhosTextEngine {
         let shared = prepared.layout(self, target, true);
         let owned = shared.lock().expect("text paragraph");
         let paragraph = &owned.native;
+        let base_width = longest_line(paragraph, prepared.options.indent);
         let line_width = if prepared.text.ends_with(char::is_whitespace) {
             owned
                 .lines()
                 .into_iter()
-                .map(|line| f64::from(line.width.0))
-                .fold(paragraph.longest_line(), f64::max)
+                .map(|line| {
+                    if prepared.options.indent.is_some() {
+                        f64::from(line.x.0.max(0.0) + line.width.0)
+                    } else {
+                        f64::from(line.width.0)
+                    }
+                })
+                .fold(base_width, f64::max)
                 .min(target)
         } else {
-            paragraph.longest_line()
+            base_width
         };
         Size::new(
             Points(line_width.ceil() as f32),
@@ -752,6 +880,7 @@ impl TextEngine for OhosTextEngine {
             } else {
                 AttachmentAlignments::default()
             },
+            options: prepared.options,
             layout_width: target,
             layout_size: (size.width, size.height),
             origin_y: -padding_top,
@@ -797,7 +926,7 @@ impl TextEngine for OhosTextEngine {
         }
         if width > 0 && height > 0 {
             let needs_clip = prepared.no_wrap
-                || paragraph.longest_line() > f64::from(size.width) + 0.5
+                || longest_line(paragraph, prepared.options.indent) > f64::from(size.width) + 0.5
                 || paragraph.height() > f64::from(bottom) + 0.5;
             // Record span background boxes separately so SrcIn text color
             // transitions never turn background highlights into solid blocks.

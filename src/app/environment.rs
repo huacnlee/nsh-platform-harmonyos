@@ -3,6 +3,23 @@
 use napi_derive_ohos::napi;
 use nsh_engine::{ColorScheme, Environment, Idiom, Locale};
 
+/// A reserved region of the display (camera cutout or fold crease) observed by
+/// the embedding host, in surface vp coordinates.
+#[napi(object)]
+#[derive(Clone, Default, PartialEq)]
+pub struct NshReservedRegion {
+    /// Region kind: `occlusion` (camera/cutout) or `division` (fold crease).
+    pub kind: String,
+    /// Left edge in surface vp.
+    pub x: f64,
+    /// Top edge in surface vp.
+    pub y: f64,
+    /// Width in surface vp.
+    pub width: f64,
+    /// Height in surface vp.
+    pub height: f64,
+}
+
 /// Environment changes observed by the embedding host. Omitted fields keep
 /// their current values. Insets and keyboard height are relative to the surface in vp.
 #[napi(object)]
@@ -18,6 +35,8 @@ pub struct NshEnvironment {
     pub safe_bottom: Option<f64>,
     /// Safe inset at the left, in vp.
     pub safe_left: Option<f64>,
+    /// Reserved display regions (cutouts, fold creases) in surface vp.
+    pub reserved_regions: Option<Vec<NshReservedRegion>>,
     /// Keyboard overlap in vp; zero when hidden.
     pub keyboard_height: Option<f64>,
     /// Keyboard animation duration in milliseconds.
@@ -67,6 +86,7 @@ impl NshEnvironment {
             safe_right,
             safe_bottom,
             safe_left,
+            reserved_regions,
             keyboard_height,
             keyboard_duration,
             font_scale,
@@ -94,6 +114,18 @@ impl NshEnvironment {
             safe_right: Some(env.safe_area.right.0 as f64),
             safe_bottom: Some(env.safe_area.bottom.0 as f64),
             safe_left: Some(env.safe_area.left.0 as f64),
+            reserved_regions: Some(
+                env.reserved_regions
+                    .iter()
+                    .map(|region| NshReservedRegion {
+                        kind: region.kind.name().to_owned(),
+                        x: f64::from(region.bounds.origin.x.0),
+                        y: f64::from(region.bounds.origin.y.0),
+                        width: f64::from(region.bounds.size.width.0),
+                        height: f64::from(region.bounds.size.height.0),
+                    })
+                    .collect(),
+            ),
             keyboard_height: Some(env.keyboard_height.0 as f64),
             keyboard_duration: Some(env.keyboard_duration as f64),
             font_scale: Some(env.font_scale as f64),
@@ -152,6 +184,52 @@ impl NshEnvironment {
         number(self.safe_right, &mut env.safe_area.right.0, 0.0, 16384.0)?;
         number(self.safe_bottom, &mut env.safe_area.bottom.0, 0.0, 16384.0)?;
         number(self.safe_left, &mut env.safe_area.left.0, 0.0, 16384.0)?;
+        if let Some(regions) = self.reserved_regions {
+            let mut parsed = Vec::with_capacity(
+                regions
+                    .len()
+                    .min(nsh_core::platform::ReservedRegions::CAPACITY),
+            );
+            for region in regions {
+                let kind = match region.kind.as_str() {
+                    "occlusion" => nsh_core::platform::ReservedRegionKind::Occlusion,
+                    "division" => nsh_core::platform::ReservedRegionKind::Division,
+                    _ => {
+                        return Err(napi_ohos::Error::from_reason(
+                            "reservedRegions kind must be occlusion or division",
+                        ));
+                    }
+                };
+                if !region.x.is_finite()
+                    || !region.y.is_finite()
+                    || !region.width.is_finite()
+                    || !region.height.is_finite()
+                    || region.width < 0.0
+                    || region.height < 0.0
+                {
+                    return Err(napi_ohos::Error::from_reason(
+                        "reservedRegions bounds out of range",
+                    ));
+                }
+                if region.width == 0.0 || region.height == 0.0 {
+                    continue;
+                }
+                parsed.push(nsh_core::platform::ReservedRegion::new(
+                    kind,
+                    nsh_core::Bounds::new(
+                        nsh_core::Point::new(
+                            nsh_core::Points(region.x as f32),
+                            nsh_core::Points(region.y as f32),
+                        ),
+                        nsh_core::Size::new(
+                            nsh_core::Points(region.width as f32),
+                            nsh_core::Points(region.height as f32),
+                        ),
+                    ),
+                ));
+            }
+            env.reserved_regions = nsh_core::platform::ReservedRegions::new(parsed);
+        }
         number(
             self.keyboard_height,
             &mut env.keyboard_height.0,

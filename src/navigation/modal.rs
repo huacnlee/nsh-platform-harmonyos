@@ -719,6 +719,13 @@ impl Modal {
             .as_ref()
             .is_some_and(|w| w.attrs.frame == Some(WindowFrameStyle::None))
     }
+    pub(crate) fn desktop_pointer_events(&self) -> nsh_core::desktop::WindowPointerEvents {
+        self.desktop
+            .borrow()
+            .as_ref()
+            .and_then(|w| w.attrs.pointer_events)
+            .unwrap_or(nsh_core::desktop::WindowPointerEvents::Auto)
+    }
     pub(crate) fn desktop_backdrop(&self) -> bool {
         self.desktop.borrow().as_ref().is_some_and(|w| {
             matches!(
@@ -1168,6 +1175,7 @@ impl Modal {
                 .map_or(1.0, |s| s.height.0.max(1.0));
             let max_w = win.attrs.max_size.flatten().map(|s| s.width.0);
             let max_h = win.attrs.max_size.flatten().map(|s| s.height.0);
+            let aspect_ratio = win.attrs.aspect_ratio.flatten();
             let (next_origin, next_size) = crate::services::desktop::apply_resize_delta(
                 edge,
                 start_origin,
@@ -1176,6 +1184,7 @@ impl Modal {
                 total_dy,
                 (min_w, min_h),
                 (max_w, max_h),
+                aspect_ratio,
             );
             win.origin = Some(next_origin);
             win.normal_origin = win.origin;
@@ -1888,7 +1897,7 @@ impl Modal {
         })
     }
     fn insets_for_rect(owner: &Node, viewport: WindowRect) -> Option<EdgeInsets> {
-        let (visual, _) = owner.host.window_areas()?;
+        let (visual, _, _) = owner.host.window_areas()?;
         let rect = |rect: crate::app::session::AvoidRect| WindowRect {
             x: rect.left as f64,
             y: rect.top as f64,

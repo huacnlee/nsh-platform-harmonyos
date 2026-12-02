@@ -1237,9 +1237,18 @@ impl Mounter {
                 }
             }
             DesktopCommand::SetMenu(menu) => {
-                self.desktop.menu = menu.clone();
+                self.desktop.menu_source = menu.clone();
+                let completed: Option<Arc<[nsh_core::desktop::MenuItem]>> =
+                    menu.as_deref().map(|items| {
+                        crate::services::desktop::complete_application_menu(
+                            items,
+                            &self.desktop.labels,
+                        )
+                        .into()
+                    });
+                self.desktop.menu = completed.clone();
                 if let Some(route) = self.dispatcher.upgrade() {
-                    route.keyboard.lock().unwrap().menu = menu;
+                    route.keyboard.lock().unwrap().menu = completed;
                 }
                 self.sync_menu_bar()?;
             }
@@ -1251,8 +1260,19 @@ impl Mounter {
             DesktopCommand::SetMenuLabels(labels) => {
                 let labels = *labels;
                 self.desktop.labels = labels.clone();
+                let completed: Option<Arc<[nsh_core::desktop::MenuItem]>> =
+                    self.desktop.menu_source.as_deref().map(|items| {
+                        crate::services::desktop::complete_application_menu(items, &labels).into()
+                    });
+                if completed.is_some() {
+                    self.desktop.menu = completed.clone();
+                }
                 if let Some(route) = self.dispatcher.upgrade() {
-                    route.keyboard.lock().unwrap().menu_labels = labels;
+                    let mut keyboard = route.keyboard.lock().unwrap();
+                    keyboard.menu_labels = labels;
+                    if completed.is_some() {
+                        keyboard.menu = completed;
+                    }
                 }
                 if self.desktop.menu.is_some() {
                     self.sync_menu_bar()?;
@@ -1296,6 +1316,9 @@ impl Mounter {
             }
             DesktopCommand::UnregisterGlobalShortcut(id) => {
                 self.desktop.unregister_global_shortcut(id);
+            }
+            DesktopCommand::PerformMenuRole(role) => {
+                self.desktop_menu_action(0, Some(role))?;
             }
             DesktopCommand::OpenWindow(_)
             | DesktopCommand::SetQuitMode(_)
@@ -1774,21 +1797,15 @@ impl Mounter {
                 }
                 MenuRole::Hide => {
                     if let Some(modal) = self.focused_desktop_modal() {
-                        modal.desktop_request(WindowRequest::Hide)?;
+                        modal.desktop_request(WindowRequest::Minimize)?;
                     } else {
                         self.host
-                            .desktop_command(&wire_request(&WindowRequest::Hide))?;
+                            .desktop_command(&wire_request(&WindowRequest::Minimize))?;
                     }
                     return Ok(());
                 }
-                MenuRole::ShowAll => {
-                    for modal in self.modals.iter().filter_map(std::rc::Weak::upgrade) {
-                        if modal.is_desktop_window() {
-                            let _ = modal.desktop_request(WindowRequest::Show);
-                        }
-                    }
-                    self.host
-                        .desktop_command(&wire_request(&WindowRequest::Show))?;
+                MenuRole::HideOthers | MenuRole::ShowAll => {
+                    let _ = crate::services::desktop::is_unsupported_menu_role(Some(role));
                     return Ok(());
                 }
                 MenuRole::Zoom => {
@@ -2115,6 +2132,7 @@ impl Mounter {
         &self,
         visual: [crate::app::session::AvoidArea; 3],
         keyboard: crate::app::session::AvoidArea,
+        creases: &[crate::app::session::AvoidRect],
     ) -> Result<crate::app::environment::NshEnvironment> {
         let root = self.node(1)?;
         let Some(viewport) = self.mount.parent.upgrade() else {
@@ -2131,7 +2149,9 @@ impl Mounter {
             width: frame.width as f64 * scale,
             height: frame.height as f64 * scale,
         };
-        Ok(window_avoid_environment(viewport, scale, visual, keyboard))
+        Ok(window_avoid_environment(
+            viewport, scale, visual, keyboard, creases,
+        ))
     }
     pub(crate) fn new(
         parent: crate::render::node::NativeNode,
@@ -2528,6 +2548,7 @@ impl Mounter {
         // an unclosed scope from leaking into a later commit or deferred replay.
         let mut nav_shader_configured = false;
         let mut batch_created_ids: Vec<NodeId> = Vec::new();
+        let mut stale_values: Vec<NodeId> = Vec::new();
         self.batches += 1;
         let items = batch.items.len();
         let mut queue: std::collections::VecDeque<MountItem> = batch.items.into();
@@ -2917,8 +2938,10 @@ impl Mounter {
                         }
                     }
                     MountItem::InputValue { id, text, count } => {
-                        if let Some(input) = self.node(id)?.input.borrow().as_ref() {
-                            input.value(text, count)?;
+                        if let Some(input) = self.node(id)?.input.borrow().as_ref()
+                            && !input.value(text, count)?
+                        {
+                            stale_values.push(id);
                         }
                     }
                     MountItem::InputContent { id, content } => {
@@ -3165,10 +3188,7 @@ impl Mounter {
                                 );
                             }
                         }
-                        command @ (Command::AuthSession { .. }
-                        | Command::CloseAuthSession(_)
-                        | Command::Share { .. }
-                        | Command::SetClipboardItem(_)
+                        command @ (Command::SetClipboardItem(_)
                         | Command::SetClipboardImage(_)
                         | Command::ReadClipboardImage { .. }
                         | Command::ReadClipboardFiles { .. }
@@ -3229,7 +3249,9 @@ impl Mounter {
                             }
                         }
                         Command::SetSelection { start, end } => {
-                            if let Some(input) = self.node(id)?.input.borrow().as_ref() {
+                            if !stale_values.contains(&id)
+                                && let Some(input) = self.node(id)?.input.borrow().as_ref()
+                            {
                                 input.selection(start, end)?;
                             }
                         }
@@ -3309,6 +3331,17 @@ impl Mounter {
                                 }
                             } else if let Ok(node) = self.node(id) {
                                 node.selection_clear()?;
+                            }
+                        }
+                        Command::SelectAll => {
+                            if let Ok(node) = self.node(id) {
+                                if let Some(input) = node.input.borrow().as_ref() {
+                                    input.select_all()?;
+                                } else {
+                                    let target = crate::text::selection::area::Area::root(node);
+                                    let desktop = self.platform.get().os.is_desktop();
+                                    target.selection_select_all_target(desktop)?;
+                                }
                             }
                         }
                         Command::LayoutAnimation(_)
@@ -3412,6 +3445,19 @@ impl Mounter {
                             node.invalidate_scene();
                         }
                     }
+                    // GpuView renders as a normal container view on backends without wgpu.
+                    MountItem::GpuView { id: _, source } => {
+                        if source.is_some() {
+                            static WARNED: std::sync::atomic::AtomicBool =
+                                std::sync::atomic::AtomicBool::new(false);
+                            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                log::warn!(
+                                    "nsh: GpuView WGSL rendering is not supported on HarmonyOS; \
+                                     rendering container children only"
+                                );
+                            }
+                        }
+                    }
                 }
                 Ok(())
             })();
@@ -3468,6 +3514,75 @@ impl Mounter {
         if let Some(owner) = selected {
             Self::attribute(owner.selection_refresh());
         }
+        Self::attribute(self.sync_box_none_touchable_areas());
+        Ok(())
+    }
+
+    fn sync_box_none_touchable_areas(&mut self) -> Result<()> {
+        use crate::services::desktop::WireCommand;
+        use nsh_core::desktop::WindowPointerEvents;
+
+        if !self.platform.get().os.is_desktop() {
+            return Ok(());
+        }
+        let main_box_none =
+            self.main_window.borrow().pointer_events == WindowPointerEvents::BoxNone;
+        if main_box_none {
+            let main_root = self
+                .desktop
+                .hosted_main_window
+                .and_then(|id| self.nodes.get(&id).cloned())
+                .or_else(|| self.nodes.get(&nsh_core::ROOT_ID).cloned());
+            if let Some(root) = main_root {
+                let rects = crate::input::touch::pointer_rects(&root)?;
+                let touchable = !rects.is_empty();
+                let next = (touchable, rects);
+                if self.desktop.main_touchable_areas.as_ref() != Some(&next) {
+                    self.host.desktop_command(&WireCommand::SetTouchableAreas {
+                        window_id: None,
+                        touchable: next.0,
+                        rects: next.1.clone(),
+                    })?;
+                    self.desktop.main_touchable_areas = Some(next);
+                }
+            }
+        } else {
+            self.desktop.main_touchable_areas = None;
+        }
+
+        let mut active_sub_box_none = rustc_hash::FxHashSet::default();
+        let desktop_modals: Vec<(NodeId, Rc<Node>)> = self
+            .modals
+            .iter()
+            .filter_map(std::rc::Weak::upgrade)
+            .filter(|m| {
+                m.is_desktop_window()
+                    && m.is_visible()
+                    && m.desktop_pointer_events() == WindowPointerEvents::BoxNone
+            })
+            .filter_map(|m| {
+                let id = m.node_id()?;
+                let node = self.nodes.get(&id)?.clone();
+                Some((id, node))
+            })
+            .collect();
+        for (id, node) in desktop_modals {
+            active_sub_box_none.insert(id);
+            let rects = crate::input::touch::pointer_rects(&node)?;
+            let touchable = !rects.is_empty();
+            let next = (touchable, rects);
+            if self.desktop.sub_touchable_areas.get(&id) != Some(&next) {
+                self.host.desktop_command(&WireCommand::SetTouchableAreas {
+                    window_id: Some(id),
+                    touchable: next.0,
+                    rects: next.1.clone(),
+                })?;
+                self.desktop.sub_touchable_areas.insert(id, next);
+            }
+        }
+        self.desktop
+            .sub_touchable_areas
+            .retain(|id, _| active_sub_box_none.contains(id));
         Ok(())
     }
 
@@ -3505,6 +3620,13 @@ impl Mounter {
                     && let Some(image) = node.image.borrow().as_ref()
                 {
                     image.ready(generation, placeholder, ready.data)?;
+                }
+            }
+            crate::media::image::Target::VideoPoster { id, generation } => {
+                if let Ok(node) = self.node(id)
+                    && let Some(video) = node.video.borrow().as_ref()
+                {
+                    video.poster_ready(generation, ready.data)?;
                 }
             }
         }
@@ -3805,13 +3927,15 @@ impl Drop for Mounter {
     }
 }
 
-/// Computes surface-relative safe-area insets and keyboard height from window
-/// avoid areas for any known viewport rectangle in physical pixels.
+/// Computes surface-relative safe-area insets, reserved display regions
+/// (cutouts and fold creases), and keyboard height from window avoid areas
+/// for any known viewport rectangle in physical pixels.
 pub(crate) fn window_avoid_environment(
     viewport: super::geometry::WindowRect,
     scale: f64,
     visual: [crate::app::session::AvoidArea; 3],
     keyboard: crate::app::session::AvoidArea,
+    creases: &[crate::app::session::AvoidRect],
 ) -> crate::app::environment::NshEnvironment {
     let rect = |rect: crate::app::session::AvoidRect| super::geometry::WindowRect {
         x: rect.left as f64,
@@ -3832,11 +3956,39 @@ pub(crate) fn window_avoid_environment(
         }),
         keyboard.visible.then(|| rect(keyboard.bottom_rect)),
     );
+    let cutout = visual[1].visible.then(|| {
+        [
+            rect(visual[1].top_rect),
+            rect(visual[1].right_rect),
+            rect(visual[1].bottom_rect),
+            rect(visual[1].left_rect),
+        ]
+    });
+    let crease_rects: Vec<super::geometry::WindowRect> =
+        creases.iter().copied().map(rect).collect();
+    let reserved_regions =
+        super::geometry::window_reserved_regions(viewport, scale, cutout, &crease_rects)
+            .into_iter()
+            .map(
+                |(is_division, x, y, width, height)| crate::app::environment::NshReservedRegion {
+                    kind: if is_division {
+                        "division".to_owned()
+                    } else {
+                        "occlusion".to_owned()
+                    },
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+            )
+            .collect();
     crate::app::environment::NshEnvironment {
         safe_top: Some(top),
         safe_right: Some(right),
         safe_bottom: Some(bottom),
         safe_left: Some(left),
+        reserved_regions: Some(reserved_regions),
         keyboard_height: Some(keyboard_height),
         ..crate::app::environment::NshEnvironment::default()
     }

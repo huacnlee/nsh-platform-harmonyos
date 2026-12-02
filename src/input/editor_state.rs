@@ -15,8 +15,12 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub(crate) fn is_stale(&self, count: u32) -> bool {
+        count != self.count
+    }
+
     pub(crate) fn controlled(&mut self, text: String, count: u32) -> bool {
-        if count != self.count {
+        if self.is_stale(count) {
             return false;
         }
         if self.composing {
@@ -337,5 +341,21 @@ mod tests {
         let ok_astral = plan_replace("", "😀", Some(1), false, false);
         assert_eq!(ok_astral.text, "😀");
         assert_eq!(ok_astral.caret, 2);
+    }
+
+    #[test]
+    fn stale_controlled_count_is_distinguished_from_same_count_noop() {
+        let mut state = State::default();
+        assert_eq!(state.changed("a".into()), Some(1));
+        assert_eq!(state.changed("ab".into()), Some(2));
+        // Outdated count from an earlier render is stale (drops same-batch SetSelection).
+        assert!(state.is_stale(1));
+        assert!(!state.controlled("a".into(), 1));
+        // Current count is fresh even when text is unchanged or composing defers the update.
+        assert!(!state.is_stale(2));
+        assert!(!state.controlled("ab".into(), 2));
+        state.composition(true);
+        assert!(!state.is_stale(2));
+        assert!(!state.controlled("abc".into(), 2));
     }
 }

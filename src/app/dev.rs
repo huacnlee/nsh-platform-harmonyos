@@ -23,6 +23,7 @@ pub(crate) struct Session {
     pub(crate) client: Arc<DevClient>,
     pub(crate) testing: Option<Arc<crate::app::testing::Session>>,
     pub(crate) latest: Option<((u64, u64), Bundle)>,
+    pub(crate) limits: Option<nsh_engine::Limits>,
     pub(crate) running: Option<(u64, u64)>,
     pub(crate) origin: String,
     token: u64,
@@ -54,32 +55,27 @@ impl Session {
         origin.set_query(None);
         origin.set_fragment(None);
         let callback_queue = queue.clone();
+        let mut info = HostInfo::new(if is_desktop {
+            HostPlatform::Linux
+        } else {
+            HostPlatform::Android
+        });
+        info.device = "HarmonyOS".into();
+        info.bytecode_version = nsh_engine::BYTECODE_VERSION.into();
+        info.ui_sets = crate::ui_sets()
+            .iter()
+            .filter_map(|set| set.specifier().map(str::to_owned))
+            .collect();
+        info.tests = true;
         let client = Arc::new(
-            DevClient::start(
-                address,
-                HostInfo {
-                    device: "HarmonyOS".into(),
-                    platform: if is_desktop {
-                        HostPlatform::Linux
-                    } else {
-                        HostPlatform::Android
-                    },
-                    bytecode_version: nsh_engine::BYTECODE_VERSION.into(),
-                    ui_sets: crate::ui_sets()
-                        .iter()
-                        .filter_map(|set| set.specifier().map(str::to_owned))
-                        .collect(),
-                    tests: true,
-                },
-                move |event| {
-                    if let Some(queue) = callback_queue.upgrade() {
-                        queue.call(
-                            Message::Dev { token, event },
-                            napi_ohos::threadsafe_function::ThreadsafeFunctionCallMode::NonBlocking,
-                        );
-                    }
-                },
-            )
+            DevClient::start(address, info, move |event| {
+                if let Some(queue) = callback_queue.upgrade() {
+                    queue.call(
+                        Message::Dev { token, event },
+                        napi_ohos::threadsafe_function::ThreadsafeFunctionCallMode::NonBlocking,
+                    );
+                }
+            })
             .map_err(error)?,
         );
         CLIENTS.lock().unwrap().push(Arc::downgrade(&client));
@@ -87,18 +83,21 @@ impl Session {
             client,
             testing: None,
             latest: None,
+            limits: None,
             running: None,
             origin: origin.to_string(),
             queue,
             token,
         })
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn bundle(
         format: BundleFormat,
         bytes: Vec<u8>,
         map: Option<String>,
         capabilities: Option<String>,
         app_id: Option<String>,
+        url_schemes: Vec<String>,
         window: Option<String>,
         application: Option<String>,
     ) -> Result<Bundle> {
@@ -109,6 +108,7 @@ impl Session {
             BundleFormat::Source => Bundle::source(String::from_utf8(bytes).map_err(error)?),
         }
         .with_policy(Policy::development())
+        .with_url_schemes(url_schemes)
         .with_app_id(app_id.as_deref());
         bundle.source_map = map.map(Into::into);
         if let Some(window) = window.as_deref() {
@@ -133,6 +133,7 @@ impl Session {
                 origin: self.origin.clone(),
             }),
         );
+        app.limits = self.limits;
         app.reload = Some((self.token, self.queue.clone()));
         app
     }

@@ -132,6 +132,40 @@ pub(crate) fn window_avoid_insets(
     (insets, keyboard)
 }
 
+/// Surface-relative reserved regions `(is_division, x, y, width, height)` in vp
+/// computed from window-space display cutouts (`Occlusion`) and fold creases (`Division`).
+pub(crate) fn window_reserved_regions(
+    viewport: WindowRect,
+    scale: f64,
+    cutout: Option<[WindowRect; 4]>,
+    creases: &[WindowRect],
+) -> Vec<(bool, f64, f64, f64, f64)> {
+    let mut out = Vec::new();
+    if !(scale.is_finite() && scale > 0.0) {
+        return out;
+    }
+    let mut push = |is_division: bool, rect: WindowRect| {
+        if let Some(overlap) = viewport.intersection(rect) {
+            let x = (overlap.x - viewport.x) / scale;
+            let y = (overlap.y - viewport.y) / scale;
+            let width = overlap.width / scale;
+            let height = overlap.height / scale;
+            if width > 0.0 && height > 0.0 {
+                out.push((is_division, x, y, width, height));
+            }
+        }
+    };
+    if let Some(rects) = cutout {
+        for rect in rects {
+            push(false, rect);
+        }
+    }
+    for &rect in creases {
+        push(true, rect);
+    }
+    out
+}
+
 /// Projects a local point through the same matrix used for input picking.
 pub(crate) fn page_point(m: &[f64; 16], point: (f32, f32)) -> Option<(f32, f32)> {
     let (x, y) = (point.0 as f64, point.1 as f64);
@@ -366,6 +400,7 @@ mod tests {
     use super::{
         PixelRect, Rect, Size, WindowRect, clamp_border_radii, full_window_matches, image_fit,
         local_point, page_point, snap_image_rect, snap_rect, visual_insets, window_avoid_insets,
+        window_reserved_regions,
     };
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> WindowRect {
@@ -810,5 +845,52 @@ mod tests {
             clamp_border_radii([999.0; 4], Size::new(0.0, 0.0), None, 1.5),
             [999.0; 4]
         );
+    }
+
+    #[test]
+    fn window_reserved_regions_clips_cutouts_and_fold_creases_to_surface_vp() {
+        let viewport = WindowRect {
+            x: 100.0,
+            y: 50.0,
+            width: 800.0,
+            height: 1600.0,
+        };
+        let cutout = [
+            WindowRect {
+                x: 420.0,
+                y: 0.0,
+                width: 160.0,
+                height: 90.0,
+            },
+            WindowRect::default(),
+            WindowRect::default(),
+            WindowRect::default(),
+        ];
+        let creases = [
+            WindowRect {
+                x: 0.0,
+                y: 800.0,
+                width: 1000.0,
+                height: 40.0,
+            },
+            // Outside viewport: omitted.
+            WindowRect {
+                x: 0.0,
+                y: 0.0,
+                width: 80.0,
+                height: 40.0,
+            },
+        ];
+        let regions = window_reserved_regions(viewport, 2.0, Some(cutout), &creases);
+        assert_eq!(
+            regions,
+            vec![
+                // Cutout overlapped [420..580, 50..90] -> surface vp [160, 0, 80, 20].
+                (false, 160.0, 0.0, 80.0, 20.0),
+                // Fold crease overlapped [100..900, 800..840] -> surface vp [0, 375, 400, 20].
+                (true, 0.0, 375.0, 400.0, 20.0),
+            ]
+        );
+        assert!(window_reserved_regions(viewport, 0.0, Some(cutout), &creases).is_empty());
     }
 }

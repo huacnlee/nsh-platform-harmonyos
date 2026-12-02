@@ -543,8 +543,10 @@ impl State {
                 source_map,
                 capabilities,
                 app_id,
+                url_schemes,
                 window,
                 application,
+                limits,
                 ..
             } => {
                 let bundle = crate::app::dev::Session::bundle(
@@ -553,11 +555,20 @@ impl State {
                     source_map,
                     capabilities,
                     app_id,
+                    url_schemes,
                     window,
                     application,
                 )?;
+                let parsed_limits = match nsh_core::js::Limits::development(limits.as_deref()) {
+                    Ok(limits) => Some(limits),
+                    Err(message) => {
+                        self.errors.report(format!("Invalid limits: {message}"));
+                        return Ok(());
+                    }
+                };
                 let dev = self.dev.as_mut().unwrap();
                 dev.latest = Some(((session, version), bundle.clone()));
+                dev.limits = parsed_limits;
                 if dev.running == Some((session, version)) {
                     return Ok(());
                 }
@@ -566,6 +577,7 @@ impl State {
                 self.next_load()?;
                 self.accept_app(env, app)?;
             }
+            _ => {}
         }
         Ok(())
     }

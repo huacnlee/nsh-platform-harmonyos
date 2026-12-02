@@ -226,6 +226,23 @@ export interface NshCapabilities {
 }
 
 /**
+  * A reserved region of the display (camera cutout or fold crease) observed by
+  * the embedding host, in surface vp coordinates.
+  */
+export interface NshReservedRegion {
+  /** Region kind: `occlusion` (camera/cutout) or `division` (fold crease). */
+  kind: string
+  /** Left edge in surface vp. */
+  x: number
+  /** Top edge in surface vp. */
+  y: number
+  /** Width in surface vp. */
+  width: number
+  /** Height in surface vp. */
+  height: number
+}
+
+/**
   * Environment changes observed by the embedding host. Omitted fields keep
   * their current values. Insets and keyboard height are relative to the surface in vp.
   */
@@ -240,6 +257,8 @@ export interface NshEnvironment {
   safeBottom?: number
   /** Safe inset at the left, in vp. */
   safeLeft?: number
+  /** Reserved display regions (cutouts, fold creases) in surface vp. */
+  reservedRegions?: Array<NshReservedRegion>
   /** Keyboard overlap in vp; zero when hidden. */
   keyboardHeight?: number
   /** Keyboard animation duration in milliseconds. */
@@ -546,7 +565,7 @@ export declare function nshUpdateConfig(sessionId: number, colorMode: number, fo
 
 export declare function nshUpdateKeyboard(sessionId: number, duration: number): void
 
-export declare function nshUpdateWindow(sessionId: number, platformWindowId: number, visual: Array<AvoidArea>, keyboard: AvoidArea, maxRefreshRate?: number | undefined | null, windowWidth?: number | undefined | null, windowHeight?: number | undefined | null): void
+export declare function nshUpdateWindow(sessionId: number, platformWindowId: number, visual: Array<AvoidArea>, keyboard: AvoidArea, maxRefreshRate?: number | undefined | null, windowWidth?: number | undefined | null, windowHeight?: number | undefined | null, foldCreases?: Array<AvoidRect> | undefined | null): void
 
 export declare function nshViewAction(action: MenuAction): boolean
 

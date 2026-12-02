@@ -43,6 +43,7 @@ struct Notice {
 enum NoticeKind {
     SourceLoaded(std::result::Result<LoadedSource, String>),
     State(i32),
+    FirstFrame,
     Position,
     Seek,
     End,
@@ -618,6 +619,12 @@ impl Worker {
                     Self::initialize_playback(playback)?;
                 }
             }
+            NoticeKind::FirstFrame => {
+                if !self.ui.first_frame {
+                    self.ui.first_frame = true;
+                    self.publish_ui();
+                }
+            }
             NoticeKind::State(state) if state == av::STATE_PREPARED as i32 => {
                 if let Some(playback) = self.playback.as_mut() {
                     playback.prepared = true;
@@ -966,6 +973,9 @@ unsafe extern "C" fn info(
         let Some(callbacks) = (unsafe { userdata.cast::<Callbacks>().as_ref() }) else {
             return;
         };
+        // AV_INFO_TYPE_MESSAGE = 6; OH_PLAYER_MESSAGE_TYPE = 1 means first video frame rendered.
+        const INFO_MESSAGE: av::InfoType = 6;
+        const MESSAGE_VIDEO_RENDERING_START: i32 = 1;
         // SAFETY: metadata is borrowed only within this native callback; copy scalars now.
         let body = unsafe { InfoRef::from_raw(body) };
         let kind = match kind {
@@ -973,6 +983,11 @@ unsafe extern "C" fn info(
                 .as_ref()
                 .and_then(|b| b.int(InfoField::State))
                 .map(NoticeKind::State),
+            INFO_MESSAGE => body
+                .as_ref()
+                .and_then(|b| b.int(InfoField::MessageType))
+                .filter(|&msg| msg == MESSAGE_VIDEO_RENDERING_START)
+                .map(|_| NoticeKind::FirstFrame),
             av::INFO_POSITION => (!callbacks.position_queued.swap(true, Ordering::AcqRel))
                 .then_some(NoticeKind::Position),
             av::INFO_SEEK_DONE => Some(NoticeKind::Seek),

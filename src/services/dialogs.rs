@@ -16,7 +16,7 @@ use crate::{
 };
 
 struct Alert {
-    request: nsh_core::Dialog,
+    request: nsh_core::AlertDialogRequest,
     active: Rc<Cell<bool>>,
     programmatic_close: Rc<Cell<bool>>,
     close: RefCell<Option<FunctionRef<(), ()>>>,
@@ -79,7 +79,7 @@ impl Dialogs {
     pub(crate) fn visible(&self) -> bool {
         !self.alerts.is_empty()
     }
-    pub(crate) fn show(&mut self, request: nsh_core::Dialog) -> Result<()> {
+    pub(crate) fn show(&mut self, request: nsh_core::AlertDialogRequest) -> Result<()> {
         if request.buttons.is_empty() || self.alerts.len() >= 32 {
             self.reply(
                 request.id,

@@ -540,9 +540,7 @@ impl Interaction {
         }
         let mouse = !blocked
             && (is_surface_root
-                || owner.selectable()
                 || events.contains(EventKind::MouseMove)
-                || events.contains(EventKind::ContextMenu)
                 || (hover && !is_surface_root));
         if self.mouse_registered.replace(mouse) != mouse {
             if mouse {
@@ -614,8 +612,7 @@ impl Interaction {
                                 }
                                 UIMouseEventAction::Release => {
                                     if is_root {
-                                        let was_resizing =
-                                            owner.touches.borrow().window_resizing();
+                                        let was_resizing = owner.touches.borrow().window_resizing();
                                         owner.touches.borrow_mut().end_window_resize();
                                         owner.touches.borrow_mut().clear_pending_window_drag();
                                         if was_resizing && desktop {
@@ -639,12 +636,8 @@ impl Interaction {
                                                 .touches
                                                 .borrow_mut()
                                                 .record_mouse_press(input.event_time(), (wx, wy));
-                                            if !handle_window_resize_press(
-                                                &owner,
-                                                x,
-                                                y,
-                                                (dx, dy),
-                                            )? {
+                                            if !handle_window_resize_press(&owner, x, y, (dx, dy))?
+                                            {
                                                 handle_window_drag_press(
                                                     &owner,
                                                     x,
@@ -655,47 +648,16 @@ impl Interaction {
                                                 blur_desktop_focus_on_empty_press(&owner, x, y)?;
                                             }
                                         }
-                                        UIMouseEventButton::Right => {
+                                        UIMouseEventButton::Right if is_root => {
                                             let event_time = input.event_time();
-                                            if mask.contains(EventKind::ContextMenu) {
-                                                if owner
-                                                    .touches
-                                                    .borrow_mut()
-                                                    .claim_context_menu(event_time, wx, wy)
-                                                {
-                                                    owner.emit(
-                                                        EventKind::ContextMenu,
-                                                        owner.context_menu_payload(x, y),
-                                                    );
-                                                }
-                                            } else if is_root && desktop {
-                                                if owner
-                                                    .touches
-                                                    .borrow_mut()
-                                                    .claim_context_menu(event_time, wx, wy)
-                                                    && let Some(target) =
-                                                        desktop_right_click_selection_target(
-                                                            &owner, x, y,
-                                                        )?
-                                                    && let Some(route) = owner.dispatcher.upgrade()
-                                                {
-                                                    route.send(
-                                                        crate::app::runtime::Message::DesktopSelectionMenu {
-                                                            target,
-                                                            x: wx,
-                                                            y: wy,
-                                                        },
-                                                    );
-                                                }
-                                            } else if !desktop
-                                                && owner.selectable()
-                                                && owner.has_selection()
-                                                && owner
-                                                    .touches
-                                                    .borrow_mut()
-                                                    .claim_context_menu(event_time, wx, wy)
+                                            if owner
+                                                .touches
+                                                .borrow_mut()
+                                                .claim_context_menu(event_time, wx, wy)
                                             {
-                                                owner.selection_menu_show(true)?;
+                                                dispatch_context_menu(
+                                                    &owner, x, y, wx, wy, desktop,
+                                                )?;
                                             }
                                         }
                                         UIMouseEventButton::Back if is_root => {
@@ -1754,32 +1716,69 @@ fn hit_is_window_control(root: &Rc<Node>, x: f32, y: f32) -> Result<bool> {
     }
 }
 
-fn desktop_right_click_selection_target(
+fn dispatch_context_menu(
     root: &Rc<Node>,
     x: f32,
     y: f32,
-) -> Result<Option<nsh_core::NodeId>> {
+    wx: f32,
+    wy: f32,
+    desktop: bool,
+) -> Result<()> {
+    use nsh_core::input::{ContextMenuHop, ContextMenuTarget, context_menu_target};
+
     let Some(mut cur) = crate::input::touch::hit(root, (x, y), &nsh_core::Matrix::IDENTITY)? else {
-        return Ok(None);
+        return Ok(());
     };
-    let mut found = None;
+    let mut views = Vec::new();
     loop {
-        if cur.interaction.mask().contains(EventKind::ContextMenu)
-            || cur.kind == nsh_core::ViewKind::Input
-        {
-            return Ok(None);
-        }
-        if found.is_none() && (cur.selectable() || cur.interaction.selectable_view()) {
-            found = Some(cur.id);
-        }
-        if cur.id == root.id {
-            return Ok(found);
+        let stop = cur.id == root.id;
+        views.push(cur.clone());
+        if stop {
+            break;
         }
         let Some(parent) = cur.parent_node.borrow().upgrade() else {
-            return Ok(found);
+            break;
         };
         cur = parent;
     }
+    let hops: Vec<ContextMenuHop> = views
+        .iter()
+        .map(|node| ContextMenuHop {
+            listens: node.interaction.mask().contains(EventKind::ContextMenu),
+            field: node.kind == nsh_core::ViewKind::Input,
+            selectable_text: node.selectable(),
+            selectable_view: node.interaction.selectable_view(),
+        })
+        .collect();
+    match context_menu_target(&hops) {
+        Some(ContextMenuTarget::Listener(index)) => {
+            let node = &views[index];
+            let (lx, ly) = if node.id == root.id {
+                (x, y)
+            } else {
+                node.input_in_root(root)?
+                    .and_then(|matrix| crate::render::geometry::local_point(&matrix.0, (x, y)))
+                    .unwrap_or((x, y))
+            };
+            node.emit(EventKind::ContextMenu, node.context_menu_payload(lx, ly));
+        }
+        Some(ContextMenuTarget::EditMenu(index)) => {
+            let target = crate::text::selection::area::Area::root(&views[index]);
+            if desktop {
+                if let Some(route) = root.dispatcher.upgrade() {
+                    route.send(crate::app::runtime::Message::DesktopSelectionMenu {
+                        target: target.id,
+                        x: wx,
+                        y: wy,
+                    });
+                }
+            } else if target.has_selection() {
+                target.selection_menu_show(true)?;
+            }
+        }
+        Some(ContextMenuTarget::Field(_)) | None => {}
+    }
+    Ok(())
 }
 
 fn hit_window_resize_edge(
@@ -1913,35 +1912,56 @@ fn update_desktop_pointer_cursor(root: &Rc<Node>, x: f32, y: f32) -> Result<()> 
 }
 
 fn blur_desktop_focus_on_empty_press(root: &Rc<Node>, x: f32, y: f32) -> Result<()> {
-    let Some(focused) = root.key_focus.borrow().upgrade() else {
+    let focused = root.key_focus.borrow().upgrade().or_else(|| {
+        root.dispatcher
+            .upgrade()
+            .and_then(|route| route.keyboard.lock().unwrap().input)
+            .and_then(|id| root.node_by_id(id))
+    });
+    let Some(focused) = focused else {
         return Ok(());
     };
     if !focused.visible_in_tree() || focused.key_window_id() != root.key_window_id() {
         return Ok(());
     }
+    let focused_input = focused.kind == nsh_core::ViewKind::Input;
     let Some(mut cur) = crate::input::touch::hit(root, (x, y), &nsh_core::Matrix::IDENTITY)? else {
         return Ok(());
     };
+    let starts_selection = cur.selectable();
     loop {
         if cur.id == focused.id
             || cur.kind == nsh_core::ViewKind::Input
-            || cur.interaction.wrapper_key_focusable(&cur)
             || cur.interaction.window_control().is_some()
             || cur.interaction.window_drag() == Some(true)
         {
             return Ok(());
         }
-        let mask = cur.interaction.mask();
-        if [
-            EventKind::Press,
-            EventKind::PressDown,
-            EventKind::LongPress,
-            EventKind::Touch,
-        ]
-        .into_iter()
-        .any(|event| mask.contains(event) || cur.text_listens(event))
-        {
-            return Ok(());
+        if focused_input {
+            // A press outside a field ends its editing on desktop so a list's keys reach the list,
+            // except presses that start a text selection or target a `focusable: false` control.
+            if starts_selection
+                || cur.interaction.selectable_view()
+                || cur.interaction.props.borrow().focusable == Some(false)
+            {
+                return Ok(());
+            }
+        } else {
+            if cur.interaction.wrapper_key_focusable(&cur) {
+                return Ok(());
+            }
+            let mask = cur.interaction.mask();
+            if [
+                EventKind::Press,
+                EventKind::PressDown,
+                EventKind::LongPress,
+                EventKind::Touch,
+            ]
+            .into_iter()
+            .any(|event| mask.contains(event) || cur.text_listens(event))
+            {
+                return Ok(());
+            }
         }
         if cur.id == root.id {
             break;

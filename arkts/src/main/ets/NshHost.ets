@@ -27,7 +27,6 @@ import {
   WebEventPayload,
 } from "./NativeEditors";
 import { Batch, NshPlugin } from "./NshPlugin";
-import { NativeMobileControl } from "./NativeMobileControl";
 import { NativeTabBar, TabBarContext } from "./NativeTabBar";
 import { createFrameSource, FrameCallbacks, FrameRequest } from "./NativeFrames";
 
@@ -150,6 +149,7 @@ interface NshNativeModule {
     maxRefreshRate?: number,
     windowWidth?: number,
     windowHeight?: number,
+    foldCreases?: AvoidRectPayload[],
   ): void;
   nshOpenUrlResult(sessionId: number, openId: number, opened: boolean): void;
   nshPickImagesResult(sessionId: number, pickId: number, files: PickedDescriptor[]): void;
@@ -554,7 +554,6 @@ class HostSession {
   private readonly appContext?: common.ApplicationContext;
   private readonly windowStage?: window.WindowStage;
   private readonly mainWindow: window.Window;
-  private readonly mobileControls: Set<NativeMobileControl> = new Set();
   private readonly tabBars: Set<NativeTabBar> = new Set();
   private colorMode: ThemeColorMode = ThemeColorMode.SYSTEM;
   private systemColorMode: number = -1;
@@ -580,6 +579,7 @@ class HostSession {
   private lifecycleCallbackId?: number;
   private screenReaderHandler?: (enabled: boolean) => void;
   private reduceMotionHandler?: (enabled: boolean) => void;
+  private foldStatusHandler?: (status: display.FoldStatus) => void;
 
   private resolveEffectiveLifecycle(): string {
     if (this.desktop !== undefined) {
@@ -615,6 +615,9 @@ class HostSession {
       return options;
     }
     const session = HostSession.windows.get(windowName);
+    if (session?.isDesktop) {
+      options.desktop = true;
+    }
     const subUi = session?.desktop?.getFocusedSubWindowUIContext();
     if (subUi !== undefined) {
       options.ui = subUi;
@@ -662,7 +665,6 @@ class HostSession {
 
   private readonly onWindowSizeChange = (_size: window.Size): void => {
     this.syncWindowMetrics();
-    this.refreshMobileControls();
   };
 
   private readonly onKeyboardWillChange = (info: window.KeyboardInfo): void => {
@@ -801,15 +803,7 @@ class HostSession {
         this.handleHostCommand(command);
       },
       (context: TabBarContext): object =>
-        context.name === "nsh/date-time-picker"
-          ? new NativeMobileControl(
-              uiContext,
-              context,
-              mainWindow,
-              this.mobileControls,
-              this.colorMode,
-            )
-          : new NativeTabBar(uiContext, context, this.tabBars, this.colorMode),
+        new NativeTabBar(uiContext, context, this.tabBars, this.colorMode),
       (callbacks: FrameCallbacks): ((request: FrameRequest) => void) =>
         createFrameSource(uiContext, callbacks),
     );
@@ -951,11 +945,6 @@ class HostSession {
     }
   }
 
-  // Remeasure mounted system controls after changes to fonts, language or window size.
-  private refreshMobileControls(): void {
-    this.mobileControls.forEach((control: NativeMobileControl): void => control.refresh());
-  }
-
   onConfigurationUpdated(newConfig: Configuration): void {
     if (this.closed) {
       return;
@@ -991,7 +980,6 @@ class HostSession {
         localeDetails.is24HourClock,
         fontChanged,
       );
-      this.refreshMobileControls();
       this.tabBars.forEach((bar: NativeTabBar): void => bar.refresh());
     } catch {}
   }
@@ -1007,7 +995,6 @@ class HostSession {
         this.appContext?.setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
       } catch {}
     }
-    this.mobileControls.clear();
     this.tabBars.clear();
     if (this.isDesktop) {
       try {
@@ -1044,6 +1031,12 @@ class HostSession {
       this.mainWindow.off("keyboardWillShow", this.onKeyboardWillChange);
       this.mainWindow.off("keyboardWillHide", this.onKeyboardWillChange);
     } catch {}
+    if (this.foldStatusHandler !== undefined) {
+      try {
+        display.off("foldStatusChange", this.foldStatusHandler);
+      } catch {}
+      this.foldStatusHandler = undefined;
+    }
 
     if (this.appContext !== undefined) {
       if (this.envCallbackId !== undefined) {
@@ -1101,6 +1094,15 @@ class HostSession {
       this.mainWindow.on("keyboardWillShow", this.onKeyboardWillChange);
       this.mainWindow.on("keyboardWillHide", this.onKeyboardWillChange);
     } catch {}
+    try {
+      if (display.isFoldable()) {
+        const handler = (_status: display.FoldStatus): void => {
+          this.syncWindowMetrics();
+        };
+        display.on("foldStatusChange", handler);
+        this.foldStatusHandler = handler;
+      }
+    } catch {}
   }
 
   private subscribeLifecycleListeners(): void {
@@ -1155,6 +1157,7 @@ class HostSession {
     ];
     const keyboard = safeAvoidArea(this.mainWindow, window.AvoidAreaType.TYPE_KEYBOARD);
     const size = readWindowSize(this.mainWindow);
+    const creases = readFoldCreases(this.mainWindow);
     try {
       this.mod.nshUpdateWindow(
         this.sessionId,
@@ -1164,6 +1167,7 @@ class HostSession {
         maximumRefreshRate(this.mainWindow),
         size.width,
         size.height,
+        creases,
       );
     } catch {}
   }
@@ -1477,9 +1481,6 @@ class HostSession {
           }
           this.appContext?.setColorMode(appMode);
         } catch {}
-        this.mobileControls.forEach((control: NativeMobileControl): void =>
-          control.setColorMode(mode),
-        );
         this.tabBars.forEach((bar: NativeTabBar): void => bar.setColorMode(mode));
         this.desktop?.setColorMode(mode);
         this.system.setColorMode(mode);
@@ -1702,6 +1703,56 @@ function readWindowDisplay(mainWindow: window.Window): display.Display | undefin
   } catch {
     return undefined;
   }
+}
+
+interface LiveCreaseDisplay {
+  getLiveCreaseRegion?: () => display.FoldCreaseRegion;
+}
+
+function readFoldCreases(mainWindow: window.Window): AvoidRectPayload[] {
+  const out: AvoidRectPayload[] = [];
+  try {
+    if (!display.isFoldable()) {
+      return out;
+    }
+    const screen = readWindowDisplay(mainWindow);
+    let region: display.FoldCreaseRegion | undefined = undefined;
+    if (
+      screen !== undefined &&
+      deviceInfo.sdkApiVersion >= 20 &&
+      typeof (screen as LiveCreaseDisplay).getLiveCreaseRegion === "function"
+    ) {
+      try {
+        region = (screen as LiveCreaseDisplay).getLiveCreaseRegion!();
+      } catch {}
+    }
+    if (region === undefined) {
+      region = display.getCurrentFoldCreaseRegion();
+    }
+    const rects = region?.creaseRects ?? [];
+    if (rects.length === 0) {
+      return out;
+    }
+    let winLeft = 0;
+    let winTop = 0;
+    try {
+      const winRect = mainWindow.getWindowProperties().windowRect;
+      winLeft = winRect?.left ?? 0;
+      winTop = winRect?.top ?? 0;
+    } catch {}
+    for (let i = 0; i < rects.length; i++) {
+      const r = rects[i];
+      if (r.width > 0 && r.height > 0) {
+        out.push({
+          left: Math.round(r.left - winLeft),
+          top: Math.round(r.top - winTop),
+          width: Math.round(r.width),
+          height: Math.round(r.height),
+        });
+      }
+    }
+  } catch {}
+  return out;
 }
 
 function readWindowSize(mainWindow: window.Window): WindowPixelSize {

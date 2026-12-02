@@ -17,6 +17,10 @@ pub(crate) enum Command {
     Copy,
     SelectAll,
     Clear,
+    Extend(
+        nsh_core::selection::Movement,
+        nsh_core::selection::Direction,
+    ),
 }
 impl Node {
     fn selection_layout<T>(&self, f: impl FnOnce(&Layout) -> T) -> Option<T> {
@@ -369,6 +373,13 @@ impl Node {
         }
         Ok(true)
     }
+    pub(crate) fn selection_focus_node(&self) -> Result<Option<Rc<Node>>> {
+        let area = self.selection_area.borrow();
+        let Some(area) = area.as_ref() else {
+            return Ok(None);
+        };
+        area.focus_node()
+    }
     pub(crate) fn selection_command(&self, command: Command) -> Result<()> {
         if !self.visible_in_tree() || self.accessibility_state.spec.borrow().state.disabled {
             return Ok(());
@@ -378,17 +389,19 @@ impl Node {
         }
         match command {
             Command::Copy => {
-                let text = self
+                let (text, html) = self
                     .selection_area
                     .borrow()
                     .as_ref()
-                    .map(|a| a.text())
+                    .map(|a| a.selected())
                     .transpose()?
                     .unwrap_or_default();
                 if !text.is_empty() {
-                    self.host.system.copy_clipboard(text)?;
+                    self.host.system.copy_clipboard(text, html)?;
                 }
-                self.selection_clear()?;
+                if !self.selection.desktop.get() {
+                    self.selection_clear()?;
+                }
             }
             Command::SelectAll => {
                 if let Some(area) = self.selection_area.borrow_mut().as_mut() {
@@ -399,6 +412,21 @@ impl Node {
                 self.selection_menu_show(false)?;
             }
             Command::Clear => self.selection_clear()?,
+            Command::Extend(movement, direction) => {
+                let (area_root, caret) = {
+                    let mut slot = self.selection_area.borrow_mut();
+                    let Some(area) = slot.as_mut() else {
+                        return Ok(());
+                    };
+                    let root = area.area_root();
+                    let caret = area.extend(self, movement, direction)?;
+                    (root, caret)
+                };
+                self.update_wrapper()?;
+                if let (Some(area_root), Some((focus_node, caret))) = (area_root, caret) {
+                    reveal_caret(&area_root, &focus_node, caret)?;
+                }
+            }
         }
         Ok(())
     }
@@ -466,6 +494,61 @@ impl Node {
         }
         canvas.detach_brush();
     }
+}
+
+fn reveal_caret(
+    area_root: &Rc<Node>,
+    focus_node: &Rc<Node>,
+    caret: nsh_core::Bounds<nsh_core::Points>,
+) -> Result<()> {
+    let caret_rect = [
+        caret.origin.x.0,
+        caret.origin.y.0,
+        caret.origin.x.0 + caret.size.width.0,
+        caret.origin.y.0 + caret.size.height.0,
+    ];
+    let mut current = Some(focus_node.clone());
+    while let Some(node) = current {
+        let next = node.parent_node.borrow().upgrade();
+        if let Some(scroll) = node.scroll.borrow().as_ref() {
+            let local_bounds = if let Some(matrix) = area_root.input_in_root(&node)? {
+                crate::render::composition::geometry::Bounds(caret_rect)
+                    .transformed(matrix)
+                    .map(|b| b.0)
+            } else if let Some(matrix) = node.input_in_root(area_root)? {
+                let tl =
+                    crate::render::geometry::local_point(&matrix.0, (caret_rect[0], caret_rect[1]));
+                let br =
+                    crate::render::geometry::local_point(&matrix.0, (caret_rect[2], caret_rect[3]));
+                tl.zip(br)
+                    .map(|(a, b)| [a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)])
+            } else {
+                None
+            };
+            if let Some([left, top, right, bottom]) = local_bounds {
+                let (vw, vh) = scroll.current_viewport();
+                let dx = if left < 0.0 {
+                    left
+                } else if right > vw {
+                    right - vw
+                } else {
+                    0.0
+                };
+                let dy = if top < 0.0 {
+                    top
+                } else if bottom > vh {
+                    bottom - vh
+                } else {
+                    0.0
+                };
+                if dx != 0.0 || dy != 0.0 {
+                    scroll.host_scroll_by(dx, dy, false)?;
+                }
+            }
+        }
+        current = next;
+    }
+    Ok(())
 }
 
 fn localized_selection_labels(locale: &str) -> (&'static str, &'static str) {

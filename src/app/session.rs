@@ -79,6 +79,7 @@ pub(crate) struct AvoidArea {
 #[napi(object)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HostInit {
+    #[allow(dead_code)]
     pub share_available: Option<bool>,
     pub speech_available: Option<bool>,
     pub sdk_api_version: i32,
@@ -242,9 +243,9 @@ enum Operation {
 }
 
 type PendingPick = (u32, nsh_core::picker::Pick, Weak<Dispatcher>);
+type WindowAreas = ([AvoidArea; 3], AvoidArea, Vec<AvoidRect>);
 
 pub(crate) struct Services {
-    pub(crate) share_available: bool,
     id: u32,
     active: AtomicBool,
     appearance: std::sync::atomic::AtomicU8,
@@ -265,7 +266,7 @@ pub(crate) struct Services {
     keyboard: Mutex<Option<crate::input::keyboard::KeyboardWindow>>,
     window_id: AtomicU32,
     window_size: Mutex<(i32, i32)>,
-    window_avoid: Mutex<Option<([AvoidArea; 3], AvoidArea)>>,
+    window_avoid: Mutex<Option<WindowAreas>>,
     desktop_window: Mutex<Option<nsh_core::desktop::WindowState>>,
     desktop_title_bar: Mutex<nsh_core::Edges<nsh_core::Points>>,
     desktop_displays: Mutex<Vec<nsh_core::desktop::Display>>,
@@ -411,6 +412,7 @@ impl Services {
         visual: [AvoidArea; 3],
         keyboard: AvoidArea,
         window_size: Option<(i32, i32)>,
+        creases: Vec<AvoidRect>,
     ) -> Result<()> {
         self.check()?;
         if id <= 0 {
@@ -427,8 +429,8 @@ impl Services {
         if let Some(size) = window_size {
             *self.window_size.lock().unwrap() = size;
         }
-        *self.window_avoid.lock().unwrap() = Some((visual, keyboard));
-        self.broadcast(|| Message::HostWindow(visual, keyboard));
+        *self.window_avoid.lock().unwrap() = Some((visual, keyboard, creases.clone()));
+        self.broadcast(|| Message::HostWindow(visual, keyboard, creases.clone()));
         Ok(())
     }
 
@@ -436,8 +438,8 @@ impl Services {
         *self.window_size.lock().unwrap()
     }
 
-    pub(crate) fn window_areas(&self) -> Option<([AvoidArea; 3], AvoidArea)> {
-        *self.window_avoid.lock().unwrap()
+    pub(crate) fn window_areas(&self) -> Option<WindowAreas> {
+        self.window_avoid.lock().unwrap().clone()
     }
 
     #[cfg(feature = "dev")]
@@ -1019,7 +1021,6 @@ impl Services {
         let (queue, receiver) = mpsc::sync_channel(256);
         let speech_available = init.speech_available.unwrap_or(false);
         let services = Arc::new(Self {
-            share_available: init.share_available.unwrap_or(false),
             id,
             active: AtomicBool::new(true),
             appearance: std::sync::atomic::AtomicU8::new(0),
@@ -1184,10 +1185,10 @@ impl Services {
         {
             self.activate(route.clone());
         }
-        if let (Some(route), Some((visual, keyboard))) =
-            (route.upgrade(), *self.window_avoid.lock().unwrap())
+        if let (Some(route), Some((visual, keyboard, creases))) =
+            (route.upgrade(), self.window_avoid.lock().unwrap().clone())
         {
-            route.send(Message::HostWindow(visual, keyboard));
+            route.send(Message::HostWindow(visual, keyboard, creases));
         }
         Ok(())
     }
