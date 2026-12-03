@@ -370,6 +370,8 @@ pub(crate) struct DevEco {
     pub(crate) sdk: Option<PathBuf>,
     /// Node.js for hvigor, when the tools bring their own.
     pub(crate) node: Option<PathBuf>,
+    /// Bundled JetBrains Runtime for Gradle/hvigor/SignHap when the tools bring their own.
+    pub(crate) java_home: Option<PathBuf>,
 }
 
 impl DevEco {
@@ -400,6 +402,7 @@ impl DevEco {
             ohpm,
             sdk: None,
             node: None,
+            java_home: None,
         })
     }
 
@@ -466,11 +469,19 @@ impl DevEco {
             ]
             .into_iter()
             .find(|p| p.is_dir());
+            let java_name = if cfg!(windows) { "java.exe" } else { "java" };
+            let java_home = [
+                join_all(&root, ["jbr", "Contents", "Home"]),
+                root.join("jbr"),
+            ]
+            .into_iter()
+            .find(|p| join_all(p, ["bin", java_name]).is_file());
             Some(DevEco {
                 hvigor: Hvigor::Wrapper(hvigorw),
                 ohpm,
                 sdk,
                 node,
+                java_home,
             })
         })
     }
@@ -481,9 +492,22 @@ impl DevEco {
         if let Some(sdk) = &self.sdk {
             cmd.env("DEVECO_SDK_HOME", sdk);
         }
-        if let Some(node) = &self.node {
+        let java_home_unset = env::var_os("JAVA_HOME").is_none_or(|v| v.is_empty());
+        let jbr_bin = if java_home_unset && let Some(java_home) = &self.java_home {
+            cmd.env("JAVA_HOME", java_home);
+            Some(java_home.join("bin"))
+        } else {
+            None
+        };
+        if self.node.is_some() || jbr_bin.is_some() {
             let path = env::var_os("PATH").unwrap_or_default();
-            let mut paths = vec![node.clone()];
+            let mut paths = Vec::new();
+            if let Some(node) = &self.node {
+                paths.push(node.clone());
+            }
+            if let Some(bin) = jbr_bin {
+                paths.push(bin);
+            }
             paths.extend(env::split_paths(&path));
             if let Ok(joined) = env::join_paths(paths) {
                 cmd.env("PATH", joined);
@@ -661,5 +685,52 @@ mod tests {
         assert_eq!(ndk.api_version(), Some(26));
         ndk.check_api(ApiLevel::Api26).unwrap();
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn deveco_command_injects_jbr_when_java_home_unset() {
+        let jbr = env::temp_dir().join(format!("nsh-hm-jbr-{}", std::process::id()));
+        let bin = jbr.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let deveco = DevEco {
+            hvigor: Hvigor::Script {
+                js: PathBuf::from("hvigor.js"),
+                modules: PathBuf::from("node_modules"),
+            },
+            ohpm: None,
+            sdk: Some(PathBuf::from("/tmp/sdk")),
+            node: Some(PathBuf::from("/tmp/node/bin")),
+            java_home: Some(jbr.clone()),
+        };
+
+        let prev_java = env::var_os("JAVA_HOME");
+        // SAFETY: unit test runs serially with respect to JAVA_HOME lookup below.
+        unsafe { env::remove_var("JAVA_HOME") };
+        let cmd = deveco.command(Path::new("hvigorw"));
+        let envs: std::collections::BTreeMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_str()?.to_owned())))
+            .collect();
+        assert_eq!(envs.get("JAVA_HOME").map(String::as_str), jbr.to_str());
+        let path_entries: Vec<PathBuf> = envs
+            .get("PATH")
+            .map(|p| env::split_paths(p).collect())
+            .unwrap_or_default();
+        assert_eq!(path_entries.first(), Some(&PathBuf::from("/tmp/node/bin")));
+        assert_eq!(path_entries.get(1), Some(&bin));
+
+        // Explicit JAVA_HOME must not be overridden.
+        unsafe { env::set_var("JAVA_HOME", "/custom/jdk") };
+        let cmd_explicit = deveco.command(Path::new("hvigorw"));
+        let has_override = cmd_explicit
+            .get_envs()
+            .any(|(k, _)| k == std::ffi::OsStr::new("JAVA_HOME"));
+        assert!(!has_override);
+
+        match prev_java {
+            Some(val) => unsafe { env::set_var("JAVA_HOME", val) },
+            None => unsafe { env::remove_var("JAVA_HOME") },
+        }
+        fs::remove_dir_all(&jbr).unwrap();
     }
 }

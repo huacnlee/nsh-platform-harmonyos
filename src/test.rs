@@ -96,6 +96,7 @@ impl<'a> Runner<'a> {
                 )
             }
         })?;
+        let desktop = device.is_desktop();
         let hosts = host::Hosts::new(
             device,
             config.id,
@@ -107,7 +108,11 @@ impl<'a> Runner<'a> {
         let sets = vec![nsh_base::registry()];
         let mut target = HostTarget::default();
         target.name = "harmonyos".into();
-        target.platform = Platform::Android;
+        target.platform = if desktop {
+            Platform::Linux
+        } else {
+            Platform::Android
+        };
         target.sized = false;
         let run = TestRun {
             ui_sets: sets.clone(),

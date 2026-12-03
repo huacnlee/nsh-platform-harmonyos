@@ -39,6 +39,13 @@ impl Mounter {
 
     pub(crate) fn test_query(&self, query: SceneQuery) -> Result<Value, String> {
         match query {
+            SceneQuery::Viewport => {
+                let size = self.node(nsh_core::ROOT_ID).ok().and_then(|root| {
+                    let frame = root.frame.get();
+                    (frame.width > 0.0 && frame.height > 0.0).then_some([frame.width, frame.height])
+                });
+                Ok(json!(size))
+            }
             SceneQuery::Bounds { id: u32::MAX } => {
                 let bounds = (|| {
                     let root = self.node(nsh_core::ROOT_ID).ok()?;
@@ -67,9 +74,10 @@ impl Mounter {
                         .and_then(|parent| parent.borrow().layout_position_in_screen().ok())
                         .or_else(|| root.mounted().borrow().layout_position_in_screen().ok())?;
                     let scale = self.scale.get();
+                    let inset = self.desktop.menu_bar_inset.get();
                     Some([
                         origin.x as f32,
-                        origin.y as f32,
+                        origin.y as f32 + inset * scale,
                         frame.width * scale,
                         frame.height * scale,
                     ])

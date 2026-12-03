@@ -906,7 +906,6 @@ impl Mounter {
     }
     fn is_unopened_window_container(&self, modal: &crate::navigation::modal::Modal) -> bool {
         if !self.platform.get().os.is_desktop()
-            || modal.has_modal_config()
             || modal.is_desktop_window()
             || modal.is_main_window_host()
         {
@@ -918,13 +917,20 @@ impl Mounter {
         let Ok(node) = self.node(id) else {
             return false;
         };
-        self.has_only_transparent_root_ancestors(node)
-            && node
-                .children
-                .borrow()
-                .iter()
-                .filter_map(std::rc::Weak::upgrade)
-                .all(|child| child.modal.borrow().is_some())
+        if !self.has_only_transparent_root_ancestors(node) {
+            return false;
+        }
+        let children: Vec<_> = node
+            .children
+            .borrow()
+            .iter()
+            .filter_map(std::rc::Weak::upgrade)
+            .collect();
+        if children.is_empty() {
+            modal.has_default_root_config()
+        } else {
+            children.iter().all(|child| child.modal.borrow().is_some())
+        }
     }
     fn root_has_non_modal_children(&self) -> bool {
         let Ok(root) = self.node(nsh_core::ROOT_ID) else {
@@ -3340,7 +3346,31 @@ impl Mounter {
                                 } else {
                                     let target = crate::text::selection::area::Area::root(node);
                                     let desktop = self.platform.get().os.is_desktop();
-                                    target.selection_select_all_target(desktop)?;
+                                    if target.selection_select_all_target(desktop)? && desktop {
+                                        let window_id = target.key_window_id();
+                                        let focused_input = self
+                                            .dispatcher
+                                            .upgrade()
+                                            .and_then(|route| route.keyboard.lock().unwrap().input);
+                                        if let Some(input_id) = focused_input
+                                            && let Ok(focused) = self.node(input_id)
+                                            && focused.key_window_id() == window_id
+                                            && let Some(input) = focused.input.borrow().as_ref()
+                                        {
+                                            let _ = input.focus(false);
+                                        }
+                                        let owner = self
+                                            .focus_scope_modal(window_id)
+                                            .filter(|modal| target.is_descendant_of(modal.id))
+                                            .or_else(|| self.node(window_id).ok().cloned());
+                                        if let Some(owner) = owner
+                                            && let Some(sink) = owner.focus_sink.borrow().as_ref()
+                                        {
+                                            let _ = crate::input::keyboard::request_node_focus(
+                                                &sink.borrow(),
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }

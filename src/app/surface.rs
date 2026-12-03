@@ -420,8 +420,15 @@ impl State {
                         TestStep::Scene {
                             query: SceneQuery::Viewport,
                         } => {
-                            let size = self.logical_size().map_err(|e| e.to_string())?;
-                            Ok(serde_json::json!([size.width, size.height]))
+                            if let Some(runtime) = self.phase.runtime()
+                                && let Ok(value @ serde_json::Value::Array(_)) =
+                                    runtime.test_query(SceneQuery::Viewport)
+                            {
+                                Ok(value)
+                            } else {
+                                let size = self.logical_size().map_err(|e| e.to_string())?;
+                                Ok(serde_json::json!([size.width, size.height]))
+                            }
                         }
                         TestStep::Scene { query } => self
                             .phase

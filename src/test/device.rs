@@ -21,6 +21,7 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) struct Device {
     hdc: PathBuf,
     serial: String,
+    desktop: bool,
     _lock: File,
     pub(super) cancelled: Arc<AtomicBool>,
     artifacts: PathBuf,
@@ -69,17 +70,27 @@ impl Device {
         lock.set_len(0)?;
         writeln!(lock, "{}", std::process::id())?;
         fs::create_dir_all(&artifacts)?;
-        let device = Arc::new(Self {
+        let mut device = Self {
             hdc,
             serial,
+            desktop: false,
             _lock: lock,
             cancelled,
             artifacts,
             forwards: Mutex::default(),
-        });
+        };
         device.shell(&["uitest", "--version"])?;
+        device.desktop = device
+            .shell(&["param", "get", "const.product.devicetype"])
+            .ok()
+            .is_some_and(|value| is_desktop_devicetype(&value));
+        let device = Arc::new(device);
         println!("• testing on hdc device {}", device.serial);
         Ok(device)
+    }
+
+    pub(super) fn is_desktop(&self) -> bool {
+        self.desktop
     }
 
     fn command(&self) -> Command {
@@ -327,6 +338,10 @@ fn quote(value: &str) -> anyhow::Result<String> {
     Ok(format!("'{}'", value.replace('\'', "'\\''")))
 }
 
+fn is_desktop_devicetype(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case("2in1")
+}
+
 fn failed(output: &str) -> bool {
     let lower = output.to_ascii_lowercase();
     let markers = [
@@ -383,6 +398,16 @@ mod tests {
         assert!(shell_result("output\n__NSH_TEST_EXIT__:127\n").is_err());
         assert!(shell_result("connection closed").is_err());
         assert_eq!(shell_result("ok\n__NSH_TEST_EXIT__:0\n").unwrap(), "ok");
+    }
+    #[test]
+    fn detects_desktop_devicetype_only_for_2in1() {
+        assert!(is_desktop_devicetype("2in1"));
+        assert!(is_desktop_devicetype(" 2in1\r\n"));
+        assert!(is_desktop_devicetype("2IN1"));
+        assert!(!is_desktop_devicetype("default"));
+        assert!(!is_desktop_devicetype("phone"));
+        assert!(!is_desktop_devicetype("tablet"));
+        assert!(!is_desktop_devicetype(""));
     }
     #[test]
     #[cfg(unix)]

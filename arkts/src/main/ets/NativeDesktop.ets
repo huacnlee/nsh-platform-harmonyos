@@ -3097,6 +3097,23 @@ export class NativeDesktop {
     return Date.now() - this.lastTrayMenuClickMs < 800;
   }
 
+  private async foregroundMainAbilityInternal(): Promise<boolean> {
+    const prevSuppress = this.suppressSecondInstanceUntilMs;
+    this.noteInternalAbilityTransition();
+    try {
+      const info = this.abilityContext.abilityInfo;
+      await this.abilityContext.startAbility({
+        bundleName: info.bundleName,
+        abilityName: info.name,
+      });
+      this.noteInternalAbilityTransition();
+      return true;
+    } catch {
+      this.suppressSecondInstanceUntilMs = prevSuppress;
+      return false;
+    }
+  }
+
   private async showAbilityInternal(): Promise<boolean> {
     this.noteInternalAbilityTransition();
     try {
@@ -3419,12 +3436,38 @@ export class NativeDesktop {
       await this.showAbilityInternal();
     }
     if (wasMinimized || this.isMainWindowMinimized()) {
+      let restored = false;
       try {
         await this.mainWindow.restore();
+        restored = true;
       } catch {
         try {
           await this.mainWindow.recover();
+          restored = true;
         } catch {}
+      }
+      if (!restored || this.isMainWindowCurrentlyMinimized()) {
+        if (this.tray.isAdded()) {
+          await this.showAbilityInternal();
+        }
+        if (this.isMainWindowCurrentlyMinimized()) {
+          const activated = this.waitForMainWindowActivation(400);
+          const started = await this.foregroundMainAbilityInternal();
+          if (started && !this.closed) {
+            await activated;
+          } else {
+            this.flushMainWindowActivationWaiters();
+          }
+        }
+        if (this.isMainWindowCurrentlyMinimized()) {
+          try {
+            await this.mainWindow.restore();
+          } catch {
+            try {
+              await this.mainWindow.recover();
+            } catch {}
+          }
+        }
       }
     }
     try {

@@ -786,6 +786,8 @@ class EditorEntry {
   private lastClickY: number = 0;
   private pendingSelectAllGen: number = 0;
   private explicitSelectionAfterFocusGen: number = 0;
+  private pendingSelection?: [number, number];
+  private pendingSelectionVersion: number = 0;
   constructor(settings: EditorSettings, context: NshRuntimeContext) {
     this.context = context;
     this.settings = settings;
@@ -889,6 +891,7 @@ class EditorEntry {
         const prevLen = this.text.length;
         if (this.text !== settings.text) {
           this.userContextVersion += 1;
+          this.pendingSelection = undefined;
         }
         this.text = settings.text;
         if (this.selStart >= prevLen && this.selEnd >= prevLen) {
@@ -1200,18 +1203,22 @@ class EditorEntry {
     const end = this.text.length;
     this.selStart = 0;
     this.selEnd = end;
+    this.pendingSelection = undefined;
+    this.applyEditorSelection(0, end);
+    this.selection(0, end);
+  }
+  private applyEditorSelection(start: number, end: number): void {
     this.updating = true;
     try {
       if (this.settings.multiline && !this.settings.secure) {
-        this.area.setTextSelection(0, end);
+        this.area.setTextSelection(start, end);
       } else {
-        this.line.setTextSelection(0, end);
+        this.line.setTextSelection(start, end);
       }
     } catch {
     } finally {
       this.updating = false;
     }
-    this.selection(0, end);
   }
   colorMode(): ThemeColorMode {
     return this.context.colorMode ? this.context.colorMode() : ThemeColorMode.SYSTEM;
@@ -1393,6 +1400,20 @@ class EditorEntry {
     }
     const clampedStart = Math.max(0, start);
     const clampedEnd = Math.max(clampedStart, end);
+    if (this.pointerActive) {
+      this.pendingSelection = undefined;
+    } else if (
+      this.pendingSelection !== undefined &&
+      this.pendingSelectionVersion === this.userContextVersion
+    ) {
+      if (
+        clampedStart !== this.pendingSelection[0] ||
+        clampedEnd !== this.pendingSelection[1]
+      ) {
+        return;
+      }
+      this.pendingSelection = undefined;
+    }
     const changed = clampedStart !== this.selStart || clampedEnd !== this.selEnd;
     if (this.pointerActive && clampedEnd > clampedStart) {
       this.pointerSuppressSelect = true;
@@ -1476,6 +1497,7 @@ class EditorEntry {
       this.pushUndoState(this.text);
       this.text = next;
       this.userContextVersion += 1;
+      this.pendingSelection = undefined;
       this.emit("change", next);
     }
     if (wasComposing && composed.length === 0) {
@@ -1646,6 +1668,19 @@ class EditorEntry {
       }
       this.scrolled();
     }
+    if (
+      this.pendingSelection !== undefined &&
+      this.pendingSelectionVersion === this.userContextVersion &&
+      !this.isSink()
+    ) {
+      const target = this.pendingSelection;
+      this.pendingSelection = undefined;
+      const start = Math.max(0, Math.min(this.text.length, target[0]));
+      const end = Math.max(start, Math.min(this.text.length, target[1]));
+      this.selStart = start;
+      this.selEnd = end;
+      this.applyEditorSelection(start, end);
+    }
     if (this.pendingScroll !== undefined) {
       const command = this.pendingScroll;
       this.pendingScroll = undefined;
@@ -1756,6 +1791,7 @@ class EditorEntry {
     this.selEnd = clamped;
     this.text = next;
     this.userContextVersion += 1;
+    this.pendingSelection = undefined;
     this.emit("change", next);
     this.selection(clamped, clamped);
     this.refresh();
@@ -1896,6 +1932,7 @@ class EditorEntry {
       this.pointerSuppressSelect = false;
       this.pendingSelectAllGen = 0;
       this.explicitSelectionAfterFocusGen = 0;
+      this.pendingSelection = undefined;
       this.imeCursorKey = "";
       this.consumedPasteKey = false;
       this.closeEditMenu();
@@ -1978,18 +2015,23 @@ class EditorEntry {
         this.scheduleSize();
       }
     } else if (command.kind === "selection") {
-      try {
-        this.explicitSelectionAfterFocusGen = this.focusGen;
-        this.pendingSelectAllGen = 0;
-        this.selStart = Math.max(0, command.start);
-        this.selEnd = Math.max(this.selStart, command.end);
-        this.userContextVersion += 1;
-        if (this.settings.multiline && !this.settings.secure) {
-          this.area.setTextSelection(command.start, command.end);
-        } else {
-          this.line.setTextSelection(command.start, command.end);
-        }
-      } catch {}
+      if (this.isSink()) {
+        return;
+      }
+      const start = Math.max(0, Math.min(this.text.length, command.start));
+      const end = Math.max(start, Math.min(this.text.length, command.end));
+      this.explicitSelectionAfterFocusGen = this.focusGen;
+      this.pendingSelectAllGen = 0;
+      this.selStart = start;
+      this.selEnd = end;
+      this.userContextVersion += 1;
+      this.pendingSelection = [start, end];
+      this.pendingSelectionVersion = this.userContextVersion;
+      this.applyEditorSelection(start, end);
+      this.emit("selection", "", start, end);
+      this.imeCursorKey = "";
+      this.revealCaret = true;
+      this.scheduleSize();
     } else if (command.kind === "select-all") {
       if (this.isSink()) {
         this.emit("edit-action", "selectAll");
@@ -1999,18 +2041,13 @@ class EditorEntry {
       this.selStart = 0;
       this.selEnd = end;
       this.userContextVersion += 1;
-      this.updating = true;
-      try {
-        if (this.settings.multiline && !this.settings.secure) {
-          this.area.setTextSelection(0, end);
-        } else {
-          this.line.setTextSelection(0, end);
-        }
-      } catch {
-      } finally {
-        this.updating = false;
-      }
-      this.selection(0, end);
+      this.pendingSelection = [0, end];
+      this.pendingSelectionVersion = this.userContextVersion;
+      this.applyEditorSelection(0, end);
+      this.emit("selection", "", 0, end);
+      this.imeCursorKey = "";
+      this.revealCaret = true;
+      this.scheduleSize();
     } else if (command.kind === "insert") {
       this.insertText(command.text ?? "", true);
     } else if (command.kind === "paste-insert") {
@@ -2140,6 +2177,7 @@ class EditorEntry {
     this.selEnd = caret;
     this.pushUndoState(prev);
     this.text = next;
+    this.pendingSelection = undefined;
     if (!this.applyingPaste) {
       this.userContextVersion += 1;
     }
@@ -2218,6 +2256,7 @@ class EditorEntry {
       this.pushUndoState(this.text);
       this.text = next;
       this.userContextVersion += 1;
+      this.pendingSelection = undefined;
       this.emit("change", next);
     }
     this.selection(delStart, delStart);
