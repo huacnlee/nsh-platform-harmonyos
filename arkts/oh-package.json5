@@ -1,6 +1,6 @@
 {
   "name": "@nsh/harmonyos",
-  "version": "0.1.0",
+  "version": "0.8.0",
   "description": "Native Shell for HarmonyOS: the ArkTS side of the platform",
   "main": "index.ets",
   "license": "Apache-2.0",
