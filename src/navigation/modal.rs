@@ -1604,6 +1604,7 @@ impl Modal {
     pub(crate) fn is_visible(&self) -> bool {
         self.shown.get()
     }
+    #[cfg(feature = "webview")]
     pub(crate) fn is_entering(&self) -> bool {
         !self.closing.get()
             && (self
@@ -1617,6 +1618,7 @@ impl Modal {
                     .as_ref()
                     .is_some_and(|nav| !nav.backwards && nav.running()))
     }
+    #[cfg(feature = "webview")]
     pub(crate) fn when_settled(&self, callback: impl FnOnce(bool) + 'static) {
         if self.is_entering() {
             self.on_settled.borrow_mut().push(Box::new(callback));

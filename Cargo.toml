@@ -28,6 +28,8 @@ default = []
 # Full runtime feature set, for embedders and fallback/development runners.
 backend = [
   "js",
+  "clipboard",
+  "webview",
   "shader",
   "updater",
   "editor",
@@ -41,6 +43,10 @@ backend = [
   "crypto",
   "websocket",
 ]
+# Native system clipboard (`ohos-pasteboard-binding`, `libpasteboard.so`).
+clipboard = ["dep:ohos-pasteboard-binding"]
+# Embedded ArkWeb views (`ohos-web-binding`, `libohweb.so`).
+webview = ["dep:ohos-web-binding"]
 # JS apps (bundles, bytecode, signed packages); without it, a Rust app links
 # no QuickJS, `nsh-js`, or `nsh-package`.
 js = ["nsh-engine/js-core", "dep:nsh-package"]
@@ -144,10 +150,10 @@ ohos-drawing-binding.workspace = true
 ohos-native-image-binding.workspace = true
 ohos-resource-manager-binding.workspace = true
 ohos-vsync-binding.workspace = true
-ohos-web-binding.workspace = true
+ohos-web-binding = { workspace = true, optional = true }
 ohos-window-manager-binding.workspace = true
 ohos-image-native-binding.workspace = true
-ohos-pasteboard-binding.workspace = true
+ohos-pasteboard-binding = { workspace = true, optional = true }
 ohos-udmf-binding.workspace = true
 ohos-native-window-binding.workspace = true
 ohos-xcomponent-binding.workspace = true

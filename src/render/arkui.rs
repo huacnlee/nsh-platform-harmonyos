@@ -1,8 +1,10 @@
 //! One NSH SDK call per mount or native input turn; failed retirement keeps its owner.
 
+#[cfg(feature = "webview")]
+use crate::interop::sdk::{WebCommand, WebSettings};
 use crate::interop::{
     attachment::NativeAttachment,
-    sdk::{Batch, EditorCommand, EditorSettings, ViewOptions, WebCommand, WebSettings},
+    sdk::{Batch, EditorCommand, EditorSettings, ViewOptions},
 };
 
 impl crate::render::mount::UiContext {
@@ -57,6 +59,7 @@ impl crate::render::mount::UiContext {
         }
         self.editor_wake();
     }
+    #[cfg(feature = "webview")]
     pub(crate) fn web_update(&self, settings: WebSettings) {
         let mut pending = self.arkui.borrow_mut();
         let wake = pending.is_empty();
@@ -74,6 +77,7 @@ impl crate::render::mount::UiContext {
             self.editor_wake();
         }
     }
+    #[cfg(feature = "webview")]
     pub(crate) fn web_command(&self, command: WebCommand) {
         let mut pending = self.arkui.borrow_mut();
         let wake = pending.is_empty();
@@ -83,6 +87,7 @@ impl crate::render::mount::UiContext {
             self.editor_wake();
         }
     }
+    #[cfg(feature = "webview")]
     pub(crate) fn web_remove(&self, target: NativeAttachment) {
         let id = target.id();
         let mut pending = self.arkui.borrow_mut();

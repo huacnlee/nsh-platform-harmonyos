@@ -325,6 +325,7 @@ impl System {
         )
     }
 
+    #[cfg(feature = "clipboard")]
     pub(crate) fn submit_clipboard_fallback(
         &self,
         host: &Services,
