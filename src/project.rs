@@ -20,6 +20,7 @@ use crate::{
         provider_ohpm_package, split_provider_specifier,
     },
     paths::{join_all, join_relative},
+    prune::{DeclaredCapabilities, HostFeatures},
     sdk::{ApiLevel, Arch},
 };
 
@@ -72,6 +73,8 @@ pub(crate) struct AppConfig {
     pub(crate) file_types: Vec<nsh_core::file_type::FileType>,
     /// `"features"`: native backend features explicitly retained by `nsh.json`.
     pub(crate) features: Vec<String>,
+    /// `"capabilities"`: explicit sandbox grants from `nsh.json` (or unrestricted if omitted).
+    pub(crate) capabilities: DeclaredCapabilities,
     /// Standalone apps declaring WebView can initialize ArkWeb before accepting input.
     webview: bool,
     /// Web pages may use the microphone (`capabilities.webview.media`).
@@ -332,6 +335,7 @@ impl AppConfig {
             _ => None,
         };
         let updater_json = build_updater_config_bytes(json, &id, &name, &version, build)?;
+        let capabilities = DeclaredCapabilities::from_json(json);
         Ok(AppConfig {
             name,
             id,
@@ -342,6 +346,7 @@ impl AppConfig {
             links,
             file_types,
             features,
+            capabilities,
             webview: json["capabilities"]["webview"].is_object(),
             web_microphone: web_media(json, "microphone"),
             web_camera: web_media(json, "camera"),
@@ -431,6 +436,8 @@ pub(crate) struct Contents<'a> {
     /// The API of the OpenHarmony SDK hvigor builds with ([`MIN_API`]
     /// when unknown).
     pub(crate) compile_api: u32,
+    /// ArkTS host capabilities to materialize in `nsh/src/main/ets/` and `Index.ets`.
+    pub(crate) host_features: HostFeatures,
 }
 
 /// Signing settings preserved from an existing `build-profile.json5`.
@@ -623,7 +630,7 @@ fn build_permissions_and_strings(
     harmonyos: &HarmonyMeta,
     web_microphone: bool,
     web_camera: bool,
-) -> (String, String) {
+) -> (String, Option<String>) {
     // Haptics has no nsh capability; VIBRATE is a normal permission for every app.
     let mut permissions = vec![
         Permission {
@@ -692,17 +699,17 @@ fn build_permissions_and_strings(
     }
 
     let mut strings: BTreeMap<String, String> = BTreeMap::new();
-    strings.insert(
-        "nsh_microphone_reason".to_owned(),
-        "Recognize speech in the Native Shell app.".to_owned(),
-    );
-
     let mut perm_values = Vec::with_capacity(permissions.len());
     for perm in permissions {
         let mut obj = Map::new();
         obj.insert("name".to_owned(), Value::String(perm.name.clone()));
         if let Some(reason) = perm.reason {
             let reason_ref = if reason.starts_with("$string:") {
+                if reason == "$string:nsh_microphone_reason" {
+                    strings
+                        .entry("nsh_microphone_reason".to_owned())
+                        .or_insert_with(|| "Recognize speech in the Native Shell app.".to_owned());
+                }
                 reason
             } else {
                 let key = permission_reason_key(&perm.name);
@@ -728,15 +735,17 @@ fn build_permissions_and_strings(
         strings.insert(k.clone(), v.clone());
     }
 
-    let string_values: Vec<Value> = strings
-        .into_iter()
-        .map(|(name, value)| json!({ "name": name, "value": value }))
-        .collect();
+    let entry_strings = if strings.is_empty() {
+        None
+    } else {
+        let string_values: Vec<Value> = strings
+            .into_iter()
+            .map(|(name, value)| json!({ "name": name, "value": value }))
+            .collect();
+        Some(indent_json(&Value::Array(string_values), 2))
+    };
 
-    (
-        indent_json(&Value::Array(perm_values), 4),
-        indent_json(&Value::Array(string_values), 2),
-    )
+    (indent_json(&Value::Array(perm_values), 4), entry_strings)
 }
 
 /// Characters percent-encoded in RFC 3986 URI path segments (along with all
@@ -1712,8 +1721,8 @@ pub(crate) fn write(
             config.id
         );
     }
-    // Validate existing signing config, links/fileTypes, and local HAR manifests
-    // BEFORE removing any previously generated directories or files.
+    // Validate existing signing config, links/fileTypes, ability sources, and local
+    // HAR manifests BEFORE removing any previously generated directories or files.
     let profile_path = out.join("build-profile.json5");
     let preserved_signing = read_preserved_signing(&profile_path, "default")?;
     let staged_icon = stage_app_icon(config.icon.as_ref())?;
@@ -1727,6 +1736,22 @@ pub(crate) fn write(
     )?;
     validate_ohpm_dependencies(&config.harmonyos)?;
     validate_platform_providers(&config.harmonyos)?;
+    let staged_ability_sources: Vec<(&str, Vec<u8>)> = config
+        .harmonyos
+        .ability_sources
+        .iter()
+        .map(|(dest_rel, src_file)| {
+            let bytes = fs::read(src_file)
+                .with_context(|| format!("reading ability source {}", src_file.display()))?;
+            Ok((dest_rel.as_str(), bytes))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    let prev_managed = read_managed_manifest(out);
+    let current_managed = ManagedManifest {
+        version: MANAGED_MANIFEST_VERSION,
+        ability_sources: config.harmonyos.ability_sources.keys().cloned().collect(),
+        ohpm_dependencies: config.harmonyos.dependencies.keys().cloned().collect(),
+    };
 
     let signing = indent_json(&Value::Array(preserved_signing.signing_configs.clone()), 4);
     let product_signing = match &preserved_signing.product_signing_config {
@@ -1754,10 +1779,41 @@ pub(crate) fn write(
         }
     }
 
-    let (request_permissions, entry_strings) =
-        build_permissions_and_strings(&config.harmonyos, config.web_microphone, config.web_camera);
+    let stale_entry_strings = join_all(
+        out,
+        [
+            "entry",
+            "src",
+            "main",
+            "resources",
+            "base",
+            "element",
+            "string.json",
+        ],
+    );
+    if stale_entry_strings.exists() {
+        fs::remove_file(&stale_entry_strings)
+            .with_context(|| format!("removing {}", stale_entry_strings.display()))?;
+    }
+    cleanup_stale_ability_sources(
+        out,
+        &prev_managed.ability_sources,
+        &current_managed.ability_sources,
+    )?;
+
+    let uses_webview = config.webview && contents.host_features.webview;
+    let (request_permissions, entry_strings) = build_permissions_and_strings(
+        &config.harmonyos,
+        config.web_microphone && contents.host_features.webview,
+        config.web_camera && contents.host_features.webview,
+    );
     let module_extras = build_module_extras(&config.harmonyos);
     let (entry_dependencies, extra_modules) = stage_ohpm_dependencies(out, &config.harmonyos)?;
+    reconcile_ohpm_state(
+        out,
+        &prev_managed.ohpm_dependencies,
+        &current_managed.ohpm_dependencies,
+    )?;
     let entry_build_option = build_entry_build_option(&config.harmonyos);
     let ability_stage_source = render_entry_ability_stage(&config.harmonyos.providers);
     let has_bytecode = contents.build.join("bundle.nshc").is_file();
@@ -1771,6 +1827,16 @@ pub(crate) fn write(
         "#000000"
     } else {
         "#ffffff"
+    };
+    let web_view_import = if uses_webview {
+        ", prepareWebEngine"
+    } else {
+        ""
+    };
+    let prepare_web_engine = if uses_webview {
+        "\n    prepareWebEngine();"
+    } else {
+        ""
     };
 
     let substitutions = [
@@ -1786,11 +1852,15 @@ pub(crate) fn write(
         ("{{productSigning}}", product_signing),
         ("{{extraModules}}", extra_modules),
         ("{{requestPermissions}}", request_permissions),
-        ("{{usesWebView}}", config.webview.to_string()),
+        ("{{webViewImport}}", web_view_import.to_owned()),
+        ("{{prepareWebEngine}}", prepare_web_engine.to_owned()),
         ("{{bundleResource}}", bundle_resource.to_owned()),
         ("{{abilities}}", abilities),
         ("{{moduleExtras}}", module_extras),
-        ("{{entryStrings}}", entry_strings),
+        (
+            "{{entryStrings}}",
+            entry_strings.clone().unwrap_or_default(),
+        ),
         ("{{entryDependencies}}", entry_dependencies),
         ("{{entryBuildOption}}", entry_build_option),
         (
@@ -1801,6 +1871,9 @@ pub(crate) fn write(
 
     for (path, bytes) in crate::embedded::TEMPLATE {
         if *path == "AppScope/resources/base/media/app_icon.svg" && config.icon.is_some() {
+            continue;
+        }
+        if *path == "entry/src/main/resources/base/element/string.json" && entry_strings.is_none() {
             continue;
         }
         let target = join_relative(out, path);
@@ -1854,25 +1927,16 @@ pub(crate) fn write(
         );
         write_file(&stage_path, stage_ets.as_bytes())?;
     }
-    for (dest_rel, src_file) in &config.harmonyos.ability_sources {
+    for (dest_rel, bytes) in &staged_ability_sources {
         let dest = join_relative(join_all(out, ["entry", "src", "main"]), dest_rel);
-        let bytes = fs::read(src_file)
-            .with_context(|| format!("reading ability source {}", src_file.display()))?;
-        write_file(&dest, &bytes)?;
+        write_file(&dest, bytes)?;
     }
     for (name, bytes) in &staged_icon.files {
         let target = join_all(out, ["AppScope", "resources", "base", "media", name]);
         write_file(&target, bytes)?;
     }
     let nsh_dir = out.join("nsh");
-    for (path, bytes) in crate::embedded::ARKTS {
-        write_file(&join_relative(&nsh_dir, path), bytes)?;
-    }
-    if contents.runtime_os == RuntimeOs::OpenHarmony {
-        for (path, bytes) in crate::embedded::ARKTS_OPENHARMONY {
-            write_file(&join_relative(&nsh_dir, path), bytes)?;
-        }
-    }
+    write_arkts_package(&nsh_dir, contents.runtime_os, contents.host_features)?;
 
     let libs = join_all(out, ["entry", "libs", contents.arch.abi()]);
     fs::create_dir_all(&libs)?;
@@ -1926,9 +1990,706 @@ pub(crate) fn write(
             updater_bytes,
         )?;
     }
+    write_managed_manifest(out, &current_managed)?;
     Ok(ProjectOutput {
         signed: preserved_signing.product_signing_config.is_some(),
     })
+}
+
+const MANAGED_MANIFEST: &str = ".nsh-managed.json";
+const MANAGED_MANIFEST_VERSION: u32 = 1;
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct ManagedManifest {
+    version: u32,
+    ability_sources: BTreeSet<String>,
+    ohpm_dependencies: BTreeSet<String>,
+}
+
+fn read_managed_manifest(out: &Path) -> ManagedManifest {
+    let path = out.join(MANAGED_MANIFEST);
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<ManagedManifest>(&text).ok())
+        .unwrap_or_default()
+}
+
+fn write_managed_manifest(out: &Path, manifest: &ManagedManifest) -> anyhow::Result<()> {
+    let path = out.join(MANAGED_MANIFEST);
+    if manifest.ability_sources.is_empty() && manifest.ohpm_dependencies.is_empty() {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).with_context(|| format!("removing {}", path.display())),
+        }
+        return Ok(());
+    }
+    let mut json =
+        serde_json::to_string_pretty(manifest).context("serializing .nsh-managed.json")?;
+    json.push('\n');
+    write_file_atomic(&path, json.as_bytes())
+}
+
+fn is_safe_managed_ability_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') {
+        return false;
+    }
+    if !rel.starts_with("ets/") || !rel.ends_with(".ets") {
+        return false;
+    }
+    let path = Path::new(rel);
+    if path.is_absolute()
+        || path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return false;
+    }
+    !matches!(
+        rel,
+        "ets/entryability/EntryAbility.ets"
+            | "ets/entryabilitystage/EntryAbilityStage.ets"
+            | "ets/pages/Index.ets"
+    )
+}
+
+fn cleanup_stale_ability_sources(
+    out: &Path,
+    previous: &BTreeSet<String>,
+    current: &BTreeSet<String>,
+) -> anyhow::Result<()> {
+    let entry_main = join_all(out, ["entry", "src", "main"]);
+    let ets_root = entry_main.join("ets");
+    for stale_rel in previous.difference(current) {
+        if !is_safe_managed_ability_path(stale_rel) {
+            continue;
+        }
+        let path = join_relative(&entry_main, stale_rel);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_dir() => {
+                fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("inspecting {}", path.display()));
+            }
+        }
+        let mut dir = path.parent();
+        while let Some(parent) = dir {
+            if parent == ets_root || !parent.starts_with(&ets_root) {
+                break;
+            }
+            if fs::remove_dir(parent).is_err() {
+                break;
+            }
+            dir = parent.parent();
+        }
+    }
+    Ok(())
+}
+
+fn is_safe_managed_ohpm_package(name: &str) -> bool {
+    if name.is_empty()
+        || matches!(name, "@nsh/harmonyos" | "libnsh_platform_harmonyos.so")
+        || name.contains('\0')
+        || name.contains('\\')
+    {
+        return false;
+    }
+    let valid_seg = |seg: &str| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && !seg.starts_with('.')
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if let Some(rest) = name.strip_prefix('@') {
+        let Some((scope, pkg)) = rest.split_once('/') else {
+            return false;
+        };
+        !pkg.contains('/') && valid_seg(scope) && valid_seg(pkg)
+    } else {
+        !name.contains('/') && valid_seg(name)
+    }
+}
+
+fn remove_path_entry(path: &Path) -> anyhow::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
+        }
+        Ok(_) => {
+            fs::remove_dir_all(path).with_context(|| format!("removing {}", path.display()))?;
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("inspecting {}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+fn target_points_to_nshm_deps(target: &Path) -> bool {
+    target
+        .components()
+        .any(|c| matches!(c, std::path::Component::Normal(seg) if seg == "nshm-deps"))
+}
+
+fn cleanup_stale_entry_oh_modules(out: &Path, removed_deps: &BTreeSet<&str>) -> anyhow::Result<()> {
+    let oh_modules = join_all(out, ["entry", "oh_modules"]);
+    if !oh_modules.is_dir() {
+        return Ok(());
+    }
+    for pkg in removed_deps {
+        let mut path = oh_modules.clone();
+        for seg in pkg.split('/') {
+            path.push(seg);
+        }
+        remove_path_entry(&path)?;
+        if pkg.starts_with('@')
+            && let Some(scope_dir) = path.parent()
+            && scope_dir != oh_modules
+        {
+            let _ = fs::remove_dir(scope_dir);
+        }
+    }
+    // Also prune any dangling symlink in `entry/oh_modules` pointing into a
+    // removed `nshm-deps/` directory (e.g. when upgrading from an older CLI
+    // before `.nsh-managed.json` existed).
+    let prune_if_dangling_nshm = |entry_path: &Path| -> anyhow::Result<bool> {
+        let Ok(meta) = fs::symlink_metadata(entry_path) else {
+            return Ok(false);
+        };
+        if !meta.file_type().is_symlink() || entry_path.exists() {
+            return Ok(false);
+        }
+        let Ok(target) = fs::read_link(entry_path) else {
+            return Ok(false);
+        };
+        if target_points_to_nshm_deps(&target) {
+            fs::remove_file(entry_path)
+                .with_context(|| format!("removing dangling link {}", entry_path.display()))?;
+            return Ok(true);
+        }
+        Ok(false)
+    };
+    for entry in fs::read_dir(&oh_modules)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if name_str.starts_with('@') && !entry.file_type()?.is_symlink() && path.is_dir() {
+            let mut pruned_any = false;
+            for child in fs::read_dir(&path)? {
+                let child = child?;
+                if prune_if_dangling_nshm(&child.path())? {
+                    pruned_any = true;
+                }
+            }
+            if pruned_any {
+                let _ = fs::remove_dir(&path);
+            }
+        } else {
+            prune_if_dangling_nshm(&path)?;
+        }
+    }
+    Ok(())
+}
+
+fn split_ohpm_lock_key(key: &str) -> Option<(&str, &str)> {
+    let sep = if key.starts_with('@') {
+        let slash = key.find('/')?;
+        slash + 1 + key[slash + 1..].find('@')?
+    } else {
+        key.find('@')?
+    };
+    let name = &key[..sep];
+    let spec = &key[sep + 1..];
+    (!name.is_empty() && !spec.is_empty()).then_some((name, spec))
+}
+
+fn is_missing_nshm_deps_path(lock_dir: &Path, raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains("://") {
+        return false;
+    }
+    let rel = trimmed.strip_prefix("file:").unwrap_or(trimmed);
+    let normalized = rel.replace('\\', "/");
+    let without_dot = normalized.strip_prefix("./").unwrap_or(&normalized);
+    let is_nshm_dep = without_dot.starts_with("../nshm-deps/")
+        || without_dot.starts_with("nshm-deps/")
+        || without_dot.starts_with("entry/nshm-deps/");
+    is_nshm_dep && !join_relative(lock_dir, rel).exists()
+}
+
+fn reconcile_ohpm_lockfile(lock_path: &Path, removed_deps: &BTreeSet<&str>) -> anyhow::Result<()> {
+    if !lock_path.is_file() {
+        return Ok(());
+    }
+    let text = match fs::read_to_string(lock_path) {
+        Ok(text) => text,
+        Err(_) => return Ok(()),
+    };
+    let Ok(mut root) = json5::from_str::<Value>(&text) else {
+        return Ok(());
+    };
+    let Some(obj) = root.as_object_mut() else {
+        return Ok(());
+    };
+    let lock_dir = lock_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut stale_packages = BTreeSet::new();
+    if let Some(packages) = obj.get("packages").and_then(Value::as_object) {
+        for (key, entry) in packages {
+            let by_name = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| removed_deps.contains(name));
+            let by_key = split_ohpm_lock_key(key).is_some_and(|(name, spec)| {
+                removed_deps.contains(name) || is_missing_nshm_deps_path(lock_dir, spec)
+            });
+            let by_resolved = entry
+                .get("resolved")
+                .and_then(Value::as_str)
+                .is_some_and(|resolved| is_missing_nshm_deps_path(lock_dir, resolved));
+            if by_name || by_key || by_resolved {
+                stale_packages.insert(key.clone());
+            }
+        }
+    }
+    let mut stale_specifiers = BTreeSet::new();
+    if let Some(specifiers) = obj.get("specifiers").and_then(Value::as_object) {
+        for (key, value) in specifiers {
+            let points_to_stale = value
+                .as_str()
+                .is_some_and(|target| stale_packages.contains(target));
+            let by_key = split_ohpm_lock_key(key).is_some_and(|(name, spec)| {
+                removed_deps.contains(name) || is_missing_nshm_deps_path(lock_dir, spec)
+            });
+            if points_to_stale || by_key {
+                stale_specifiers.insert(key.clone());
+            }
+        }
+    }
+    if stale_packages.is_empty() && stale_specifiers.is_empty() {
+        return Ok(());
+    }
+    if let Some(packages) = obj.get_mut("packages").and_then(Value::as_object_mut) {
+        for key in &stale_packages {
+            packages.remove(key);
+        }
+    }
+    if let Some(specifiers) = obj.get_mut("specifiers").and_then(Value::as_object_mut) {
+        for key in &stale_specifiers {
+            specifiers.remove(key);
+        }
+    }
+    let mut updated = serde_json::to_string_pretty(&root)
+        .with_context(|| format!("serializing {}", lock_path.display()))?;
+    updated.push('\n');
+    write_file_atomic(lock_path, updated.as_bytes())
+}
+
+fn reconcile_ohpm_state(
+    out: &Path,
+    previous: &BTreeSet<String>,
+    current: &BTreeSet<String>,
+) -> anyhow::Result<()> {
+    let removed_deps: BTreeSet<&str> = previous
+        .difference(current)
+        .map(String::as_str)
+        .filter(|pkg| is_safe_managed_ohpm_package(pkg))
+        .collect();
+    cleanup_stale_entry_oh_modules(out, &removed_deps)?;
+    reconcile_ohpm_lockfile(
+        &join_all(out, ["entry", "oh-package-lock.json5"]),
+        &removed_deps,
+    )?;
+    reconcile_ohpm_lockfile(&out.join("oh-package-lock.json5"), &removed_deps)?;
+    Ok(())
+}
+
+fn write_arkts_package(
+    nsh_dir: &Path,
+    runtime_os: RuntimeOs,
+    host: HostFeatures,
+) -> anyhow::Result<()> {
+    let is_harmonyos = runtime_os == RuntimeOs::HarmonyOs;
+    let clipboard = host.clipboard || host.editors;
+    for (path, bytes) in crate::embedded::ARKTS {
+        let skip = match *path {
+            "src/main/ets/features/NativeClipboard.ets" => !clipboard,
+            "src/main/ets/features/NativeEditors.ets" => !host.editors,
+            "src/main/ets/features/NativeWebViews.ets" => !host.webview,
+            "src/main/ets/features/NativeSpeech.ets" => !host.speech,
+            "src/main/ets/features/NativeNotifications.ets" => !host.notifications,
+            "src/main/ets/features/NativePicker.ets" => !host.picker,
+            "src/main/ets/features/NativeShare.ets" => !host.share,
+            "src/main/ets/features/NativeTray.ets" => !host.tray,
+            "src/main/ets/providers/HmsShareProvider.ets" => !is_harmonyos || !host.share,
+            "src/main/ets/providers/HmsTrashProvider.ets" => !is_harmonyos || !host.trash,
+            "src/main/ets/providers/HmsSpeechProvider.ets" => !is_harmonyos || !host.speech,
+            "src/main/ets/providers/HmsTrayProvider.ets" => !is_harmonyos || !host.tray,
+            "src/main/ets/providers/PlatformProviders.ets"
+            | "src/main/ets/core/NshFeatures.ets" => true,
+            _ => false,
+        };
+        if skip {
+            continue;
+        }
+        write_file(&join_relative(nsh_dir, path), bytes)?;
+    }
+    let providers_source = render_platform_providers(runtime_os, host);
+    write_file(
+        &join_relative(nsh_dir, "src/main/ets/providers/PlatformProviders.ets"),
+        providers_source.as_bytes(),
+    )?;
+    let features_source = render_nsh_features(host);
+    write_file(
+        &join_relative(nsh_dir, "src/main/ets/core/NshFeatures.ets"),
+        features_source.as_bytes(),
+    )?;
+    Ok(())
+}
+
+fn render_platform_providers(runtime_os: RuntimeOs, host: HostFeatures) -> String {
+    let is_harmonyos = runtime_os == RuntimeOs::HarmonyOs;
+    let use_share = is_harmonyos && host.share;
+    let use_trash = is_harmonyos && host.trash;
+    let use_speech = is_harmonyos && host.speech;
+    let use_tray = is_harmonyos && host.tray;
+
+    let mut hms_imports = String::new();
+    if use_share {
+        hms_imports.push_str("import { HmsShareProvider } from \"./HmsShareProvider\";\n");
+    }
+    if use_speech {
+        hms_imports.push_str("import { HmsSpeechProvider } from \"./HmsSpeechProvider\";\n");
+    }
+    if use_trash {
+        hms_imports.push_str("import { HmsTrashProvider } from \"./HmsTrashProvider\";\n");
+    }
+    if use_tray {
+        hms_imports.push_str("import { HmsTrayProvider } from \"./HmsTrayProvider\";\n");
+    }
+
+    let share_ctor = if use_share {
+        "new HmsShareProvider()"
+    } else {
+        "new UnsupportedShareProvider()"
+    };
+    let trash_ctor = if use_trash {
+        "new HmsTrashProvider()"
+    } else {
+        "new UnsupportedTrashProvider()"
+    };
+    let speech_ctor = if use_speech {
+        "new HmsSpeechProvider()"
+    } else {
+        "new UnsupportedSpeechProvider()"
+    };
+    let tray_ctor = if use_tray {
+        "new HmsTrayProvider()"
+    } else {
+        "new UnsupportedTrayProvider()"
+    };
+
+    format!(
+        "{hms_imports}{}",
+        concat!(
+            "import {\n",
+            "  NshPlatformProviders,\n",
+            "  NshShareProvider,\n",
+            "  NshShareRequest,\n",
+            "  NshShareResult,\n",
+            "  NshSpeechAudioInfo,\n",
+            "  NshSpeechCreateParams,\n",
+            "  NshSpeechEngine,\n",
+            "  NshSpeechLanguageQuery,\n",
+            "  NshSpeechListener,\n",
+            "  NshSpeechProvider,\n",
+            "  NshSpeechProviderError,\n",
+            "  NshSpeechRecognitionResult,\n",
+            "  NshSpeechStartParams,\n",
+            "  NshTrashProvider,\n",
+            "  NshTrayGroupMenu,\n",
+            "  NshTrayIcon,\n",
+            "  NshTrayItem,\n",
+            "  NshTrayMenuAction,\n",
+            "  NshTrayMenuItem,\n",
+            "  NshTrayMenuItemOptions,\n",
+            "  NshTrayProvider,\n",
+            "  NshTrayQuickOperation,\n",
+            "  NshTraySubMenuItem,\n",
+            "  ResolvedPlatformProviders,\n",
+            "  UnsupportedShareProvider,\n",
+            "  UnsupportedSpeechProvider,\n",
+            "  UnsupportedTrashProvider,\n",
+            "  UnsupportedTrayProvider,\n",
+            "  defaultMapSpeechError,\n",
+            "} from \"./PlatformProviderTypes\";\n",
+            "\n",
+            "export {\n",
+            "  NshPlatformProviders,\n",
+            "  NshShareProvider,\n",
+            "  NshShareRequest,\n",
+            "  NshShareResult,\n",
+            "  NshSpeechAudioInfo,\n",
+            "  NshSpeechCreateParams,\n",
+            "  NshSpeechEngine,\n",
+            "  NshSpeechLanguageQuery,\n",
+            "  NshSpeechListener,\n",
+            "  NshSpeechProvider,\n",
+            "  NshSpeechProviderError,\n",
+            "  NshSpeechRecognitionResult,\n",
+            "  NshSpeechStartParams,\n",
+            "  NshTrashProvider,\n",
+            "  NshTrayGroupMenu,\n",
+            "  NshTrayIcon,\n",
+            "  NshTrayItem,\n",
+            "  NshTrayMenuAction,\n",
+            "  NshTrayMenuItem,\n",
+            "  NshTrayMenuItemOptions,\n",
+            "  NshTrayProvider,\n",
+            "  NshTrayQuickOperation,\n",
+            "  NshTraySubMenuItem,\n",
+            "  ResolvedPlatformProviders,\n",
+            "  UnsupportedShareProvider,\n",
+            "  UnsupportedSpeechProvider,\n",
+            "  UnsupportedTrashProvider,\n",
+            "  UnsupportedTrayProvider,\n",
+            "  defaultMapSpeechError,\n",
+            "};\n",
+            "\n",
+        ),
+    ) + &format!(
+        "const defaultProviders: ResolvedPlatformProviders = {{\n  share: {share_ctor},\n  trash: {trash_ctor},\n  speech: {speech_ctor},\n  tray: {tray_ctor},\n}};\n\n",
+    ) + concat!(
+        "const customProviders: NshPlatformProviders = {};\n",
+        "\n",
+        "export function registerPlatformProviders(providers: NshPlatformProviders): void {\n",
+        "  if (providers.share !== undefined) {\n",
+        "    customProviders.share = providers.share;\n",
+        "  }\n",
+        "  if (providers.trash !== undefined) {\n",
+        "    customProviders.trash = providers.trash;\n",
+        "  }\n",
+        "  if (providers.speech !== undefined) {\n",
+        "    customProviders.speech = providers.speech;\n",
+        "  }\n",
+        "  if (providers.tray !== undefined) {\n",
+        "    customProviders.tray = providers.tray;\n",
+        "  }\n",
+        "}\n",
+        "\n",
+        "export function getPlatformProviders(): ResolvedPlatformProviders {\n",
+        "  return {\n",
+        "    share: customProviders.share ?? defaultProviders.share,\n",
+        "    trash: customProviders.trash ?? defaultProviders.trash,\n",
+        "    speech: customProviders.speech ?? defaultProviders.speech,\n",
+        "    tray: customProviders.tray ?? defaultProviders.tray,\n",
+        "  };\n",
+        "}\n",
+    )
+}
+
+fn render_nsh_features(host: HostFeatures) -> String {
+    let clipboard = host.clipboard || host.editors;
+    let mut imports = String::from(concat!(
+        "import { common, Want } from \"@kit.AbilityKit\";\n",
+        "import { UIContext } from \"@ohos.arkui.UIContext\";\n",
+    ));
+    if clipboard {
+        imports.push_str("import { NativeClipboard } from \"../features/NativeClipboard\";\n");
+    }
+    if host.editors {
+        imports.push_str(
+            "import { NativeEditors, syncActiveEditorImeCursor } from \"../features/NativeEditors\";\n",
+        );
+    }
+    if host.notifications {
+        imports.push_str(concat!(
+            "import {\n",
+            "  NativeNotifications,\n",
+            "  onNotificationWant as handleNotificationWant,\n",
+            "} from \"../features/NativeNotifications\";\n",
+        ));
+    }
+    if host.picker {
+        imports.push_str("import { NativePicker } from \"../features/NativePicker\";\n");
+    }
+    if host.share {
+        imports.push_str("import { NativeShare } from \"../features/NativeShare\";\n");
+    }
+    if host.speech {
+        imports.push_str("import { NativeSpeech } from \"../features/NativeSpeech\";\n");
+    }
+    if host.tray {
+        imports.push_str("import { NativeTray } from \"../features/NativeTray\";\n");
+    }
+    if host.webview {
+        imports.push_str(concat!(
+            "import {\n",
+            "  NativeWebViews,\n",
+            "  prepareWebEngine as prepareWebEngineImpl,\n",
+            "} from \"../features/NativeWebViews\";\n",
+        ));
+    }
+    imports.push_str(concat!(
+        "import {\n",
+        "  ClipboardDriver,\n",
+        "  EditorsDriver,\n",
+        "  NativeTrayHost,\n",
+        "  NotificationsDriver,\n",
+        "  PickerDriver,\n",
+        "  ShareDriver,\n",
+        "  SpeechDriver,\n",
+        "  TrayDriver,\n",
+        "  WebViewsDriver,\n",
+        "} from \"./NshRuntimeTypes\";\n\n",
+    ));
+
+    let mut body = imports;
+    if host.editors {
+        body.push_str(concat!(
+            "export function createEditors(): EditorsDriver | undefined {\n",
+            "  return new NativeEditors();\n",
+            "}\n\n",
+            "export function syncEditorImeCursor(): void {\n",
+            "  syncActiveEditorImeCursor();\n",
+            "}\n\n",
+        ));
+    } else {
+        body.push_str(concat!(
+            "export function createEditors(): EditorsDriver | undefined {\n",
+            "  return undefined;\n",
+            "}\n\n",
+            "export function syncEditorImeCursor(): void {}\n\n",
+        ));
+    }
+    if host.webview {
+        body.push_str(concat!(
+            "export function createWebViews(): WebViewsDriver | undefined {\n",
+            "  return new NativeWebViews();\n",
+            "}\n\n",
+            "export function prepareWebEngine(): void {\n",
+            "  prepareWebEngineImpl();\n",
+            "}\n\n",
+        ));
+    } else {
+        body.push_str(concat!(
+            "export function createWebViews(): WebViewsDriver | undefined {\n",
+            "  return undefined;\n",
+            "}\n\n",
+            "export function prepareWebEngine(): void {}\n\n",
+        ));
+    }
+    if clipboard {
+        body.push_str(concat!(
+            "export function createClipboard(ui: UIContext): ClipboardDriver | undefined {\n",
+            "  return new NativeClipboard(ui);\n",
+            "}\n\n",
+        ));
+    } else {
+        body.push_str(concat!(
+            "export function createClipboard(_ui: UIContext): ClipboardDriver | undefined {\n",
+            "  return undefined;\n",
+            "}\n\n",
+        ));
+    }
+    if host.notifications {
+        body.push_str(concat!(
+            "export function createNotifications(\n",
+            "  context: common.UIAbilityContext,\n",
+            "): NotificationsDriver | undefined {\n",
+            "  return new NativeNotifications(context);\n",
+            "}\n\n",
+            "export function onNotificationWant(want: Want, context?: common.UIAbilityContext): void {\n",
+            "  handleNotificationWant(want, context);\n",
+            "}\n\n",
+        ));
+    } else {
+        body.push_str(concat!(
+            "export function createNotifications(\n",
+            "  _context: common.UIAbilityContext,\n",
+            "): NotificationsDriver | undefined {\n",
+            "  return undefined;\n",
+            "}\n\n",
+            "export function onNotificationWant(_want: Want, _context?: common.UIAbilityContext): void {}\n\n",
+        ));
+    }
+    if host.share {
+        body.push_str(concat!(
+            "export function createShare(): ShareDriver | undefined {\n",
+            "  return new NativeShare();\n",
+            "}\n\n",
+        ));
+    } else {
+        body.push_str(concat!(
+            "export function createShare(): ShareDriver | undefined {\n",
+            "  return undefined;\n",
+            "}\n\n",
+        ));
+    }
+    if host.speech {
+        body.push_str(concat!(
+            "export function createSpeech(context: common.UIAbilityContext): SpeechDriver | undefined {\n",
+            "  return new NativeSpeech(context);\n",
+            "}\n\n",
+        ));
+    } else {
+        body.push_str(concat!(
+            "export function createSpeech(_context: common.UIAbilityContext): SpeechDriver | undefined {\n",
+            "  return undefined;\n",
+            "}\n\n",
+        ));
+    }
+    if host.picker {
+        body.push_str(concat!(
+            "export function createPicker(): PickerDriver | undefined {\n",
+            "  return new NativePicker();\n",
+            "}\n\n",
+        ));
+    } else {
+        body.push_str(concat!(
+            "export function createPicker(): PickerDriver | undefined {\n",
+            "  return undefined;\n",
+            "}\n\n",
+        ));
+    }
+    if host.tray {
+        body.push_str(concat!(
+            "export function createTray(\n",
+            "  context: common.UIAbilityContext,\n",
+            "  host: NativeTrayHost,\n",
+            "): TrayDriver | undefined {\n",
+            "  return new NativeTray(context, host);\n",
+            "}\n",
+        ));
+    } else {
+        body.push_str(concat!(
+            "export function createTray(\n",
+            "  _context: common.UIAbilityContext,\n",
+            "  _host: NativeTrayHost,\n",
+            "): TrayDriver | undefined {\n",
+            "  return undefined;\n",
+            "}\n",
+        ));
+    }
+    body
 }
 
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
@@ -2243,12 +3004,13 @@ mod tests {
             runtime_os: RuntimeOs::HarmonyOs,
             min_api: ApiLevel::Api20,
             compile_api: MIN_API,
+            host_features: HostFeatures::all(),
         };
         let written = write(&out, &config, &contents).unwrap();
         assert!(!written.signed);
         let index = join_relative(&out, "entry/src/main/ets/pages/Index.ets");
         let index_source = fs::read_to_string(&index).unwrap();
-        assert!(index_source.contains("if (false) {\n      prepareWebEngine();"));
+        assert!(!index_source.contains("prepareWebEngine"), "{index_source}");
         assert!(index_source.contains("KeyboardAvoidMode.NONE"));
         let app = fs::read_to_string(join_all(&out, ["AppScope", "app.json5"])).unwrap();
         assert!(
@@ -2412,10 +3174,14 @@ mod tests {
         )
         .unwrap();
         write(&out, &webview_only, &contents).unwrap();
+        let webview_index = fs::read_to_string(index).unwrap();
         assert!(
-            fs::read_to_string(index)
-                .unwrap()
-                .contains("if (true) {\n      prepareWebEngine();")
+            webview_index.contains("prepareWebEngine } from \"@nsh/harmonyos\";"),
+            "{webview_index}"
+        );
+        assert!(
+            webview_index.contains("    prepareWebEngine();\n  }"),
+            "{webview_index}"
         );
         let module =
             fs::read_to_string(join_all(&out, ["entry", "src", "main", "module.json5"])).unwrap();
@@ -2492,6 +3258,7 @@ mod tests {
             runtime_os: RuntimeOs::HarmonyOs,
             min_api: ApiLevel::Api20,
             compile_api: MIN_API,
+            host_features: HostFeatures::all(),
         };
         write(&out, &config, &contents).unwrap();
 
@@ -2650,6 +3417,7 @@ mod tests {
             runtime_os: RuntimeOs::HarmonyOs,
             min_api: ApiLevel::Api20,
             compile_api: MIN_API,
+            host_features: HostFeatures::all(),
         };
         write(&out, &config, &contents).unwrap();
 
@@ -2723,6 +3491,7 @@ mod tests {
             runtime_os: RuntimeOs::HarmonyOs,
             min_api: ApiLevel::Api20,
             compile_api: MIN_API,
+            host_features: HostFeatures::all(),
         };
 
         // Without bundle.nshc, the template falls back to bundle.js.
@@ -2812,6 +3581,7 @@ mod tests {
             runtime_os: RuntimeOs::HarmonyOs,
             min_api: ApiLevel::Api20,
             compile_api: MIN_API,
+            host_features: HostFeatures::all(),
         };
         write(&out, &config, &contents).unwrap();
         let root_profile: Value =
@@ -2884,6 +3654,7 @@ mod tests {
             runtime_os: RuntimeOs::HarmonyOs,
             min_api: ApiLevel::Api20,
             compile_api: MIN_API,
+            host_features: HostFeatures::all(),
         };
 
         // Wildcard subdomain host fails with a diagnostic naming the host.
@@ -2994,6 +3765,7 @@ mod tests {
             runtime_os: RuntimeOs::HarmonyOs,
             min_api: ApiLevel::Api20,
             compile_api: MIN_API,
+            host_features: HostFeatures::all(),
         };
         write(&out, &config, &contents).unwrap();
 
@@ -3151,6 +3923,7 @@ mod tests {
             runtime_os: RuntimeOs::HarmonyOs,
             min_api: ApiLevel::Api20,
             compile_api: MIN_API,
+            host_features: HostFeatures::all(),
         };
         write(&out, &config, &contents).unwrap();
 
@@ -3184,7 +3957,7 @@ mod tests {
         let app_dir = dir.join("app");
         fs::create_dir_all(&app_dir).unwrap();
 
-        let render = |json: Value| -> (Value, Value) {
+        let render = |json: Value| -> (Value, Option<Value>) {
             let config = AppConfig::from_json(&app_dir, &json).unwrap();
             let (perms, strings) = build_permissions_and_strings(
                 &config.harmonyos,
@@ -3193,16 +3966,16 @@ mod tests {
             );
             (
                 serde_json::from_str(&perms).unwrap(),
-                serde_json::from_str(&strings).unwrap(),
+                strings.map(|s| serde_json::from_str(&s).unwrap()),
             )
         };
 
-        // Not declared: neither MICROPHONE nor CAMERA is emitted.
+        // Not declared: neither MICROPHONE nor CAMERA nor any entry permission string is emitted.
         for json in [
             json!({}),
             json!({ "capabilities": { "webview": { "hosts": ["*"] } } }),
         ] {
-            let (perms, _) = render(json);
+            let (perms, strings) = render(json);
             let list = perms.as_array().unwrap();
             assert!(
                 !list
@@ -3210,9 +3983,10 @@ mod tests {
                     .any(|p| p["name"] == "ohos.permission.MICROPHONE")
             );
             assert!(!list.iter().any(|p| p["name"] == "ohos.permission.CAMERA"));
+            assert!(strings.is_none(), "expected no entry strings: {strings:?}");
         }
 
-        // Only microphone declared.
+        // Only microphone declared via webview media: emits only `nsh_perm_microphone`.
         let (perms, strings) = render(json!({
             "capabilities": { "webview": { "hosts": ["*"], "media": ["microphone"] } }
         }));
@@ -3225,10 +3999,32 @@ mod tests {
         assert_eq!(mic["usedScene"]["when"], "inuse");
         assert_eq!(mic["usedScene"]["abilities"], json!(["EntryAbility"]));
         assert!(!list.iter().any(|p| p["name"] == "ohos.permission.CAMERA"));
-        assert!(strings.as_array().unwrap().iter().any(|s| {
+        let mic_strings = strings.unwrap();
+        assert_eq!(mic_strings.as_array().unwrap().len(), 1);
+        assert!(mic_strings.as_array().unwrap().iter().any(|s| {
             s["name"] == "nsh_perm_microphone"
                 && s["value"] == "The app's web pages use the microphone."
         }));
+
+        // Speech crate referencing `$string:nsh_microphone_reason` emits it on demand.
+        let mut speech_meta = HarmonyMeta::default();
+        speech_meta.permissions.push(Permission {
+            name: "ohos.permission.MICROPHONE".to_owned(),
+            reason: Some("$string:nsh_microphone_reason".to_owned()),
+            used_scene: Some(UsedScene {
+                abilities: vec!["EntryAbility".to_owned()],
+                when: "inuse".to_owned(),
+            }),
+        });
+        let (_, speech_strings_raw) = build_permissions_and_strings(&speech_meta, false, false);
+        let speech_strings: Value = serde_json::from_str(&speech_strings_raw.unwrap()).unwrap();
+        assert_eq!(
+            speech_strings,
+            json!([{
+                "name": "nsh_microphone_reason",
+                "value": "Recognize speech in the Native Shell app."
+            }])
+        );
 
         // Both microphone and camera declared, with custom camera reason in `harmonyos.permissions`.
         let (perms, strings) = render(json!({
@@ -3246,12 +4042,20 @@ mod tests {
             .unwrap();
         assert_eq!(cam["reason"], "$string:nsh_perm_camera");
         assert_eq!(cam["usedScene"]["when"], "always");
+        let both_strings = strings.unwrap();
         assert!(
-            strings
+            both_strings
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|s| { s["name"] == "nsh_perm_camera" && s["value"] == "Video call camera." })
+        );
+        assert!(
+            !both_strings
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["name"] == "nsh_microphone_reason")
         );
 
         let _ = fs::remove_dir_all(&dir);
@@ -3259,15 +4063,6 @@ mod tests {
 
     #[test]
     fn generates_hms_default_for_harmonyos_and_external_or_unsupported_providers_for_openharmony() {
-        let arkts_paths: std::collections::HashSet<&str> =
-            crate::embedded::ARKTS.iter().map(|(p, _)| *p).collect();
-        for (path, _) in crate::embedded::ARKTS_OPENHARMONY {
-            assert!(
-                arkts_paths.contains(path),
-                "arkts-openharmony overlay {path} must correspond to a file in arkts/"
-            );
-        }
-
         let dir =
             std::env::temp_dir().join(format!("nsh-hm-platform-providers-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -3305,28 +4100,30 @@ mod tests {
                 runtime_os: RuntimeOs::OpenHarmony,
                 min_api: ApiLevel::Api20,
                 compile_api: MIN_API,
+                host_features: HostFeatures::all(),
             },
         )
         .unwrap();
         let ohos_ets = join_all(&ohos_bare, ["nsh", "src", "main", "ets"]);
-        for entry in fs::read_dir(&ohos_ets).unwrap() {
-            let path = entry.unwrap().path();
-            if path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| matches!(e, "ets" | "ts"))
-            {
-                let text = fs::read_to_string(&path).unwrap();
-                assert!(
-                    !text.contains("@hms."),
-                    "{} should not reference @hms.* when targeting OpenHarmony",
-                    path.display()
-                );
-            }
+        for path in collect_ets_files(&ohos_ets) {
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(
+                !text.contains("@hms."),
+                "{} should not reference @hms.* when targeting OpenHarmony",
+                path.display()
+            );
         }
         let ohos_providers_ets =
-            fs::read_to_string(ohos_ets.join("PlatformProviders.ets")).unwrap();
-        assert!(ohos_providers_ets.contains("is not supported on OpenHarmony"));
+            fs::read_to_string(ohos_ets.join("providers/PlatformProviders.ets")).unwrap();
+        assert!(ohos_providers_ets.contains("new UnsupportedShareProvider()"));
+        assert!(ohos_providers_ets.contains("new UnsupportedTrashProvider()"));
+        assert!(ohos_providers_ets.contains("new UnsupportedSpeechProvider()"));
+        assert!(ohos_providers_ets.contains("new UnsupportedTrayProvider()"));
+        assert!(
+            fs::read_to_string(ohos_ets.join("providers/PlatformProviderTypes.ets"))
+                .unwrap()
+                .contains("is not supported on OpenHarmony")
+        );
         let bare_module: Value = serde_json::from_str(
             &fs::read_to_string(join_all(
                 &ohos_bare,
@@ -3376,6 +4173,7 @@ mod tests {
                 runtime_os: RuntimeOs::OpenHarmony,
                 min_api: ApiLevel::Api20,
                 compile_api: MIN_API,
+                host_features: HostFeatures::all(),
             },
         )
         .unwrap_err()
@@ -3416,6 +4214,7 @@ mod tests {
                 runtime_os: RuntimeOs::OpenHarmony,
                 min_api: ApiLevel::Api20,
                 compile_api: MIN_API,
+                host_features: HostFeatures::all(),
             },
         )
         .unwrap();
@@ -3478,6 +4277,7 @@ mod tests {
                 runtime_os: RuntimeOs::OpenHarmony,
                 min_api: ApiLevel::Api20,
                 compile_api: MIN_API,
+                host_features: HostFeatures::all(),
             },
         )
         .unwrap();
@@ -3492,7 +4292,7 @@ mod tests {
         .unwrap();
         assert!(cleaned_module["module"].get("srcEntry").is_none());
 
-        // 4. HarmonyOS default: DefaultPlatformProviders.ets uses HMS implementations.
+        // 4. HarmonyOS default: PlatformProviders.ets wires HMS implementations directly.
         let hmos_out = dir.join("out-hmos");
         write(
             &hmos_out,
@@ -3505,18 +4305,38 @@ mod tests {
                 runtime_os: RuntimeOs::HarmonyOs,
                 min_api: ApiLevel::Api20,
                 compile_api: MIN_API,
+                host_features: HostFeatures::all(),
             },
         )
         .unwrap();
-        let hmos_default = fs::read_to_string(join_all(
-            &hmos_out,
-            ["nsh", "src", "main", "ets", "DefaultPlatformProviders.ets"],
-        ))
-        .unwrap();
-        assert!(hmos_default.contains("@hms.collaboration.systemShare"));
-        assert!(hmos_default.contains("@hms.filemanagement.fileManagerService"));
-        assert!(hmos_default.contains("@hms.ai.speechRecognizer"));
-        assert!(hmos_default.contains("@hms.pcService.statusBarManager"));
+        let hmos_ets = join_all(&hmos_out, ["nsh", "src", "main", "ets"]);
+        let hmos_providers =
+            fs::read_to_string(hmos_ets.join("providers/PlatformProviders.ets")).unwrap();
+        assert!(hmos_providers.contains("new HmsShareProvider()"));
+        assert!(hmos_providers.contains("new HmsTrashProvider()"));
+        assert!(hmos_providers.contains("new HmsSpeechProvider()"));
+        assert!(hmos_providers.contains("new HmsTrayProvider()"));
+        assert!(!hmos_ets.join("DefaultPlatformProviders.ets").exists());
+        assert!(
+            fs::read_to_string(hmos_ets.join("providers/HmsShareProvider.ets"))
+                .unwrap()
+                .contains("@hms.collaboration.systemShare")
+        );
+        assert!(
+            fs::read_to_string(hmos_ets.join("providers/HmsTrashProvider.ets"))
+                .unwrap()
+                .contains("@hms.filemanagement.fileManagerService")
+        );
+        assert!(
+            fs::read_to_string(hmos_ets.join("providers/HmsSpeechProvider.ets"))
+                .unwrap()
+                .contains("@hms.ai.speechRecognizer")
+        );
+        assert!(
+            fs::read_to_string(hmos_ets.join("providers/HmsTrayProvider.ets"))
+                .unwrap()
+                .contains("@hms.pcService.statusBarManager")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3599,6 +4419,7 @@ mod tests {
             runtime_os: RuntimeOs::HarmonyOs,
             min_api: ApiLevel::Api20,
             compile_api: MIN_API,
+            host_features: HostFeatures::all(),
         };
         write(&out, &dark_config, &contents).unwrap();
 
@@ -3741,6 +4562,7 @@ mod tests {
             runtime_os: RuntimeOs::HarmonyOs,
             min_api: ApiLevel::Api20,
             compile_api: MIN_API,
+            host_features: HostFeatures::all(),
         };
         let out = dir.join("project");
         let media = join_all(&out, ["AppScope", "resources", "base", "media"]);
@@ -3848,6 +4670,633 @@ mod tests {
             assert_eq!(composited.get_pixel(0, 0).0[3], 255);
             assert_ne!(composited.get_pixel(0, 0).0, [255, 255, 255, 255]);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn collect_ets_files(root: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let Ok(entries) = fs::read_dir(root) else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                out.extend(collect_ets_files(&path));
+            } else if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e, "ets" | "ts"))
+            {
+                out.push(path);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn prunes_unused_arkts_capabilities_and_refreshes_on_repackage() {
+        let dir = std::env::temp_dir().join(format!("nsh-hm-prune-ets-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let app_dir = dir.join("app");
+        let build = dir.join("build");
+        let out = dir.join("out");
+        let library = dir.join("libnsh_platform_harmonyos.so");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&build).unwrap();
+        fs::write(&library, b"so").unwrap();
+
+        let config = AppConfig::from_json(
+            &app_dir,
+            &json!({ "name": "Counter", "id": "com.example.counter" }),
+        )
+        .unwrap();
+
+        // 1. Package with editor + clipboard enabled first.
+        let with_editor = HostFeatures {
+            editors: true,
+            clipboard: true,
+            ..HostFeatures::none()
+        };
+        write(
+            &out,
+            &config,
+            &Contents {
+                arch: Arch::Arm64,
+                library: &library,
+                build: &build,
+                release: true,
+                runtime_os: RuntimeOs::HarmonyOs,
+                min_api: ApiLevel::Api20,
+                compile_api: MIN_API,
+                host_features: with_editor,
+            },
+        )
+        .unwrap();
+        let nsh_ets = join_all(&out, ["nsh", "src", "main", "ets"]);
+        assert!(
+            fs::read_to_string(nsh_ets.join("features/NativeClipboard.ets"))
+                .unwrap()
+                .contains("@ohos.pasteboard")
+        );
+        let editors_src = fs::read_to_string(nsh_ets.join("features/NativeEditors.ets")).unwrap();
+        assert!(editors_src.contains("PasteButton"));
+        assert!(editors_src.contains("TextInput("));
+        assert!(!nsh_ets.join("features/NativeWebViews.ets").exists());
+        assert!(!nsh_ets.join("features/NativeSpeech.ets").exists());
+        assert!(!nsh_ets.join("features/NativeNotifications.ets").exists());
+        assert!(!nsh_ets.join("features/NativePicker.ets").exists());
+        assert!(!nsh_ets.join("features/NativeShare.ets").exists());
+        assert!(!nsh_ets.join("features/NativeTray.ets").exists());
+        assert!(!nsh_ets.join("providers/HmsShareProvider.ets").exists());
+        assert!(!nsh_ets.join("providers/HmsSpeechProvider.ets").exists());
+        assert!(!nsh_ets.join("providers/HmsTrashProvider.ets").exists());
+        assert!(!nsh_ets.join("providers/HmsTrayProvider.ets").exists());
+
+        // 2. Re-package into the SAME output directory with all optional capabilities off.
+        //    `nsh/` must be refreshed completely so unused optional `.ets` files are gone.
+        write(
+            &out,
+            &config,
+            &Contents {
+                arch: Arch::Arm64,
+                library: &library,
+                build: &build,
+                release: true,
+                runtime_os: RuntimeOs::HarmonyOs,
+                min_api: ApiLevel::Api20,
+                compile_api: MIN_API,
+                host_features: HostFeatures::none(),
+            },
+        )
+        .unwrap();
+
+        assert!(!nsh_ets.join("features").exists());
+        for omitted in [
+            "providers/HmsShareProvider.ets",
+            "providers/HmsSpeechProvider.ets",
+            "providers/HmsTrashProvider.ets",
+            "providers/HmsTrayProvider.ets",
+            "DefaultPlatformProviders.ets",
+        ] {
+            assert!(
+                !nsh_ets.join(omitted).exists(),
+                "{omitted} should not be emitted when all optional capabilities are disabled"
+            );
+        }
+
+        let forbidden = [
+            "@ohos.pasteboard",
+            "PasteButton",
+            "@ohos.web.webview",
+            "WebviewController",
+            "initializeWebEngine",
+            "ohos.permission.MICROPHONE",
+            "ohos.permission.CAMERA",
+            "@ohos.multimedia.audio",
+            "@ohos.notificationManager",
+            "@kit.MediaLibraryKit",
+            "DocumentViewPicker",
+            "@hms.",
+            "initDefaultPlatformProviders",
+        ];
+        for dir_to_scan in [
+            nsh_ets.clone(),
+            join_all(&out, ["entry", "src", "main", "ets"]),
+        ] {
+            for path in collect_ets_files(&dir_to_scan) {
+                let text = fs::read_to_string(&path).unwrap();
+                for needle in forbidden {
+                    assert!(
+                        !text.contains(needle),
+                        "{} must not contain `{needle}` when all optional host capabilities are pruned",
+                        path.display()
+                    );
+                }
+            }
+        }
+        let pruned_index = fs::read_to_string(join_all(
+            &out,
+            ["entry", "src", "main", "ets", "pages", "Index.ets"],
+        ))
+        .unwrap();
+        assert!(!pruned_index.contains("prepareWebEngine"), "{pruned_index}");
+        let pruned_providers =
+            fs::read_to_string(nsh_ets.join("providers/PlatformProviders.ets")).unwrap();
+        assert!(pruned_providers.contains("new UnsupportedShareProvider()"));
+        assert!(!pruned_providers.contains("HmsShareProvider"));
+        let entry_strings_path = join_all(
+            &out,
+            [
+                "entry",
+                "src",
+                "main",
+                "resources",
+                "base",
+                "element",
+                "string.json",
+            ],
+        );
+        assert!(
+            !entry_strings_path.exists(),
+            "minimal app should not emit entry/src/main/resources/base/element/string.json"
+        );
+
+        // Packaging with a permission reason creates entry string.json, and re-packaging
+        // without it removes the stale file.
+        let with_cam = AppConfig::from_json(
+            &app_dir,
+            &json!({
+                "name": "Counter",
+                "id": "com.example.counter",
+                "harmonyos": {
+                    "permissions": [{ "name": "CAMERA", "reason": "Take photos." }]
+                }
+            }),
+        )
+        .unwrap();
+        write(
+            &out,
+            &with_cam,
+            &Contents {
+                arch: Arch::Arm64,
+                library: &library,
+                build: &build,
+                release: true,
+                runtime_os: RuntimeOs::HarmonyOs,
+                min_api: ApiLevel::Api20,
+                compile_api: MIN_API,
+                host_features: HostFeatures::none(),
+            },
+        )
+        .unwrap();
+        let cam_strings = fs::read_to_string(&entry_strings_path).unwrap();
+        assert!(cam_strings.contains("nsh_perm_camera"));
+        assert!(!cam_strings.contains("nsh_microphone_reason"));
+        write(
+            &out,
+            &config,
+            &Contents {
+                arch: Arch::Arm64,
+                library: &library,
+                build: &build,
+                release: true,
+                runtime_os: RuntimeOs::HarmonyOs,
+                min_api: ApiLevel::Api20,
+                compile_api: MIN_API,
+                host_features: HostFeatures::none(),
+            },
+        )
+        .unwrap();
+        assert!(!entry_strings_path.exists());
+
+        // 3. Selective HMS provider: only `share` enabled emits only `HmsShareProvider.ets` + `NativeShare.ets`.
+        write(
+            &out,
+            &config,
+            &Contents {
+                arch: Arch::Arm64,
+                library: &library,
+                build: &build,
+                release: true,
+                runtime_os: RuntimeOs::HarmonyOs,
+                min_api: ApiLevel::Api20,
+                compile_api: MIN_API,
+                host_features: HostFeatures {
+                    share: true,
+                    ..HostFeatures::none()
+                },
+            },
+        )
+        .unwrap();
+        assert!(nsh_ets.join("features/NativeShare.ets").exists());
+        assert!(nsh_ets.join("providers/HmsShareProvider.ets").exists());
+        assert!(!nsh_ets.join("providers/HmsTrashProvider.ets").exists());
+        assert!(!nsh_ets.join("providers/HmsSpeechProvider.ets").exists());
+        assert!(!nsh_ets.join("providers/HmsTrayProvider.ets").exists());
+        let providers =
+            fs::read_to_string(nsh_ets.join("providers/PlatformProviders.ets")).unwrap();
+        assert!(providers.contains("new HmsShareProvider()"));
+        assert!(providers.contains("new UnsupportedTrashProvider()"));
+        assert!(providers.contains("new UnsupportedSpeechProvider()"));
+        assert!(providers.contains("new UnsupportedTrayProvider()"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn test_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-hm-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn minimal_test_config(app_dir: &Path) -> AppConfig {
+        AppConfig::from_json(
+            app_dir,
+            &json!({ "name": "Counter", "id": "com.example.counter" }),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn repackaging_removes_dropped_ability_sources_while_preserving_user_ets() {
+        let dir = test_temp_dir("managed-ability-sources");
+        let build = dir.join("build");
+        fs::create_dir_all(&build).unwrap();
+        fs::write(build.join("bundle.js"), "console.log('hi');").unwrap();
+        let library = dir.join("libnsh_platform_harmonyos.so");
+        fs::write(&library, b"elf").unwrap();
+
+        let src_dir = dir.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let echo_src = src_dir.join("EchoAbility.ets");
+        let other_src = src_dir.join("OtherAbility.ets");
+        fs::write(&echo_src, "export default class EchoAbility {}\n").unwrap();
+        fs::write(&other_src, "export default class OtherAbility {}\n").unwrap();
+
+        let out = dir.join("out");
+        let contents = Contents {
+            arch: Arch::Arm64,
+            library: &library,
+            build: &build,
+            release: true,
+            runtime_os: RuntimeOs::HarmonyOs,
+            min_api: ApiLevel::Api20,
+            compile_api: MIN_API,
+            host_features: HostFeatures::none(),
+        };
+
+        // 1. Stage two managed ability sources.
+        let mut config = minimal_test_config(&dir);
+        config.harmonyos.ability_sources = BTreeMap::from([
+            ("ets/echo/EchoAbility.ets".to_owned(), echo_src),
+            ("ets/other/OtherAbility.ets".to_owned(), other_src),
+        ]);
+        write(&out, &config, &contents).unwrap();
+        let ets_dir = join_all(&out, ["entry", "src", "main", "ets"]);
+        assert!(ets_dir.join("echo/EchoAbility.ets").is_file());
+        assert!(ets_dir.join("other/OtherAbility.ets").is_file());
+        assert!(out.join(MANAGED_MANIFEST).is_file());
+
+        // Simulate user-authored ArkTS files inside both a shared dir and a custom dir.
+        let shared_user_ets = ets_dir.join("echo/UserHelper.ets");
+        let custom_user_ets = ets_dir.join("custom/UserPage.ets");
+        write_file(&shared_user_ets, b"export const helper = 1;\n").unwrap();
+        write_file(&custom_user_ets, b"export struct UserPage {}\n").unwrap();
+
+        // 2. Remove EchoAbility while keeping OtherAbility.
+        config
+            .harmonyos
+            .ability_sources
+            .remove("ets/echo/EchoAbility.ets");
+        write(&out, &config, &contents).unwrap();
+        assert!(!ets_dir.join("echo/EchoAbility.ets").exists());
+        assert!(shared_user_ets.is_file());
+        assert!(custom_user_ets.is_file());
+        assert!(ets_dir.join("other/OtherAbility.ets").is_file());
+
+        // 3. Remove OtherAbility too: its now-empty directory and `.nsh-managed.json` are pruned.
+        config.harmonyos.ability_sources.clear();
+        write(&out, &config, &contents).unwrap();
+        assert!(!ets_dir.join("other/OtherAbility.ets").exists());
+        assert!(!ets_dir.join("other").exists());
+        assert!(ets_dir.is_dir());
+        assert!(shared_user_ets.is_file());
+        assert!(custom_user_ets.is_file());
+        assert!(!out.join(MANAGED_MANIFEST).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repackaging_prunes_removed_ohpm_deps_while_preserving_user_lock_and_modules() {
+        let dir = test_temp_dir("managed-ohpm-cleanup");
+        let build = dir.join("build");
+        fs::create_dir_all(&build).unwrap();
+        fs::write(build.join("bundle.js"), "console.log('hi');").unwrap();
+        let library = dir.join("libnsh_platform_harmonyos.so");
+        fs::write(&library, b"elf").unwrap();
+
+        let local_har = dir.join("local-kit");
+        fs::create_dir_all(&local_har).unwrap();
+        fs::write(
+            local_har.join("oh-package.json5"),
+            r#"{"name":"@acme/kit","version":"1.0.0","main":"index.ets"}"#,
+        )
+        .unwrap();
+        fs::write(local_har.join("index.ets"), "export const kit = 1;\n").unwrap();
+
+        let out = dir.join("out");
+        let contents = Contents {
+            arch: Arch::Arm64,
+            library: &library,
+            build: &build,
+            release: true,
+            runtime_os: RuntimeOs::HarmonyOs,
+            min_api: ApiLevel::Api20,
+            compile_api: MIN_API,
+            host_features: HostFeatures::none(),
+        };
+
+        // 1. Package with one local HAR dep and one registry dep.
+        let mut config = minimal_test_config(&dir);
+        config.harmonyos.dependencies = BTreeMap::from([
+            ("@acme/kit".to_owned(), OhpmDep::LocalPath(local_har)),
+            (
+                "@acme/reg".to_owned(),
+                OhpmDep::Version("^1.2.0".to_owned()),
+            ),
+        ]);
+        write(&out, &config, &contents).unwrap();
+        let entry_pkg = fs::read_to_string(join_all(&out, ["entry", "oh-package.json5"])).unwrap();
+        let entry_json: Value = json5::from_str(&entry_pkg).unwrap();
+        let staged_rel = entry_json["dependencies"]["@acme/kit"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("file:")
+            .unwrap()
+            .to_owned();
+
+        // Simulate `ohpm install` state plus an unmanaged user dependency `@biz/custom`.
+        let oh_modules = join_all(&out, ["entry", "oh_modules"]);
+        write_file(
+            &join_all(&oh_modules, ["@acme", "reg", "index.ets"]),
+            b"export const reg = 1;\n",
+        )
+        .unwrap();
+        write_file(
+            &join_all(&oh_modules, ["@biz", "custom", "index.ets"]),
+            b"export const custom = 1;\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(oh_modules.join("@acme")).unwrap();
+            std::os::unix::fs::symlink(
+                join_relative(out.join("entry"), &staged_rel),
+                join_all(&oh_modules, ["@acme", "kit"]),
+            )
+            .unwrap();
+        }
+        #[cfg(not(unix))]
+        write_file(
+            &join_all(&oh_modules, ["@acme", "kit", "index.ets"]),
+            b"export const kit = 1;\n",
+        )
+        .unwrap();
+
+        let lock_path = join_all(&out, ["entry", "oh-package-lock.json5"]);
+        let kit_key = format!("@acme/kit@{staged_rel}");
+        let lock_json = json!({
+            "lockfileVersion": 3,
+            "specifiers": {
+                "@nsh/harmonyos@../nsh": "@nsh/harmonyos@../nsh",
+                &kit_key: &kit_key,
+                "@acme/reg@^1.2.0": "@acme/reg@1.2.3",
+                "@biz/custom@^2.0.0": "@biz/custom@2.0.1"
+            },
+            "packages": {
+                "@nsh/harmonyos@../nsh": {
+                    "name": "@nsh/harmonyos",
+                    "version": "1.0.0",
+                    "resolved": "../nsh",
+                    "registryType": "local"
+                },
+                &kit_key: {
+                    "name": "@acme/kit",
+                    "version": "1.0.0",
+                    "resolved": staged_rel,
+                    "registryType": "local"
+                },
+                "@acme/reg@1.2.3": {
+                    "name": "@acme/reg",
+                    "version": "1.2.3",
+                    "registryType": "ohpm"
+                },
+                "@biz/custom@2.0.1": {
+                    "name": "@biz/custom",
+                    "version": "2.0.1",
+                    "registryType": "ohpm"
+                }
+            }
+        });
+        write_file(
+            &lock_path,
+            serde_json::to_string_pretty(&lock_json).unwrap().as_bytes(),
+        )
+        .unwrap();
+
+        // 2. Remove both NSH-managed ohpm dependencies and repackage.
+        config.harmonyos.dependencies.clear();
+        write(&out, &config, &contents).unwrap();
+        assert!(!out.join("nshm-deps").exists());
+        assert!(fs::symlink_metadata(join_all(&oh_modules, ["@acme", "kit"])).is_err());
+        assert!(!join_all(&oh_modules, ["@acme", "reg"]).exists());
+        assert!(!oh_modules.join("@acme").exists());
+        assert!(join_all(&oh_modules, ["@biz", "custom", "index.ets"]).is_file());
+        assert!(!out.join(MANAGED_MANIFEST).exists());
+
+        let updated_lock: Value =
+            json5::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+        let specifiers = updated_lock["specifiers"].as_object().unwrap();
+        let packages = updated_lock["packages"].as_object().unwrap();
+        assert!(!specifiers.contains_key(&kit_key));
+        assert!(!specifiers.contains_key("@acme/reg@^1.2.0"));
+        assert!(specifiers.contains_key("@nsh/harmonyos@../nsh"));
+        assert!(specifiers.contains_key("@biz/custom@^2.0.0"));
+        assert!(!packages.contains_key(&kit_key));
+        assert!(!packages.contains_key("@acme/reg@1.2.3"));
+        assert!(packages.contains_key("@nsh/harmonyos@../nsh"));
+        assert!(packages.contains_key("@biz/custom@2.0.1"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repackaging_prunes_dangling_nshm_deps_without_prior_managed_manifest() {
+        let dir = test_temp_dir("legacy-nshm-deps-cleanup");
+        let build = dir.join("build");
+        fs::create_dir_all(&build).unwrap();
+        fs::write(build.join("bundle.js"), "console.log('hi');").unwrap();
+        let library = dir.join("libnsh_platform_harmonyos.so");
+        fs::write(&library, b"elf").unwrap();
+
+        let out = dir.join("out");
+        let legacy_dep = join_all(&out, ["nshm-deps", "legacy-deadbeef"]);
+        write_file(&legacy_dep.join("index.ets"), b"export const old = 1;\n").unwrap();
+        let oh_modules = join_all(&out, ["entry", "oh_modules"]);
+        write_file(
+            &join_all(&oh_modules, ["@biz", "custom", "index.ets"]),
+            b"export const custom = 1;\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(oh_modules.join("@legacy")).unwrap();
+            std::os::unix::fs::symlink(
+                "../../../nshm-deps/legacy-deadbeef",
+                join_all(&oh_modules, ["@legacy", "har"]),
+            )
+            .unwrap();
+        }
+        let lock_path = join_all(&out, ["entry", "oh-package-lock.json5"]);
+        let lock_json = json!({
+            "lockfileVersion": 3,
+            "specifiers": {
+                "@legacy/har@../nshm-deps/legacy-deadbeef": "@legacy/har@../nshm-deps/legacy-deadbeef",
+                "@biz/custom@^1.0.0": "@biz/custom@1.0.0"
+            },
+            "packages": {
+                "@legacy/har@../nshm-deps/legacy-deadbeef": {
+                    "name": "@legacy/har",
+                    "version": "1.0.0",
+                    "resolved": "../nshm-deps/legacy-deadbeef",
+                    "registryType": "local"
+                },
+                "@biz/custom@1.0.0": {
+                    "name": "@biz/custom",
+                    "version": "1.0.0",
+                    "registryType": "ohpm"
+                }
+            }
+        });
+        write_file(
+            &lock_path,
+            serde_json::to_string_pretty(&lock_json).unwrap().as_bytes(),
+        )
+        .unwrap();
+
+        let contents = Contents {
+            arch: Arch::Arm64,
+            library: &library,
+            build: &build,
+            release: true,
+            runtime_os: RuntimeOs::HarmonyOs,
+            min_api: ApiLevel::Api20,
+            compile_api: MIN_API,
+            host_features: HostFeatures::none(),
+        };
+        write(&out, &minimal_test_config(&dir), &contents).unwrap();
+
+        #[cfg(unix)]
+        {
+            assert!(fs::symlink_metadata(join_all(&oh_modules, ["@legacy", "har"])).is_err());
+            assert!(!oh_modules.join("@legacy").exists());
+        }
+        assert!(join_all(&oh_modules, ["@biz", "custom", "index.ets"]).is_file());
+        let updated_lock: Value =
+            json5::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+        assert!(
+            !updated_lock["specifiers"]
+                .as_object()
+                .unwrap()
+                .contains_key("@legacy/har@../nshm-deps/legacy-deadbeef")
+        );
+        assert!(
+            !updated_lock["packages"]
+                .as_object()
+                .unwrap()
+                .contains_key("@legacy/har@../nshm-deps/legacy-deadbeef")
+        );
+        assert!(
+            updated_lock["packages"]
+                .as_object()
+                .unwrap()
+                .contains_key("@biz/custom@1.0.0")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_ability_source_fails_before_cleaning_previous_project() {
+        let dir = test_temp_dir("missing-ability-source-atomic");
+        let build = dir.join("build");
+        fs::create_dir_all(&build).unwrap();
+        fs::write(build.join("bundle.js"), "console.log('hi');").unwrap();
+        let library = dir.join("libnsh_platform_harmonyos.so");
+        fs::write(&library, b"elf").unwrap();
+
+        let echo_src = dir.join("EchoAbility.ets");
+        fs::write(&echo_src, "export default class EchoAbility {}\n").unwrap();
+        let out = dir.join("out");
+        let contents = Contents {
+            arch: Arch::Arm64,
+            library: &library,
+            build: &build,
+            release: true,
+            runtime_os: RuntimeOs::HarmonyOs,
+            min_api: ApiLevel::Api20,
+            compile_api: MIN_API,
+            host_features: HostFeatures::none(),
+        };
+        let mut config = minimal_test_config(&dir);
+        config.harmonyos.ability_sources =
+            BTreeMap::from([("ets/echo/EchoAbility.ets".to_owned(), echo_src)]);
+        write(&out, &config, &contents).unwrap();
+        let existing_ability = join_all(
+            &out,
+            ["entry", "src", "main", "ets", "echo", "EchoAbility.ets"],
+        );
+        assert!(existing_ability.is_file());
+
+        // Point to a missing ability source: write() must fail before removing the previous files.
+        config.harmonyos.ability_sources = BTreeMap::from([(
+            "ets/new/MissingAbility.ets".to_owned(),
+            dir.join("does-not-exist.ets"),
+        )]);
+        let err = write(&out, &config, &contents).unwrap_err();
+        assert!(err.to_string().contains("reading ability source"), "{err}");
+        assert!(existing_ability.is_file());
+        assert!(out.join("nsh").is_dir());
 
         let _ = fs::remove_dir_all(&dir);
     }

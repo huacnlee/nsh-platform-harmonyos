@@ -369,6 +369,24 @@ fn nsh() -> OsString {
     env::var_os("NSH").unwrap_or_else(|| "nsh".into())
 }
 
+/// Clears `.nsh/harmonyos/build` before running `$NSH build` so removed assets,
+/// split chunks, or switched bundle files never leak into the next package.
+fn clear_build_dir(build: &Path) -> anyhow::Result<()> {
+    match fs::symlink_metadata(build) {
+        Ok(meta) if meta.is_dir() => {
+            fs::remove_dir_all(build).with_context(|| format!("clearing {}", build.display()))?;
+        }
+        Ok(_) => {
+            fs::remove_file(build).with_context(|| format!("clearing {}", build.display()))?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("inspecting {}", build.display()));
+        }
+    }
+    Ok(())
+}
+
 /// What `run` needs from a packaged project.
 struct Packaged {
     id: String,
@@ -402,6 +420,7 @@ fn package(
     }
     let work = join_all(app, [".nsh", "harmonyos"]);
     let build = work.join("build");
+    clear_build_dir(&build)?;
     // NSH bundles a TSX app (and describes its crates into the generated
     // workspace), or writes the workspace with a Rust app's root (`rust-app`).
     let mut nsh_build = Command::new(nsh());
@@ -441,27 +460,44 @@ fn package(
                 let has_app_ui_sets = fs::read_to_string(rust_app_dir.join("lib.rs"))
                     .is_ok_and(|src| src.contains("pub fn app_ui_sets("));
                 if has_app_ui_sets {
-                    prune::Plan::for_rust_app(&config.features)
+                    prune::Plan::for_rust_app(Some(app), &config.features)
                 } else {
                     prune::Plan::full()
                 }
             }
-            runner::App::Tsx => prune::Plan::for_tsx_build(&build, false, &config.features),
-            runner::App::TsxWithCrates { .. } => {
-                prune::Plan::for_tsx_build(&build, true, &config.features)
+            runner::App::Tsx => prune::Plan::for_tsx_build(&build, false, &[], &config.features),
+            runner::App::TsxWithCrates { crates, .. } => {
+                let local_dirs: Vec<&Path> = crates
+                    .iter()
+                    .filter_map(|krate| match &krate.source {
+                        nshm::CrateSource::Path(dir) if krate.package != "nsh-extra" => {
+                            Some(dir.as_path())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                prune::Plan::for_tsx_build(&build, true, &local_dirs, &config.features)
             }
         }
     };
     runner::write(&runner, linked, &plan, dev, false, options.api)?;
     // Merge `[package.metadata.nsh.harmonyos]` (and active feature sections)
     // from every resolved crate before compiling the native library so clashes
-    // and invalid declarations fail fast, and propagate any `nsh-core` /
-    // `nsh-base` features enabled by linked Rust crates into the pruned plan.
+    // and invalid declarations fail fast, propagate any `nsh-core` / `nsh-base`
+    // features enabled by linked Rust crates, and finalize the ArkTS + Rust
+    // capability set.
     let crate_meta =
         module_meta::ModuleMeta::of_manifest(&runner.join("Cargo.toml"), arch.triple())?;
     crate_meta.apply(&mut config.harmonyos)?;
     let features_changed = plan.merge_crate_features(&crate_meta.crate_features);
-    if crate_meta.speech_enabled || features_changed {
+    let host_changed = plan.resolve_host_features(
+        &config.capabilities,
+        &crate_meta,
+        &config.harmonyos.providers,
+        &config.features,
+        dev,
+    );
+    if crate_meta.speech_enabled || features_changed || host_changed {
         runner::write(
             &runner,
             linked,
@@ -486,6 +522,7 @@ fn package(
                 .map(|sdk| sdk.api)
                 .or_else(|| ndk.api_version())
                 .unwrap_or(project::MIN_API),
+            host_features: plan.host,
         },
     )?;
     Ok(Packaged {
@@ -1209,5 +1246,28 @@ mod tests {
         );
         assert!(project.join("oh_modules").is_dir());
         fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn clear_build_dir_removes_stale_artifacts_and_handles_missing_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "nsh-hm-clear-build-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let build = root.join("build");
+        clear_build_dir(&build).unwrap();
+
+        fs::create_dir_all(build.join("assets").join("icons")).unwrap();
+        fs::write(build.join("bundle.js"), "old bundle").unwrap();
+        fs::write(build.join("OldChunk.nshc"), b"old chunk").unwrap();
+        fs::write(join_all(&build, ["assets", "icons", "old.png"]), b"png").unwrap();
+
+        clear_build_dir(&build).unwrap();
+        assert!(!build.exists());
+        let _ = fs::remove_dir_all(root);
     }
 }

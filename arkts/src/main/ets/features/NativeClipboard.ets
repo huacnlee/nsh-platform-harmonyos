@@ -1,34 +1,16 @@
-import { SystemReply } from "./NativeSystem";
 import pasteboard from "@ohos.pasteboard";
 import image from "@ohos.multimedia.image";
 import util from "@ohos.util";
 import { ComponentContent } from "@ohos.arkui.node";
 import { UIContext } from "@ohos.arkui.UIContext";
+import { ClipboardDriver, ClipboardReply, ExtractedPasteData } from "../core/NshRuntimeTypes";
 
-export interface ClipboardReply extends SystemReply {
-  has?: boolean;
-  denied?: boolean;
-  text?: string;
-  html?: string;
-  uri?: string;
-  width?: number;
-  height?: number;
-  tooLarge?: number;
-  files?: string;
-}
+export { ClipboardReply, ExtractedPasteData };
 
 class PasteCancelledError extends Error {
   constructor() {
     super("paste cancelled");
   }
-}
-
-export interface ExtractedPasteData {
-  text: string;
-  html?: string;
-  files?: string;
-  image?: string;
-  tooLarge?: number;
 }
 
 async function readRecordMimeText(
@@ -145,7 +127,7 @@ function pastePrompt(request: PasteRequest) {
   .backgroundColor($r("sys.color.ohos_id_color_dialog_bg"))
   .borderRadius(24);
 }
-export class NativeClipboard {
+export class NativeClipboard implements ClipboardDriver {
   private readonly ui: UIContext;
   private prompt?: ComponentContent<PasteRequest>;
   private dismiss?: () => void;

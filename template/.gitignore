@@ -1,5 +1,6 @@
 .hvigor/
 .idea/
+.nsh-managed.json
 oh_modules/
 **/build/
 oh-package-lock.json5

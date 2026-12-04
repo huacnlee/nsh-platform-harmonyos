@@ -1,4 +1,4 @@
-import "./src/main/ets/NshHost";
+import "./src/main/ets/core/NshHost";
 
 export {
   NshCacheOptions,
@@ -17,10 +17,9 @@ export {
   initLogging,
   onBackPressIntercept,
 } from "libnsh_platform_harmonyos.so";
-export { onAbilityWant, WantKind } from "./src/main/ets/NativeExtensions";
-export { bindLaunchSurface, onLaunchWant } from "./src/main/ets/NativeLaunch";
-export { onNotificationWant } from "./src/main/ets/NativeNotifications";
-export { prepareWebEngine } from "./src/main/ets/NativeWebViews";
+export { onAbilityWant, WantKind } from "./src/main/ets/core/NativeExtensions";
+export { bindLaunchSurface, onLaunchWant } from "./src/main/ets/core/NativeLaunch";
+export { onNotificationWant, prepareWebEngine } from "./src/main/ets/core/NshFeatures";
 export {
   NshPlatformProviders,
   NshShareProvider,
@@ -48,4 +47,4 @@ export {
   ResolvedPlatformProviders,
   getPlatformProviders,
   registerPlatformProviders,
-} from "./src/main/ets/PlatformProviders";
+} from "./src/main/ets/providers/PlatformProviders";

@@ -132,8 +132,8 @@ Supported keys: `permissions` (merged into `module.json5` `requestPermissions`, 
 
 Four system capabilities rely on Huawei's proprietary `@hms.*` kits on HarmonyOS (`systemShare`, `fileManagerService` trash, `speechRecognizer`, and desktop `statusBarManager` tray):
 
-- **`--runtime-os harmonyos` (default)**: Bundles and registers the built-in HMS implementations automatically.
-- **`--runtime-os openharmony`**: Overlays `DefaultPlatformProviders.ets` at build time so zero `@hms.*` kits are imported when compiling against the public OpenHarmony SDK; unconfigured capabilities fail or report unavailable at runtime.
+- **`--runtime-os harmonyos` (default)**: Bundles only the HMS provider files required by the app's enabled capabilities and wires them in `PlatformProviders.ets`.
+- **`--runtime-os openharmony`**: Omits all `Hms*Provider.ets` modules and wires `Unsupported*Provider` in `PlatformProviders.ets` at build time so zero `@hms.*` kits are imported when compiling against the public OpenHarmony SDK; unconfigured capabilities fail or report unavailable at runtime.
 - **Custom HAR / SDK providers**: Set `harmonyos.provider` (`"<module>"` for a default-exported `NshPlatformProviders`, or `"<module>#<exportName>"` for a named export) or per-capability `harmonyos.providers` (`share`, `trash`, `speech`, `tray`) alongside `harmonyos.dependencies` (not needed for built-in ROM kits such as `@vendor.*`). Packaging generates an `EntryAbilityStage` that registers those providers before any Ability starts; provider HARs can depend on `@nsh/harmonyos` for the `NshPlatformProviders` TypeScript interfaces without circular `ohpm` dependencies.
 
 ## Publishing to HarmonyOS phones

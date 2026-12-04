@@ -9,7 +9,7 @@ import {
 import { LengthMetrics } from "@kit.ArkUI";
 import { UIContext } from "@ohos.arkui.UIContext";
 import deviceInfo from "@ohos.deviceInfo";
-import { NshRuntimeContext } from "./NativeEditors";
+import { NshRuntimeContext } from "./NshRuntimeTypes";
 
 interface ViewAction {
   name: string;

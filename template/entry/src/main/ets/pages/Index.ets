@@ -1,6 +1,6 @@
 import { common } from "@kit.AbilityKit";
 import { KeyboardAvoidMode } from "@kit.ArkUI";
-import { bindLaunchSurface, NshSurface, prepareWebEngine } from "@nsh/harmonyos";
+import { bindLaunchSurface, NshSurface{{webViewImport}} } from "@nsh/harmonyos";
 
 // The app fills the window: written in Rust, it is linked into the native
 // library (`runApp`); written in TSX, its bundle is a raw file of the HAP.
@@ -30,10 +30,7 @@ struct Index {
       this.surface.runApp();
     } else {
       this.surface.loadResource("{{bundleResource}}");
-    }
-    if ({{usesWebView}}) {
-      prepareWebEngine();
-    }
+    }{{prepareWebEngine}}
   }
 
   aboutToDisappear(): void {

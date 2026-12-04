@@ -2,7 +2,8 @@ import { common } from "@kit.AbilityKit";
 import { util } from "@kit.ArkTS";
 import { deviceInfo, emitter } from "@kit.BasicServicesKit";
 import { image } from "@kit.ImageKit";
-import { fnv1a64Hex, splitMenuGroups, type WireMenuItem } from "./DesktopMenuUtils";
+import { fnv1a64Hex, splitMenuGroups, type WireMenuItem } from "../desktop/DesktopMenuUtils";
+import { NativeTrayHost, TrayCommand, TrayDriver, WireTrayIcon } from "../core/NshRuntimeTypes";
 import {
   getPlatformProviders,
   NshTrayGroupMenu,
@@ -10,35 +11,9 @@ import {
   NshTrayItem,
   NshTrayMenuItem,
   NshTraySubMenuItem,
-} from "./PlatformProviders";
+} from "../providers/PlatformProviders";
 
-export interface WireTrayIcon {
-  format: string;
-  width?: number;
-  height?: number;
-  whiteBase64?: string;
-  blackBase64?: string;
-  dataBase64?: string;
-}
-
-export interface TrayCommand {
-  title?: string;
-  tooltip?: string;
-  click?: number;
-  icon?: WireTrayIcon;
-  items?: WireMenuItem[];
-}
-
-export interface NativeTrayHost {
-  isClosed: () => boolean;
-  isMainParked: () => boolean;
-  showMainWindow: () => void;
-  onRightMenuWillSelect: () => void;
-  runForTrayRemoval: (
-    remove: (retryOnBackground: boolean) => Promise<void>,
-  ) => Promise<void>;
-  emit: (kind: string, payload: string) => void;
-}
+export { NativeTrayHost, TrayCommand, WireTrayIcon };
 
 interface TrayMenuTarget {
   id: number;
@@ -60,7 +35,7 @@ function trayIconDigest(icon?: WireTrayIcon): string {
   );
 }
 
-export class NativeTray {
+export class NativeTray implements TrayDriver {
   private readonly abilityContext: common.UIAbilityContext;
   private readonly host: NativeTrayHost;
   private trayAdded: boolean = false;

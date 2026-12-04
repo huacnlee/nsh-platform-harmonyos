@@ -1,179 +1,106 @@
-import { BuilderNode, ComponentContent, FrameNode, NodeContent } from "@ohos.arkui.node";
+import { BuilderNode, ComponentContent, FrameNode } from "@ohos.arkui.node";
 import { FrameCallback, UIContext } from "@ohos.arkui.UIContext";
 import deviceInfo from "@ohos.deviceInfo";
 import inputMethod from "@ohos.inputMethod";
 import { KeyCode } from "@ohos.multimodalInput.keyCode";
 import pasteboard from "@ohos.pasteboard";
 import { ExtractedPasteData, extractPasteData } from "./NativeClipboard";
+import {
+  EditorAccessibility,
+  EditorCommand,
+  EditorEventPayload,
+  EditorKeyEventPayload,
+  EditorPlannedEdit,
+  EditorReceipt,
+  EditorSettings,
+  EditorsDriver,
+  MenuActionPayload,
+  NshRuntimeContext,
+  WebDownloadPayload,
+  WebEventPayload,
+} from "../core/NshRuntimeTypes";
 
-export interface EditorSettings {
-  belowViewport?: boolean;
-  targetId: number;
-  windowId?: number | null;
-  multiline: boolean;
-  secure: boolean;
-  text: string;
-  count: number;
-  width: number;
-  height: number;
-  placeholder: string;
-  fontSize: number;
-  fontWeight: number;
-  fontFamily?: string | null;
-  italic: boolean;
-  color: number;
-  placeholderColor: number;
-  caretColor: number;
-  selectionColor: number;
-  editable: boolean;
-  autoCorrect: boolean;
-  reportPaste: boolean;
-  listensPaste: boolean;
-  pasteMaxSize?: number | null;
-  editActions?: boolean;
-  selectTextOnFocus: boolean;
-  scrollbarVisible: boolean;
-  hitTest: number;
-  align: number;
-  rtl: boolean;
-  capitalize: number;
-  keyboard: string;
-  enterKey: string;
-  blurOnSubmit: boolean;
-  maxLength?: number | null;
-  autoFill: boolean;
-  contentType?: string | null;
-  autoFocus: boolean;
-  accessibility?: EditorAccessibility | null;
+export {
+  EditorAccessibility,
+  EditorCommand,
+  EditorEventPayload,
+  EditorKeyEventPayload,
+  EditorPlannedEdit,
+  EditorReceipt,
+  EditorSettings,
+  MenuActionPayload,
+  NshRuntimeContext,
+  WebDownloadPayload,
+  WebEventPayload,
+};
+
+function hasClipboardData(): boolean {
+  try {
+    return pasteboard.getSystemPasteboard().hasDataSync();
+  } catch {
+    return true;
+  }
 }
-interface EditorAccessibility {
-  label: string;
-  hint: string;
-  stateDescription?: string;
-  api23?: boolean;
-  hidden: boolean;
-  accessible?: boolean | null;
-  disabled: boolean;
+
+function writeClipboardPlainText(text: string): void {
+  try {
+    const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+    pasteboard.getSystemPasteboard().setDataSync(data);
+  } catch {}
 }
+
+function startClipboardRead(
+  maxBytes?: number,
+): Promise<ExtractedPasteData | undefined> | undefined {
+  let dataPromise: Promise<pasteboard.PasteData>;
+  try {
+    dataPromise = pasteboard.getSystemPasteboard().getData();
+  } catch {
+    return undefined;
+  }
+  return dataPromise.then(
+    async (data: pasteboard.PasteData): Promise<ExtractedPasteData | undefined> => {
+      if (!data || data.getRecordCount() === 0) {
+        return undefined;
+      }
+      try {
+        return await extractPasteData(data, maxBytes);
+      } catch {
+        return undefined;
+      }
+    },
+    (): undefined => undefined,
+  );
+}
+
+@Component
+struct EditMenuPasteControl {
+  onPaste: () => void = (): void => {};
+
+  build() {
+    PasteButton({
+      text: PasteDescription.PASTE,
+      buttonType: ButtonType.Capsule,
+    })
+      .fontSize(14)
+      .fontColor($r("sys.color.font_primary"))
+      .iconColor($r("sys.color.font_primary"))
+      .fontWeight(FontWeight.Regular)
+      .backgroundColor($r("sys.color.comp_background_primary"))
+      .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+      .onClick((_event: ClickEvent, result: PasteButtonOnClickResult): void => {
+        if (result === PasteButtonOnClickResult.SUCCESS) {
+          this.onPaste();
+        }
+      });
+  }
+}
+
 interface EditorStateAttribute {
   accessibilityStateDescription(description: string): CommonAttribute;
 }
-export interface EditorCommand {
-  targetId: number;
-  kind: string;
-  start: number;
-  end: number;
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  animated: boolean;
-  text?: string | null;
-  actions?: string[] | null;
-}
-export interface EditorEventPayload {
-  readonly kind: string;
-  readonly text: string;
-  readonly count: number;
-  readonly start: number;
-  readonly end: number;
-  readonly width: number;
-  readonly height: number;
-  readonly x: number;
-  readonly y: number;
-  readonly html?: string | null;
-  readonly files?: string | null;
-  readonly image?: string | null;
-  readonly imageTooLarge?: number | null;
-}
-export interface EditorReceipt {
-  accepted: boolean;
-  count: number;
-}
-export interface EditorKeyEventPayload {
-  action: number;
-  keyCode: number;
-  keyText: string;
-  unicode: number;
-  ctrl: boolean;
-  alt: boolean;
-  shift: boolean;
-  cmd: boolean;
-  capsLock?: boolean;
-  timestamp: number;
-}
-export interface EditorPlannedEdit {
-  text: string;
-  clipped: string;
-  caret: number;
-  changed: boolean;
-}
 interface KeyEventLockState {
   isCapsLockOn?: boolean;
-}
-export interface MenuActionPayload {
-  targetId: number;
-  action: string;
-  kind?: string;
-  generation?: number;
-}
-export interface WebDownloadPayload {
-  state: string;
-  id: string;
-  filename: string;
-  path: string;
-  bytes: number;
-  mimeType?: string;
-  method?: string;
-  requestId?: string;
-  ok?: boolean;
-  errorCode?: string;
-}
-export interface WebEventPayload {
-  targetId: number;
-  phase: string;
-  url: string;
-  title: string;
-  loading: boolean;
-  canGoBack: boolean;
-  canGoForward: boolean;
-  message?: string;
-  code?: number;
-  download?: WebDownloadPayload;
-  x?: number;
-  y?: number;
-}
-export interface NshRuntimeContext {
-  isActive(): boolean;
-  getUIContext(): UIContext;
-  getUIContextFor?(componentId: string): UIContext;
-  getWindowUIContext?(windowId: number): UIContext | undefined;
-  requestFocus?(componentId: string): boolean;
-  colorMode?(): ThemeColorMode;
-  attachNativeNode(targetId: number, content: FrameNode | null): boolean;
-  attachNativeSubtree(targetId: number, content: FrameNode | null, slot: NodeContent): boolean;
-  retireNativeNode(targetId: number): boolean;
-  editorEvent(targetId: number, event: EditorEventPayload): EditorReceipt;
-  editorKeyEvent?(targetId: number, event: EditorKeyEventPayload): boolean;
-  editorPlanEdit?(
-    targetId: number,
-    current: string,
-    start: number,
-    end: number,
-    inserted: string,
-    normalizePaste: boolean,
-  ): EditorPlannedEdit;
-  editorPlanReplace?(
-    targetId: number,
-    previous: string,
-    candidate: string,
-  ): EditorPlannedEdit;
-  viewAction(action: MenuActionPayload): boolean;
-  webControllerAttached(targetId: number, nativeTag: string): boolean;
-  webNavigate(targetId: number, url: string): boolean;
-  webDownloadAllowed(targetId: number, url: string): boolean;
-  webMediaAllowed?(targetId: number, kind: string): boolean;
-  webEvent(event: WebEventPayload): boolean;
 }
 const inputTypes: Map<string, InputType> = new Map([
   ["normal", InputType.Normal],
@@ -623,21 +550,11 @@ struct EditMenuView {
                 .strokeWidth(0.5);
             }
             if (action === "paste") {
-              PasteButton({
-                text: PasteDescription.PASTE,
-                buttonType: ButtonType.Capsule,
-              })
-                .fontSize(14)
-                .fontColor($r("sys.color.font_primary"))
-                .iconColor($r("sys.color.font_primary"))
-                .fontWeight(FontWeight.Regular)
-                .backgroundColor($r("sys.color.comp_background_primary"))
-                .padding({ left: 12, right: 12, top: 8, bottom: 8 })
-                .onClick((_event: ClickEvent, result: PasteButtonOnClickResult): void => {
-                  if (result === PasteButtonOnClickResult.SUCCESS) {
-                    this.entry.chooseEditAction("paste");
-                  }
-                });
+              EditMenuPasteControl({
+                onPaste: (): void => {
+                  this.entry.chooseEditAction("paste");
+                },
+              });
             } else {
               Text(editActionLabel(action))
                 .fontSize(14)
@@ -1269,7 +1186,7 @@ class EditorEntry {
     }
   }
   private enqueuePaste(
-    dataPromise: Promise<pasteboard.PasteData>,
+    dataPromise: Promise<ExtractedPasteData | undefined>,
     fallbackPlain: string | undefined,
     fallbackEditAction: boolean,
   ): void {
@@ -1283,26 +1200,9 @@ class EditorEntry {
       this.userContextVersion === expectedUserVersion;
     this.pasteQueue = this.pasteQueue
       .then(async (): Promise<void> => {
-        let data: pasteboard.PasteData | undefined = undefined;
-        try {
-          data = await dataPromise;
-        } catch {
-          data = undefined;
-        }
-        if (!stillValid()) {
-          return;
-        }
-        if (!data || data.getRecordCount() === 0) {
-          if (fallbackPlain !== undefined) {
-            this.finishPaste(fallbackPlain);
-          } else if (fallbackEditAction) {
-            this.emit("edit-action", "paste");
-          }
-          return;
-        }
         let rich: ExtractedPasteData | undefined = undefined;
         try {
-          rich = await extractPasteData(data, this.settings.pasteMaxSize ?? undefined);
+          rich = await dataPromise;
         } catch {
           rich = undefined;
         }
@@ -1323,15 +1223,15 @@ class EditorEntry {
       .catch((): void => {});
   }
   private pasteFromShortcut(): void {
-    try {
-      const board = pasteboard.getSystemPasteboard();
-      if (!board.hasDataSync()) {
-        return;
-      }
-      // Consume HarmonyOS pasteboard_service's one-shot Ctrl+V read grant
-      // directly before TextArea's built-in handler reads plain text only.
-      this.enqueuePaste(board.getData(), undefined, true);
-    } catch {
+    if (!hasClipboardData()) {
+      return;
+    }
+    // Consume HarmonyOS pasteboard_service's one-shot Ctrl+V read grant
+    // directly before TextArea's built-in handler reads plain text only.
+    const dataPromise = startClipboardRead(this.settings.pasteMaxSize ?? undefined);
+    if (dataPromise !== undefined) {
+      this.enqueuePaste(dataPromise, undefined, true);
+    } else {
       this.emit("edit-action", "paste");
     }
   }
@@ -1379,11 +1279,11 @@ class EditorEntry {
       }
       return;
     }
-    try {
-      const dataPromise = pasteboard.getSystemPasteboard().getData();
+    const dataPromise = startClipboardRead(this.settings.pasteMaxSize ?? undefined);
+    if (dataPromise !== undefined) {
       this.enqueuePaste(dataPromise, text, false);
       return;
-    } catch {}
+    }
     this.finishPaste(text);
   }
   selection(start: number, end: number): void {
@@ -2105,10 +2005,7 @@ class EditorEntry {
       const end = Math.min(this.text.length, Math.max(start, this.selEnd));
       if (end > start && !this.settings.secure) {
         const selected = this.text.slice(start, end);
-        try {
-          const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, selected);
-          pasteboard.getSystemPasteboard().setDataSync(data);
-        } catch {}
+        writeClipboardPlainText(selected);
         if (command.kind === "cut" && this.canEdit()) {
           this.pushUndoState(this.text);
           const next = this.text.slice(0, start) + this.text.slice(end);
@@ -2272,14 +2169,13 @@ class EditorEntry {
       return;
     }
     if (action === "paste") {
-      try {
-        // Start getData() while PasteButton's temporary security grant is active,
-        // before disposing the overlay ComponentContent.
-        const dataPromise = pasteboard.getSystemPasteboard().getData();
-        this.closeEditMenu();
+      // Start reading while the paste button's temporary security grant is active,
+      // before disposing the overlay ComponentContent.
+      const dataPromise = startClipboardRead(this.settings.pasteMaxSize ?? undefined);
+      this.closeEditMenu();
+      if (dataPromise !== undefined) {
         this.enqueuePaste(dataPromise, undefined, true);
-      } catch {
-        this.closeEditMenu();
+      } else {
         this.emit("edit-action", "paste");
       }
       return;
@@ -2298,10 +2194,7 @@ class EditorEntry {
     if (this.closed || !this.context.isActive()) {
       return;
     }
-    let hasClip = true;
-    try {
-      hasClip = pasteboard.getSystemPasteboard().hasDataSync();
-    } catch {}
+    const hasClip = hasClipboardData();
     const filtered = actions.filter((a: string): boolean => a !== "paste" || hasClip);
     if (filtered.length === 0) {
       return;
@@ -2407,7 +2300,7 @@ class EditorBuildCallback extends FrameCallback {
   }
 }
 
-export class NativeEditors {
+export class NativeEditors implements EditorsDriver {
   private pending: Map<number, EditorSettings> = new Map();
   private scheduled: boolean = false;
   private create(state: EditorSettings, context: NshRuntimeContext): EditorEntry {

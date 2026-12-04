@@ -1,1 +1,0 @@
-export function initDefaultPlatformProviders(): void {}
