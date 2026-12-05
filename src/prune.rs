@@ -1,27 +1,31 @@
-//! Build-time feature and `nsh/base` part pruning for HarmonyOS runners.
+//! Build-time feature, `nsh/base` part, and ArkTS host capability pruning for
+//! HarmonyOS runners and generated DevEco projects.
 //!
 //! Unlike prebuilt runtimes, `nsh-platform-harmonyos` compiles a dedicated
-//! `cdylib` runner per app. Before writing `.nsh/harmonyos/runner`:
+//! `cdylib` runner and refreshes `nsh/src/main/ets/` on every packaging run:
 //! - For a Rust root app (`App::Rust`), no JS bundle runs, so QuickJS,
 //!   `nsh-js`, `nsh-package`, `zlib`, and `crypto` are omitted altogether and
 //!   only `nsh_base::parts::core` plus the app's own Rust UI sets are
 //!   registered (`nsh_rust_app::app_ui_sets`), letting fat LTO dead-strip
 //!   every unused `nsh-base` widget and dependency. Optional `nsh-core` /
 //!   `nsh-base` features enabled in the app's resolved Cargo dependency graph
-//!   (`shader`, `updater`, `websocket`, `math`, `emoji-picker`) are preserved.
+//!   (`shader`, `updater`, `websocket`, `math`, `emoji-picker`, …) and native
+//!   primitives referenced by the app's Rust sources are preserved.
 //! - For a TSX app (`App::Tsx` / `App::TsxWithCrates`), `nsh build` has already
 //!   written `bundle.js` (and any split chunks) to `.nsh/harmonyos/build`.
 //!   `nsh_bundler::NativeUse` statically inspects the bundled ES modules using
 //!   the same conservative analysis as `nsh package --target web`: dynamic
 //!   `import(expr)` or OTA `nsh/updater` falls back to the full `backend`
 //!   feature set and full `nsh_base::registry()`, while closed-world bundles
-//!   link only the `nsh/base` parts and native features they actually import.
+//!   link only the `nsh/base` parts, Rust backend features, and ArkTS host
+//!   modules they actually use.
 
 use std::{collections::BTreeSet, fs, path::Path, sync::OnceLock};
 
 use nsh_bundler::{Imported, NativeUse};
+use serde_json::Value;
 
-use crate::module_meta::CrateFeatures;
+use crate::module_meta::{CrateFeatures, ModuleMeta, PlatformProviders};
 
 /// `nsh`'s exports whose views a shader draws (`nsh-cli/src/web.rs`).
 const SHADER_EXPORTS: &[&str] = &[
@@ -32,9 +36,29 @@ const SHADER_EXPORTS: &[&str] = &[
     "ScreenTransition",
 ];
 
+/// `nsh/base` parts that mount native `<Input>` editors (`NativeEditors.ets`).
+const EDITOR_PARTS: &[&str] = &[
+    "editor",
+    "diff",
+    "rich_editor",
+    "fields",
+    "pickers",
+    "command",
+    "combobox",
+    "select",
+    "color_picker",
+    "emoji_picker",
+    "term",
+];
+
+/// `nsh/base` parts that read or write the system clipboard directly.
+const CLIPBOARD_PARTS: &[&str] = &["editor", "rich_editor", "data_table", "text_view", "term"];
+
 /// Canonical feature order emitted in `runner/Cargo.toml`.
 const FEATURE_ORDER: &[&str] = &[
     "js",
+    "clipboard",
+    "webview",
     "shader",
     "updater",
     "editor",
@@ -49,6 +73,401 @@ const FEATURE_ORDER: &[&str] = &[
     "websocket",
 ];
 
+/// Capabilities explicitly declared in `nsh.json` `"capabilities"`.
+///
+/// When `declared` is `false` (standalone app without `"capabilities"`), NSH's
+/// runtime sandbox leaves all listed capabilities unrestricted. When `declared`
+/// is `true`, omitted capabilities are denied at runtime and therefore serve as
+/// a hard upper bound for generated ArkTS / Rust host capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeclaredCapabilities {
+    /// Whether `nsh.json` explicitly declared a `"capabilities"` object.
+    pub(crate) declared: bool,
+    pub(crate) webview: bool,
+    pub(crate) clipboard: bool,
+    pub(crate) picker: bool,
+    pub(crate) share: bool,
+    pub(crate) speech: bool,
+    pub(crate) notifications: bool,
+    pub(crate) application: bool,
+}
+
+impl Default for DeclaredCapabilities {
+    fn default() -> Self {
+        Self::unrestricted()
+    }
+}
+
+impl DeclaredCapabilities {
+    /// Standalone app without a `"capabilities"` table: no capability ceiling.
+    pub(crate) const fn unrestricted() -> Self {
+        Self {
+            declared: false,
+            webview: true,
+            clipboard: true,
+            picker: true,
+            share: true,
+            speech: true,
+            notifications: true,
+            application: true,
+        }
+    }
+
+    /// Parses `nsh.json` `"capabilities"` using `nsh-core`'s lenient parser.
+    pub(crate) fn from_json(json: &Value) -> Self {
+        let Some(raw) = json.get("capabilities").filter(|v| v.is_object()) else {
+            return Self::unrestricted();
+        };
+        match nsh_core::access::Capabilities::from_json_lenient(raw) {
+            Ok((caps, _)) => Self {
+                declared: true,
+                webview: caps.webview.is_some(),
+                clipboard: caps.clipboard,
+                picker: caps.picker,
+                share: caps.share,
+                speech: caps.speech,
+                notifications: caps.notifications,
+                application: caps.application,
+            },
+            Err(_) => Self::unrestricted(),
+        }
+    }
+}
+
+/// ArkTS / native host capabilities materialized in the generated DevEco project.
+///
+/// Each disabled capability omits its ArkTS module (and HMS provider) from
+/// `nsh/src/main/ets/` and leaves its hook unbound in `NshFeatures.ets` /
+/// `PlatformProviders.ets`, preventing unused system/privacy APIs
+/// (`@ohos.pasteboard`, `PasteButton`, `@ohos.web.webview`,
+/// `@ohos.multimedia.audio`, `ohos.permission.MICROPHONE`,
+/// `@ohos.notificationManager`, `@kit.MediaLibraryKit`, `@hms.*`) from entering
+/// the packaged HAP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HostFeatures {
+    /// System clipboard (`NativeClipboard.ets`, `NativeClipboardBridge.ets`,
+    /// and Rust `clipboard` / `libpasteboard.so`).
+    pub(crate) clipboard: bool,
+    /// Native ArkUI text editors (`NativeEditors.ets`).
+    pub(crate) editors: bool,
+    /// Embedded ArkWeb views (`NativeWebViews.ets`, `prepareWebEngine`,
+    /// and Rust `webview` / `libohweb.so`).
+    pub(crate) webview: bool,
+    /// Speech recognition (`NativeSpeech.ets`, `HmsSpeechProvider.ets`).
+    pub(crate) speech: bool,
+    /// System notifications (`NativeNotifications.ets`).
+    pub(crate) notifications: bool,
+    /// Photo/file pickers and file open/save dialogs (`NativePicker.ets`).
+    pub(crate) picker: bool,
+    /// System share sheet (`NativeShare.ets`, `HmsShareProvider.ets`).
+    pub(crate) share: bool,
+    /// Desktop status-bar tray (`NativeTray.ets`, `HmsTrayProvider.ets`).
+    pub(crate) tray: bool,
+    /// Move-to-trash HMS provider (`HmsTrashProvider.ets`).
+    pub(crate) trash: bool,
+}
+
+impl Default for HostFeatures {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+impl HostFeatures {
+    /// All host capabilities enabled (used in `dev`, `test`, and embedded HAR builds).
+    pub(crate) const fn all() -> Self {
+        Self {
+            clipboard: true,
+            editors: true,
+            webview: true,
+            speech: true,
+            notifications: true,
+            picker: true,
+            share: true,
+            tray: true,
+            trash: true,
+        }
+    }
+
+    /// Minimal host with every optional sensitive capability stubbed out.
+    pub(crate) const fn none() -> Self {
+        Self {
+            clipboard: false,
+            editors: false,
+            webview: false,
+            speech: false,
+            notifications: false,
+            picker: false,
+            share: false,
+            tray: false,
+            trash: false,
+        }
+    }
+}
+
+/// Extra JS bundle hints beyond `nsh_bundler::NativeUse`'s import table.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct JsBundleHints {
+    /// Compiled `<Input>` primitive (`element("input", …)`).
+    pub(crate) uses_input: bool,
+    /// Selectable `<Text selectable>` prop (user copy menu).
+    pub(crate) uses_selectable: bool,
+    /// Explicit `onPaste` prop on any element.
+    pub(crate) uses_paste_prop: bool,
+}
+
+impl JsBundleHints {
+    fn scan(&mut self, code: &str) {
+        if code.contains("(\"input\"") || code.contains("('input'") || code.contains("(`input`") {
+            self.uses_input = true;
+        }
+        if code.contains("\"selectable\"")
+            || code.contains("'selectable'")
+            || code.contains("`selectable`")
+            || code.contains("selectable:")
+        {
+            self.uses_selectable = true;
+        }
+        if code.contains("\"onPaste\"")
+            || code.contains("'onPaste'")
+            || code.contains("`onPaste`")
+            || code.contains("onPaste:")
+        {
+            self.uses_paste_prop = true;
+        }
+    }
+}
+
+/// Lightweight source scan results for user Rust crates (`App::Rust` or linked
+/// local crates of `App::TsxWithCrates`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct RustSourceHints {
+    clipboard: bool,
+    editors: bool,
+    webview: bool,
+    notifications: bool,
+    picker: bool,
+    tray: bool,
+    trash: bool,
+}
+
+impl RustSourceHints {
+    fn scan_dirs(dirs: &[&Path]) -> Self {
+        let mut hints = Self::default();
+        for dir in dirs {
+            let src = dir.join("src");
+            if src.is_dir() {
+                hints.walk_dir(&src);
+            }
+        }
+        hints
+    }
+
+    fn walk_dir(&mut self, dir: &Path) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                if !matches!(name, "target" | ".nsh" | "node_modules" | "oh_modules") {
+                    self.walk_dir(&path);
+                }
+            } else if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e == "rs")
+                && let Ok(code) = fs::read_to_string(&path)
+            {
+                self.scan_code(&code);
+            }
+        }
+    }
+
+    fn scan_code(&mut self, code: &str) {
+        for raw_line in code.lines() {
+            // Strip simple `//` comments so doc comments do not trigger false positives.
+            let line = raw_line.split("//").next().unwrap_or("");
+            if line.trim().is_empty() {
+                continue;
+            }
+            if contains_ident_call(line, "input")
+                || contains_ident_followed_by(line, "Input", "::", false)
+                || contains_ident_call(line, "editor")
+                || contains_ident_call(line, "select")
+                || contains_ident_call(line, "command")
+                || contains_ident_call(line, "terminal")
+                || contains_any(
+                    line,
+                    &[
+                        "ViewKind::Input",
+                        "TextField",
+                        "SearchField",
+                        "NumberField",
+                        "NumberInput",
+                        "number_input",
+                        "TimeField",
+                        "time_field",
+                        "DatePicker",
+                        "date_picker",
+                        "OtpInput",
+                        "otp_input",
+                        "Combobox",
+                        "combobox",
+                        "CommandPalette",
+                        "CommandProps",
+                        "CommandElement",
+                        "CommandEntry",
+                        "CommandGroup",
+                        "CommandItem",
+                        "SelectProps",
+                        "SelectElement",
+                        "SelectItem",
+                        "SelectEntry",
+                        "SelectGroup",
+                        "SelectValue",
+                        "ColorPicker",
+                        "color_picker",
+                        "ColorField",
+                        "color_field",
+                        "EmojiPicker",
+                        "emoji_picker",
+                        "DiffView",
+                        "diff_view",
+                        "RichEditor",
+                        "rich_editor",
+                        "Terminal",
+                        "Editor::",
+                        "EditorProps",
+                        "EditorElement",
+                        "editor::",
+                        "fields::",
+                        "term::",
+                    ],
+                )
+            {
+                self.editors = true;
+            }
+            if contains_any(
+                line,
+                &[
+                    "set_clipboard",
+                    "clipboard_",
+                    "Clipboard",
+                    ".selectable(",
+                    ".on_paste(",
+                    "PasteEvent",
+                    "PasteBehavior",
+                    "TextView",
+                    "text_view",
+                    "DataTable",
+                    "data_table",
+                ],
+            ) {
+                self.clipboard = true;
+            }
+            if contains_ident_call(line, "web_view")
+                || contains_ident_call(line, "web_view_html")
+                || contains_any(
+                    line,
+                    &[
+                        "WebView",
+                        "ViewKind::WebView",
+                        "WebProps",
+                        "web_view_available",
+                        "web_evaluate_available",
+                        "web_input_available",
+                    ],
+                )
+            {
+                self.webview = true;
+            }
+            if contains_any(
+                line,
+                &[
+                    "show_notification",
+                    "notification_permission",
+                    "close_notification",
+                    "close_all_notifications",
+                    "next_notification_press",
+                    "cancel_notification",
+                    "set_badge",
+                    "on_notification",
+                    "Notification",
+                ],
+            ) {
+                self.notifications = true;
+            }
+            if contains_any(
+                line,
+                &[
+                    "pick_images",
+                    "pick_files",
+                    "pick_paths",
+                    "pick_save_path",
+                    "open_file_dialog",
+                    "save_file_dialog",
+                    "OpenDialog",
+                    "SaveDialog",
+                    "FileRequest",
+                    "PickRequest",
+                    "FilePickRequest",
+                ],
+            ) {
+                self.picker = true;
+            }
+            if contains_ident_call(line, "tray")
+                || contains_any(
+                    line,
+                    &[
+                        "SetTray",
+                        "set_tray",
+                        "Tray::",
+                        "TrayOptions",
+                        "TrayTitleRun",
+                        "TrayClickEvent",
+                    ],
+                )
+            {
+                self.tray = true;
+            }
+            if contains_any(line, &["move_to_trash", "MoveToTrash"]) {
+                self.trash = true;
+            }
+        }
+    }
+}
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
+}
+
+fn contains_ident_call(haystack: &str, ident: &str) -> bool {
+    contains_ident_followed_by(haystack, ident, "(", true)
+}
+
+fn contains_ident_followed_by(haystack: &str, ident: &str, suffix: &str, reject_dot: bool) -> bool {
+    let bytes = haystack.as_bytes();
+    let needle = format!("{ident}{suffix}");
+    let mut offset = 0;
+    while let Some(pos) = haystack[offset..].find(&needle) {
+        let abs = offset + pos;
+        let preceded = abs > 0
+            && (bytes[abs - 1].is_ascii_alphanumeric()
+                || bytes[abs - 1] == b'_'
+                || (reject_dot && bytes[abs - 1] == b'.'));
+        if !preceded {
+            return true;
+        }
+        offset = abs + needle.len();
+    }
+    false
+}
+
 /// How `runner/lib.rs` registers `nsh/base` and the app's UI sets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum UiRegistration {
@@ -60,7 +479,8 @@ pub(crate) enum UiRegistration {
     RustApp,
 }
 
-/// Selected backend Cargo features and UI registration for a runner build.
+/// Selected backend Cargo features, UI registration, and ArkTS host capabilities
+/// for a runner and DevEco project build.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Plan {
     /// Whether the umbrella `"backend"` feature is used verbatim.
@@ -69,6 +489,11 @@ pub(crate) struct Plan {
     features: BTreeSet<&'static str>,
     /// UI set registration strategy in `runner/lib.rs`.
     pub(crate) ui: UiRegistration,
+    /// ArkTS / native host capabilities materialized in `nsh/src/main/ets/`.
+    pub(crate) host: HostFeatures,
+    /// Whether programmatic `Clipboard` (`nsh` `Clipboard` / `nsh/clipboard`) was
+    /// imported without a user-interaction UI clipboard consumer.
+    programmatic_clipboard_only: bool,
 }
 
 impl Default for Plan {
@@ -84,22 +509,32 @@ impl Plan {
             full_backend: true,
             features: BTreeSet::new(),
             ui: UiRegistration::Full,
+            host: HostFeatures::all(),
+            programmatic_clipboard_only: false,
         }
     }
 
     /// Initial pruning plan for a pure Rust root app (`App::Rust` when `!dev`):
     /// no JS runtime, minimal `nsh_base::parts::core` + `nsh_rust_app::app_ui_sets`,
-    /// plus any native features explicitly retained in `nsh.json` `"features"`.
-    pub(crate) fn for_rust_app(keep: &[String]) -> Self {
+    /// plus any native features referenced by the app's Rust sources or explicitly
+    /// retained in `nsh.json` `"features"`.
+    pub(crate) fn for_rust_app(app_dir: Option<&Path>, keep: &[String]) -> Self {
         if keep.iter().any(|f| f == "backend") {
             return Self::full();
         }
         let mut features = BTreeSet::new();
-        apply_direct_keep_features(&mut features, keep);
+        let mut host = HostFeatures::none();
+        if let Some(dir) = app_dir {
+            let rust_hints = RustSourceHints::scan_dirs(&[dir]);
+            apply_rust_hints(&mut features, &mut host, rust_hints);
+        }
+        apply_direct_keep_features(&mut features, &mut host, keep);
         Self {
             full_backend: false,
             features,
             ui: UiRegistration::RustApp,
+            host,
+            programmatic_clipboard_only: false,
         }
     }
 
@@ -108,6 +543,7 @@ impl Plan {
     pub(crate) fn for_tsx_build(
         build_dir: &Path,
         has_linked_rust_crates: bool,
+        linked_crate_dirs: &[&Path],
         keep: &[String],
     ) -> Self {
         let entry_js = build_dir.join("bundle.js");
@@ -136,6 +572,7 @@ impl Plan {
         }
         js_files.sort();
         let mut uses = NativeUse::default();
+        let mut hints = JsBundleHints::default();
         for path in js_files {
             let Ok(code) = fs::read_to_string(&path) else {
                 return Self::full();
@@ -145,13 +582,25 @@ impl Plan {
             uses.add(&code, |spec| {
                 !spec.starts_with('.') && !spec.starts_with('/')
             });
+            hints.scan(&code);
         }
-        Self::from_native_use_with_keep(&uses, has_linked_rust_crates, keep)
+        let mut plan =
+            Self::from_native_use_with_hints_and_keep(&uses, hints, has_linked_rust_crates, keep);
+        if !plan.full_backend && !linked_crate_dirs.is_empty() {
+            let rust_hints = RustSourceHints::scan_dirs(linked_crate_dirs);
+            let had_ui_clipboard = plan.host.clipboard && !plan.programmatic_clipboard_only;
+            apply_rust_hints(&mut plan.features, &mut plan.host, rust_hints);
+            if rust_hints.clipboard || rust_hints.editors || had_ui_clipboard {
+                plan.programmatic_clipboard_only = false;
+            }
+        }
+        plan
     }
 
-    /// Computes a pruned TSX plan from `NativeUse` and `nsh.json` `"features"`.
-    pub(crate) fn from_native_use_with_keep(
+    /// Computes a pruned TSX plan from `NativeUse`, JS bundle hints, and `nsh.json` `"features"`.
+    pub(crate) fn from_native_use_with_hints_and_keep(
         uses: &NativeUse,
+        hints: JsBundleHints,
         has_linked_rust_crates: bool,
         keep: &[String],
     ) -> Self {
@@ -163,6 +612,9 @@ impl Plan {
         }
 
         let mut features: BTreeSet<&'static str> = BTreeSet::from(["js"]);
+        let mut host = HostFeatures::none();
+        let mut ui_clipboard = false;
+        let mut programmatic_clipboard = false;
 
         if uses.global_crypto
             || uses.imports.contains_key("crypto")
@@ -179,22 +631,63 @@ impl Plan {
         {
             features.insert("websocket");
         }
-        if uses.shader
-            || uses.imports.get("nsh").is_some_and(|imp| match imp {
-                Imported::All => true,
-                Imported::Names(names) => {
-                    names.iter().any(|n| SHADER_EXPORTS.contains(&n.as_str()))
-                }
-            })
-        {
+        if uses.shader || imported_has(uses, "nsh", |n| SHADER_EXPORTS.contains(&n)) {
             features.insert("shader");
         }
 
-        apply_direct_keep_features(&mut features, keep);
+        // Core JS API -> host capability signals.
+        if uses.web_view
+            || uses.imports.contains_key("nsh/webview")
+            || imported_has(uses, "nsh", |n| n == "WebView")
+        {
+            host.webview = true;
+            features.insert("webview");
+        }
+        if uses.imports.contains_key("nsh/clipboard")
+            || imported_has(uses, "nsh", |n| n == "Clipboard")
+        {
+            programmatic_clipboard = true;
+        }
+        if uses.imports.contains_key("nsh/notifications")
+            || imported_has(uses, "nsh", |n| n == "Notifications")
+        {
+            host.notifications = true;
+        }
+        if uses.imports.contains_key("nsh/picker") || imported_has(uses, "nsh", |n| n == "Picker") {
+            host.picker = true;
+        }
+        if imported_has(uses, "nsh/desktop", |n| n == "Tray") {
+            host.tray = true;
+        }
+        if uses.imports.contains_key("nsh/speech")
+            || imported_has(uses, "nsh", |n| n == "Speech")
+            || imported_has(uses, "nsh-extra", |n| n == "Speech")
+        {
+            host.speech = true;
+        }
+        if uses.imports.contains_key("nsh/share")
+            || imported_has(uses, "nsh", |n| n == "Share")
+            || imported_has(uses, "nsh-extra", |n| n == "Share")
+        {
+            host.share = true;
+        }
+        if hints.uses_input || imported_has(uses, nsh_base::SPECIFIER, |n| n == "Input") {
+            host.editors = true;
+            ui_clipboard = true;
+        }
+        if hints.uses_selectable || hints.uses_paste_prop {
+            ui_clipboard = true;
+        }
+
+        apply_direct_keep_features(&mut features, &mut host, keep);
+        if host.clipboard {
+            ui_clipboard = true;
+        }
 
         let whole_base = matches!(uses.imports.get(nsh_base::SPECIFIER), Some(Imported::All));
         if whole_base {
             for f in [
+                "clipboard",
                 "editor",
                 "emoji-picker",
                 "highlight",
@@ -205,10 +698,14 @@ impl Plan {
             ] {
                 features.insert(f);
             }
+            host.editors = true;
+            host.clipboard = true;
             return Self {
                 full_backend: false,
                 features,
                 ui: UiRegistration::Full,
+                host,
+                programmatic_clipboard_only: false,
             };
         }
 
@@ -232,7 +729,7 @@ impl Plan {
         }
 
         // Map active `nsh/base` parts to their corresponding Cargo features
-        // (`nsh-cli/src/native_features.rs` `BY_GATE`).
+        // (`nsh-cli/src/native_features.rs` `BY_GATE`) and ArkTS host capabilities.
         if wanted_parts.contains("editor") || wanted_parts.contains("diff") {
             features.insert("editor");
             features.insert("highlight");
@@ -256,6 +753,18 @@ impl Plan {
             features.insert("math");
         }
 
+        if EDITOR_PARTS.iter().any(|p| wanted_parts.contains(p)) {
+            host.editors = true;
+            ui_clipboard = true;
+        }
+        if CLIPBOARD_PARTS.iter().any(|p| wanted_parts.contains(p)) {
+            ui_clipboard = true;
+        }
+        if ui_clipboard || programmatic_clipboard {
+            host.clipboard = true;
+            features.insert("clipboard");
+        }
+
         let ordered_parts: Vec<&'static str> = nsh_base::parts::ALL
             .iter()
             .map(|(name, _)| *name)
@@ -266,12 +775,23 @@ impl Plan {
             full_backend: false,
             features,
             ui: UiRegistration::Parts(ordered_parts),
+            host,
+            programmatic_clipboard_only: programmatic_clipboard && !ui_clipboard,
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn from_native_use(uses: &NativeUse, has_linked_rust_crates: bool) -> Self {
-        Self::from_native_use_with_keep(uses, has_linked_rust_crates, &[])
+    pub(crate) fn from_native_use_with_keep(
+        uses: &NativeUse,
+        has_linked_rust_crates: bool,
+        keep: &[String],
+    ) -> Self {
+        Self::from_native_use_with_hints_and_keep(
+            uses,
+            JsBundleHints::default(),
+            has_linked_rust_crates,
+            keep,
+        )
     }
 
     /// Merges features required by resolved Rust crates in the runner's OHOS
@@ -296,6 +816,10 @@ impl Plan {
         }
         if crates.emoji_picker {
             self.features.insert("emoji-picker");
+            self.host.editors = true;
+            self.host.clipboard = true;
+            self.programmatic_clipboard_only = false;
+            self.features.insert("clipboard");
         }
         if !matches!(self.ui, UiRegistration::RustApp) {
             if crates.editor {
@@ -313,8 +837,89 @@ impl Plan {
             if crates.highlight {
                 self.features.insert("highlight");
             }
+            if crates.editor || crates.rich_editor || crates.term {
+                self.host.editors = true;
+                self.host.clipboard = true;
+                self.programmatic_clipboard_only = false;
+                self.features.insert("clipboard");
+            }
         }
         self.features.len() != before
+    }
+
+    /// Finalizes `self.host` after `ModuleMeta` (resolved crates + `nsh-extra`
+    /// features + external providers) and `nsh.json` `"capabilities"` are known,
+    /// and synchronizes Rust `clipboard` / `webview` features with `self.host`.
+    ///
+    /// Returns `true` if the Cargo feature set changed so `runner/Cargo.toml`
+    /// must be rewritten before compiling `libnsh_platform_harmonyos.so`.
+    pub(crate) fn resolve_host_features(
+        &mut self,
+        declared: &DeclaredCapabilities,
+        crate_meta: &ModuleMeta,
+        providers: &PlatformProviders,
+        keep: &[String],
+        dev: bool,
+    ) -> bool {
+        if dev {
+            self.host = HostFeatures::all();
+            return false;
+        }
+        if self.full_backend {
+            let mut host = HostFeatures::all();
+            // `speech` and `share` require explicit `nsh-extra` Cargo features
+            // or external providers, so even full-backend builds omit their HMS
+            // providers and microphone/share wrappers unless configured.
+            host.speech = crate_meta.speech_enabled
+                || providers.speech.is_some()
+                || providers.all.is_some()
+                || keep.iter().any(|f| f == "speech");
+            host.share = crate_meta.share_enabled
+                || providers.share.is_some()
+                || providers.all.is_some()
+                || keep.iter().any(|f| f == "share");
+            if declared.declared {
+                apply_declared_ceilings(&mut host, declared, false);
+            }
+            self.host = host;
+            return false;
+        }
+
+        if crate_meta.speech_enabled || providers.speech.is_some() || providers.all.is_some() {
+            self.host.speech = true;
+        }
+        if crate_meta.share_enabled || providers.share.is_some() || providers.all.is_some() {
+            self.host.share = true;
+        }
+        if providers.tray.is_some() || providers.all.is_some() {
+            self.host.tray = true;
+        }
+        if providers.trash.is_some() || providers.all.is_some() {
+            self.host.trash = true;
+        }
+        if declared.declared && declared.webview {
+            self.host.webview = true;
+        }
+        if self.host.editors {
+            self.host.clipboard = true;
+            self.programmatic_clipboard_only = false;
+        }
+        if declared.declared {
+            apply_declared_ceilings(&mut self.host, declared, self.programmatic_clipboard_only);
+        }
+
+        let before = self.features.clone();
+        if self.host.clipboard {
+            self.features.insert("clipboard");
+        } else {
+            self.features.remove("clipboard");
+        }
+        if self.host.webview {
+            self.features.insert("webview");
+        } else {
+            self.features.remove("webview");
+        }
+        self.features != before
     }
 
     /// Ordered Cargo feature names to enable on `nsh-platform-harmonyos`.
@@ -330,11 +935,113 @@ impl Plan {
     }
 }
 
-fn apply_direct_keep_features(features: &mut BTreeSet<&'static str>, keep: &[String]) {
+fn imported_has(uses: &NativeUse, module: &str, predicate: impl Fn(&str) -> bool) -> bool {
+    uses.imports.get(module).is_some_and(|imp| match imp {
+        Imported::All => true,
+        Imported::Names(names) => names.iter().any(|n| predicate(n.as_str())),
+    })
+}
+
+fn apply_declared_ceilings(
+    host: &mut HostFeatures,
+    declared: &DeclaredCapabilities,
+    programmatic_clipboard_only: bool,
+) {
+    if !declared.webview {
+        host.webview = false;
+    }
+    if !declared.notifications {
+        host.notifications = false;
+    }
+    if !declared.picker {
+        host.picker = false;
+    }
+    if !declared.share {
+        host.share = false;
+    }
+    if !declared.speech {
+        host.speech = false;
+    }
+    if !declared.application {
+        host.tray = false;
+    }
+    if !declared.clipboard && programmatic_clipboard_only {
+        host.clipboard = false;
+    }
+}
+
+fn apply_rust_hints(
+    features: &mut BTreeSet<&'static str>,
+    host: &mut HostFeatures,
+    hints: RustSourceHints,
+) {
+    if hints.editors {
+        host.editors = true;
+        host.clipboard = true;
+        features.insert("clipboard");
+    }
+    if hints.clipboard {
+        host.clipboard = true;
+        features.insert("clipboard");
+    }
+    if hints.webview {
+        host.webview = true;
+        features.insert("webview");
+    }
+    if hints.notifications {
+        host.notifications = true;
+    }
+    if hints.picker {
+        host.picker = true;
+    }
+    if hints.tray {
+        host.tray = true;
+    }
+    if hints.trash {
+        host.trash = true;
+    }
+}
+
+fn apply_direct_keep_features(
+    features: &mut BTreeSet<&'static str>,
+    host: &mut HostFeatures,
+    keep: &[String],
+) {
     for item in keep {
         match item.as_str() {
             "js" => {
                 features.insert("js");
+            }
+            "clipboard" => {
+                features.insert("clipboard");
+                host.clipboard = true;
+            }
+            "webview" | "web-view" | "web_view" => {
+                features.insert("webview");
+                host.webview = true;
+            }
+            "editors" | "input" => {
+                features.insert("clipboard");
+                host.editors = true;
+                host.clipboard = true;
+            }
+            "speech" => {
+                host.speech = true;
+            }
+            "share" => {
+                host.share = true;
+            }
+            "notifications" | "notification" => {
+                host.notifications = true;
+            }
+            "picker" | "file-dialog" | "file_dialog" => {
+                host.picker = true;
+            }
+            "tray" => {
+                host.tray = true;
+            }
+            "trash" => {
+                host.trash = true;
             }
             "shader" => {
                 features.insert("shader");
@@ -345,9 +1052,15 @@ fn apply_direct_keep_features(features: &mut BTreeSet<&'static str>, keep: &[Str
             "editor" | "diff" => {
                 features.insert("editor");
                 features.insert("highlight");
+                features.insert("clipboard");
+                host.editors = true;
+                host.clipboard = true;
             }
             "emoji-picker" | "emoji_picker" => {
                 features.insert("emoji-picker");
+                features.insert("clipboard");
+                host.editors = true;
+                host.clipboard = true;
             }
             "highlight" => {
                 features.insert("highlight");
@@ -362,13 +1075,25 @@ fn apply_direct_keep_features(features: &mut BTreeSet<&'static str>, keep: &[Str
                 features.insert("rich-editor");
                 features.insert("highlight");
                 features.insert("math");
+                features.insert("clipboard");
+                host.editors = true;
+                host.clipboard = true;
             }
             "text-view" | "text_view" => {
                 features.insert("highlight");
                 features.insert("math");
+                features.insert("clipboard");
+                host.clipboard = true;
+            }
+            "data-table" | "data_table" => {
+                features.insert("clipboard");
+                host.clipboard = true;
             }
             "term" => {
                 features.insert("term");
+                features.insert("clipboard");
+                host.editors = true;
+                host.clipboard = true;
             }
             "zlib" => {
                 features.insert("zlib");
@@ -405,6 +1130,9 @@ fn apply_keep_parts(wanted_parts: &mut BTreeSet<&'static str>, keep: &[String]) 
             }
             "text-view" | "text_view" => {
                 wanted_parts.insert("text_view");
+            }
+            "data-table" | "data_table" => {
+                wanted_parts.insert("data_table");
             }
             _ => {}
         }
@@ -463,11 +1191,13 @@ mod tests {
         uses.add(code, |spec| {
             !spec.starts_with('.') && !spec.starts_with('/')
         });
-        Plan::from_native_use(&uses, false)
+        let mut hints = JsBundleHints::default();
+        hints.scan(code);
+        Plan::from_native_use_with_hints_and_keep(&uses, hints, false, &[])
     }
 
     #[test]
-    fn minimal_tsx_bundle_links_only_js_and_empty_base_parts() {
+    fn minimal_tsx_bundle_links_only_js_and_prunes_all_optional_host_capabilities() {
         let plan = analyze_code(
             r#"import { element, mount } from "nsh:rt";
                import { signal } from "nsh";
@@ -477,6 +1207,7 @@ mod tests {
         assert!(!plan.full_backend);
         assert_eq!(plan.backend_features(), vec!["js"]);
         assert_eq!(plan.ui, UiRegistration::Parts(vec![]));
+        assert_eq!(plan.host, HostFeatures::none());
     }
 
     #[test]
@@ -494,6 +1225,7 @@ mod tests {
             plan.backend_features(),
             vec![
                 "js",
+                "clipboard",
                 "shader",
                 "emoji-picker",
                 "highlight",
@@ -514,6 +1246,93 @@ mod tests {
                 "plot"
             ])
         );
+        assert!(plan.host.editors);
+        assert!(plan.host.clipboard);
+        assert!(!plan.host.webview);
+        assert!(!plan.host.speech);
+        assert!(!plan.host.notifications);
+        assert!(!plan.host.picker);
+        assert!(!plan.host.share);
+        assert!(!plan.host.tray);
+    }
+
+    #[test]
+    fn host_capabilities_track_editor_input_clipboard_webview_notifications_picker_tray() {
+        let editor = analyze_code(r#"import { Editor } from "nsh/base"; Editor;"#);
+        assert!(editor.host.editors);
+        assert!(editor.host.clipboard);
+        assert!(editor.backend_features().contains(&"clipboard"));
+        assert!(!editor.host.webview);
+
+        let raw_input = analyze_code(
+            r#"import { element, mount } from "nsh:rt"; mount(() => element("input"));"#,
+        );
+        assert!(raw_input.host.editors);
+        assert!(raw_input.host.clipboard);
+        assert!(raw_input.backend_features().contains(&"clipboard"));
+
+        let clipboard_only =
+            analyze_code(r#"import { Clipboard } from "nsh"; Clipboard.readText();"#);
+        assert!(clipboard_only.host.clipboard);
+        assert!(!clipboard_only.host.editors);
+        assert!(clipboard_only.backend_features().contains(&"clipboard"));
+
+        let selectable_text = analyze_code(
+            r#"import { element, prop } from "nsh:rt";
+               const el = element("text"); prop(el, "selectable", true);"#,
+        );
+        assert!(selectable_text.host.clipboard);
+        assert!(!selectable_text.host.editors);
+
+        let webview = analyze_code(
+            r#"import { element, mount } from "nsh:rt"; mount(() => element("webview"));"#,
+        );
+        assert!(webview.host.webview);
+        assert!(webview.backend_features().contains(&"webview"));
+        assert!(!webview.host.clipboard);
+
+        let services = analyze_code(
+            r#"import { Notifications, Picker, Share, Speech } from "nsh";
+               import { Tray } from "nsh/desktop";
+               Notifications; Picker; Share; Speech; Tray;"#,
+        );
+        assert!(services.host.notifications);
+        assert!(services.host.picker);
+        assert!(services.host.share);
+        assert!(services.host.speech);
+        assert!(services.host.tray);
+        assert!(!services.host.clipboard);
+        assert!(!services.host.editors);
+        assert!(!services.host.webview);
+    }
+
+    #[test]
+    fn declared_capabilities_enforce_sandbox_ceilings() {
+        let mut plan = analyze_code(
+            r#"import { Clipboard, Notifications, Picker, WebView } from "nsh";
+               import { Tray } from "nsh/desktop";
+               Clipboard; Notifications; Picker; WebView; Tray;"#,
+        );
+        let declared = DeclaredCapabilities::from_json(&serde_json::json!({
+            "capabilities": {
+                "notifications": true
+            }
+        }));
+        let changed = plan.resolve_host_features(
+            &declared,
+            &ModuleMeta::default(),
+            &PlatformProviders::default(),
+            &[],
+            false,
+        );
+        assert!(changed);
+        assert!(plan.host.notifications);
+        assert!(!plan.host.clipboard);
+        assert!(!plan.host.webview);
+        assert!(!plan.host.picker);
+        assert!(!plan.host.tray);
+        assert!(!plan.backend_features().contains(&"clipboard"));
+        assert!(!plan.backend_features().contains(&"webview"));
     }
 
     #[test]
@@ -536,6 +1355,8 @@ mod tests {
         );
         assert!(!plan.full_backend);
         assert_eq!(plan.ui, UiRegistration::Full);
+        assert!(plan.host.editors);
+        assert!(plan.host.clipboard);
         assert!(!plan.backend_features().contains(&"zlib"));
         assert!(!plan.backend_features().contains(&"crypto"));
         assert!(!plan.backend_features().contains(&"shader"));
@@ -543,9 +1364,10 @@ mod tests {
 
     #[test]
     fn rust_app_plan_omits_js_and_merges_resolved_crate_features() {
-        let mut plan = Plan::for_rust_app(&[]);
+        let mut plan = Plan::for_rust_app(None, &[]);
         assert_eq!(plan.backend_features(), Vec::<&str>::new());
         assert_eq!(plan.ui, UiRegistration::RustApp);
+        assert_eq!(plan.host, HostFeatures::none());
 
         let changed = plan.merge_crate_features(&CrateFeatures {
             shader: true,
@@ -554,17 +1376,41 @@ mod tests {
         });
         assert!(changed);
         assert_eq!(plan.backend_features(), vec!["shader", "websocket"]);
+        assert_eq!(plan.host, HostFeatures::none());
         assert!(!plan.merge_crate_features(&CrateFeatures {
             shader: true,
             websocket: true,
             ..Default::default()
         }));
 
-        let kept = Plan::for_rust_app(&["math".into(), "rich-editor".into()]);
+        let kept = Plan::for_rust_app(None, &["math".into(), "rich-editor".into()]);
         assert_eq!(
             kept.backend_features(),
-            vec!["highlight", "math", "rich-editor"]
+            vec!["clipboard", "highlight", "math", "rich-editor"]
         );
+        assert!(kept.host.editors);
+        assert!(kept.host.clipboard);
+    }
+
+    #[test]
+    fn rust_source_scanner_detects_direct_primitives_without_comment_false_positives() {
+        let mut clean = RustSourceHints::default();
+        clean.scan_code(
+            "// Do not call input() or web_view() here.\n\
+             fn app() { let _ = my_input(1); view().child(text(\"hi\")); }",
+        );
+        assert!(!clean.editors);
+        assert!(!clean.clipboard);
+        assert!(!clean.webview);
+
+        let mut active = RustSourceHints::default();
+        active.scan_code(
+            "fn app() { let _ = input(val); let _ = web_view(); let _ = move_to_trash(p); }",
+        );
+        assert!(active.editors);
+        assert!(active.webview);
+        assert!(active.trash);
+        assert!(!active.notifications);
     }
 
     #[test]
@@ -572,9 +1418,11 @@ mod tests {
         let rich = analyze_code(r#"import { RichEditor } from "nsh/base"; RichEditor;"#);
         assert_eq!(
             rich.backend_features(),
-            vec!["js", "highlight", "math", "rich-editor"]
+            vec!["js", "clipboard", "highlight", "math", "rich-editor"]
         );
         assert_eq!(rich.ui, UiRegistration::Parts(vec!["core", "rich_editor"]));
+        assert!(rich.host.editors);
+        assert!(rich.host.clipboard);
 
         let mut uses = NativeUse::default();
         uses.add(
@@ -588,12 +1436,14 @@ mod tests {
         );
         assert_eq!(
             kept.backend_features(),
-            vec!["js", "editor", "highlight", "plot", "crypto"]
+            vec!["js", "clipboard", "editor", "highlight", "plot", "crypto"]
         );
         assert_eq!(
             kept.ui,
             UiRegistration::Parts(vec!["core", "editor", "diff", "plot"])
         );
+        assert!(kept.host.editors);
+        assert!(kept.host.clipboard);
     }
 
     #[test]
@@ -602,5 +1452,137 @@ mod tests {
         assert!(!plan.full_backend);
         assert_eq!(plan.backend_features(), vec!["js"]);
         assert!(matches!(plan.ui, UiRegistration::Parts(ref parts) if parts.contains(&"core")));
+        assert_eq!(plan.host, HostFeatures::none());
+    }
+
+    #[test]
+    fn minified_release_bundle_backtick_hints_keep_editors_and_clipboard() {
+        let input =
+            analyze_code(r#"import{element as r,mount as s}from"nsh:rt";s(()=>r(`input`));"#);
+        assert!(input.host.editors);
+        assert!(input.host.clipboard);
+        assert!(input.backend_features().contains(&"clipboard"));
+
+        let selectable = analyze_code(
+            r#"import{element as r,prop as a}from"nsh:rt";let e=r(`text`);a(e,`selectable`,!0);"#,
+        );
+        assert!(selectable.host.clipboard);
+        assert!(!selectable.host.editors);
+        assert!(selectable.backend_features().contains(&"clipboard"));
+
+        let paste = analyze_code(
+            r#"import{element as r,prop as a}from"nsh:rt";let e=r(`view`);a(e,`onPaste`,()=>{});"#,
+        );
+        assert!(paste.host.clipboard);
+        assert!(!paste.host.editors);
+        assert!(paste.backend_features().contains(&"clipboard"));
+
+        let clean = analyze_code(
+            r#"import{element as r,text as o}from"nsh:rt";r(`view`);o(`Enter input`);"#,
+        );
+        assert_eq!(clean.host, HostFeatures::none());
+    }
+
+    #[test]
+    fn rust_app_ignores_default_nsh_base_crate_features_for_editors_and_clipboard() {
+        let mut plan = Plan::for_rust_app(None, &[]);
+        let defaults = CrateFeatures {
+            editor: true,
+            rich_editor: true,
+            plot: true,
+            term: true,
+            highlight: true,
+            ..Default::default()
+        };
+        assert!(!plan.merge_crate_features(&defaults));
+        assert_eq!(plan.backend_features(), Vec::<&str>::new());
+        assert_eq!(plan.host, HostFeatures::none());
+
+        let mut opt_in = Plan::for_rust_app(None, &[]);
+        assert!(opt_in.merge_crate_features(&CrateFeatures {
+            emoji_picker: true,
+            ..Default::default()
+        }));
+        assert_eq!(opt_in.backend_features(), vec!["clipboard", "emoji-picker"]);
+        assert!(opt_in.host.editors);
+        assert!(opt_in.host.clipboard);
+
+        let mut tsx = analyze_code(
+            r#"import { element, mount } from "nsh:rt"; mount(() => element("view"));"#,
+        );
+        assert!(tsx.merge_crate_features(&CrateFeatures {
+            editor: true,
+            ..Default::default()
+        }));
+        assert!(tsx.backend_features().contains(&"editor"));
+        assert!(tsx.backend_features().contains(&"clipboard"));
+        assert!(tsx.host.editors);
+        assert!(tsx.host.clipboard);
+    }
+
+    #[test]
+    fn pickers_part_enables_editors_and_clipboard() {
+        for component in ["TimeField", "DatePicker"] {
+            let plan = analyze_code(&format!(
+                r#"import {{ {component} }} from "nsh/base"; {component};"#
+            ));
+            assert_eq!(plan.ui, UiRegistration::Parts(vec!["core", "pickers"]));
+            assert!(plan.host.editors, "{component} must keep NativeEditors");
+            assert!(plan.host.clipboard, "{component} must keep clipboard");
+            assert!(plan.backend_features().contains(&"clipboard"));
+        }
+    }
+
+    #[test]
+    fn rust_source_scanner_covers_nsh_08_apis_without_method_false_positives() {
+        for (expected, snippet) in [
+            (
+                "picker",
+                "fn f() { let _ = pick_paths(OpenDialog::files()); let _ = pick_save_path(SaveDialog::new()); }",
+            ),
+            (
+                "notifications",
+                "fn f() { close_notification(\"id\"); close_all_notifications(); let _ = next_notification_press(); }",
+            ),
+            (
+                "editors",
+                "fn f() { let _ = (number_input(), otp_input(), time_field(), date_picker(), select(), combobox(), color_field(), color_picker(), emoji_picker(), diff_view(), rich_editor(), terminal(), command(), editor()); }",
+            ),
+            (
+                "clipboard",
+                "fn f() { let _ = (text_view(\"hi\"), data_table()); }",
+            ),
+            (
+                "webview",
+                "fn f() { let _ = (web_view_html(\"<p>hi</p>\"), web_view_available()); }",
+            ),
+            ("tray", "fn f() { let _ = tray().tooltip(\"t\"); }"),
+        ] {
+            let mut hints = RustSourceHints::default();
+            hints.scan_code(snippet);
+            match expected {
+                "picker" => assert!(hints.picker, "{snippet}"),
+                "notifications" => assert!(hints.notifications, "{snippet}"),
+                "editors" => assert!(hints.editors, "{snippet}"),
+                "clipboard" => assert!(hints.clipboard, "{snippet}"),
+                "webview" => assert!(hints.webview, "{snippet}"),
+                "tray" => assert!(hints.tray, "{snippet}"),
+                _ => unreachable!(),
+            }
+        }
+
+        let mut clean = RustSourceHints::default();
+        clean.scan_code(
+            "use nsh_core::prelude::*;\n\
+             use nsh_base::theme;\n\
+             fn app() -> impl IntoElement {\n\
+                 let _ = alert_dialog().input(AlertDialogInput::new());\n\
+                 let _ = items.select(0);\n\
+                 let _ = std::process::Command::new(\"ls\");\n\
+                 let count = signal(0_u32);\n\
+                 view().bg(move || theme().background).child(text(move || format!(\"Count: {}\", count.get())))\n\
+             }",
+        );
+        assert_eq!(clean, RustSourceHints::default());
     }
 }

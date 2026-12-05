@@ -1,6 +1,14 @@
-import { NativeEditors, EditorSettings, EditorCommand, NshRuntimeContext } from "./NativeEditors";
+import { createEditors, createWebViews } from "./NshFeatures";
+import {
+  EditorCommand,
+  EditorSettings,
+  EditorsDriver,
+  NshRuntimeContext,
+  WebCommand,
+  WebSettings,
+  WebViewsDriver,
+} from "./NshRuntimeTypes";
 import { NativeViews, Settings } from "./NativeViews";
-import { NativeWebViews, WebSettings, WebCommand } from "./NativeWebViews";
 
 export interface Batch {
   editors: EditorSettings[];
@@ -15,9 +23,9 @@ export interface Batch {
 
 /** Instance-owned SDK fragments (editors, menus/textures, WebViews) for one UIContext attachment. */
 export class NshPlugin {
-  private editors: NativeEditors = new NativeEditors();
+  private editors?: EditorsDriver = createEditors();
   private views: NativeViews = new NativeViews();
-  private webs: NativeWebViews = new NativeWebViews();
+  private webs?: WebViewsDriver = createWebViews();
 
   apply(batch: Batch, context: NshRuntimeContext): void {
     if (!context.isActive()) {
@@ -36,24 +44,24 @@ export class NshPlugin {
       }
     };
     runStep(
-      (): void => this.editors.remove(batch.removeEditors, context),
+      (): void => this.editors?.remove(batch.removeEditors, context),
       (): void => {
         editorsFailed = true;
       },
     );
     runStep(
-      (): void => this.webs.remove(batch.removeWebs, context),
+      (): void => this.webs?.remove(batch.removeWebs, context),
       (): void => {
         websFailed = true;
       },
     );
     runStep((): void =>
-      this.editors.update(batch.editors, editorsFailed ? [] : batch.commands, context),
+      this.editors?.update(batch.editors, editorsFailed ? [] : batch.commands, context),
     );
     runStep((): void => this.views.update(batch.views, context));
     runStep((): void => this.views.remove(batch.removeViews, context));
     runStep((): void =>
-      this.webs.update(batch.webs, websFailed ? [] : batch.webCommands, context),
+      this.webs?.update(batch.webs, websFailed ? [] : batch.webCommands, context),
     );
     if (failure) {
       throw failure;
@@ -62,12 +70,12 @@ export class NshPlugin {
 
   dispose(context: NshRuntimeContext): void {
     try {
-      this.webs.dispose(context);
+      this.webs?.dispose(context);
     } finally {
       try {
         this.views.dispose(context);
       } finally {
-        this.editors.dispose(context);
+        this.editors?.dispose(context);
       }
     }
   }

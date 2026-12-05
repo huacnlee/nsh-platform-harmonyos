@@ -1,8 +1,10 @@
-import { SystemReply } from "./NativeSystem";
 import { common, Want } from "@kit.AbilityKit";
 import notification from "@ohos.notificationManager";
 import wantAgent from "@ohos.app.ability.wantAgent";
 import preferences from "@ohos.data.preferences";
+import { NotificationReply, NotificationsDriver } from "../core/NshRuntimeTypes";
+
+export { NotificationReply };
 
 const pendingByContext: Map<common.UIAbilityContext, string[]> = new Map();
 const pendingByAbility: Map<string, string[]> = new Map();
@@ -51,12 +53,7 @@ export function onNotificationWant(want: Want, context?: common.UIAbilityContext
     enqueuePending(pendingByAbility, ability, name);
   }
 }
-export interface NotificationReply extends SystemReply {
-  permission?: string;
-  shown?: boolean;
-  pressed?: string;
-}
-export class NativeNotifications {
+export class NativeNotifications implements NotificationsDriver {
   private readonly context: common.UIAbilityContext;
   private readonly abilityName: string;
   private readonly settings: preferences.Preferences;

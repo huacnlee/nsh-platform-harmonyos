@@ -118,8 +118,8 @@ speech = "@acme/kit#speechProvider"
 
 系统分享（`systemShare`）、移入回收站（`fileManagerService`）、语音识别（`speechRecognizer`）与桌面状态栏托盘（`statusBarManager`）四项能力在鸿蒙上依赖华为专有的 `@hms.*` Kit：
 
-- **`--runtime-os harmonyos`（默认）**：默认内置并自动启用 HMS 实现。
-- **`--runtime-os openharmony`**：构建期覆盖 `DefaultPlatformProviders.ets`，完全移除 `@hms.*` 导入以便直接使用公开版 OpenHarmony SDK 编译；未配置外部实现的能力在运行时返回不可用或抛出明确的平台不支持错误。
+- **`--runtime-os harmonyos`（默认）**：按应用实际启用的能力打包对应的 `providers/Hms*Provider.ets` 并在 `providers/PlatformProviders.ets` 中直接装配。
+- **`--runtime-os openharmony`**：构建期跳过全部 `providers/Hms*Provider.ets` 并在 `providers/PlatformProviders.ets` 中使用 `Unsupported*Provider`，完全移除 `@hms.*` 导入以便直接使用公开版 OpenHarmony SDK 编译；未配置外部实现的能力在运行时返回不可用或抛出明确的平台不支持错误。
 - **构建期注入外部 HAR / SDK 实现**：在 `harmonyos.provider`（填 `"<包名>"` 导入默认导出的 `NshPlatformProviders`，或 `"<包名>#<导出名>"` 导入具名导出）或 `harmonyos.providers`（按 `share`、`trash`、`speech`、`tray` 单独指定）中声明模块，并在 `harmonyos.dependencies` 中添加对应 ohpm / 本地 HAR 依赖（ROM 内置的 `@vendor.*` 等系统 Kit 无需声明依赖）。打包器会自动生成 `EntryAbilityStage` 在任意 Ability 启动前完成注册；外部 HAR 可直接依赖 `@nsh/harmonyos` 获取 `NshPlatformProviders` 等接口类型而不会产生 `ohpm` 循环依赖。
 
 ## 发布到鸿蒙手机

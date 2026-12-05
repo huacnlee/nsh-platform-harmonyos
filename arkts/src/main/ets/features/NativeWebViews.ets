@@ -3,43 +3,15 @@ import { FrameCallback, UIContext } from "@ohos.arkui.UIContext";
 import { BuilderNode } from "@ohos.arkui.node";
 import picker from "@ohos.file.picker";
 import webview from "@ohos.web.webview";
-import { NshRuntimeContext } from "./NativeEditors";
+import {
+  NshRuntimeContext,
+  WebCommand,
+  WebHeader,
+  WebSettings,
+  WebViewsDriver,
+} from "../core/NshRuntimeTypes";
 
-export interface WebSettings {
-  sharedCookies: boolean;
-  clearCookies: boolean;
-  targetId: number;
-  windowId?: number | null;
-  url?: string | null;
-  html?: string | null;
-  htmlBaseUrl?: string | null;
-  loadGeneration: number;
-  javaScriptEnabled: boolean;
-  scrollEnabled: boolean;
-  zoomable: boolean;
-  userAgent?: string | null;
-  injectedJavascript?: string | null;
-  documentStartScript: string;
-  urlSchemes: string[];
-}
-
-export interface WebHeader {
-  headerKey: string;
-  headerValue: string;
-}
-
-export interface WebCommand {
-  targetId: number;
-  kind: string;
-  url?: string | null;
-  headers?: WebHeader[] | null;
-  script?: string | null;
-  x?: number | null;
-  y?: number | null;
-  requestId?: string | null;
-  downloadId?: string | null;
-  path?: string | null;
-}
+export { WebCommand, WebHeader, WebSettings };
 
 let webEngineInitialized = false;
 let webComponentMounted = false;
@@ -1360,7 +1332,7 @@ class WebEntry {
   }
 }
 
-export class NativeWebViews {
+export class NativeWebViews implements WebViewsDriver {
   private entries: Map<number, WebEntry> = new Map();
 
   private retryQuarantined(context: NshRuntimeContext): void {

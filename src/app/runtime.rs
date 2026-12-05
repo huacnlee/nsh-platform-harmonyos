@@ -181,6 +181,7 @@ pub(crate) enum Message {
     CompositeDemand,
     VideoRetired(u64),
     VideoUi(u64, crate::media::video::UiState),
+    #[cfg(feature = "webview")]
     WebEvalResult {
         target_id: u32,
         key: String,
@@ -761,6 +762,7 @@ impl State {
                     engine.control().shaders_unavailable();
                 }
             }
+            #[cfg(feature = "webview")]
             Message::WebEvalResult {
                 target_id,
                 key,
@@ -1158,12 +1160,12 @@ impl BootedEngine {
         let environment = Environment {
             os: Os::Android,
             platform: Some(crate::PLATFORM),
-            clipboard_images: Some(true),
-            clipboard_write_result: true,
+            clipboard_images: Some(cfg!(feature = "clipboard")),
+            clipboard_write_result: cfg!(feature = "clipboard"),
             canvas_render: true,
-            webview_requests: true,
-            web_input: true,
-            web_evaluate: true,
+            webview_requests: cfg!(feature = "webview"),
+            web_input: cfg!(feature = "webview"),
+            web_evaluate: cfg!(feature = "webview"),
             notifications: true,
             file_requests: true,
             audio: true,

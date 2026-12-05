@@ -9,8 +9,6 @@ import {
 } from "@kit.AbilityKit";
 import { accessibility } from "@kit.AccessibilityKit";
 import { NodeContent, window } from "@kit.ArkUI";
-import { fileIo as fs, picker } from "@kit.CoreFileKit";
-import { photoAccessHelper } from "@kit.MediaLibraryKit";
 import { FrameNode } from "@ohos.arkui.node";
 import { UIContext } from "@ohos.arkui.UIContext";
 import deviceInfo from "@ohos.deviceInfo";
@@ -24,19 +22,24 @@ import {
   EditorReceipt,
   MenuActionPayload,
   NshRuntimeContext,
+  PickedDescriptor,
+  PickerDriver,
+  SpeechDriver,
+  SpeechReply,
+  SystemReply,
+  SystemRequest,
   WebEventPayload,
-} from "./NativeEditors";
+} from "./NshRuntimeTypes";
 import { Batch, NshPlugin } from "./NshPlugin";
 import { NativeTabBar, TabBarContext } from "./NativeTabBar";
 import { createFrameSource, FrameCallbacks, FrameRequest } from "./NativeFrames";
 
 import { NativeAlertOptions, showNativeAlert } from "./NativeAlerts";
-import { isDesktopDevice, NativeDesktop } from "./NativeDesktop";
-import { initDefaultPlatformProviders } from "./DefaultPlatformProviders";
-import { getPlatformProviders } from "./PlatformProviders";
+import { isDesktopDevice, NativeDesktop } from "../desktop/NativeDesktop";
+import { createPicker, createSpeech } from "./NshFeatures";
+import { getPlatformProviders } from "../providers/PlatformProviders";
 import { startAbilityForResult } from "./NativeExtensions";
-import { NativeSpeech, SpeechReply } from "./NativeSpeech";
-import { NativeSystem, SystemReply, SystemRequest } from "./NativeSystem";
+import { NativeSystem } from "./NativeSystem";
 
 interface AvoidRectPayload {
   left: number;
@@ -92,11 +95,6 @@ interface HostCommandPayload {
   filters?: string[];
   url?: string;
   orientations?: number;
-}
-
-interface PickedDescriptor {
-  fd: number;
-  name: string;
 }
 
 interface NshNativeModule {
@@ -563,7 +561,8 @@ class HostSession {
   private readonly windowId: number;
   private readonly runtimeContext: ComponentRuntimeContext;
   private readonly system: NativeSystem;
-  private readonly speech: NativeSpeech;
+  private readonly speech?: SpeechDriver;
+  private readonly picker?: PickerDriver;
   private readonly desktop?: NativeDesktop;
   private readonly isDesktop: boolean;
   private readonly plugin: NshPlugin = new NshPlugin();
@@ -768,7 +767,6 @@ class HostSession {
     this.lastFontSizeScale = config?.fontSizeScale ?? 1.0;
     this.lastLanguage = language;
     this.fontId = config?.fontId ?? "";
-    initDefaultPlatformProviders();
     const platformProviders = getPlatformProviders();
     this.sessionId = mod.nshCreateSession(
       {
@@ -814,7 +812,8 @@ class HostSession {
         this.mod.nshServiceEvent(this.sessionId, key, event),
       );
       this.system = system;
-      this.speech = new NativeSpeech(abilityContext);
+      this.speech = createSpeech(abilityContext);
+      this.picker = createPicker();
       this.isDesktop = isDesktopDevice(deviceInfo.deviceType);
       if (this.isDesktop) {
         this.desktop = new NativeDesktop(
@@ -1002,7 +1001,7 @@ class HostSession {
       } catch {}
     }
     this.desktop?.close();
-    this.speech.close();
+    this.speech?.close();
     this.system.close();
     try {
       this.updateCursor("auto");
@@ -1412,24 +1411,28 @@ class HostSession {
     }
     if (command.kind === "speech-start") {
       const key = command.openId ?? 0;
-      this.speech
-        .start(key, command.text, command.enabled ?? true, (event: SpeechReply): void => {
-          if (!this.closed) {
-            this.mod.nshSpeechEvent(this.sessionId, key, event);
-          }
-        })
-        .catch((error: Error) => console.error(`NSH speech start: ${error}`));
+      if (this.speech) {
+        this.speech
+          .start(key, command.text, command.enabled ?? true, (event: SpeechReply): void => {
+            if (!this.closed) {
+              this.mod.nshSpeechEvent(this.sessionId, key, event);
+            }
+          })
+          .catch((error: Error) => console.error(`NSH speech start: ${error}`));
+      } else if (!this.closed) {
+        this.mod.nshSpeechEvent(this.sessionId, key, { phase: "end", error: "unavailable" });
+      }
       return;
     }
     if (command.kind === "speech-stop") {
       this.speech
-        .stop(command.openId ?? 0, false)
+        ?.stop(command.openId ?? 0, false)
         .catch((error: Error) => console.error(`NSH speech stop: ${error}`));
       return;
     }
     if (command.kind === "speech-abort") {
       this.speech
-        .stop(command.openId ?? 0, true)
+        ?.stop(command.openId ?? 0, true)
         .catch((error: Error) => console.error(`NSH speech abort: ${error}`));
       return;
     }
@@ -1572,31 +1575,15 @@ class HostSession {
     if (command.kind === "pick-images") {
       const pickId = command.openId ?? 0;
       const limit = Math.max(1, Math.min(100, command.limit ?? 1));
-      try {
-        const photoPicker = new photoAccessHelper.PhotoViewPicker();
-        const options = new photoAccessHelper.PhotoSelectOptions();
-        options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
-        options.maxSelectNumber = limit;
-        photoPicker
-          .select(options)
-          .then((result: photoAccessHelper.PhotoSelectResult): void => {
-            if (!this.closed) {
-              this.deliverPickedUris(pickId, result?.photoUris ?? [], limit, "image");
-            }
-          })
-          .catch((): void => {
-            if (!this.closed) {
-              try {
-                this.mod.nshPickImagesResult(this.sessionId, pickId, []);
-              } catch {}
-            }
-          });
-      } catch {
-        if (!this.closed) {
-          try {
-            this.mod.nshPickImagesResult(this.sessionId, pickId, []);
-          } catch {}
-        }
+      const deliver = (files: PickedDescriptor[]): void => {
+        try {
+          this.mod.nshPickImagesResult(this.sessionId, pickId, files);
+        } catch {}
+      };
+      if (this.picker) {
+        this.picker.pickImages(limit, (): boolean => this.closed, deliver);
+      } else if (!this.closed) {
+        deliver([]);
       }
       return;
     }
@@ -1604,72 +1591,21 @@ class HostSession {
     if (command.kind === "pick-files") {
       const pickId = command.openId ?? 0;
       const limit = Math.max(1, Math.min(100, command.limit ?? 1));
-      try {
-        const documentPicker = new picker.DocumentViewPicker(this.abilityContext);
-        const options = new picker.DocumentSelectOptions();
-        options.maxSelectNumber = limit;
-        if (command.filters && command.filters.length > 0) {
-          options.fileSuffixFilters = command.filters;
-        }
-        documentPicker
-          .select(options)
-          .then((uris: Array<string>): void => {
-            if (!this.closed) {
-              this.deliverPickedUris(pickId, uris ?? [], limit, "file");
-            }
-          })
-          .catch((): void => {
-            if (!this.closed) {
-              try {
-                this.mod.nshPickImagesResult(this.sessionId, pickId, []);
-              } catch {}
-            }
-          });
-      } catch {
-        if (!this.closed) {
-          try {
-            this.mod.nshPickImagesResult(this.sessionId, pickId, []);
-          } catch {}
-        }
-      }
-    }
-  }
-
-  private deliverPickedUris(
-    pickId: number,
-    uris: Array<string>,
-    limit: number,
-    prefix: string,
-  ): void {
-    if (this.closed) {
-      return;
-    }
-    const handles: fs.File[] = [];
-    const files: PickedDescriptor[] = [];
-    try {
-      for (let i = 0; i < uris.length && i < limit; i++) {
+      const deliver = (files: PickedDescriptor[]): void => {
         try {
-          const file = fs.openSync(uris[i], fs.OpenMode.READ_ONLY);
-          handles.push(file);
-          const rawName = uris[i].split("/").pop() ?? `${prefix}_${i}`;
-          let name = rawName;
-          try {
-            name = decodeURIComponent(rawName);
-          } catch {}
-          files.push({ fd: file.fd, name });
-        } catch (error) {
-          console.warn(`NSH picked ${prefix}: ${String(error)}`);
-        }
-      }
-      // Rust retains independent descriptors synchronously; bytes are read on its worker.
-      if (!this.closed) {
-        this.mod.nshPickImagesResult(this.sessionId, pickId, files);
-      }
-    } finally {
-      for (const file of handles) {
-        try {
-          fs.closeSync(file);
+          this.mod.nshPickImagesResult(this.sessionId, pickId, files);
         } catch {}
+      };
+      if (this.picker) {
+        this.picker.pickFiles(
+          this.abilityContext,
+          limit,
+          command.filters,
+          (): boolean => this.closed,
+          deliver,
+        );
+      } else if (!this.closed) {
+        deliver([]);
       }
     }
   }

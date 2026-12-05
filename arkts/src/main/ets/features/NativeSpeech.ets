@@ -1,21 +1,16 @@
-import { SystemReply } from "./NativeSystem";
 import { abilityAccessCtrl, common } from "@kit.AbilityKit";
 import audio from "@ohos.multimedia.audio";
 import i18n from "@ohos.i18n";
+import { SpeechDriver, SpeechReply } from "../core/NshRuntimeTypes";
 import {
   defaultMapSpeechError,
   getPlatformProviders,
   NshSpeechEngine,
   NshSpeechListener,
   NshSpeechRecognitionResult,
-} from "./PlatformProviders";
+} from "../providers/PlatformProviders";
 
-export interface SpeechReply extends SystemReply {
-  phase: string;
-  text?: string;
-  final?: boolean;
-  error?: string;
-}
+export { SpeechReply };
 
 const STOP_TIMEOUT_MS = 3000;
 
@@ -125,7 +120,7 @@ class Recognition {
   }
 }
 
-export class NativeSpeech {
+export class NativeSpeech implements SpeechDriver {
   private readonly context: common.UIAbilityContext;
   private current?: Recognition;
   private teardown: Promise<void> = Promise.resolve();

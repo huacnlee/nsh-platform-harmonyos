@@ -1,8 +1,8 @@
 import { common } from "@kit.AbilityKit";
-import type { SystemRequest, SystemReply } from "./NativeSystem";
-import { getPlatformProviders } from "./PlatformProviders";
+import type { ShareDriver, SystemReply, SystemRequest } from "../core/NshRuntimeTypes";
+import { getPlatformProviders } from "../providers/PlatformProviders";
 
-export class NativeShare {
+export class NativeShare implements ShareDriver {
   private readonly pending: Map<number, () => void> = new Map();
 
   async show(

@@ -224,6 +224,8 @@ pub(crate) struct ModuleMeta {
     pub(crate) meta: HarmonyMeta,
     /// Whether `nsh-extra` is resolved with its `speech` feature enabled.
     pub(crate) speech_enabled: bool,
+    /// Whether `nsh-extra` is resolved with its `share` feature enabled.
+    pub(crate) share_enabled: bool,
     /// Optional `nsh-core` / `nsh-base` features enabled in the dependency graph.
     pub(crate) crate_features: CrateFeatures,
     owners: BTreeMap<String, String>,
@@ -372,6 +374,9 @@ impl ModuleMeta {
             let is_extra_speech = name == "nsh-extra" && enabled.contains(&"speech");
             if is_extra_speech {
                 collected.speech_enabled = true;
+            }
+            if name == "nsh-extra" && enabled.contains(&"share") {
+                collected.share_enabled = true;
             }
             if name == "nsh-core" {
                 collected.crate_features.shader |= enabled.contains(&"shader");

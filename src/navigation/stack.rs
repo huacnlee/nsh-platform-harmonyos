@@ -473,6 +473,7 @@ impl Screen {
     pub(crate) fn is_unanimated(&self) -> bool {
         self.motion.borrow().is_none() && self.shader.borrow().is_none()
     }
+    #[cfg(feature = "webview")]
     pub(crate) fn is_entering(&self) -> bool {
         !self.popped.get()
             && (self
@@ -486,6 +487,7 @@ impl Screen {
                     .as_ref()
                     .is_some_and(|nav| !nav.backwards && nav.running()))
     }
+    #[cfg(feature = "webview")]
     pub(crate) fn when_settled(&self, callback: impl FnOnce(bool) + 'static) {
         if self.is_entering() {
             self.on_settled.borrow_mut().push(Box::new(callback));

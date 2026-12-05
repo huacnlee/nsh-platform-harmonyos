@@ -5,10 +5,15 @@ import { BuilderNode, ComponentContent, FrameNode, NodeContent } from "@ohos.ark
 import { UIContext } from "@ohos.arkui.UIContext";
 import display from "@ohos.display";
 import pointer from "@ohos.multimodalInput.pointer";
-import { NativeMenuCleanup } from "./NativeMenus";
-import { syncActiveEditorImeCursor } from "./NativeEditors";
+import { NativeMenuCleanup } from "../core/NativeMenus";
+import { createTray, syncEditorImeCursor } from "../core/NshFeatures";
 import { fnv1a64Hex, splitMenuGroups, type WireMenuItem } from "./DesktopMenuUtils";
-import { NativeTray, type NativeTrayHost, type TrayCommand, type WireTrayIcon } from "./NativeTray";
+import {
+  type NativeTrayHost,
+  type TrayCommand,
+  type TrayDriver,
+  type WireTrayIcon,
+} from "../core/NshRuntimeTypes";
 import {
   NSH_SUBWINDOW_BRIDGE_KEY,
   NSH_SUBWINDOW_ROUTE,
@@ -829,7 +834,7 @@ class SubWindowHost {
       });
     }
     this.syncState();
-    syncActiveEditorImeCursor();
+    syncEditorImeCursor();
   };
 
   private readonly onStatusChange = (status: window.WindowStatusType): void => {
@@ -841,7 +846,7 @@ class SubWindowHost {
     if (this.titleBarHidden && !this.frameNone) {
       this.syncTitleBar();
     }
-    syncActiveEditorImeCursor();
+    syncEditorImeCursor();
     this.owner.notifySubWindowLifecycleChanged();
   };
 
@@ -891,7 +896,7 @@ class SubWindowHost {
     if (resyncTitleBar && this.titleBarHidden && !this.frameNone) {
       this.syncTitleBar();
     }
-    syncActiveEditorImeCursor();
+    syncEditorImeCursor();
     this.owner.notifySubWindowLifecycleChanged();
   };
 
@@ -2121,11 +2126,19 @@ export class NativeDesktop {
   private readonly attachNativeNodeCb?: (targetId: number, content: FrameNode | null) => boolean;
   private readonly retireNativeNodeCb?: (targetId: number) => boolean;
   private readonly onSubWindowLifecycleChanged?: () => void;
-  private readonly tray: NativeTray;
+  private readonly tray?: TrayDriver;
+
+  private trayIsAdded(): boolean {
+    return this.tray ? this.tray.isAdded() : false;
+  }
+
+  private traySettled(): Promise<void> {
+    return this.tray ? this.tray.settled() : Promise.resolve();
+  }
 
   private readonly onWindowRectChange = (_data: window.RectChangeOptions): void => {
     this.syncWindowState();
-    syncActiveEditorImeCursor();
+    syncEditorImeCursor();
     try {
       const displayId = this.mainWindow.getWindowProperties().displayId;
       if (displayId !== undefined && displayId !== this.lastDisplayId) {
@@ -2291,7 +2304,7 @@ export class NativeDesktop {
       },
       emit: (kind: string, payload: string): void => this.emit(kind, payload),
     };
-    this.tray = new NativeTray(abilityContext, trayHost);
+    this.tray = createTray(abilityContext, trayHost);
     try {
       this.lastDisplayId = mainWindow.getWindowProperties().displayId;
     } catch {}
@@ -2359,16 +2372,16 @@ export class NativeDesktop {
     if (
       !this.closed &&
       this.subWindows.size === 0 &&
-      this.tray.isAdded() &&
+      this.trayIsAdded() &&
       (this.hiddenByApp || this.mainParked) &&
       !this.hiddenByAbility
     ) {
       this.enqueueMain(async (): Promise<void> => {
-        await this.tray.settled();
+        await this.traySettled();
         if (
           this.closed ||
           this.subWindows.size > 0 ||
-          !this.tray.isAdded() ||
+          !this.trayIsAdded() ||
           (!this.hiddenByApp && !this.mainParked) ||
           this.hiddenByAbility
         ) {
@@ -2377,7 +2390,7 @@ export class NativeDesktop {
         try {
           await this.abilityContext.hideAbility();
           this.hiddenByAbility = true;
-          if (!this.tray.isAdded() || this.subWindows.size > 0) {
+          if (!this.trayIsAdded() || this.subWindows.size > 0) {
             await this.transitionAbilityToMinimizedMainAsync();
           }
           if (!this.mainParked) {
@@ -2510,10 +2523,10 @@ export class NativeDesktop {
         this.updateMenuBar(cmd.visible === true, cmd.targetId, cmd.items ?? [], cmd.openIndex);
         break;
       case "setTray":
-        this.tray.enqueueSet(cmd);
+        this.tray?.enqueueSet(cmd);
         break;
       case "removeTray":
-        this.tray.enqueueRemove();
+        this.tray?.enqueueRemove();
         break;
       case "setTouchableAreas":
         if (cmd.windowId !== undefined) {
@@ -2559,14 +2572,14 @@ export class NativeDesktop {
       case "quit":
         this.removeMenuBar();
         this.closePopupMenuOnly();
-        this.tray.removeSync();
+        this.tray?.removeSync();
         this.closeAllSubWindows();
         this.abilityContext.terminateSelf().catch((): void => {});
         break;
       case "restart":
         this.removeMenuBar();
         this.closePopupMenuOnly();
-        this.tray.removeSync();
+        this.tray?.removeSync();
         this.closeAllSubWindows();
         try {
           const bundleName = this.abilityContext.abilityInfo?.bundleName ?? "";
@@ -2813,7 +2826,7 @@ export class NativeDesktop {
     this.closePopupMenuOnly();
     void this.popupMenus.settled();
     this.closeAllSubWindows();
-    this.tray.removeSync();
+    this.tray?.removeSync();
     try {
       this.mainWindow.off("windowRectChange", this.onWindowRectChange);
     } catch {}
@@ -3162,7 +3175,7 @@ export class NativeDesktop {
         return;
       }
       try {
-        await this.tray.settled();
+        await this.traySettled();
         if (gen !== this.trayMenuSuppressGen || this.closed || (!this.hiddenByApp && !this.mainParked)) {
           return;
         }
@@ -3176,7 +3189,7 @@ export class NativeDesktop {
           }
           return;
         }
-        if (this.tray.isAdded()) {
+        if (this.trayIsAdded()) {
           let mainShowing = false;
           try {
             mainShowing = this.mainWindow.isWindowShowing();
@@ -3185,7 +3198,7 @@ export class NativeDesktop {
             try {
               await this.abilityContext.hideAbility();
               this.hiddenByAbility = true;
-              if (!this.tray.isAdded() || this.subWindows.size > 0) {
+              if (!this.trayIsAdded() || this.subWindows.size > 0) {
                 await this.transitionAbilityToMinimizedMainAsync();
               }
             } catch {
@@ -3346,7 +3359,7 @@ export class NativeDesktop {
     let showedAbility = false;
     let activationWait: Promise<void> | undefined = undefined;
     await this.enqueueMain(async (): Promise<void> => {
-      await this.tray.settled();
+      await this.traySettled();
       if (this.closed) {
         return;
       }
@@ -3394,7 +3407,7 @@ export class NativeDesktop {
   }
 
   private async hideMainWindowAsync(): Promise<void> {
-    await this.tray.settled();
+    await this.traySettled();
     if (this.closed || this.mainParked) {
       return;
     }
@@ -3402,11 +3415,11 @@ export class NativeDesktop {
     this.hiddenByAbility = false;
     this.closePopupMenuOnly();
     this.closeMenuBarDropdown(false);
-    if (this.subWindows.size === 0 && this.tray.isAdded()) {
+    if (this.subWindows.size === 0 && this.trayIsAdded()) {
       try {
         await this.abilityContext.hideAbility();
         this.hiddenByAbility = true;
-        if (!this.tray.isAdded() || this.subWindows.size > 0) {
+        if (!this.trayIsAdded() || this.subWindows.size > 0) {
           await this.transitionAbilityToMinimizedMainAsync();
         }
         this.visible = false;
@@ -3424,7 +3437,7 @@ export class NativeDesktop {
   }
 
   private async revealMainWindowAsync(): Promise<void> {
-    await this.tray.settled();
+    await this.traySettled();
     if (this.closed || this.mainParked) {
       return;
     }
@@ -3447,7 +3460,7 @@ export class NativeDesktop {
         } catch {}
       }
       if (!restored || this.isMainWindowCurrentlyMinimized()) {
-        if (this.tray.isAdded()) {
+        if (this.trayIsAdded()) {
           await this.showAbilityInternal();
         }
         if (this.isMainWindowCurrentlyMinimized()) {
@@ -3585,7 +3598,7 @@ export class NativeDesktop {
     this.lastWindowStateJson = "";
     this.lastTitleBarJson = "";
     this.enqueueMain(async (): Promise<void> => {
-      await this.tray.settled();
+      await this.traySettled();
       if (!this.mainParked || this.closed) {
         return;
       }
@@ -3603,11 +3616,11 @@ export class NativeDesktop {
         this.backgroundOverridden = false;
         this.applyOpaqueBackground();
       }
-      if (!hasOpenSubWindows && this.subWindows.size === 0 && this.tray.isAdded()) {
+      if (!hasOpenSubWindows && this.subWindows.size === 0 && this.trayIsAdded()) {
         try {
           await this.abilityContext.hideAbility();
           this.hiddenByAbility = true;
-          if (!this.tray.isAdded() || this.subWindows.size > 0) {
+          if (!this.trayIsAdded() || this.subWindows.size > 0) {
             await this.transitionAbilityToMinimizedMainAsync();
           }
           return;
@@ -3632,7 +3645,7 @@ export class NativeDesktop {
       return;
     }
     this.enqueueMain(async (): Promise<void> => {
-      await this.tray.settled();
+      await this.traySettled();
       if (this.mainParked || this.closed) {
         return;
       }
