@@ -42,6 +42,7 @@ const EDITOR_PARTS: &[&str] = &[
     "diff",
     "rich_editor",
     "fields",
+    "pickers",
     "command",
     "combobox",
     "select",
@@ -217,16 +218,21 @@ pub(crate) struct JsBundleHints {
 
 impl JsBundleHints {
     fn scan(&mut self, code: &str) {
-        if code.contains("(\"input\"") || code.contains("('input'") {
+        if code.contains("(\"input\"") || code.contains("('input'") || code.contains("(`input`") {
             self.uses_input = true;
         }
         if code.contains("\"selectable\"")
             || code.contains("'selectable'")
+            || code.contains("`selectable`")
             || code.contains("selectable:")
         {
             self.uses_selectable = true;
         }
-        if code.contains("\"onPaste\"") || code.contains("'onPaste'") || code.contains("onPaste:") {
+        if code.contains("\"onPaste\"")
+            || code.contains("'onPaste'")
+            || code.contains("`onPaste`")
+            || code.contains("onPaste:")
+        {
             self.uses_paste_prop = true;
         }
     }
@@ -290,6 +296,11 @@ impl RustSourceHints {
                 continue;
             }
             if contains_ident_call(line, "input")
+                || contains_ident_followed_by(line, "Input", "::", false)
+                || contains_ident_call(line, "editor")
+                || contains_ident_call(line, "select")
+                || contains_ident_call(line, "command")
+                || contains_ident_call(line, "terminal")
                 || contains_any(
                     line,
                     &[
@@ -297,19 +308,45 @@ impl RustSourceHints {
                         "TextField",
                         "SearchField",
                         "NumberField",
+                        "NumberInput",
+                        "number_input",
                         "TimeField",
+                        "time_field",
+                        "DatePicker",
+                        "date_picker",
                         "OtpInput",
+                        "otp_input",
                         "Combobox",
+                        "combobox",
                         "CommandPalette",
+                        "CommandProps",
+                        "CommandElement",
+                        "CommandEntry",
+                        "CommandGroup",
+                        "CommandItem",
+                        "SelectProps",
+                        "SelectElement",
+                        "SelectItem",
+                        "SelectEntry",
+                        "SelectGroup",
+                        "SelectValue",
                         "ColorPicker",
+                        "color_picker",
+                        "ColorField",
+                        "color_field",
                         "EmojiPicker",
+                        "emoji_picker",
                         "DiffView",
+                        "diff_view",
                         "RichEditor",
+                        "rich_editor",
                         "Terminal",
                         "Editor::",
+                        "EditorProps",
+                        "EditorElement",
                         "editor::",
-                        "rich_editor::",
                         "fields::",
+                        "term::",
                     ],
                 )
             {
@@ -323,16 +360,29 @@ impl RustSourceHints {
                     "Clipboard",
                     ".selectable(",
                     ".on_paste(",
+                    "PasteEvent",
+                    "PasteBehavior",
                     "TextView",
+                    "text_view",
                     "DataTable",
-                    "text_view::",
-                    "data_table::",
+                    "data_table",
                 ],
             ) {
                 self.clipboard = true;
             }
             if contains_ident_call(line, "web_view")
-                || contains_any(line, &["WebView", "ViewKind::WebView", "WebProps"])
+                || contains_ident_call(line, "web_view_html")
+                || contains_any(
+                    line,
+                    &[
+                        "WebView",
+                        "ViewKind::WebView",
+                        "WebProps",
+                        "web_view_available",
+                        "web_evaluate_available",
+                        "web_input_available",
+                    ],
+                )
             {
                 self.webview = true;
             }
@@ -341,6 +391,9 @@ impl RustSourceHints {
                 &[
                     "show_notification",
                     "notification_permission",
+                    "close_notification",
+                    "close_all_notifications",
+                    "next_notification_press",
                     "cancel_notification",
                     "set_badge",
                     "on_notification",
@@ -354,8 +407,12 @@ impl RustSourceHints {
                 &[
                     "pick_images",
                     "pick_files",
+                    "pick_paths",
+                    "pick_save_path",
                     "open_file_dialog",
                     "save_file_dialog",
+                    "OpenDialog",
+                    "SaveDialog",
                     "FileRequest",
                     "PickRequest",
                     "FilePickRequest",
@@ -363,7 +420,19 @@ impl RustSourceHints {
             ) {
                 self.picker = true;
             }
-            if contains_any(line, &["SetTray", "set_tray", "Tray::", "TrayOptions"]) {
+            if contains_ident_call(line, "tray")
+                || contains_any(
+                    line,
+                    &[
+                        "SetTray",
+                        "set_tray",
+                        "Tray::",
+                        "TrayOptions",
+                        "TrayTitleRun",
+                        "TrayClickEvent",
+                    ],
+                )
+            {
                 self.tray = true;
             }
             if contains_any(line, &["move_to_trash", "MoveToTrash"]) {
@@ -378,14 +447,20 @@ fn contains_any(haystack: &str, needles: &[&str]) -> bool {
 }
 
 fn contains_ident_call(haystack: &str, ident: &str) -> bool {
+    contains_ident_followed_by(haystack, ident, "(", true)
+}
+
+fn contains_ident_followed_by(haystack: &str, ident: &str, suffix: &str, reject_dot: bool) -> bool {
     let bytes = haystack.as_bytes();
-    let needle = format!("{ident}(");
+    let needle = format!("{ident}{suffix}");
     let mut offset = 0;
     while let Some(pos) = haystack[offset..].find(&needle) {
         let abs = offset + pos;
-        let preceded_by_ident =
-            abs > 0 && (bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
-        if !preceded_by_ident {
+        let preceded = abs > 0
+            && (bytes[abs - 1].is_ascii_alphanumeric()
+                || bytes[abs - 1] == b'_'
+                || (reject_dot && bytes[abs - 1] == b'.'));
+        if !preceded {
             return true;
         }
         offset = abs + needle.len();
@@ -762,12 +837,12 @@ impl Plan {
             if crates.highlight {
                 self.features.insert("highlight");
             }
-        }
-        if crates.editor || crates.rich_editor || crates.term {
-            self.host.editors = true;
-            self.host.clipboard = true;
-            self.programmatic_clipboard_only = false;
-            self.features.insert("clipboard");
+            if crates.editor || crates.rich_editor || crates.term {
+                self.host.editors = true;
+                self.host.clipboard = true;
+                self.programmatic_clipboard_only = false;
+                self.features.insert("clipboard");
+            }
         }
         self.features.len() != before
     }
@@ -1378,5 +1453,136 @@ mod tests {
         assert_eq!(plan.backend_features(), vec!["js"]);
         assert!(matches!(plan.ui, UiRegistration::Parts(ref parts) if parts.contains(&"core")));
         assert_eq!(plan.host, HostFeatures::none());
+    }
+
+    #[test]
+    fn minified_release_bundle_backtick_hints_keep_editors_and_clipboard() {
+        let input =
+            analyze_code(r#"import{element as r,mount as s}from"nsh:rt";s(()=>r(`input`));"#);
+        assert!(input.host.editors);
+        assert!(input.host.clipboard);
+        assert!(input.backend_features().contains(&"clipboard"));
+
+        let selectable = analyze_code(
+            r#"import{element as r,prop as a}from"nsh:rt";let e=r(`text`);a(e,`selectable`,!0);"#,
+        );
+        assert!(selectable.host.clipboard);
+        assert!(!selectable.host.editors);
+        assert!(selectable.backend_features().contains(&"clipboard"));
+
+        let paste = analyze_code(
+            r#"import{element as r,prop as a}from"nsh:rt";let e=r(`view`);a(e,`onPaste`,()=>{});"#,
+        );
+        assert!(paste.host.clipboard);
+        assert!(!paste.host.editors);
+        assert!(paste.backend_features().contains(&"clipboard"));
+
+        let clean = analyze_code(
+            r#"import{element as r,text as o}from"nsh:rt";r(`view`);o(`Enter input`);"#,
+        );
+        assert_eq!(clean.host, HostFeatures::none());
+    }
+
+    #[test]
+    fn rust_app_ignores_default_nsh_base_crate_features_for_editors_and_clipboard() {
+        let mut plan = Plan::for_rust_app(None, &[]);
+        let defaults = CrateFeatures {
+            editor: true,
+            rich_editor: true,
+            plot: true,
+            term: true,
+            highlight: true,
+            ..Default::default()
+        };
+        assert!(!plan.merge_crate_features(&defaults));
+        assert_eq!(plan.backend_features(), Vec::<&str>::new());
+        assert_eq!(plan.host, HostFeatures::none());
+
+        let mut opt_in = Plan::for_rust_app(None, &[]);
+        assert!(opt_in.merge_crate_features(&CrateFeatures {
+            emoji_picker: true,
+            ..Default::default()
+        }));
+        assert_eq!(opt_in.backend_features(), vec!["clipboard", "emoji-picker"]);
+        assert!(opt_in.host.editors);
+        assert!(opt_in.host.clipboard);
+
+        let mut tsx = analyze_code(
+            r#"import { element, mount } from "nsh:rt"; mount(() => element("view"));"#,
+        );
+        assert!(tsx.merge_crate_features(&CrateFeatures {
+            editor: true,
+            ..Default::default()
+        }));
+        assert!(tsx.backend_features().contains(&"editor"));
+        assert!(tsx.backend_features().contains(&"clipboard"));
+        assert!(tsx.host.editors);
+        assert!(tsx.host.clipboard);
+    }
+
+    #[test]
+    fn pickers_part_enables_editors_and_clipboard() {
+        for component in ["TimeField", "DatePicker"] {
+            let plan = analyze_code(&format!(
+                r#"import {{ {component} }} from "nsh/base"; {component};"#
+            ));
+            assert_eq!(plan.ui, UiRegistration::Parts(vec!["core", "pickers"]));
+            assert!(plan.host.editors, "{component} must keep NativeEditors");
+            assert!(plan.host.clipboard, "{component} must keep clipboard");
+            assert!(plan.backend_features().contains(&"clipboard"));
+        }
+    }
+
+    #[test]
+    fn rust_source_scanner_covers_nsh_08_apis_without_method_false_positives() {
+        for (expected, snippet) in [
+            (
+                "picker",
+                "fn f() { let _ = pick_paths(OpenDialog::files()); let _ = pick_save_path(SaveDialog::new()); }",
+            ),
+            (
+                "notifications",
+                "fn f() { close_notification(\"id\"); close_all_notifications(); let _ = next_notification_press(); }",
+            ),
+            (
+                "editors",
+                "fn f() { let _ = (number_input(), otp_input(), time_field(), date_picker(), select(), combobox(), color_field(), color_picker(), emoji_picker(), diff_view(), rich_editor(), terminal(), command(), editor()); }",
+            ),
+            (
+                "clipboard",
+                "fn f() { let _ = (text_view(\"hi\"), data_table()); }",
+            ),
+            (
+                "webview",
+                "fn f() { let _ = (web_view_html(\"<p>hi</p>\"), web_view_available()); }",
+            ),
+            ("tray", "fn f() { let _ = tray().tooltip(\"t\"); }"),
+        ] {
+            let mut hints = RustSourceHints::default();
+            hints.scan_code(snippet);
+            match expected {
+                "picker" => assert!(hints.picker, "{snippet}"),
+                "notifications" => assert!(hints.notifications, "{snippet}"),
+                "editors" => assert!(hints.editors, "{snippet}"),
+                "clipboard" => assert!(hints.clipboard, "{snippet}"),
+                "webview" => assert!(hints.webview, "{snippet}"),
+                "tray" => assert!(hints.tray, "{snippet}"),
+                _ => unreachable!(),
+            }
+        }
+
+        let mut clean = RustSourceHints::default();
+        clean.scan_code(
+            "use nsh_core::prelude::*;\n\
+             use nsh_base::theme;\n\
+             fn app() -> impl IntoElement {\n\
+                 let _ = alert_dialog().input(AlertDialogInput::new());\n\
+                 let _ = items.select(0);\n\
+                 let _ = std::process::Command::new(\"ls\");\n\
+                 let count = signal(0_u32);\n\
+                 view().bg(move || theme().background).child(text(move || format!(\"Count: {}\", count.get())))\n\
+             }",
+        );
+        assert_eq!(clean, RustSourceHints::default());
     }
 }
