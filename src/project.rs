@@ -2250,6 +2250,12 @@ mod tests {
         let index_source = fs::read_to_string(&index).unwrap();
         assert!(index_source.contains("if (false) {\n      prepareWebEngine();"));
         assert!(index_source.contains("KeyboardAvoidMode.NONE"));
+        let entry_ability = fs::read_to_string(join_relative(
+            &out,
+            "entry/src/main/ets/entryability/EntryAbility.ets",
+        ))
+        .unwrap();
+        assert!(entry_ability.contains("setWindowLayoutFullScreen(true)"));
         let app = fs::read_to_string(join_all(&out, ["AppScope", "app.json5"])).unwrap();
         assert!(
             app.contains("\"bundleName\": \"com.example.counter\""),

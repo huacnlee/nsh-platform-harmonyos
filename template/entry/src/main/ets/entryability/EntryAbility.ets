@@ -1,5 +1,6 @@
 import { UIAbility, Want } from "@kit.AbilityKit";
 import { window } from "@kit.ArkUI";
+import { deviceInfo } from "@kit.BasicServicesKit";
 import { onAbilityWant, onLaunchWant, onNotificationWant } from "@nsh/harmonyos";
 
 export default class EntryAbility extends UIAbility {
@@ -46,6 +47,22 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
-    windowStage.loadContent("pages/Index");
+    try {
+      windowStage
+        .loadContent("pages/Index")
+        .then((): void => {
+          const deviceType = (deviceInfo.deviceType ?? "").trim();
+          if (deviceType === "2in1" || deviceType === "pc" || deviceType === "desktop") {
+            return;
+          }
+          try {
+            windowStage
+              .getMainWindowSync()
+              .setWindowLayoutFullScreen(true)
+              .catch((): void => {});
+          } catch {}
+        })
+        .catch((): void => {});
+    } catch {}
   }
 }
