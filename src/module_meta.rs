@@ -6,6 +6,7 @@
 //! ```toml
 //! [package.metadata.nsh.features.camera.harmonyos]
 //! querySchemes = ["weixin"]
+//! backgroundModes = ["audioPlayback"]
 //!
 //! [[package.metadata.nsh.features.camera.harmonyos.permissions]]
 //! name = "ohos.permission.CAMERA" # or bare "CAMERA"
@@ -140,6 +141,8 @@ pub(crate) struct HarmonyMeta {
     pub(crate) permissions: Vec<Permission>,
     /// `module.json5` `querySchemes`.
     pub(crate) query_schemes: Vec<String>,
+    /// `module.json5` `EntryAbility` `backgroundModes` (e.g. `audioPlayback`).
+    pub(crate) background_modes: Vec<String>,
     /// `module.json5` `metadata`.
     pub(crate) metadata: Vec<MetadataItem>,
     /// Extra `module.json5` `abilities` objects (besides `EntryAbility`).
@@ -485,6 +488,11 @@ impl ModuleMeta {
                 app.query_schemes.push(scheme.clone());
             }
         }
+        for mode in &self.meta.background_modes {
+            if !app.background_modes.contains(mode) {
+                app.background_modes.push(mode.clone());
+            }
+        }
         for item in &self.meta.metadata {
             if !app.metadata.iter().any(|m| m.name == item.name) {
                 app.metadata.push(item.clone());
@@ -557,6 +565,7 @@ impl ModuleMeta {
             match key.as_str() {
                 "permissions" => self.merge_permissions(owner, at, value, warnings)?,
                 "querySchemes" => self.merge_query_schemes(owner, at, value)?,
+                "backgroundModes" => self.merge_background_modes(owner, at, value)?,
                 "metadata" => self.merge_metadata(owner, at, value)?,
                 "abilities" => self.merge_abilities(owner, dir, at, value, false, is_app)?,
                 "extensionAbilities" => self.merge_abilities(owner, dir, at, value, true, is_app)?,
@@ -636,6 +645,29 @@ impl ModuleMeta {
                 bail!(
                     "{owner}: {at} `harmonyos.querySchemes` exceeds HarmonyOS limit of 50 schemes"
                 );
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_background_modes(
+        &mut self,
+        owner: &str,
+        at: &str,
+        value: &Value,
+    ) -> anyhow::Result<()> {
+        let list = value.as_array().with_context(|| {
+            format!("{owner}: {at} `harmonyos.backgroundModes` must be an array")
+        })?;
+        for item in list {
+            let raw = item.as_str().with_context(|| {
+                format!("{owner}: {at} `harmonyos.backgroundModes` entries must be strings")
+            })?;
+            let mode = validate_background_mode(raw).with_context(|| {
+                format!("{owner}: {at} `harmonyos.backgroundModes`: invalid mode {raw:?}")
+            })?;
+            if !self.meta.background_modes.contains(&mode) {
+                self.meta.background_modes.push(mode);
             }
         }
         Ok(())
@@ -1303,6 +1335,22 @@ fn normalize_query_scheme(raw: &str) -> anyhow::Result<String> {
     Ok(trimmed.to_ascii_lowercase())
 }
 
+fn validate_background_mode(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        bail!("background mode must be 1..=128 characters");
+    }
+    let mut chars = trimmed.chars();
+    let valid = chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_alphanumeric());
+    if !valid {
+        bail!(
+            "background mode must start with a lowercase ASCII letter and contain only ASCII letters and digits"
+        );
+    }
+    Ok(trimmed.to_owned())
+}
+
 fn valid_ohpm_segment(seg: &str) -> bool {
     let mut bytes = seg.bytes();
     bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
@@ -1879,6 +1927,63 @@ mod tests {
             json!({ "harmonyos": { "provider": "@bare" } }),
             json!({ "harmonyos": { "provider": "@acme/pkg#bad-ident" } }),
             json!({ "harmonyos": { "provider": "@acme/pkg#" } }),
+        ] {
+            assert!(
+                HarmonyMeta::from_app_json(Path::new("/app"), &bad).is_err(),
+                "expected error for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn merges_and_validates_background_modes() {
+        let a = json!({
+            "nsh": {
+                "harmonyos": {
+                    "backgroundModes": ["audioPlayback", "dataTransfer"]
+                }
+            }
+        });
+        let b = json!({
+            "nsh": {
+                "harmonyos": {
+                    "backgroundModes": ["audioPlayback", "location"]
+                }
+            }
+        });
+        let (meta, warnings) = ModuleMeta::from_metadata(&metadata(&[
+            ("crate-a", "/work/a/Cargo.toml", a, &[]),
+            ("crate-b", "/work/b/Cargo.toml", b, &[]),
+        ]))
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            meta.meta.background_modes,
+            vec!["audioPlayback", "dataTransfer", "location"]
+        );
+
+        let mut app = HarmonyMeta::from_app_json(
+            Path::new("/app"),
+            &json!({
+                "harmonyos": {
+                    "backgroundModes": ["audioPlayback", "voip", "audioPlayback"]
+                }
+            }),
+        )
+        .unwrap();
+        meta.apply(&mut app).unwrap();
+        assert_eq!(
+            app.background_modes,
+            vec!["audioPlayback", "voip", "dataTransfer", "location"]
+        );
+
+        for bad in [
+            json!({ "harmonyos": { "backgroundModes": "audioPlayback" } }),
+            json!({ "harmonyos": { "backgroundModes": [123] } }),
+            json!({ "harmonyos": { "backgroundModes": [""] } }),
+            json!({ "harmonyos": { "backgroundModes": ["AudioPlayback"] } }),
+            json!({ "harmonyos": { "backgroundModes": ["audio_playback"] } }),
+            json!({ "harmonyos": { "backgroundModes": ["audio playback"] } }),
         ] {
             assert!(
                 HarmonyMeta::from_app_json(Path::new("/app"), &bad).is_err(),

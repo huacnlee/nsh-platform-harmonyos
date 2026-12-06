@@ -126,7 +126,7 @@ value = "123456"
 speech = "@acme/kit#speechProvider"
 ```
 
-Supported keys: `permissions` (merged into `module.json5` `requestPermissions`, with plain-text `reason` auto-added to `string.json`), `querySchemes`, `metadata`, `abilities` (with optional `srcFile` to stage `.ets` sources and automatic defaults for mandatory HarmonyOS icon/label fields), `extensionAbilities`, `dependencies` (merged into `entry/oh-package.json5` and `entry/build-profile.json5` `arkOptions.runtimeOnly.packages` for dynamic N-API loading, with local `.har`/directory paths staged into root `nshm-deps/` and local directory HARs registered in `build-profile.json5` `modules`), `provider` / `providers`, and `strings`. The app's `nsh.json` `"harmonyos"` wins over crate entries and resolves clashes between crates.
+Supported keys: `permissions` (merged into `module.json5` `requestPermissions`, with plain-text `reason` auto-added to `string.json`), `querySchemes`, `backgroundModes` (merged into `EntryAbility`'s `backgroundModes` in `module.json5`, e.g. `["audioPlayback"]`), `metadata`, `abilities` (with optional `srcFile` to stage `.ets` sources and automatic defaults for mandatory HarmonyOS icon/label fields), `extensionAbilities`, `dependencies` (merged into `entry/oh-package.json5` and `entry/build-profile.json5` `arkOptions.runtimeOnly.packages` for dynamic N-API loading, with local `.har`/directory paths staged into root `nshm-deps/` and local directory HARs registered in `build-profile.json5` `modules`), `provider` / `providers`, and `strings`. The app's `nsh.json` `"harmonyos"` wins over crate entries and resolves clashes between crates.
 
 ### OpenHarmony & pluggable platform providers
 

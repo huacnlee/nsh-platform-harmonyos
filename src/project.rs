@@ -1321,11 +1321,11 @@ fn build_abilities(
     schemes: &[String],
     links: &[nsh_core::url_scheme::WebLink],
     file_types: &[nsh_core::file_type::FileType],
-    extra: &[Map<String, Value>],
+    harmonyos: &HarmonyMeta,
     app_icon_ref: &str,
 ) -> anyhow::Result<(String, FileTypeArtifacts)> {
     let (skills, file_artifacts) = ability_skills_value(bundle_id, schemes, links, file_types)?;
-    let mut abilities = vec![json!({
+    let mut entry = json!({
         "name": "EntryAbility",
         "srcEntry": "./ets/entryability/EntryAbility.ets",
         "icon": app_icon_ref,
@@ -1334,8 +1334,12 @@ fn build_abilities(
         "startWindowBackground": "$color:start_window_background",
         "exported": true,
         "skills": skills,
-    })];
-    for ability in extra {
+    });
+    if !harmonyos.background_modes.is_empty() {
+        entry["backgroundModes"] = json!(harmonyos.background_modes);
+    }
+    let mut abilities = vec![entry];
+    for ability in &harmonyos.abilities {
         let mut obj = ability.clone();
         obj.entry("icon".to_owned())
             .or_insert_with(|| Value::String(app_icon_ref.to_owned()));
@@ -1722,7 +1726,7 @@ pub(crate) fn write(
         &config.schemes,
         &config.links,
         &config.file_types,
-        &config.harmonyos.abilities,
+        &config.harmonyos,
         staged_icon.app_icon_ref,
     )?;
     validate_ohpm_dependencies(&config.harmonyos)?;
@@ -2461,6 +2465,7 @@ mod tests {
                         { "name": "CAMERA", "reason": "Scan QR codes.", "when": "inuse" }
                     ],
                     "querySchemes": ["Weixin", "alipays"],
+                    "backgroundModes": ["audioPlayback", "dataTransfer"],
                     "metadata": [
                         { "name": "client_id", "value": "123456" }
                     ],
@@ -2522,6 +2527,10 @@ mod tests {
         let abilities = module["module"]["abilities"].as_array().unwrap();
         assert_eq!(abilities.len(), 2);
         assert_eq!(abilities[0]["name"], "EntryAbility");
+        assert_eq!(
+            abilities[0]["backgroundModes"],
+            json!(["audioPlayback", "dataTransfer"])
+        );
         assert_eq!(abilities[1]["name"], "ShareAbility");
         let exts = module["module"]["extensionAbilities"].as_array().unwrap();
         assert_eq!(exts.len(), 1);
