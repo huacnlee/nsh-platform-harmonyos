@@ -5,10 +5,10 @@ use nsh_core::{
     Bounds, Edges, EventKind, EventPayload, PayloadValue, Point, Points, Size,
     desktop::{
         Backdrop, CloseReason, DesktopCommand, Display, DisplayId, Key as DesktopKey,
-        MainWindowOptions, MenuBarMode, MenuItem, MenuLabels, MenuRole, OpenWindow, ResizeEdge,
-        Shortcut, SizeToContent, TitleBarStyle, WindowAttributes, WindowFrameStyle, WindowKind,
-        WindowLevel, WindowMode, WindowPlacement, WindowPointerEvents, WindowPosition,
-        WindowRequest, WindowState,
+        MainWindowOptions, MenuBarMode, MenuItem, MenuLabels, MenuRole, OpenWindow,
+        QuitRequestOptions, ResizeEdge, Shortcut, SizeToContent, TitleBarStyle, WindowAttributes,
+        WindowFrameStyle, WindowKind, WindowLevel, WindowMode, WindowPlacement,
+        WindowPointerEvents, WindowPosition, WindowRequest, WindowState,
     },
     keymap::{Key as KeymapKey, Keystroke},
     platform::{Idiom, Os},
@@ -609,6 +609,15 @@ pub(crate) enum WireCommand {
         has_open_sub_windows: bool,
     },
     UnparkMainWindow,
+    #[serde(rename_all = "camelCase")]
+    SetSystemQuitInterception {
+        enabled: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    ResolveSystemQuit {
+        token: u64,
+        allow: bool,
+    },
     Quit,
     Restart,
 }
@@ -1279,6 +1288,173 @@ struct WireSubWindowId {
     window_id: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireSystemQuitToken {
+    token: u64,
+}
+
+/// Outcome of asking the app about a user or system quit request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuitAskOutcome {
+    /// The app is not intercepting this request; proceed immediately.
+    Proceed,
+    /// Dispatch `WindowEvent::QuitRequest` on the root node.
+    Notify,
+    /// Joined an already-pending shared confirmation; do not send a duplicate event.
+    Joined,
+}
+
+/// Resolution for a pending HarmonyOS `AbilityStage.onPrepareTerminationAsync` request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SystemQuitDecision {
+    pub(crate) token: u64,
+    pub(crate) allow: bool,
+}
+
+/// Desktop quit-confirmation state (`SetQuitOnRequest`, `SetQuitRequestOptions`,
+/// `CancelQuitRequest`, and system termination requests).
+#[derive(Debug, Default)]
+pub(crate) struct QuitRequests {
+    /// `true` while the app listens to quit requests (`DesktopCommand::SetQuitOnRequest(false)`).
+    listening: bool,
+    /// Additional quit request sources (`DesktopCommand::SetQuitRequestOptions`).
+    options: QuitRequestOptions,
+    /// Pending shared confirmation when `options.system` is enabled:
+    /// `Some(false)` for user-only, `Some(true)` while holding a system termination.
+    pending: Option<bool>,
+    /// System termination tokens currently awaiting an app decision.
+    system_tokens: Vec<u64>,
+    /// Monotonic counter incremented when a confirmation starts or upgrades to system.
+    serial: u64,
+    /// Deferred cancellation recorded when `SetQuitOnRequest(true)` arrives while a
+    /// confirmation is pending, flushed at the end of the mount batch so a same-batch
+    /// `DesktopCommand::Quit` approves the request first.
+    deferred_cancel_serial: Option<u64>,
+}
+
+impl QuitRequests {
+    /// Whether `AbilityStage.onPrepareTerminationAsync` should intercept system termination.
+    pub(crate) fn intercepts_system(&self) -> bool {
+        self.listening && self.options.system
+    }
+
+    /// Handles a user-initiated quit request (`MenuRole::Quit` or `Ctrl+Q`).
+    pub(crate) fn ask_user(&mut self) -> QuitAskOutcome {
+        if !self.listening {
+            return QuitAskOutcome::Proceed;
+        }
+        if !self.options.system {
+            return QuitAskOutcome::Notify;
+        }
+        if self.pending.is_some() {
+            return QuitAskOutcome::Joined;
+        }
+        self.serial = self.serial.wrapping_add(1);
+        self.pending = Some(false);
+        self.deferred_cancel_serial = None;
+        QuitAskOutcome::Notify
+    }
+
+    /// Handles a HarmonyOS system termination request (`AbilityStage.onPrepareTerminationAsync`).
+    pub(crate) fn ask_system(&mut self, token: u64) -> QuitAskOutcome {
+        if !self.intercepts_system() {
+            return QuitAskOutcome::Proceed;
+        }
+        self.system_tokens.push(token);
+        let was_pending = self.pending.is_some();
+        if !was_pending || self.pending != Some(true) {
+            self.serial = self.serial.wrapping_add(1);
+            self.pending = Some(true);
+            self.deferred_cancel_serial = None;
+        }
+        if was_pending {
+            QuitAskOutcome::Joined
+        } else {
+            QuitAskOutcome::Notify
+        }
+    }
+
+    /// Approves any pending quit confirmation (`DesktopCommand::Quit`).
+    pub(crate) fn approve(&mut self) -> Vec<SystemQuitDecision> {
+        self.pending = None;
+        self.deferred_cancel_serial = None;
+        self.drain_tokens(true)
+    }
+
+    /// Cancels any pending quit confirmation (`DesktopCommand::CancelQuitRequest`).
+    pub(crate) fn cancel(&mut self) -> Vec<SystemQuitDecision> {
+        self.pending = None;
+        self.deferred_cancel_serial = None;
+        self.drain_tokens(false)
+    }
+
+    /// Records that ArkTS timed out and cancelled a pending system termination token
+    /// before HarmonyOS's 10-second `onPrepareTerminationAsync` deadline.
+    pub(crate) fn system_timeout(&mut self, token: u64) -> bool {
+        self.system_tokens.retain(|&t| t != token);
+        if self.system_tokens.is_empty() && self.pending == Some(true) {
+            self.pending = None;
+            self.deferred_cancel_serial = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates `DesktopCommand::SetQuitOnRequest(quit_on_request)`.
+    /// Returns whether `intercepts_system()` changed.
+    pub(crate) fn set_quit_on_request(&mut self, quit_on_request: bool) -> bool {
+        let prev = self.intercepts_system();
+        self.listening = !quit_on_request;
+        if self.listening {
+            self.deferred_cancel_serial = None;
+        } else if self.pending.is_some() {
+            self.deferred_cancel_serial = Some(self.serial);
+        }
+        self.intercepts_system() != prev
+    }
+
+    /// Flushes a deferred cancellation recorded by `SetQuitOnRequest(true)` if the
+    /// same confirmation is still unanswered at the end of the mount batch.
+    pub(crate) fn finish_batch(&mut self) -> Vec<SystemQuitDecision> {
+        if self.deferred_cancel_serial.take() == Some(self.serial) && self.pending.is_some() {
+            self.cancel()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Updates `DesktopCommand::SetQuitRequestOptions(options)`, cancelling any pending
+    /// confirmation. Returns `(intercepts_system_changed, decisions)`.
+    pub(crate) fn set_options(
+        &mut self,
+        options: QuitRequestOptions,
+    ) -> (bool, Vec<SystemQuitDecision>) {
+        let prev = self.intercepts_system();
+        self.options = options;
+        let decisions = self.cancel();
+        (self.intercepts_system() != prev, decisions)
+    }
+
+    /// Resets all quit-confirmation state when the surface closes/restarts.
+    /// Returns `(was_intercepting_system, decisions)`.
+    pub(crate) fn reset(&mut self) -> (bool, Vec<SystemQuitDecision>) {
+        let was_intercepting = self.intercepts_system();
+        self.listening = false;
+        self.options = QuitRequestOptions::default();
+        let decisions = self.cancel();
+        (was_intercepting, decisions)
+    }
+
+    fn drain_tokens(&mut self, allow: bool) -> Vec<SystemQuitDecision> {
+        self.system_tokens
+            .drain(..)
+            .map(|token| SystemQuitDecision { token, allow })
+            .collect()
+    }
+}
+
 /// Parsed event sent from `NativeDesktop.ets` into Rust.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum DesktopEvent {
@@ -1326,6 +1502,12 @@ pub(crate) enum DesktopEvent {
     },
     SecondInstance(SecondInstance),
     Reopen,
+    SystemQuitRequest {
+        token: u64,
+    },
+    SystemQuitTimeout {
+        token: u64,
+    },
 }
 
 fn parse_close_reason(reason: &str) -> CloseReason {
@@ -1429,6 +1611,12 @@ pub(crate) fn parse_desktop_event(kind: &str, payload: &str) -> Option<DesktopEv
             .ok()
             .map(|msg| DesktopEvent::SecondInstance(SecondInstance::new(msg.args, msg.cwd))),
         "reopen" => Some(DesktopEvent::Reopen),
+        "system-quit-request" => serde_json::from_str::<WireSystemQuitToken>(payload)
+            .ok()
+            .map(|msg| DesktopEvent::SystemQuitRequest { token: msg.token }),
+        "system-quit-timeout" => serde_json::from_str::<WireSystemQuitToken>(payload)
+            .ok()
+            .map(|msg| DesktopEvent::SystemQuitTimeout { token: msg.token }),
         _ => None,
     }
 }
@@ -2014,7 +2202,7 @@ mod ohos {
             crate::render::node::NativeNode,
             crate::interop::attachment::NativeAttachment,
         )>,
-        pub(crate) quit_on_request: bool,
+        pub(crate) quit_requests: super::QuitRequests,
         pub(crate) popup_generation: u32,
         pub(crate) popup_open: bool,
         pub(crate) close_on_press: bool,
@@ -2039,7 +2227,7 @@ mod ohos {
                 menu_bar_alt_shown: false,
                 menu_bar_inset: std::cell::Cell::new(0.0),
                 menu_bar_host: None,
-                quit_on_request: true,
+                quit_requests: super::QuitRequests::default(),
                 popup_generation: 0,
                 popup_open: false,
                 close_on_press: true,
@@ -3089,5 +3277,158 @@ mod tests {
         assert_eq!(touchable["windowId"], 7);
         assert_eq!(touchable["touchable"], true);
         assert_eq!(touchable["rects"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn quit_requests_user_listening_and_cancel() {
+        let mut qr = QuitRequests::default();
+        assert!(!qr.intercepts_system());
+        assert_eq!(qr.ask_user(), QuitAskOutcome::Proceed);
+
+        // Start listening without system option: every user request notifies.
+        assert!(!qr.set_quit_on_request(false));
+        assert!(!qr.intercepts_system());
+        assert_eq!(qr.ask_user(), QuitAskOutcome::Notify);
+        assert_eq!(qr.ask_user(), QuitAskOutcome::Notify);
+        assert!(qr.cancel().is_empty());
+
+        // Stop listening: returns to immediate quit.
+        assert!(!qr.set_quit_on_request(true));
+        assert_eq!(qr.ask_user(), QuitAskOutcome::Proceed);
+    }
+
+    #[test]
+    fn quit_requests_system_option_and_shared_confirmation() {
+        let mut qr = QuitRequests::default();
+        assert!(!qr.set_quit_on_request(false));
+        // System request ignored until options.system is enabled.
+        assert_eq!(qr.ask_system(1), QuitAskOutcome::Proceed);
+
+        let (changed, decisions) = qr.set_options(QuitRequestOptions::default().system(true));
+        assert!(changed);
+        assert!(decisions.is_empty());
+        assert!(qr.intercepts_system());
+
+        // User asks first -> notifies; duplicate user request joins; system request joins and upgrades.
+        assert_eq!(qr.ask_user(), QuitAskOutcome::Notify);
+        assert_eq!(qr.ask_user(), QuitAskOutcome::Joined);
+        assert_eq!(qr.ask_system(42), QuitAskOutcome::Joined);
+
+        // Cancel declines the held system token and clears pending state.
+        assert_eq!(
+            qr.cancel(),
+            vec![SystemQuitDecision {
+                token: 42,
+                allow: false
+            }]
+        );
+
+        // Next system request notifies again, and approve settles it with allow=true.
+        assert_eq!(qr.ask_system(43), QuitAskOutcome::Notify);
+        assert_eq!(qr.ask_user(), QuitAskOutcome::Joined);
+        assert_eq!(
+            qr.approve(),
+            vec![SystemQuitDecision {
+                token: 43,
+                allow: true
+            }]
+        );
+    }
+
+    #[test]
+    fn quit_requests_deferred_cancel_on_same_batch_quit_vs_unanswered() {
+        let mut qr = QuitRequests::default();
+        qr.set_quit_on_request(false);
+        qr.set_options(QuitRequestOptions::default().system(true));
+
+        // Same-batch unsubscribe (`SetQuitOnRequest(true)`) + `Quit` approves the held token.
+        assert_eq!(qr.ask_system(7), QuitAskOutcome::Notify);
+        assert!(qr.set_quit_on_request(true));
+        assert_eq!(
+            qr.approve(),
+            vec![SystemQuitDecision {
+                token: 7,
+                allow: true
+            }]
+        );
+        assert!(qr.finish_batch().is_empty());
+
+        // Unsubscribe without `Quit` cancels the held token when the batch finishes.
+        assert!(qr.set_quit_on_request(false));
+        assert_eq!(qr.ask_system(8), QuitAskOutcome::Notify);
+        assert!(qr.set_quit_on_request(true));
+        assert_eq!(
+            qr.finish_batch(),
+            vec![SystemQuitDecision {
+                token: 8,
+                allow: false
+            }]
+        );
+    }
+
+    #[test]
+    fn quit_requests_timeout_options_change_and_reset() {
+        let mut qr = QuitRequests::default();
+        qr.set_quit_on_request(false);
+        qr.set_options(QuitRequestOptions::default().system(true));
+
+        // Timeout clears the pending system request so later requests notify again.
+        assert_eq!(qr.ask_system(11), QuitAskOutcome::Notify);
+        assert!(qr.system_timeout(11));
+        assert!(!qr.system_timeout(11));
+        assert_eq!(qr.ask_system(12), QuitAskOutcome::Notify);
+
+        // Changing options cancels any pending request and toggles interception.
+        let (changed, decisions) = qr.set_options(QuitRequestOptions::default().system(false));
+        assert!(changed);
+        assert_eq!(
+            decisions,
+            vec![SystemQuitDecision {
+                token: 12,
+                allow: false
+            }]
+        );
+        assert!(!qr.intercepts_system());
+
+        // Reset cancels pending system tokens and clears options/listening.
+        qr.set_options(QuitRequestOptions::default().system(true));
+        assert_eq!(qr.ask_system(13), QuitAskOutcome::Notify);
+        let (was_intercepting, decisions) = qr.reset();
+        assert!(was_intercepting);
+        assert_eq!(
+            decisions,
+            vec![SystemQuitDecision {
+                token: 13,
+                allow: false
+            }]
+        );
+        assert!(!qr.intercepts_system());
+        assert_eq!(qr.ask_user(), QuitAskOutcome::Proceed);
+    }
+
+    #[test]
+    fn system_quit_wire_roundtrip() {
+        let intercept =
+            serde_json::to_value(WireCommand::SetSystemQuitInterception { enabled: true }).unwrap();
+        assert_eq!(intercept["op"], "setSystemQuitInterception");
+        assert_eq!(intercept["enabled"], true);
+
+        let resolve = serde_json::to_value(WireCommand::ResolveSystemQuit {
+            token: 9,
+            allow: false,
+        })
+        .unwrap();
+        assert_eq!(resolve["op"], "resolveSystemQuit");
+        assert_eq!(resolve["token"], 9);
+        assert_eq!(resolve["allow"], false);
+
+        assert_eq!(
+            parse_desktop_event("system-quit-request", r#"{"token":5}"#),
+            Some(DesktopEvent::SystemQuitRequest { token: 5 })
+        );
+        assert_eq!(
+            parse_desktop_event("system-quit-timeout", r#"{"token":5}"#),
+            Some(DesktopEvent::SystemQuitTimeout { token: 5 })
+        );
     }
 }

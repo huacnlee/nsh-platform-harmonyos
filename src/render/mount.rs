@@ -1229,18 +1229,32 @@ impl Mounter {
             DesktopCommand::Quit => {
                 self.desktop.pending_park_main = false;
                 self.desktop.main_window_parked = false;
+                let decisions = self.desktop.quit_requests.approve();
+                self.send_system_quit_decisions(&decisions)?;
                 self.host.desktop_command(&WireCommand::Quit)?;
             }
             DesktopCommand::Restart => {
                 self.desktop.pending_park_main = false;
                 self.desktop.main_window_parked = false;
+                let decisions = self.desktop.quit_requests.approve();
+                self.send_system_quit_decisions(&decisions)?;
                 self.host.desktop_command(&WireCommand::Restart)?;
             }
             DesktopCommand::SetQuitOnRequest(quit) => {
-                self.desktop.quit_on_request = quit;
-                if let Some(route) = self.dispatcher.upgrade() {
-                    route.keyboard.lock().unwrap().quit_on_request = quit;
+                if self.desktop.quit_requests.set_quit_on_request(quit) {
+                    self.sync_system_quit_interception()?;
                 }
+            }
+            DesktopCommand::SetQuitRequestOptions(options) => {
+                let (changed, decisions) = self.desktop.quit_requests.set_options(options);
+                self.send_system_quit_decisions(&decisions)?;
+                if changed {
+                    self.sync_system_quit_interception()?;
+                }
+            }
+            DesktopCommand::CancelQuitRequest => {
+                let decisions = self.desktop.quit_requests.cancel();
+                self.send_system_quit_decisions(&decisions)?;
             }
             DesktopCommand::SetMenu(menu) => {
                 self.desktop.menu_source = menu.clone();
@@ -1326,10 +1340,31 @@ impl Mounter {
             DesktopCommand::PerformMenuRole(role) => {
                 self.desktop_menu_action(0, Some(role))?;
             }
-            DesktopCommand::OpenWindow(_)
-            | DesktopCommand::SetQuitMode(_)
-            | DesktopCommand::SetQuitRequestOptions(_)
-            | DesktopCommand::CancelQuitRequest => {}
+            DesktopCommand::OpenWindow(_) | DesktopCommand::SetQuitMode(_) => {}
+        }
+        Ok(())
+    }
+    fn sync_system_quit_interception(&self) -> Result<()> {
+        if !self.platform.get().os.is_desktop() {
+            return Ok(());
+        }
+        let enabled = self.desktop.quit_requests.intercepts_system();
+        self.host.desktop_command(
+            &crate::services::desktop::WireCommand::SetSystemQuitInterception { enabled },
+        )?;
+        Ok(())
+    }
+    fn send_system_quit_decisions(
+        &self,
+        decisions: &[crate::services::desktop::SystemQuitDecision],
+    ) -> Result<()> {
+        for decision in decisions {
+            self.host.desktop_command(
+                &crate::services::desktop::WireCommand::ResolveSystemQuit {
+                    token: decision.token,
+                    allow: decision.allow,
+                },
+            )?;
         }
         Ok(())
     }
@@ -1619,6 +1654,30 @@ impl Mounter {
                     EventPayload::Window(Box::new(WindowEvent::Reopen)),
                 );
             }
+            DesktopEvent::SystemQuitRequest { token } => {
+                use crate::services::desktop::QuitAskOutcome;
+                match self.desktop.quit_requests.ask_system(token) {
+                    QuitAskOutcome::Proceed => {
+                        self.host.desktop_command(&WireCommand::ResolveSystemQuit {
+                            token,
+                            allow: true,
+                        })?;
+                    }
+                    QuitAskOutcome::Notify => {
+                        self.control.dispatch_event(
+                            nsh_core::ROOT_ID,
+                            EventKind::Window,
+                            EventPayload::Window(Box::new(WindowEvent::QuitRequest)),
+                        );
+                    }
+                    QuitAskOutcome::Joined => {}
+                }
+            }
+            DesktopEvent::SystemQuitTimeout { token } => {
+                if self.desktop.quit_requests.system_timeout(token) {
+                    log::warn!("OHOS system quit request timed out; cancelled");
+                }
+            }
             DesktopEvent::MenuClose { generation } => {
                 if generation == self.desktop.popup_generation {
                     self.desktop.selection_menu_target = None;
@@ -1759,14 +1818,21 @@ impl Mounter {
         if let Some(role) = role {
             match role {
                 MenuRole::Quit => {
-                    if self.desktop.quit_on_request {
-                        self.host.desktop_command(&WireCommand::Quit)?;
-                    } else {
-                        self.control.dispatch_event(
-                            nsh_core::ROOT_ID,
-                            EventKind::Window,
-                            EventPayload::Window(Box::new(WindowEvent::QuitRequest)),
-                        );
+                    use crate::services::desktop::QuitAskOutcome;
+                    match self.desktop.quit_requests.ask_user() {
+                        QuitAskOutcome::Proceed => {
+                            let decisions = self.desktop.quit_requests.approve();
+                            self.send_system_quit_decisions(&decisions)?;
+                            self.host.desktop_command(&WireCommand::Quit)?;
+                        }
+                        QuitAskOutcome::Notify => {
+                            self.control.dispatch_event(
+                                nsh_core::ROOT_ID,
+                                EventKind::Window,
+                                EventPayload::Window(Box::new(WindowEvent::QuitRequest)),
+                            );
+                        }
+                        QuitAskOutcome::Joined => {}
                     }
                     return Ok(());
                 }
@@ -3545,6 +3611,8 @@ impl Mounter {
             Self::attribute(owner.selection_refresh());
         }
         Self::attribute(self.sync_box_none_touchable_areas());
+        let quit_decisions = self.desktop.quit_requests.finish_batch();
+        Self::attribute(self.send_system_quit_decisions(&quit_decisions));
         Ok(())
     }
 
@@ -3897,6 +3965,15 @@ impl Mounter {
                 }
                 let _ = attachment.invalidate();
             }
+        }
+        let (was_intercepting, quit_decisions) = self.desktop.quit_requests.reset();
+        let _ = self.send_system_quit_decisions(&quit_decisions);
+        if was_intercepting && self.platform.get().os.is_desktop() {
+            let _ = self.host.desktop_command(
+                &crate::services::desktop::WireCommand::SetSystemQuitInterception {
+                    enabled: false,
+                },
+            );
         }
         let mut result = self.mount.unmount();
         if result.is_ok()

@@ -1,7 +1,12 @@
 import { UIAbility, Want } from "@kit.AbilityKit";
 import { window } from "@kit.ArkUI";
 import { deviceInfo } from "@kit.BasicServicesKit";
-import { onAbilityWant, onLaunchWant, onNotificationWant } from "@nsh/harmonyos";
+import {
+  onAbilityWant,
+  onLaunchWant,
+  onNotificationWant,
+  onPrepareToTerminateAsync,
+} from "@nsh/harmonyos";
 
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want): void {
@@ -64,5 +69,9 @@ export default class EntryAbility extends UIAbility {
         })
         .catch((): void => {});
     } catch {}
+  }
+
+  onPrepareToTerminateAsync(): Promise<boolean> {
+    return onPrepareToTerminateAsync();
   }
 }

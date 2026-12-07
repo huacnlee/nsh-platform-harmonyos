@@ -165,6 +165,9 @@ pub(crate) struct HostFeatures {
     pub(crate) tray: bool,
     /// Move-to-trash HMS provider (`HmsTrashProvider.ets`).
     pub(crate) trash: bool,
+    /// Desktop system termination interception (`AbilityStage.onPrepareTerminationAsync`
+    /// and `ohos.permission.PREPARE_APP_TERMINATE`).
+    pub(crate) system_quit: bool,
 }
 
 impl Default for HostFeatures {
@@ -186,6 +189,7 @@ impl HostFeatures {
             share: true,
             tray: true,
             trash: true,
+            system_quit: true,
         }
     }
 
@@ -201,6 +205,7 @@ impl HostFeatures {
             share: false,
             tray: false,
             trash: false,
+            system_quit: false,
         }
     }
 }
@@ -214,6 +219,8 @@ pub(crate) struct JsBundleHints {
     pub(crate) uses_selectable: bool,
     /// Explicit `onPaste` prop on any element.
     pub(crate) uses_paste_prop: bool,
+    /// Desktop system quit-request options (`Application.setQuitRequestOptions`).
+    pub(crate) uses_system_quit: bool,
 }
 
 impl JsBundleHints {
@@ -235,6 +242,9 @@ impl JsBundleHints {
         {
             self.uses_paste_prop = true;
         }
+        if code.contains("setQuitRequestOptions") {
+            self.uses_system_quit = true;
+        }
     }
 }
 
@@ -249,6 +259,7 @@ struct RustSourceHints {
     picker: bool,
     tray: bool,
     trash: bool,
+    system_quit: bool,
 }
 
 impl RustSourceHints {
@@ -437,6 +448,16 @@ impl RustSourceHints {
             }
             if contains_any(line, &["move_to_trash", "MoveToTrash"]) {
                 self.trash = true;
+            }
+            if contains_any(
+                line,
+                &[
+                    "set_quit_request_options",
+                    "QuitRequestOptions",
+                    "SetQuitRequestOptions",
+                ],
+            ) {
+                self.system_quit = true;
             }
         }
     }
@@ -677,6 +698,9 @@ impl Plan {
         }
         if hints.uses_selectable || hints.uses_paste_prop {
             ui_clipboard = true;
+        }
+        if hints.uses_system_quit {
+            host.system_quit = true;
         }
 
         apply_direct_keep_features(&mut features, &mut host, keep);
@@ -964,6 +988,7 @@ fn apply_declared_ceilings(
     }
     if !declared.application {
         host.tray = false;
+        host.system_quit = false;
     }
     if !declared.clipboard && programmatic_clipboard_only {
         host.clipboard = false;
@@ -999,6 +1024,9 @@ fn apply_rust_hints(
     }
     if hints.trash {
         host.trash = true;
+    }
+    if hints.system_quit {
+        host.system_quit = true;
     }
 }
 
@@ -1042,6 +1070,9 @@ fn apply_direct_keep_features(
             }
             "trash" => {
                 host.trash = true;
+            }
+            "system-quit" | "system_quit" => {
+                host.system_quit = true;
             }
             "shader" => {
                 features.insert("shader");
@@ -1557,6 +1588,10 @@ mod tests {
                 "fn f() { let _ = (web_view_html(\"<p>hi</p>\"), web_view_available()); }",
             ),
             ("tray", "fn f() { let _ = tray().tooltip(\"t\"); }"),
+            (
+                "system_quit",
+                "fn f() { set_quit_request_options(QuitRequestOptions::default().system(true)); }",
+            ),
         ] {
             let mut hints = RustSourceHints::default();
             hints.scan_code(snippet);
@@ -1567,6 +1602,7 @@ mod tests {
                 "clipboard" => assert!(hints.clipboard, "{snippet}"),
                 "webview" => assert!(hints.webview, "{snippet}"),
                 "tray" => assert!(hints.tray, "{snippet}"),
+                "system_quit" => assert!(hints.system_quit, "{snippet}"),
                 _ => unreachable!(),
             }
         }

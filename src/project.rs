@@ -630,6 +630,7 @@ fn build_permissions_and_strings(
     harmonyos: &HarmonyMeta,
     web_microphone: bool,
     web_camera: bool,
+    system_quit: bool,
 ) -> (String, Option<String>) {
     // Haptics has no nsh capability; VIBRATE is a normal permission for every app.
     let mut permissions = vec![
@@ -649,6 +650,13 @@ fn build_permissions_and_strings(
             used_scene: None,
         },
     ];
+    if system_quit {
+        permissions.push(Permission {
+            name: "ohos.permission.PREPARE_APP_TERMINATE".to_owned(),
+            reason: None,
+            used_scene: None,
+        });
+    }
     for extra in &harmonyos.permissions {
         match permissions.iter_mut().find(|p| p.name == extra.name) {
             None => permissions.push(extra.clone()),
@@ -1363,9 +1371,9 @@ fn build_abilities(
     Ok((indent_json(&Value::Array(abilities), 4), file_artifacts))
 }
 
-fn build_module_extras(harmonyos: &HarmonyMeta) -> String {
+fn build_module_extras(harmonyos: &HarmonyMeta, system_quit: bool) -> String {
     let mut out = String::new();
-    if !harmonyos.providers.is_empty() {
+    if !harmonyos.providers.is_empty() || system_quit {
         out.push_str(",\n    \"srcEntry\": \"./ets/entryabilitystage/EntryAbilityStage.ets\"");
     }
     if !harmonyos.query_schemes.is_empty() {
@@ -1806,12 +1814,14 @@ pub(crate) fn write(
     )?;
 
     let uses_webview = config.webview && contents.host_features.webview;
+    let system_quit = contents.host_features.system_quit;
     let (request_permissions, entry_strings) = build_permissions_and_strings(
         &config.harmonyos,
         config.web_microphone && contents.host_features.webview,
         config.web_camera && contents.host_features.webview,
+        system_quit,
     );
-    let module_extras = build_module_extras(&config.harmonyos);
+    let module_extras = build_module_extras(&config.harmonyos, system_quit);
     let (entry_dependencies, extra_modules) = stage_ohpm_dependencies(out, &config.harmonyos)?;
     reconcile_ohpm_state(
         out,
@@ -1819,7 +1829,7 @@ pub(crate) fn write(
         &current_managed.ohpm_dependencies,
     )?;
     let entry_build_option = build_entry_build_option(&config.harmonyos);
-    let ability_stage_source = render_entry_ability_stage(&config.harmonyos.providers);
+    let ability_stage_source = render_entry_ability_stage(&config.harmonyos.providers, system_quit);
     let has_bytecode = contents.build.join("bundle.nshc").is_file();
     let bundle_resource = if has_bytecode {
         "bundle.nshc"
@@ -2760,41 +2770,67 @@ fn format_provider_import(local_ident: &str, spec: &str) -> String {
 }
 
 /// Renders `entry/src/main/ets/entryabilitystage/EntryAbilityStage.ets` when
-/// `harmonyos.provider` or `harmonyos.providers` is configured.
+/// `harmonyos.provider` / `harmonyos.providers` is configured or desktop system
+/// quit interception (`AbilityStage.onPrepareTerminationAsync`) is enabled.
 ///
 /// Running registration inside `AbilityStage.onCreate()` guarantees providers
 /// are installed once per module load before `EntryAbility` or any custom
 /// `harmonyos.abilities` / `extensionAbilities` run, while keeping external HAR
 /// imports in `entry` (rather than `nsh`) so provider HARs can depend on
 /// `@nsh/harmonyos` without creating an `ohpm` dependency cycle.
-fn render_entry_ability_stage(providers: &PlatformProviders) -> Option<String> {
-    if providers.is_empty() {
+fn render_entry_ability_stage(providers: &PlatformProviders, system_quit: bool) -> Option<String> {
+    let has_providers = !providers.is_empty();
+    if !has_providers && !system_quit {
         return None;
     }
-    let mut imports = String::from(
-        "import { AbilityStage } from \"@kit.AbilityKit\";\n\
-         import { registerPlatformProviders } from \"@nsh/harmonyos\";\n",
+    let ability_kit_imports = if system_quit {
+        "AbilityConstant, AbilityStage"
+    } else {
+        "AbilityStage"
+    };
+    let mut nsh_imports = Vec::new();
+    if system_quit {
+        nsh_imports.push("onPrepareTerminationAsync");
+    }
+    if has_providers {
+        nsh_imports.push("registerPlatformProviders");
+    }
+    let mut imports = format!(
+        "import {{ {ability_kit_imports} }} from \"@kit.AbilityKit\";\n\
+         import {{ {} }} from \"@nsh/harmonyos\";\n",
+        nsh_imports.join(", ")
     );
-    let mut calls = String::new();
-    if let Some(spec) = providers.all.as_deref() {
-        imports.push_str(&format_provider_import("provider_all", spec));
-        calls.push_str("    registerPlatformProviders(provider_all);\n");
-    }
-    let mut slot_fields = String::new();
-    for slot in ["share", "trash", "speech", "tray"] {
-        if let Some(spec) = providers.get(slot) {
-            let local_ident = format!("provider_{slot}");
-            imports.push_str(&format_provider_import(&local_ident, spec));
-            slot_fields.push_str(&format!("      {slot}: {local_ident},\n"));
+    let mut methods = Vec::new();
+    if has_providers {
+        let mut calls = String::new();
+        if let Some(spec) = providers.all.as_deref() {
+            imports.push_str(&format_provider_import("provider_all", spec));
+            calls.push_str("    registerPlatformProviders(provider_all);\n");
         }
+        let mut slot_fields = String::new();
+        for slot in ["share", "trash", "speech", "tray"] {
+            if let Some(spec) = providers.get(slot) {
+                let local_ident = format!("provider_{slot}");
+                imports.push_str(&format_provider_import(&local_ident, spec));
+                slot_fields.push_str(&format!("      {slot}: {local_ident},\n"));
+            }
+        }
+        if !slot_fields.is_empty() {
+            calls.push_str(&format!(
+                "    registerPlatformProviders({{\n{slot_fields}    }});\n"
+            ));
+        }
+        methods.push(format!("  onCreate(): void {{\n{calls}  }}"));
     }
-    if !slot_fields.is_empty() {
-        calls.push_str(&format!(
-            "    registerPlatformProviders({{\n{slot_fields}    }});\n"
-        ));
+    if system_quit {
+        methods.push(
+            "  onPrepareTerminationAsync(): Promise<AbilityConstant.PrepareTermination> {\n    return onPrepareTerminationAsync();\n  }"
+                .to_owned(),
+        );
     }
     Some(format!(
-        "{imports}\nexport default class EntryAbilityStage extends AbilityStage {{\n  onCreate(): void {{\n{calls}  }}\n}}\n"
+        "{imports}\nexport default class EntryAbilityStage extends AbilityStage {{\n{}\n}}\n",
+        methods.join("\n\n")
     ))
 }
 
@@ -3978,6 +4014,7 @@ mod tests {
                 &config.harmonyos,
                 config.web_microphone,
                 config.web_camera,
+                false,
             );
             (
                 serde_json::from_str(&perms).unwrap(),
@@ -4031,7 +4068,8 @@ mod tests {
                 when: "inuse".to_owned(),
             }),
         });
-        let (_, speech_strings_raw) = build_permissions_and_strings(&speech_meta, false, false);
+        let (_, speech_strings_raw) =
+            build_permissions_and_strings(&speech_meta, false, false, false);
         let speech_strings: Value = serde_json::from_str(&speech_strings_raw.unwrap()).unwrap();
         assert_eq!(
             speech_strings,
@@ -4115,7 +4153,10 @@ mod tests {
                 runtime_os: RuntimeOs::OpenHarmony,
                 min_api: ApiLevel::Api20,
                 compile_api: MIN_API,
-                host_features: HostFeatures::all(),
+                host_features: HostFeatures {
+                    system_quit: false,
+                    ..HostFeatures::all()
+                },
             },
         )
         .unwrap();
@@ -4258,7 +4299,8 @@ mod tests {
         );
         let stage_source = fs::read_to_string(&stage_path).unwrap();
         assert!(
-            stage_source.contains("import { registerPlatformProviders } from \"@nsh/harmonyos\";")
+            stage_source.contains("onPrepareTerminationAsync")
+                && stage_source.contains("registerPlatformProviders")
         );
         assert!(stage_source.contains("import provider_all from \"@acme/ohos-provider\";"));
         assert!(
@@ -4280,7 +4322,7 @@ mod tests {
                 .starts_with("file:../nshm-deps/")
         );
 
-        // Re-packaging without providers cleans up stale `EntryAbilityStage.ets` and `srcEntry`.
+        // Re-packaging without providers or system_quit cleans up stale `EntryAbilityStage.ets` and `srcEntry`.
         write(
             &ohos_ext,
             &bare_config,
@@ -4292,7 +4334,10 @@ mod tests {
                 runtime_os: RuntimeOs::OpenHarmony,
                 min_api: ApiLevel::Api20,
                 compile_api: MIN_API,
-                host_features: HostFeatures::all(),
+                host_features: HostFeatures {
+                    system_quit: false,
+                    ..HostFeatures::all()
+                },
             },
         )
         .unwrap();
@@ -5312,6 +5357,105 @@ mod tests {
         assert!(err.to_string().contains("reading ability source"), "{err}");
         assert!(existing_ability.is_file());
         assert!(out.join("nsh").is_dir());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn system_quit_emits_ability_stage_and_permission_only_when_enabled() {
+        let dir = test_temp_dir("system-quit-stage");
+        let build = dir.join("build");
+        fs::create_dir_all(&build).unwrap();
+        fs::write(build.join("bundle.js"), "console.log('hi');").unwrap();
+        let library = dir.join("libnsh_platform_harmonyos.so");
+        fs::write(&library, b"elf").unwrap();
+        let config = minimal_test_config(&dir);
+
+        let with_quit = dir.join("with-quit");
+        write(
+            &with_quit,
+            &config,
+            &Contents {
+                arch: Arch::Arm64,
+                library: &library,
+                build: &build,
+                release: true,
+                runtime_os: RuntimeOs::HarmonyOs,
+                min_api: ApiLevel::Api20,
+                compile_api: MIN_API,
+                host_features: HostFeatures {
+                    system_quit: true,
+                    ..HostFeatures::none()
+                },
+            },
+        )
+        .unwrap();
+        let module: Value = serde_json::from_str(
+            &fs::read_to_string(join_all(
+                &with_quit,
+                ["entry", "src", "main", "module.json5"],
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            module["module"]["srcEntry"],
+            "./ets/entryabilitystage/EntryAbilityStage.ets"
+        );
+        let perms = module["module"]["requestPermissions"].as_array().unwrap();
+        assert!(
+            perms
+                .iter()
+                .any(|p| p["name"] == "ohos.permission.PREPARE_APP_TERMINATE")
+        );
+        let stage = fs::read_to_string(join_all(
+            &with_quit,
+            [
+                "entry",
+                "src",
+                "main",
+                "ets",
+                "entryabilitystage",
+                "EntryAbilityStage.ets",
+            ],
+        ))
+        .unwrap();
+        assert!(stage.contains("onPrepareTerminationAsync"));
+        assert!(!stage.contains("registerPlatformProviders"));
+
+        let without_quit = dir.join("without-quit");
+        write(
+            &without_quit,
+            &config,
+            &Contents {
+                arch: Arch::Arm64,
+                library: &library,
+                build: &build,
+                release: true,
+                runtime_os: RuntimeOs::HarmonyOs,
+                min_api: ApiLevel::Api20,
+                compile_api: MIN_API,
+                host_features: HostFeatures::none(),
+            },
+        )
+        .unwrap();
+        let bare_module: Value = serde_json::from_str(
+            &fs::read_to_string(join_all(
+                &without_quit,
+                ["entry", "src", "main", "module.json5"],
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(bare_module["module"].get("srcEntry").is_none());
+        let bare_perms = bare_module["module"]["requestPermissions"]
+            .as_array()
+            .unwrap();
+        assert!(
+            !bare_perms
+                .iter()
+                .any(|p| p["name"] == "ohos.permission.PREPARE_APP_TERMINATE")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

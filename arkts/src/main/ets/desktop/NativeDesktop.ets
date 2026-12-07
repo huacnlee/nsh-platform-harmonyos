@@ -1,4 +1,4 @@
-import { common } from "@kit.AbilityKit";
+import { AbilityConstant, common } from "@kit.AbilityKit";
 import { ColorMetrics, window } from "@kit.ArkUI";
 import { deviceInfo } from "@kit.BasicServicesKit";
 import { BuilderNode, ComponentContent, FrameNode, NodeContent } from "@ohos.arkui.node";
@@ -75,6 +75,9 @@ interface WireCommand extends TrayCommand {
   hasOpenSubWindows?: boolean;
   touchable?: boolean;
   rects?: WireBoundsPayload[];
+  enabled?: boolean;
+  token?: number;
+  allow?: boolean;
 }
 
 interface AspectRatioWindow {
@@ -239,6 +242,32 @@ interface PopupMenuLease {
 
 const KEYCODE_DPAD_LEFT: number = 2014;
 const KEYCODE_DPAD_RIGHT: number = 2015;
+// Resolve before HarmonyOS's 10-second `onPrepareTerminationAsync` watchdog kills the app.
+const SYSTEM_QUIT_TIMEOUT_MS: number = 9000;
+
+interface PendingSystemQuit {
+  resolve: (choice: AbilityConstant.PrepareTermination) => void;
+  timerId: number;
+}
+
+const activeDesktopHosts: NativeDesktop[] = [];
+
+export function onPrepareTerminationAsync(): Promise<AbilityConstant.PrepareTermination> {
+  for (let i = activeDesktopHosts.length - 1; i >= 0; i--) {
+    const host = activeDesktopHosts[i];
+    if (host.isSystemQuitIntercepted()) {
+      return host.requestSystemQuit();
+    }
+  }
+  return Promise.resolve(AbilityConstant.PrepareTermination.TERMINATE_IMMEDIATELY);
+}
+
+export function onPrepareToTerminateAsync(): Promise<boolean> {
+  return onPrepareTerminationAsync().then(
+    (choice: AbilityConstant.PrepareTermination): boolean =>
+      choice === AbilityConstant.PrepareTermination.CANCEL,
+  );
+}
 
 export function isDesktopDevice(deviceType: string | undefined): boolean {
   const normalized = (deviceType ?? "").trim();
@@ -2127,6 +2156,9 @@ export class NativeDesktop {
   private readonly retireNativeNodeCb?: (targetId: number) => boolean;
   private readonly onSubWindowLifecycleChanged?: () => void;
   private readonly tray?: TrayDriver;
+  private systemQuitInterception: boolean = false;
+  private nextSystemQuitToken: number = 0;
+  private readonly pendingSystemQuits: Map<number, PendingSystemQuit> = new Map();
 
   private trayIsAdded(): boolean {
     return this.tray ? this.tray.isAdded() : false;
@@ -2320,6 +2352,62 @@ export class NativeDesktop {
     } catch {}
     this.subscribe();
     this.syncWindowState();
+    activeDesktopHosts.push(this);
+  }
+
+  isSystemQuitIntercepted(): boolean {
+    return !this.closed && this.systemQuitInterception;
+  }
+
+  requestSystemQuit(): Promise<AbilityConstant.PrepareTermination> {
+    if (this.closed || !this.systemQuitInterception) {
+      return Promise.resolve(AbilityConstant.PrepareTermination.TERMINATE_IMMEDIATELY);
+    }
+    const token = ++this.nextSystemQuitToken;
+    return new Promise<AbilityConstant.PrepareTermination>((resolve): void => {
+      const timerId = setTimeout((): void => {
+        const pending = this.pendingSystemQuits.get(token);
+        if (pending === undefined) {
+          return;
+        }
+        this.pendingSystemQuits.delete(token);
+        if (!this.closed) {
+          this.emit("system-quit-timeout", JSON.stringify({ token }));
+        }
+        pending.resolve(AbilityConstant.PrepareTermination.CANCEL);
+      }, SYSTEM_QUIT_TIMEOUT_MS);
+      this.pendingSystemQuits.set(token, { resolve, timerId });
+      this.emit("system-quit-request", JSON.stringify({ token }));
+    });
+  }
+
+  private resolveSystemQuit(token: number | undefined, allow: boolean): void {
+    if (token === undefined) {
+      return;
+    }
+    const pending = this.pendingSystemQuits.get(token);
+    if (pending === undefined) {
+      return;
+    }
+    this.pendingSystemQuits.delete(token);
+    clearTimeout(pending.timerId);
+    pending.resolve(
+      allow
+        ? AbilityConstant.PrepareTermination.TERMINATE_IMMEDIATELY
+        : AbilityConstant.PrepareTermination.CANCEL,
+    );
+  }
+
+  private resolveAllSystemQuits(allow: boolean): void {
+    const choice = allow
+      ? AbilityConstant.PrepareTermination.TERMINATE_IMMEDIATELY
+      : AbilityConstant.PrepareTermination.CANCEL;
+    const entries = Array.from(this.pendingSystemQuits.values());
+    this.pendingSystemQuits.clear();
+    for (let i = 0; i < entries.length; i++) {
+      clearTimeout(entries[i].timerId);
+      entries[i].resolve(choice);
+    }
   }
 
   mainWindowRef(): window.Window {
@@ -2569,7 +2657,14 @@ export class NativeDesktop {
       case "unparkMainWindow":
         this.unparkMainWindow();
         break;
+      case "setSystemQuitInterception":
+        this.systemQuitInterception = cmd.enabled === true;
+        break;
+      case "resolveSystemQuit":
+        this.resolveSystemQuit(cmd.token, cmd.allow === true);
+        break;
       case "quit":
+        this.resolveAllSystemQuits(true);
         this.removeMenuBar();
         this.closePopupMenuOnly();
         this.tray?.removeSync();
@@ -2577,6 +2672,7 @@ export class NativeDesktop {
         this.abilityContext.terminateSelf().catch((): void => {});
         break;
       case "restart":
+        this.resolveAllSystemQuits(true);
         this.removeMenuBar();
         this.closePopupMenuOnly();
         this.tray?.removeSync();
@@ -2820,6 +2916,12 @@ export class NativeDesktop {
       return;
     }
     this.closed = true;
+    const hostIndex = activeDesktopHosts.indexOf(this);
+    if (hostIndex >= 0) {
+      activeDesktopHosts.splice(hostIndex, 1);
+    }
+    this.systemQuitInterception = false;
+    this.resolveAllSystemQuits(true);
     this.cancelTrayMenuMainHideGuard();
     this.flushMainWindowActivationWaiters();
     this.removeMenuBar();
