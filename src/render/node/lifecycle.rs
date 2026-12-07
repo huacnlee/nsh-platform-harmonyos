@@ -64,10 +64,6 @@ impl Node {
             scroll: RefCell::new(None),
             image: RefCell::new(None),
             canvas: RefCell::new(None),
-            #[cfg(feature = "gpu")]
-            gpu_view: Cell::new(false),
-            #[cfg(feature = "gpu")]
-            gpu_bitmap: RefCell::new(None),
             component: RefCell::new(None),
             component_slots: RefCell::default(),
             component_animated: RefCell::default(),
@@ -236,9 +232,7 @@ impl Node {
             self.update_layout_bounds()?;
         }
         if self.paint_deferred.replace(false) {
-            if (self.text_drawing.borrow().is_some() || self.has_gpu_view())
-                && self.drawing.borrow().is_none()
-            {
+            if self.text_drawing.borrow().is_some() && self.drawing.borrow().is_none() {
                 self.enable_drawing()?;
             } else {
                 self.invalidate_paint()?;
@@ -502,6 +496,7 @@ impl Node {
                 .filter(|video| !video.is_fullscreen())
                 .map(|video| video.native().clone()),
             self.shaders.native(self.id),
+            self.gpus.native(self.id),
         ];
         anchors
             .iter()

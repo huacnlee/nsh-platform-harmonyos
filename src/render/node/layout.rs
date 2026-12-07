@@ -383,6 +383,9 @@ impl Node {
         if let Some(surface) = self.shaders.native(self.id) {
             measure.child(&surface.borrow())?;
         }
+        if let Some(surface) = self.gpus.native(self.id) {
+            measure.child(&surface.borrow())?;
+        }
         if self.id == nsh_core::ROOT_ID
             && let Some(owner) = self.fullscreen_video.borrow().upgrade()
             && let Some(video) = owner.video.borrow().as_ref()
@@ -443,6 +446,9 @@ impl Node {
         if let Some(surface) = self.shaders.native(self.id) {
             let overflow = (self.shaders.overflow(self.id) * self.scale.get()).round() as i32;
             event.layout_child(&surface.borrow(), -overflow, -overflow)?;
+        }
+        if let Some(surface) = self.gpus.native(self.id) {
+            event.layout_child(&surface.borrow(), 0, 0)?;
         }
         // Engine children place themselves through native Position; only
         // platform-owned children participate in this parent's layout pass.
