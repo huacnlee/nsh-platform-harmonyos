@@ -25,11 +25,111 @@ use crate::{
 /// crate's name, so the library must carry the same one.
 pub(crate) const LIBRARY: &str = "libnsh_platform_harmonyos.so";
 
-/// The backend this CLI was built with: `NSH_HARMONYOS_SOURCE` (a checkout)
-/// when set, else this package's own source (the nshm's directory, a
-/// checkout or crates.io's copy) when it is still there, else this version
-/// from crates.io.
-fn backend(plan: &Plan, dev: bool, speech: bool, api: ApiLevel) -> String {
+/// Returns true when `dir` is Cargo's unpacked registry source cache (for
+/// example `$CARGO_HOME/registry/src/<index>/<pkg>-<ver>`). Treating that
+/// unpacked tarball as a `path` dependency makes Cargo compile a second copy
+/// of `nsh-platform-harmonyos` whenever an app crate also depends on it from
+/// crates.io, splitting `thread_local!` host state across two crate instances.
+fn is_cargo_registry_source(dir: &Path) -> bool {
+    if dir.join(".cargo-ok").is_file() {
+        return true;
+    }
+    if let Some(cargo_home) = std::env::var_os("CARGO_HOME")
+        && dir.starts_with(join_all(Path::new(&cargo_home), ["registry", "src"]))
+    {
+        return true;
+    }
+    let components: Vec<_> = dir
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect();
+    components
+        .windows(3)
+        .any(|window| window[0] == ".cargo" && window[1] == "registry" && window[2] == "src")
+}
+
+/// Resolves a local checkout directory for the backend when `NSH_HARMONYOS_SOURCE`
+/// is set or when the CLI itself was built from a non-registry checkout.
+fn backend_checkout(override_source: Option<&Path>, manifest_dir: &Path) -> Option<PathBuf> {
+    match override_source {
+        Some(dir) => join_all(dir, ["src", "lib.rs"])
+            .is_file()
+            .then(|| dir.to_path_buf()),
+        None => (!is_cargo_registry_source(manifest_dir)
+            && join_all(manifest_dir, ["src", "lib.rs"]).is_file())
+        .then(|| manifest_dir.to_path_buf()),
+    }
+}
+
+fn package_version_in(dir: &Path) -> Option<String> {
+    let manifest = fs::read_to_string(dir.join("Cargo.toml")).ok()?;
+    package_field(&manifest, "version").map(str::to_owned)
+}
+
+fn replace_patch_line(
+    sections: &mut Vec<(String, Vec<String>)>,
+    header: &str,
+    pkg_key: &str,
+    line: String,
+) {
+    if let Some((_, lines)) = sections.iter_mut().find(|(h, _)| h == header) {
+        if let Some(existing) = lines.iter_mut().find(|existing| {
+            existing
+                .trim()
+                .split_once('=')
+                .is_some_and(|(k, _)| unquote_toml_key(k) == pkg_key)
+        }) {
+            *existing = line;
+        } else {
+            lines.push(line);
+        }
+    } else {
+        sections.push((header.to_owned(), vec![line]));
+    }
+}
+
+fn crates_io_patch_path(sections: &[(String, Vec<String>)], pkg_key: &str) -> Option<PathBuf> {
+    let (_, lines) = sections.iter().find(|(h, _)| h == "[patch.crates-io]")?;
+    let line = lines.iter().find(|existing| {
+        existing
+            .trim()
+            .split_once('=')
+            .is_some_and(|(k, _)| unquote_toml_key(k) == pkg_key)
+    })?;
+    let (_, rhs) = line.split_once('=')?;
+    let idx = rhs.find("path")?;
+    let after_key = rhs[idx + 4..].trim_start().strip_prefix('=')?;
+    let quoted = after_key.trim_start();
+    if quoted.starts_with('"') {
+        let mut de = serde_json::Deserializer::from_str(quoted);
+        <String as serde::Deserialize>::deserialize(&mut de)
+            .ok()
+            .map(PathBuf::from)
+    } else if let Some(rest) = quoted.strip_prefix('\'') {
+        rest.split_once('\'').map(|(p, _)| PathBuf::from(p))
+    } else {
+        None
+    }
+}
+
+/// Resolves the runner's `backend` dependency spec and `[patch]` sections.
+///
+/// The runner always depends on `nsh-platform-harmonyos` by crates.io version
+/// requirement and, when building against a local checkout, redirects it via
+/// `[patch.crates-io]` so any app crate that also depends on
+/// `nsh-platform-harmonyos` from crates.io unifies onto the same crate instance.
+fn backend_spec(
+    plan: &Plan,
+    dev: bool,
+    speech: bool,
+    api: ApiLevel,
+    checkout: Option<&Path>,
+    override_explicit: bool,
+    patches: &str,
+) -> (String, String) {
     let mut enabled: Vec<&str> = if dev {
         vec!["backend", "dev"]
     } else {
@@ -51,23 +151,44 @@ fn backend(plan: &Plan, dev: bool, speech: bool, api: ApiLevel) -> String {
         let quoted: Vec<String> = enabled.into_iter().map(|f| format!("{f:?}")).collect();
         format!(", features = [{}]", quoted.join(", "))
     };
-    let checkout = std::env::var_os("NSH_HARMONYOS_SOURCE")
-        .map(PathBuf::from)
-        .or_else(|| {
-            // This repository: the nshm's directory `nsh` builds it in.
-            Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")))
-        })
-        .filter(|dir| join_all(dir, ["src", "lib.rs"]).is_file());
-    match checkout {
-        Some(dir) => format!(
-            "{{ package = \"nsh-platform-harmonyos\", path = {}{features} }}",
-            toml_string(&dir.to_string_lossy())
-        ),
-        None => format!(
-            "{{ package = \"nsh-platform-harmonyos\", version = \"={}\"{features} }}",
-            env!("CARGO_PKG_VERSION")
-        ),
+
+    let mut sections = parse_patch_sections(patches);
+    let version = if let Some(dir) = checkout {
+        let patch_line = format!(
+            "nsh-platform-harmonyos = {{ path = {} }}",
+            toml_string(&dir.to_string_lossy()),
+        );
+        if override_explicit {
+            replace_patch_line(
+                &mut sections,
+                "[patch.crates-io]",
+                "nsh-platform-harmonyos",
+                patch_line,
+            );
+            package_version_in(dir)
+        } else if has_patch_package(&sections, "[patch.crates-io]", "nsh-platform-harmonyos") {
+            crates_io_patch_path(&sections, "nsh-platform-harmonyos")
+                .as_deref()
+                .and_then(package_version_in)
+        } else {
+            insert_patch_line(
+                &mut sections,
+                "[patch.crates-io]",
+                "nsh-platform-harmonyos",
+                patch_line,
+            );
+            package_version_in(dir)
+        }
+    } else {
+        crates_io_patch_path(&sections, "nsh-platform-harmonyos")
+            .as_deref()
+            .and_then(package_version_in)
     }
+    .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+
+    let dep =
+        format!("{{ package = \"nsh-platform-harmonyos\", version = \"={version}\"{features} }}");
+    (dep, format_patch_sections(sections))
 }
 
 /// The value of `key = "…"` on a line of `manifest` that starts with
@@ -78,15 +199,15 @@ fn value<'a>(manifest: &'a str, line_start: &str, key: &str) -> Option<&'a str> 
     Some(&rest[..rest.find('"')?])
 }
 
-/// The `[package] name` of a `Cargo.toml` manifest.
-pub(crate) fn package_name(manifest: &str) -> Option<&str> {
+/// Reads a string field from `[package]` in a `Cargo.toml` manifest.
+fn package_field<'a>(manifest: &'a str, field: &str) -> Option<&'a str> {
     let mut in_package = false;
     for line in manifest.lines() {
         let line = line.trim();
         if line.starts_with('[') {
             in_package = line == "[package]";
         } else if in_package
-            && let Some(rest) = line.strip_prefix("name")
+            && let Some(rest) = line.strip_prefix(field)
             && let Some(rest) = rest.trim_start().strip_prefix('=')
         {
             let rest = rest.trim_start();
@@ -96,6 +217,11 @@ pub(crate) fn package_name(manifest: &str) -> Option<&str> {
         }
     }
     None
+}
+
+/// The `[package] name` of a `Cargo.toml` manifest.
+pub(crate) fn package_name(manifest: &str) -> Option<&str> {
+    package_field(manifest, "name")
 }
 
 /// What the runner links with the backend.
@@ -377,6 +503,20 @@ pub(crate) fn write(
             )
         }
     };
+    let override_source = std::env::var_os("NSH_HARMONYOS_SOURCE").map(PathBuf::from);
+    let checkout = backend_checkout(
+        override_source.as_deref(),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+    );
+    let (backend_dep, patch) = backend_spec(
+        plan,
+        dev,
+        speech,
+        api,
+        checkout.as_deref(),
+        override_source.is_some(),
+        &patch,
+    );
     fs::create_dir_all(dir)?;
     fs::write(
         dir.join("Cargo.toml"),
@@ -384,13 +524,12 @@ pub(crate) fn write(
             "# Generated by nsh-platform-harmonyos: do not edit.\n\
              [package]\nname = \"nsh-harmonyos-runner\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
              [lib]\nname = \"nsh_platform_harmonyos\"\npath = \"lib.rs\"\ncrate-type = [\"cdylib\"]\n\n\
-             [dependencies]\nbackend = {}\n{app_dependency}\n\
+             [dependencies]\nbackend = {backend_dep}\n{app_dependency}\n\
              [build-dependencies]\nnapi-build-ohos = \"1.2\"\n\n\
              [profile.release]\nlto = \"fat\"\ncodegen-units = 1\nstrip = true\n\n\
              [profile.dev.package.quickjs-jit-sys]\nopt-level = 3\n\
              [profile.dev.package.taffy]\nopt-level = 3\n\n\
              {patch}\n[workspace]\nresolver = \"3\"\n",
-            backend(plan, dev, speech, api),
         ),
     )?;
     fs::write(
@@ -882,10 +1021,19 @@ mod tests {
         .unwrap();
         let dev_manifest = fs::read_to_string(dir.join("runner-dev").join("Cargo.toml")).unwrap();
         assert!(dev_manifest.contains("features = [\"backend\", \"dev\"]"));
-        assert_eq!(
-            workspace_patches(&dev_manifest).trim(),
-            crate::embedded::NSH_PATCH.trim(),
-            "{dev_manifest}",
+        let expected_patches = workspace_patches(&dev_manifest);
+        for line in crate::embedded::NSH_PATCH.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                assert!(
+                    expected_patches.contains(trimmed),
+                    "missing NSH_PATCH line `{trimmed}` in:\n{dev_manifest}",
+                );
+            }
+        }
+        assert!(
+            expected_patches.contains("nsh-platform-harmonyos = { path = "),
+            "expected local checkout patch in:\n{dev_manifest}",
         );
         if crate::embedded::NSH_PATCH.contains("git = \"https://github.com/longbridge/nsh\"") {
             assert!(
@@ -966,6 +1114,151 @@ sys.exit(101)
             assert!(merged.contains("nsh-core ="), "{merged}");
         }
         assert_eq!(toml_string("/tmp/项目/a\"b"), r#""/tmp/项目/a\"b""#);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ignores_cargo_registry_cache_as_local_backend_checkout() {
+        let dir = std::env::temp_dir().join(format!("nsh-hm-reg-check-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        // Simulated `.cargo/registry/src/...` checkout (even without `.cargo-ok`).
+        let registry_by_path = join_all(
+            &dir,
+            [
+                ".cargo",
+                "registry",
+                "src",
+                "index.crates.io-1949cf8c6b5b557f",
+                "nsh-platform-harmonyos-0.8.0",
+            ],
+        );
+        fs::create_dir_all(registry_by_path.join("src")).unwrap();
+        fs::write(registry_by_path.join("src/lib.rs"), "").unwrap();
+        assert!(is_cargo_registry_source(&registry_by_path));
+        assert_eq!(backend_checkout(None, &registry_by_path), None);
+
+        // Simulated custom CARGO_HOME unpacked crate carrying `.cargo-ok`.
+        let registry_by_sentinel = dir.join("custom-cache/nsh-platform-harmonyos-0.8.0");
+        fs::create_dir_all(registry_by_sentinel.join("src")).unwrap();
+        fs::write(registry_by_sentinel.join("src/lib.rs"), "").unwrap();
+        fs::write(registry_by_sentinel.join(".cargo-ok"), r#"{"v":1}"#).unwrap();
+        assert!(is_cargo_registry_source(&registry_by_sentinel));
+        assert_eq!(backend_checkout(None, &registry_by_sentinel), None);
+
+        // Real local checkout is accepted, and an explicit non-existent override forces crates.io.
+        let local = dir.join("checkout");
+        fs::create_dir_all(local.join("src")).unwrap();
+        fs::write(local.join("src/lib.rs"), "").unwrap();
+        fs::write(
+            local.join("Cargo.toml"),
+            "[package]\nname = \"nsh-platform-harmonyos\"\nversion = \"0.8.0\"\n",
+        )
+        .unwrap();
+        assert!(!is_cargo_registry_source(&local));
+        assert_eq!(backend_checkout(None, &local), Some(local.clone()));
+        assert_eq!(
+            backend_checkout(Some(&dir.join("nonexistent")), &local),
+            None
+        );
+
+        // Without a checkout, backend uses crates.io version only with no self-patch.
+        let (dep_crates, patch_crates) = backend_spec(
+            &Plan::full(),
+            false,
+            false,
+            ApiLevel::Api20,
+            None,
+            false,
+            "",
+        );
+        assert!(
+            dep_crates.contains(&format!("version = \"={}\"", env!("CARGO_PKG_VERSION"))),
+            "{dep_crates}"
+        );
+        assert!(!dep_crates.contains("path ="), "{dep_crates}");
+        assert!(
+            !patch_crates.contains("nsh-platform-harmonyos"),
+            "{patch_crates}"
+        );
+
+        // With a local checkout, backend still uses `version = "=..."` and redirects via
+        // `[patch.crates-io]` so app crates depending on crates.io share one crate instance.
+        let (dep_local, patch_local) = backend_spec(
+            &Plan::full(),
+            false,
+            false,
+            ApiLevel::Api20,
+            Some(&local),
+            false,
+            "[patch.crates-io]\nnsh-core = { path = \"/src/nsh/crates/nsh-core\" }\n",
+        );
+        assert!(dep_local.contains("version = \"=0.8.0\""), "{dep_local}");
+        assert!(!dep_local.contains("path ="), "{dep_local}");
+        assert_eq!(
+            patch_local.matches("[patch.crates-io]").count(),
+            1,
+            "{patch_local}"
+        );
+        assert!(
+            patch_local.contains(&format!(
+                "nsh-platform-harmonyos = {{ path = {} }}",
+                toml_string(&local.to_string_lossy())
+            )),
+            "{patch_local}"
+        );
+
+        // An existing workspace `[patch.crates-io]` for `nsh-platform-harmonyos` is preserved
+        // unless `NSH_HARMONYOS_SOURCE` explicitly overrides it.
+        let fork = dir.join("fork");
+        fs::create_dir_all(fork.join("src")).unwrap();
+        fs::write(fork.join("src/lib.rs"), "").unwrap();
+        fs::write(
+            fork.join("Cargo.toml"),
+            "[package]\nname = \"nsh-platform-harmonyos\"\nversion = \"0.8.1\"\n",
+        )
+        .unwrap();
+        let existing_patch = format!(
+            "[patch.crates-io]\nnsh-platform-harmonyos = {{ path = {} }}\n",
+            toml_string(&fork.to_string_lossy())
+        );
+        let (dep_keep, patch_keep) = backend_spec(
+            &Plan::full(),
+            false,
+            false,
+            ApiLevel::Api20,
+            Some(&local),
+            false,
+            &existing_patch,
+        );
+        assert!(dep_keep.contains("version = \"=0.8.1\""), "{dep_keep}");
+        assert!(
+            patch_keep.contains(&toml_string(&fork.to_string_lossy())),
+            "{patch_keep}"
+        );
+
+        let (dep_override, patch_override) = backend_spec(
+            &Plan::full(),
+            false,
+            false,
+            ApiLevel::Api20,
+            Some(&local),
+            true,
+            &existing_patch,
+        );
+        assert!(
+            dep_override.contains("version = \"=0.8.0\""),
+            "{dep_override}"
+        );
+        assert!(
+            patch_override.contains(&toml_string(&local.to_string_lossy())),
+            "{patch_override}"
+        );
+        assert!(
+            !patch_override.contains(&toml_string(&fork.to_string_lossy())),
+            "{patch_override}"
+        );
+
         fs::remove_dir_all(&dir).unwrap();
     }
 }
