@@ -1576,7 +1576,7 @@ impl NshSurface {
         promise
     }
 
-    /// Starts the Rust app linked into this binary (`nsh_platform_harmonyos_core::app!`).
+    /// Starts the Rust app linked into this binary (`nsh_platform_harmonyos::app!`).
     #[napi]
     pub fn run_app(&self, env: Env) -> Result<()> {
         self.check()?;

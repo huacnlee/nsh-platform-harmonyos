@@ -18,14 +18,14 @@ This guide covers developing [Native Shell](https://github.com/longbridge/nsh) (
    # rustup target add armv7-unknown-linux-ohos x86_64-unknown-linux-ohos
    ```
 
-2. **The nightly `nsh` CLI and the HarmonyOS platform nshm**:
-   The platform follows NSH's `main`, so install the nightly `nsh` (or run `nsh update nightly`):
+2. **The `nsh` CLI (`0.8`) and the HarmonyOS platform nshm**:
+   The platform follows NSH's releases (`0.8`), so install the stable [`nsh`](https://nsh.dev/docs/installation) CLI (or run `nsh update`):
    ```sh
-   curl -fsSL https://nsh.dev/install.sh | sh -s -- --nightly
+   curl -fsSL https://nsh.dev/install.sh | sh
    ```
    Then, in your app's directory, add the platform to its `nsh.json` `"dependencies"`:
    ```sh
-   nsh add github:huacnlee/nsh-platform-harmonyos
+   nsh add nsh-platform-harmonyos
    ```
    `nsh` builds the platform's program in the app's `.nsh/platforms/harmonyos` the first time a command uses
    `--target harmonyos`. The `nsh.json` examples below show the dependency `nsh add` writes.
@@ -63,7 +63,7 @@ my-app/
   "version": "1.0.0",
   "build": 1,
   "dependencies": {
-    "nsh-platform-harmonyos": "0.1"
+    "nsh-platform-harmonyos": "0.8"
   }
 }
 ```
@@ -121,7 +121,7 @@ my-rust-app/
   "rust": ".",
   "root": "App",
   "dependencies": {
-    "nsh-platform-harmonyos": "0.1"
+    "nsh-platform-harmonyos": "0.8"
   }
 }
 ```
@@ -140,8 +140,8 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
-nsh-core = "0.5"
-nsh-base = "0.5"
+nsh-core = "0.8"
+nsh-base = "0.8"
 ```
 
 **`src/lib.rs`**:
@@ -188,7 +188,7 @@ If your app is written in TSX but includes custom Rust components, modules, or c
   "build": 1,
   "rust": ["./crates/native"],
   "dependencies": {
-    "nsh-platform-harmonyos": "0.1"
+    "nsh-platform-harmonyos": "0.8"
   }
 }
 ```
@@ -350,11 +350,11 @@ nsh build ./nsh-app/App.tsx --release --out ./entry/src/main/resources/rawfile
 
    export default class EntryAbility extends UIAbility {
      onCreate(want: Want): void {
-       onNotificationWant(want);
+       onNotificationWant(want, this.context);
      }
 
      onNewWant(want: Want): void {
-       onNotificationWant(want);
+       onNotificationWant(want, this.context);
      }
    }
    ```
@@ -378,8 +378,8 @@ nsh build ./nsh-app/App.tsx --release --out ./entry/src/main/resources/rawfile
          // Rust app linked into libnsh_platform_harmonyos.so
          this.surface.runApp();
        } else {
-         // TSX bundle in entry/src/main/resources/rawfile/bundle.js
-         this.surface.loadResource('bundle.js');
+         // TSX bundle in entry/src/main/resources/rawfile/bundle.nshc (or bundle.js)
+         this.surface.loadResource('bundle.nshc');
        }
      }
 

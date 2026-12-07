@@ -11,8 +11,8 @@ Use English with a clear and concise description of the bug. If the same problem
 
 ## Environment
 
-- NSH: [e.g., `nsh --version`, or the commit]
-- nsh-platform-harmonyos: [the commit]
+- NSH: [e.g., `nsh --version`]
+- nsh-platform-harmonyos: [e.g., `0.8.0`, or the commit]
 - Device: [e.g., OpenHarmony 7.0 (API 26) emulator, HarmonyOS NEXT on Mate 70]
 - How it runs: [e.g., `nsh run --target harmonyos`, `nsh package`, DevEco Studio, embedded in an app]
 

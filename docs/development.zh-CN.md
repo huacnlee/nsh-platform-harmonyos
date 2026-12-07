@@ -18,14 +18,14 @@
    # rustup target add armv7-unknown-linux-ohos x86_64-unknown-linux-ohos
    ```
 
-2. **安装 nightly 版 `nsh` CLI，添加鸿蒙平台 nshm**：
-   这个平台跟随 NSH 的 `main`，所以要安装 nightly 版 `nsh`（或执行 `nsh update nightly`）：
+2. **安装正式版 `nsh` CLI（`0.8`），添加鸿蒙平台 nshm**：
+   这个平台跟随 NSH 的正式发布版本（`0.8`），直接安装[正式版](https://nsh.dev/docs/installation) `nsh`（或执行 `nsh update`）：
    ```sh
-   curl -fsSL https://nsh.dev/install.sh | sh -s -- --nightly
+   curl -fsSL https://nsh.dev/install.sh | sh
    ```
    然后在应用目录里把平台加进 `nsh.json` 的 `"dependencies"`：
    ```sh
-   nsh add github:huacnlee/nsh-platform-harmonyos
+   nsh add nsh-platform-harmonyos
    ```
    第一次使用 `--target harmonyos` 时，`nsh` 会在应用的 `.nsh/platforms/harmonyos` 里编译平台程序。下面 `nsh.json` 示例里的依赖就是
    `nsh add` 写入的内容。
@@ -63,7 +63,7 @@ my-app/
   "version": "1.0.0",
   "build": 1,
   "dependencies": {
-    "nsh-platform-harmonyos": "0.1"
+    "nsh-platform-harmonyos": "0.8"
   }
 }
 ```
@@ -121,7 +121,7 @@ my-rust-app/
   "rust": ".",
   "root": "App",
   "dependencies": {
-    "nsh-platform-harmonyos": "0.1"
+    "nsh-platform-harmonyos": "0.8"
   }
 }
 ```
@@ -140,8 +140,8 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
-nsh-core = "0.5"
-nsh-base = "0.5"
+nsh-core = "0.8"
+nsh-base = "0.8"
 ```
 
 **`src/lib.rs`**：
@@ -188,7 +188,7 @@ pub fn App() -> impl IntoElement {
   "build": 1,
   "rust": ["./crates/native"],
   "dependencies": {
-    "nsh-platform-harmonyos": "0.1"
+    "nsh-platform-harmonyos": "0.8"
   }
 }
 ```
@@ -350,11 +350,11 @@ nsh build ./nsh-app/App.tsx --release --out ./entry/src/main/resources/rawfile
 
    export default class EntryAbility extends UIAbility {
      onCreate(want: Want): void {
-       onNotificationWant(want);
+       onNotificationWant(want, this.context);
      }
 
      onNewWant(want: Want): void {
-       onNotificationWant(want);
+       onNotificationWant(want, this.context);
      }
    }
    ```
@@ -378,8 +378,8 @@ nsh build ./nsh-app/App.tsx --release --out ./entry/src/main/resources/rawfile
          // 运行链接进 libnsh_platform_harmonyos.so 的 Rust 应用
          this.surface.runApp();
        } else {
-         // 加载 entry/src/main/resources/rawfile/bundle.js 中的 TSX bundle
-         this.surface.loadResource('bundle.js');
+         // 加载 entry/src/main/resources/rawfile/bundle.nshc（或 bundle.js）中的 TSX bundle
+         this.surface.loadResource('bundle.nshc');
        }
      }
 

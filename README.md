@@ -24,8 +24,8 @@ NSH's gallery on OpenHarmony 7.0 (API 26), in an emulator.
 ## Usage
 
 The platform is an [nshm](https://nsh.dev/docs/nshm#platform-nshm) that provides the `harmonyos` target. It follows
-NSH's `main`, so use the [nightly](https://nsh.dev/docs/installation#installing-the-nightly-build) `nsh`
-(`nsh update nightly`). In the app's directory:
+NSH's releases (`0.8`), so use a matching [stable](https://nsh.dev/docs/installation) `nsh` release (`0.8`). In the
+app's directory:
 
 ```sh
 nsh add nsh-platform-harmonyos
@@ -57,14 +57,16 @@ It needs Rust's OHOS target (`rustup target add aarch64-unknown-linux-ohos`) and
 |---|---|
 | `-o, --out DIR` | Where `package` writes the project (default `.nsh/out/harmonyos`) |
 | `--runtime-os harmonyos\|openharmony` | The OS the HAP is for: `harmonyos` (default) for Huawei's devices and AppGallery, `openharmony` for OpenHarmony devices |
+| `--api 20\|23\|26` | Minimum API level (`20` default; `23` enables `api-23` accessibility, `26` enables `api-26` named accessibility actions) |
 | `--arch arm64\|armv7a\|x86_64` | Native architecture to build (`package`: `arm64`; `run`/`dev`/`test`: the device's) |
 | `--device ID` | The device `hdc` installs on (`hdc list targets`) |
+| `--port PORT` | Dev server port for `dev` (default: first free from `8790`) |
 | `--debug` / `--release` | How the native library is built (`package`: release; `run`: debug) |
 | `--no-hap` | Write the project only |
 
 In the app, the platform is `platform.name === "harmonyos"` (TSX) or `platform_name() == "harmonyos"` (Rust).
-`platform.os` is `"android"`: HarmonyOS is not one of NSH's operating systems, and it runs apps as Android does
-(a system back gesture, a mobile idiom), so `android={{…}}` props and `platform.select({ android })` apply here too.
+On phones and tablets, `platform.os` is `"android"` (a system back gesture and mobile idiom, so `android={{…}}` props
+and `platform.select({ android })` apply here too); on HarmonyOS `2in1`/PC desktop devices, `platform.os` is `"linux"`.
 
 ## Device tests
 
@@ -94,8 +96,8 @@ time. With multiple devices, `--device` is required. NSH's model resolves select
 and assertions; UITest supplies the surface's screen rectangle and screenshots.
 Touches account for pixel density and the surface's screen offset. Input command
 errors and timeouts fail the test; interrupts stop the host and remove that
-session's reverse forward. Desktop window sizing, mouse and paste operations are
-not supported. An unqualified `nsh test` still runs headless; this command runs
+session's reverse forward. Desktop window sizing and mouse operations are not
+supported. An unqualified `nsh test` still runs headless; this command runs
 TypeScript tests, while Rust unit tests remain `cargo test` on the computer.
 
 ## Using nshm & HarmonyOS package metadata
@@ -173,8 +175,9 @@ arkts/                     @nsh/harmonyos: NshHost and the ArkTS side of editors
 
 The project the CLI writes is a standard stage-model app: `EntryAbility` loads `pages/Index`, which places an
 `NshSurface`'s `content` in a `ContentSlot` that fills the window. An app written in Rust is linked into the library
-(`surface.runApp()`); a TSX app's bundle is a raw file of the HAP (`surface.loadResource("bundle.js")`). The same
-`@nsh/harmonyos` package embeds NSH apps in an existing HarmonyOS app: see [docs/embedding.md](docs/embedding.md).
+(`surface.runApp()`); a TSX app's bundle is a raw file of the HAP (`surface.loadResource("bundle.nshc")` or
+`"bundle.js"`). The same `@nsh/harmonyos` package embeds NSH apps in an existing HarmonyOS app: see
+[docs/embedding.md](docs/embedding.md).
 
 [docs/development.md](docs/development.md) walks through starting from an empty repository or integrating into an
 existing HarmonyOS project; [docs/architecture.md](docs/architecture.md) describes the backend's parts.
@@ -186,11 +189,10 @@ existing HarmonyOS project; [docs/architecture.md](docs/architecture.md) describ
 - The backend covers what NSH's mobile backends do: views and their decoration, text, images, canvases, shader views,
   scroll views and lists with pull to refresh, text inputs, gestures and the responder system, the native animation
   graph, navigation stacks with HarmonyOS's headers, modals and sheets, popups, video, web views, accessibility,
-  signed packages, `nsh dev` (feature `dev`).
-- Checked here: the backend builds for `aarch64-unknown-linux-ohos` against NSH's `main` with every feature set
-  (default, `dev`, `api-23`, `api-26`), and NSH's gallery (TSX) and counter (Rust) run on OpenHarmony 7.0 (API 26)
-  in an emulator, built, signed and installed by `nsh run --target harmonyos --runtime-os openharmony`. On a
-  HarmonyOS phone it ran in longbridge/nsh#475, against an earlier NSH.
+  signed packages, `nsh dev` (feature `dev`), plus desktop multi-window, menus and tray support on `2in1`/PC devices.
+- Checked here: the backend builds for `aarch64-unknown-linux-ohos` against NSH `0.8` with every feature set
+  (minimal Rust/JS, `backend`, `dev`, `api-23`, `api-26`), and NSH's gallery (TSX), counter (Rust), and device test
+  suites run on OpenHarmony 7.0 (API 26) emulators as well as HarmonyOS phones and `2in1`/PC devices.
 
 ## Following NSH
 

@@ -12,20 +12,26 @@ libclang) is the one the `nsh-platform-harmonyos` program's `src/sdk.rs` sets:
 
 ```sh
 OHOS_NDK_HOME=… nsh package examples/counter --target harmonyos -v   # the whole path: runner, library, project
-cargo check -p nsh-platform-harmonyos --target aarch64-unknown-linux-ohos --features dev   # with the NDK's CC_* / linker set
+cargo check -p nsh-platform-harmonyos --target aarch64-unknown-linux-ohos --lib --features "backend dev"   # with the NDK's CC_* / linker set
 ```
 
 Features:
-- Default / `dev`: API 20 baseline (`OH_ArkUI_*` custom nodes, `OH_Drawing_Typography`, `NativeVSync`, `AVPlayer`,
-  system `TextInput` / `TextArea`, and `ArkWeb`); `dev` connects to `nsh dev`.
+- Default (`[]`): minimal API 20 Rust-only baseline (`OH_ArkUI_*` custom nodes, `OH_Drawing_Typography`,
+  `NativeVSync`, `AVPlayer`, system `TextInput` / `TextArea`, without QuickJS or optional capability modules);
+  the CLI enables only the individual features an app uses (`js`, `clipboard`, `webview`, `shader`, `updater`,
+  `speech`, `editor`, `rich-editor`, `plot`, `term`, `highlight`, `math`, `emoji-picker`, `zlib`, `crypto`,
+  `websocket`).
+- `backend`: full API 20 runtime feature set (for embedders and fallback/development runners).
+- `dev`: includes `backend` plus the `nsh dev` hot-reload client and device test agent.
 - `api-23`: native accessibility providers, state descriptions and reduced-motion observation.
 - `api-26`: includes `api-23` plus named custom accessibility actions.
 
 ## On NSH's extension points
 
-- **The environment**: `Environment { os: Os::Android, platform: Some("harmonyos"), .. }` (`app/runtime.rs`). The
-  platform is not one of NSH's `Os`; Android's props and behavior (a system back gesture) are the closest, and
-  `platform.name` says where the app runs.
+- **The environment**: `Environment { os, platform: Some("harmonyos"), .. }` (`app/runtime.rs`, `services/desktop.rs`).
+  HarmonyOS is not one of NSH's `Os` variants: phones and tablets report `Os::Android` (matching Android's mobile
+  idiom and system back gesture), while `2in1`/PC desktop devices report `Os::Linux`, and `platform.name` identifies
+  HarmonyOS.
 - **The linked app**: the runner, a `cdylib` named `nsh_platform_harmonyos` (the N-API module registers under the
   backend's crate name, which the library's name must match), defines `__nsh_platform_harmonyos_app` with the
   backend's `app!` macro (`linked.rs`): the UI sets and, for an app written in Rust, its root from NSH's generated
@@ -129,10 +135,10 @@ Features:
   outlive a surface reload/disposal until the user dismisses it or the window closes. Surface retirement
   invalidates its callbacks and queued requests; an orphaned dialog always permits system-back dismissal.
   Device tests resolve system buttons from `uitest dumpLayout`, then inject real input in screen pixels.
-- **Navigation** (`src/navigation/`): HarmonyOS is a native-header platform, as iOS and Android: each `Screen` draws its own
+- **Navigation** (`src/navigation/`): on phones and tablets (`Os::Android`), HarmonyOS is a native-header platform, as iOS and Android: each `Screen` draws its own
   bar (back button, title) and places only the `headerLeft` / `headerTitle` / `headerRight` items in it; a screen's
   `header` slot (the bar on platforms without a native header) is never shown, as UIKit's and the Android toolbar's
-  bars never place it. Screens and modals report `onInsets` as the other backends do: a screen's top inset is 0 below
+  bars never place it. On `2in1`/PC desktop (`Os::Linux`), the backend reports `NO_NATIVE_HEADER` (`services/desktop.rs`). Screens and modals report `onInsets` as the other backends do: a screen's top inset is 0 below
   a visible, opaque header, else the safe area's top.
   Retained screens have a stable native wrapper before their content is mounted. ArkUI visibility applies to the
   screen content, while its wrapper carries presentation opacity and transforms. This keeps the hidden screen's

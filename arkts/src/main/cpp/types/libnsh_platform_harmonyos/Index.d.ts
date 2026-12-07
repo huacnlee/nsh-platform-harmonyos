@@ -226,23 +226,6 @@ export interface NshCapabilities {
 }
 
 /**
-  * A reserved region of the display (camera cutout or fold crease) observed by
-  * the embedding host, in surface vp coordinates.
-  */
-export interface NshReservedRegion {
-  /** Region kind: `occlusion` (camera/cutout) or `division` (fold crease). */
-  kind: string
-  /** Left edge in surface vp. */
-  x: number
-  /** Top edge in surface vp. */
-  y: number
-  /** Width in surface vp. */
-  width: number
-  /** Height in surface vp. */
-  height: number
-}
-
-/**
   * Environment changes observed by the embedding host. Omitted fields keep
   * their current values. Insets and keyboard height are relative to the surface in vp.
   */
@@ -358,6 +341,23 @@ export interface NshPackageInfo {
   version: string
   /** Signed build number, as decimal text. */
   build: string
+}
+
+/**
+  * A reserved region of the display (camera cutout or fold crease) observed by
+  * the embedding host, in surface vp coordinates.
+  */
+export interface NshReservedRegion {
+  /** Region kind: `occlusion` (camera/cutout) or `division` (fold crease). */
+  kind: string
+  /** Left edge in surface vp. */
+  x: number
+  /** Top edge in surface vp. */
+  y: number
+  /** Width in surface vp. */
+  width: number
+  /** Height in surface vp. */
+  height: number
 }
 
 export interface PickedDescriptor {
@@ -661,7 +661,7 @@ export declare class NshSurface {
   * handler. A later load, stop, dispose or Ability teardown cancels this load.
   */
   loadResource(name: string, sourceMap?: string | undefined | null): Promise<void>
-  /** Starts the Rust app linked into this binary (`nsh_platform_harmonyos_core::app!`). */
+  /** Starts the Rust app linked into this binary (`nsh_platform_harmonyos::app!`). */
   runApp(): void
   /** Whether this binary was built with a linked Rust app (`runApp()`). */
   get hasApp(): boolean

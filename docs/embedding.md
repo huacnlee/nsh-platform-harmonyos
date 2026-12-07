@@ -1,6 +1,6 @@
 # Embedding NSH in a HarmonyOS app
 
-An existing HarmonyOS or OpenHarmony app can show NSH apps inside its own UI, with ArkUI custom nodes and native typography, from API 20, on `arm64-v8a`. It embeds modules in an `NshSurface`, loads bundles or signed packages, and runs them with limits and capabilities of its own choosing. In the app, `platform.name` is `"harmonyos"` and `platform.os` is `"android"` (README, "Usage").
+An existing HarmonyOS or OpenHarmony app can show NSH apps inside its own UI, with ArkUI custom nodes and native typography, from API 20, on `arm64-v8a`. It embeds modules in an `NshSurface`, loads bundles or signed packages, and runs them with limits and capabilities of its own choosing. In the app, `platform.name` is `"harmonyos"`; `platform.os` is `"android"` on phones and tablets and `"linux"` on `2in1`/PC desktop devices (README, "Usage").
 
 ## Get the library
 
@@ -21,9 +21,10 @@ app written in Rust) or ready for a TSX app's bundles. Copy both into your app:
 }
 ```
 
-The backend's Cargo features `dev` (connects to `nsh dev`), `api-23` and `api-26` (accessibility providers,
-reduced-motion observation and named accessibility actions on newer systems) are features of the crate
-`nsh-platform-harmonyos`. Standalone CLI builds enable `api-23` or `api-26` — and raise the generated
+The crate `nsh-platform-harmonyos` has an empty `default` feature set so CLI-generated runners can prune unused
+modules. For standalone embedding builds, enable `backend` (the full runtime), along with `dev` (connects to
+`nsh dev`), `api-23` and `api-26` (accessibility providers, reduced-motion observation and named accessibility
+actions on newer systems). Standalone CLI builds enable `api-23` or `api-26` — and raise the generated
 project's `compatibleSdkVersion` — via `--api 23` or `--api 26`.
 
 ## Ship a bundle with the app
@@ -125,18 +126,25 @@ When enabled, touches that do not hit any app content (including while no app is
 | `loadSource(source: string, sourceMap?: string)` | Run trusted JS source directly, replacing the running app. |
 | `runPackage(pkg: NshPackage)` | Run a verified signed package, replacing the running app. A package can be run once per `openPackage` call. |
 | `registerComponent(name: string, factory: (id: number) => object)` | Register a [native component](https://github.com/longbridge/nsh/blob/main/website/docs/native-components.md) for this surface. |
+| `unregisterComponent(name: string)` | Remove a native component factory for future mounts; already mounted widgets keep their owner. |
 | `emitComponentEvent(handle: number, name: string, data: object \| string \| number \| boolean \| null)` | Emit an event from a mounted native component to JS. |
 | `setComponentSize(handle: number, width: number, height: number)` | Report a mounted native component's natural size in `vp`. |
 | `setParams(params?: object \| null)` | Launch parameters (`Record<string, Object>`) for the next app loaded: the app reads them as `host.params` at startup ([`nsh/host`](https://github.com/longbridge/nsh/blob/main/website/modules/nsh-host.md)). |
 | `send(name: string, data?: object \| string \| number \| boolean \| null)` | Send an event to the app (`host.on(name, …)`); kept until the app listens, or for the next app when none is running. |
 | `handle(name: string, handler?: ((data: Object \| null, reply: NshHostReply) => void) \| null)` | Handle the app's calls (`host.call`) and posts (`host.post`) for `name` on the UI thread; `null` (or `removeHandler(name)`) removes the handler. Answer once via `reply.resolve(value)` or `reply.reject(message)`. |
 | `setOpenUrlHandler(handler?: ((url: string) => boolean) \| null)` | Intercept URLs the app opens; return `true` if handled by the host, or `false` to let the system open it. |
+| `openUrl(url: string)` | Deliver a launch or `onNewWant` URL to the app's `UrlScheme.on("open")` listeners (queued for the next app when none is running). |
+| `setStorageDirectory(path?: string \| null)` | Override the app's storage directory for subsequent loads; `null` or omitted follows `filesDir`. |
+| `setCacheOptions(options?: NshCacheOptions \| null)` | Configure disk cache options for subsequent loads; `null` or omitted restores the host's defaults. |
+| `registerFont(data: Uint8Array)` | Register a host-shipped font file (TrueType, OpenType, WOFF or WOFF2) for every app loaded on this surface. |
+| `watchScroll(nativeId: string, watcher?: ((scroll: NshScrollHandle \| null) => void) \| null)` | Watch a `<Scroll>` by `nativeID` on the UI thread, receiving its `NshScrollHandle` when mounted and `null` when unmounted. |
 | `connectDevServer(url: string)` | Development: load from a `nsh dev` server and reload on every change (requires the library built with the feature `dev`). |
 | `disconnectDevServer()` | Disconnect from the dev server while keeping the current app running. |
 | `activate()` | Mark this surface as the active target for the system back gesture when switching between multiple surfaces. |
 | `onBackPress(): boolean` | Route a page `onBackPress()` event to this surface's window session; returns `true` when consumed by the app. |
 | `stop()` | Stop the running app and cancel pending loads while keeping the surface, its options and registered components for later loads. |
 | `dispose()` | Permanently stop the app and release the surface's native resources. |
+| `readonly isRunning: boolean`, `isDisposed: boolean`, `isLoading: boolean`, `lastError: string` | Lifecycle state and latest load/runtime error for this surface. |
 
 ## Talking to the app
 
@@ -235,7 +243,7 @@ A request must be allowed by both the app's `nsh.json` (shipped next to the bund
 Verify a downloaded package off the UI thread with `NshTrust`, then run it on the surface:
 
 ```ts
-import { NshTrust } from 'libnsh_platform_harmonyos.so';
+import { NshTrust } from '@nsh/harmonyos';
 
 const trust = await NshTrust.open(`${context.filesDir}/nsh-trust`, [rootPublicKey]);
 const pkg = await trust.openPackage(downloadedFilePath);
@@ -244,11 +252,11 @@ surface.runPackage(pkg);
 
 | API | Description |
 |---|---|
-| `NshTrust.open(stateDirectory: string, rootPublicKeys?: string[]): Promise<NshTrust>` | Open or create a trust store. Its state (latest revocation list, highest accepted build per app) persists in that directory, and package assets are extracted under it. |
-| `addRoot(publicKeyBase64: string): void` | Trust a root public key (base64, the contents of a `.pub` file from `nsh keygen`). |
+| `NshTrust.open(stateDirectory: string, roots: string[]): Promise<NshTrust>` | Open or create a trust store. Its state (latest revocation list, highest accepted build per app) persists in that directory, and package assets are extracted under it. |
+| `addRoot(publicKeyBase64: string): Promise<void>` | Trust a root public key (base64, the contents of a `.pub` file from `nsh keygen`). |
 | `updateRevocations(revocationsJson: string): Promise<string>` | Apply a signed revocation list from `nsh revoke` (must be signed by a trusted root and newer than the store's current list). |
 | `openPackage(packagePath: string): Promise<NshPackage>` | Verify the package on a worker thread, extract its assets and accept it (older builds of that app are refused from then on). |
-| `openResource(name: string): Promise<NshPackage>` | Verify and open a signed `.nsh` package bundled in `resources/rawfile/`. |
+| `openResource(name: string, uiContext?: UIContext): Promise<NshPackage>` | Verify and open a signed `.nshpkg` package bundled in `resources/rawfile/`. |
 | `NshPackage` | `info` (`id`, `name`, `version`, `build`), `isConsumed`. |
 
 See [Signed Packages](https://github.com/longbridge/nsh/blob/main/website/docs/signed-packages.md) for how keys, certificates and revocations work.
@@ -278,7 +286,7 @@ Otherwise use the LAN address `nsh dev` prints.
 
 ## OpenHarmony platform providers
 
-When `@nsh/harmonyos` is generated with `--runtime-os harmonyos`, it ships default HMS providers for share (`@hms.collaboration.systemShare`), move-to-trash (`@hms.filemanagement.fileManagerService`), speech recognition (`@hms.ai.speechRecognizer`) and the desktop status-bar tray (`@hms.pcService.statusBarManager`).
+When `@nsh/harmonyos` is generated with `--runtime-os harmonyos`, it bundles only the HMS providers required by the app's enabled capabilities — share (`@hms.collaboration.systemShare`), move-to-trash (`@hms.filemanagement.fileManagerService`), speech recognition (`@hms.ai.speechRecognizer`) and the desktop status-bar tray (`@hms.pcService.statusBarManager`) — while the full `arkts/` package includes all four.
 
 When generated with `--runtime-os openharmony`, `@hms.*` imports are omitted so the module compiles against the public OpenHarmony SDK, and those four capabilities default to unsupported at runtime unless the host registers custom providers before creating a surface (for example in `AbilityStage.onCreate()`):
 
