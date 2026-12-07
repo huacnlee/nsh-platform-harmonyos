@@ -66,7 +66,33 @@ fn backend_checkout(override_source: Option<&Path>, manifest_dir: &Path) -> Opti
 
 fn package_version_in(dir: &Path) -> Option<String> {
     let manifest = fs::read_to_string(dir.join("Cargo.toml")).ok()?;
-    package_field(&manifest, "version").map(str::to_owned)
+    if let Some(version) = package_field(&manifest, "version") {
+        return Some(version.to_owned());
+    }
+    if !package_inherits_workspace_version(&manifest) {
+        return None;
+    }
+    if let Some(version) = section_string_field(&manifest, "[workspace.package]", "version") {
+        return Some(version.to_owned());
+    }
+    if has_section(&manifest, "[workspace]") {
+        return None;
+    }
+    let start = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    for parent in start.ancestors().skip(1) {
+        let Ok(parent_manifest) = fs::read_to_string(parent.join("Cargo.toml")) else {
+            continue;
+        };
+        if let Some(version) =
+            section_string_field(&parent_manifest, "[workspace.package]", "version")
+        {
+            return Some(version.to_owned());
+        }
+        if has_section(&parent_manifest, "[workspace]") {
+            break;
+        }
+    }
+    None
 }
 
 fn replace_patch_line(
@@ -199,24 +225,96 @@ fn value<'a>(manifest: &'a str, line_start: &str, key: &str) -> Option<&'a str> 
     Some(&rest[..rest.find('"')?])
 }
 
-/// Reads a string field from `[package]` in a `Cargo.toml` manifest.
-fn package_field<'a>(manifest: &'a str, field: &str) -> Option<&'a str> {
-    let mut in_package = false;
+fn toml_string_field<'a>(line: &'a str, field: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(field)?;
+    let rest = rest.trim_start().strip_prefix('=')?.trim_start();
+    let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let rest = &rest[1..];
+    Some(&rest[..rest.find(quote)?])
+}
+
+fn has_section(manifest: &str, section: &str) -> bool {
+    manifest
+        .lines()
+        .any(|line| line.trim().split('#').next().unwrap_or("").trim() == section)
+}
+
+/// Reads a string field from a TOML table `section` (for example `"[package]"`
+/// or `"[workspace.package]"`) in a `Cargo.toml` manifest.
+fn section_string_field<'a>(manifest: &'a str, section: &str, field: &str) -> Option<&'a str> {
+    let mut in_section = false;
     for line in manifest.lines() {
         let line = line.trim();
         if line.starts_with('[') {
-            in_package = line == "[package]";
-        } else if in_package
-            && let Some(rest) = line.strip_prefix(field)
-            && let Some(rest) = rest.trim_start().strip_prefix('=')
-        {
-            let rest = rest.trim_start();
-            let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-            let rest = &rest[1..];
-            return Some(&rest[..rest.find(quote)?]);
+            let header = line.split('#').next().unwrap_or("").trim();
+            in_section = header == section;
+        } else if in_section && let Some(val) = toml_string_field(line, field) {
+            return Some(val);
         }
     }
     None
+}
+
+fn package_inherits_workspace_version(manifest: &str) -> bool {
+    let mut section = "";
+    for line in manifest.lines() {
+        let code = line.split('#').next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        if code.starts_with('[') {
+            section = code;
+            continue;
+        }
+        match section {
+            "[package]" => {
+                let Some(rest) = code.strip_prefix("version") else {
+                    continue;
+                };
+                let rest = rest.trim_start();
+                if let Some(rest) = rest.strip_prefix('.') {
+                    if let Some(val) = rest
+                        .trim_start()
+                        .strip_prefix("workspace")
+                        .and_then(|s| s.trim_start().strip_prefix('='))
+                        && val.trim() == "true"
+                    {
+                        return true;
+                    }
+                } else if let Some(val) = rest.strip_prefix('=')
+                    && let Some(inner) = val
+                        .trim()
+                        .strip_prefix('{')
+                        .and_then(|s| s.strip_suffix('}'))
+                    && inner.split(',').any(|entry| {
+                        entry
+                            .trim()
+                            .strip_prefix("workspace")
+                            .and_then(|s| s.trim_start().strip_prefix('='))
+                            .is_some_and(|v| v.trim() == "true")
+                    })
+                {
+                    return true;
+                }
+            }
+            "[package.version]" => {
+                if let Some(val) = code
+                    .strip_prefix("workspace")
+                    .and_then(|s| s.trim_start().strip_prefix('='))
+                    && val.trim() == "true"
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Reads a string field from `[package]` in a `Cargo.toml` manifest.
+fn package_field<'a>(manifest: &'a str, field: &str) -> Option<&'a str> {
+    section_string_field(manifest, "[package]", field)
 }
 
 /// The `[package] name` of a `Cargo.toml` manifest.
@@ -598,6 +696,85 @@ fn sibling_nsh_patch(patches: &str, app_manifest: Option<&str>, crate_name: &str
     result
 }
 
+/// Returns a summary string (`"<version> (<source>)"`) for every
+/// `nsh-platform-harmonyos` `[[package]]` entry in a `Cargo.lock` file.
+fn backend_packages_in_lock(lock: &str) -> Vec<String> {
+    let mut packages = Vec::new();
+    let mut in_package = false;
+    let mut name: Option<&str> = None;
+    let mut version: Option<&str> = None;
+    let mut source: Option<&str> = None;
+
+    let flush = |packages: &mut Vec<String>,
+                 name: &mut Option<&str>,
+                 version: &mut Option<&str>,
+                 source: &mut Option<&str>| {
+        if name.take() == Some("nsh-platform-harmonyos") {
+            let ver = version.take().unwrap_or("unknown");
+            let src = source.take().unwrap_or("path");
+            packages.push(format!("{ver} ({src})"));
+        } else {
+            *version = None;
+            *source = None;
+        }
+    };
+
+    for line in lock.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            flush(&mut packages, &mut name, &mut version, &mut source);
+            let header = line.split('#').next().unwrap_or("").trim();
+            in_package = header == "[[package]]";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        if let Some(val) = toml_string_field(line, "name") {
+            name = Some(val);
+        } else if let Some(val) = toml_string_field(line, "version") {
+            version = Some(val);
+        } else if let Some(val) = toml_string_field(line, "source") {
+            source = Some(val);
+        }
+    }
+    flush(&mut packages, &mut name, &mut version, &mut source);
+    packages
+}
+
+/// Fails if Cargo resolved more than one `nsh-platform-harmonyos` crate in the
+/// runner's `Cargo.lock`.
+///
+/// Linking two copies of `nsh-platform-harmonyos` into `libnsh_platform_harmonyos.so`
+/// splits `thread_local!` host state (such as `SESSION_BINDER`) across the two
+/// crate instances and causes a startup crash/white screen on the device.
+fn check_single_backend_in_lock(lock_path: &Path) -> anyhow::Result<()> {
+    let lock = match fs::read_to_string(lock_path) {
+        Ok(lock) => lock,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("reading {}", lock_path.display()));
+        }
+    };
+    let packages = backend_packages_in_lock(&lock);
+    if packages.len() > 1 {
+        let listed = packages
+            .iter()
+            .map(|pkg| format!("  - {pkg}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        bail!(
+            "runner resolved {} copies of `nsh-platform-harmonyos` in {}:\n{listed}\n\
+             Linking multiple copies splits N-API host state and causes a startup crash.\n\
+             Align your app's `nsh-platform-harmonyos` version/source with this CLI \
+             (or add a matching `[patch]` entry in your workspace `Cargo.toml`).",
+            packages.len(),
+            lock_path.display(),
+        );
+    }
+    Ok(())
+}
+
 /// Builds the runner in `dir` for `arch` with the NDK; the library's path.
 pub(crate) fn build(
     dir: &Path,
@@ -623,7 +800,9 @@ pub(crate) fn build(
     if release {
         cmd.arg("--release");
     }
-    run_cargo(&mut cmd, abi, triple, verbose)
+    let library = run_cargo(&mut cmd, abi, triple, verbose)?;
+    check_single_backend_in_lock(&dir.join("Cargo.lock"))?;
+    Ok(library)
 }
 
 const STDERR_TAIL_LIMIT: usize = 64 * 1024;
@@ -1258,6 +1437,194 @@ sys.exit(101)
             !patch_override.contains(&toml_string(&fork.to_string_lossy())),
             "{patch_override}"
         );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn package_version_in_resolves_workspace_package_version() {
+        let dir = std::env::temp_dir().join(format!("nsh-hm-ws-ver-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        // Same-file `[workspace.package]` inheritance.
+        let single = dir.join("single");
+        fs::create_dir_all(&single).unwrap();
+        fs::write(
+            single.join("Cargo.toml"),
+            "[package]\nname = \"nsh-platform-harmonyos\"\nversion.workspace = true\n\n\
+             [workspace]\n[workspace.package]\nversion = \"0.9.0\"\n",
+        )
+        .unwrap();
+        assert_eq!(package_version_in(&single).as_deref(), Some("0.9.0"));
+
+        // Member crate inheriting from an ancestor virtual workspace manifest.
+        let virtual_ws = dir.join("virtual-ws");
+        let member = join_all(&virtual_ws, ["crates", "harmonyos"]);
+        fs::create_dir_all(&member).unwrap();
+        fs::write(
+            virtual_ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/harmonyos\"]\n\n\
+             [workspace.package]\nversion = \"0.9.1\"\n",
+        )
+        .unwrap();
+        fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = \"nsh-platform-harmonyos\"\nversion = { workspace = true }\n",
+        )
+        .unwrap();
+        assert_eq!(package_version_in(&member).as_deref(), Some("0.9.1"));
+
+        // An enclosing `[workspace]` without `[workspace.package] version` stops the climb.
+        let inner_ws = virtual_ws.join("isolated");
+        let inner_member = inner_ws.join("pkg");
+        fs::create_dir_all(&inner_member).unwrap();
+        fs::write(
+            inner_ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"pkg\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            inner_member.join("Cargo.toml"),
+            "[package]\nname = \"nsh-platform-harmonyos\"\nversion.workspace = true\n",
+        )
+        .unwrap();
+        assert_eq!(package_version_in(&inner_member), None);
+
+        // `version.workspace = false` does not inherit.
+        let disabled = virtual_ws.join("disabled");
+        fs::create_dir_all(&disabled).unwrap();
+        fs::write(
+            disabled.join("Cargo.toml"),
+            "[package]\nname = \"nsh-platform-harmonyos\"\nversion.workspace = false\n",
+        )
+        .unwrap();
+        assert_eq!(package_version_in(&disabled), None);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn check_single_backend_in_lock_rejects_duplicate_backend_crates() {
+        let dir = std::env::temp_dir().join(format!("nsh-hm-lock-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join("Cargo.lock");
+
+        // Missing lockfile is allowed.
+        check_single_backend_in_lock(&lock_path).unwrap();
+
+        // Single crates.io backend (even with `[[patch.unused]]` and dependency refs) passes.
+        fs::write(
+            &lock_path,
+            r#"version = 4
+
+[[package]]
+name = "nsh-harmonyos-runner"
+version = "0.0.0"
+dependencies = [
+ "nsh-platform-harmonyos",
+]
+
+[[package]]
+name = "nsh-platform-harmonyos"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[patch.unused]]
+name = "nsh-platform-harmonyos"
+version = "0.8.0"
+"#,
+        )
+        .unwrap();
+        check_single_backend_in_lock(&lock_path).unwrap();
+
+        // Single local path backend passes.
+        fs::write(
+            &lock_path,
+            r#"version = 4
+
+[[package]]
+name = "nsh-platform-harmonyos"
+version = "0.8.0"
+"#,
+        )
+        .unwrap();
+        check_single_backend_in_lock(&lock_path).unwrap();
+
+        // Duplicate registry + path copies fail loudly with both entries listed.
+        fs::write(
+            &lock_path,
+            r#"version = 4
+
+[[package]]
+name = "nsh-platform-harmonyos"
+version = "0.8.0"
+
+[[package]]
+name = "nsh-platform-harmonyos"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#,
+        )
+        .unwrap();
+        let err = check_single_backend_in_lock(&lock_path)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("2 copies"), "{err}");
+        assert!(err.contains("0.8.0 (path)"), "{err}");
+        assert!(
+            err.contains("0.8.0 (registry+https://github.com/rust-lang/crates.io-index)"),
+            "{err}"
+        );
+
+        // Semver mismatch (0.7.0 + 0.8.0) fails loudly.
+        fs::write(
+            &lock_path,
+            r#"version = 4
+
+[[package]]
+name = "nsh-platform-harmonyos"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "nsh-platform-harmonyos"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#,
+        )
+        .unwrap();
+        let err = check_single_backend_in_lock(&lock_path)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("0.7.0 (registry+"), "{err}");
+        assert!(err.contains("0.8.0 (registry+"), "{err}");
+
+        // Direct git dependency + crates.io dependency fails loudly.
+        fs::write(
+            &lock_path,
+            r#"version = 4
+
+[[package]]
+name = "nsh-platform-harmonyos"
+version = "0.8.0"
+source = "git+https://github.com/huacnlee/nsh-platform-harmonyos#abc123"
+
+[[package]]
+name = "nsh-platform-harmonyos"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#,
+        )
+        .unwrap();
+        let err = check_single_backend_in_lock(&lock_path)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("0.8.0 (git+https://github.com/huacnlee/nsh-platform-harmonyos#abc123)"),
+            "{err}"
+        );
+        assert!(err.contains("0.8.0 (registry+"), "{err}");
 
         fs::remove_dir_all(&dir).unwrap();
     }
