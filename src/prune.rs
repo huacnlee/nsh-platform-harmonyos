@@ -60,6 +60,7 @@ const FEATURE_ORDER: &[&str] = &[
     "clipboard",
     "webview",
     "shader",
+    "gpu",
     "updater",
     "editor",
     "emoji-picker",
@@ -260,6 +261,7 @@ struct RustSourceHints {
     tray: bool,
     trash: bool,
     system_quit: bool,
+    gpu: bool,
 }
 
 impl RustSourceHints {
@@ -459,6 +461,11 @@ impl RustSourceHints {
             ) {
                 self.system_quit = true;
             }
+            if contains_ident_call(line, "gpu_view")
+                || contains_any(line, &["GpuRenderer", "gpu_renderer", "nsh_gpu", "GpuView"])
+            {
+                self.gpu = true;
+            }
         }
     }
 }
@@ -541,7 +548,11 @@ impl Plan {
     /// retained in `nsh.json` `"features"`.
     pub(crate) fn for_rust_app(app_dir: Option<&Path>, keep: &[String]) -> Self {
         if keep.iter().any(|f| f == "backend") {
-            return Self::full();
+            let mut plan = Self::full();
+            if keep.iter().any(|f| f == "gpu") {
+                plan.features.insert("gpu");
+            }
+            return plan;
         }
         let mut features = BTreeSet::new();
         let mut host = HostFeatures::none();
@@ -629,7 +640,11 @@ impl Plan {
             || uses.imports.contains_key("nsh/updater")
             || keep.iter().any(|f| f == "updater" || f == "backend")
         {
-            return Self::full();
+            let mut plan = Self::full();
+            if imported_has(uses, "nsh", |n| n == "gpuView") || keep.iter().any(|f| f == "gpu") {
+                plan.features.insert("gpu");
+            }
+            return plan;
         }
 
         let mut features: BTreeSet<&'static str> = BTreeSet::from(["js"]);
@@ -654,6 +669,9 @@ impl Plan {
         }
         if uses.shader || imported_has(uses, "nsh", |n| SHADER_EXPORTS.contains(&n)) {
             features.insert("shader");
+        }
+        if imported_has(uses, "nsh", |n| n == "gpuView") {
+            features.insert("gpu");
         }
 
         // Core JS API -> host capability signals.
@@ -822,10 +840,13 @@ impl Plan {
     /// dependency graph (from `cargo metadata`). Returns `true` if the plan
     /// changed and `runner/Cargo.toml` should be rewritten.
     pub(crate) fn merge_crate_features(&mut self, crates: &CrateFeatures) -> bool {
-        if self.full_backend {
-            return false;
-        }
         let before = self.features.len();
+        if crates.gpu {
+            self.features.insert("gpu");
+        }
+        if self.full_backend {
+            return self.features.len() != before;
+        }
         if crates.shader {
             self.features.insert("shader");
         }
@@ -946,10 +967,19 @@ impl Plan {
         self.features != before
     }
 
+    /// Whether `MountItem::GpuView` (`wgpu` / `nsh-gpu`) is enabled.
+    pub(crate) fn has_gpu(&self) -> bool {
+        self.features.contains("gpu")
+    }
+
     /// Ordered Cargo feature names to enable on `nsh-platform-harmonyos`.
     pub(crate) fn backend_features(&self) -> Vec<&'static str> {
         if self.full_backend {
-            return vec!["backend"];
+            let mut out = vec!["backend"];
+            if self.has_gpu() {
+                out.push("gpu");
+            }
+            return out;
         }
         FEATURE_ORDER
             .iter()
@@ -1028,6 +1058,9 @@ fn apply_rust_hints(
     if hints.system_quit {
         host.system_quit = true;
     }
+    if hints.gpu {
+        features.insert("gpu");
+    }
 }
 
 fn apply_direct_keep_features(
@@ -1076,6 +1109,9 @@ fn apply_direct_keep_features(
             }
             "shader" => {
                 features.insert("shader");
+            }
+            "gpu" => {
+                features.insert("gpu");
             }
             "updater" => {
                 features.insert("updater");
@@ -1592,6 +1628,7 @@ mod tests {
                 "system_quit",
                 "fn f() { set_quit_request_options(QuitRequestOptions::default().system(true)); }",
             ),
+            ("gpu", "fn f() { let _ = gpu_view().renderer(Scene::new); }"),
         ] {
             let mut hints = RustSourceHints::default();
             hints.scan_code(snippet);
@@ -1603,9 +1640,30 @@ mod tests {
                 "webview" => assert!(hints.webview, "{snippet}"),
                 "tray" => assert!(hints.tray, "{snippet}"),
                 "system_quit" => assert!(hints.system_quit, "{snippet}"),
+                "gpu" => assert!(hints.gpu, "{snippet}"),
                 _ => unreachable!(),
             }
         }
+
+        // TSX `gpuView` import and `nsh-gpu` crate dependency enable the optional `gpu` feature.
+        let mut uses = NativeUse::default();
+        uses.add(
+            r#"import { gpuView } from "nsh"; const G = gpuView("demo/scene");"#,
+            |spec| !spec.starts_with('.'),
+        );
+        let tsx_plan = Plan::from_native_use_with_keep(&uses, true, &[]);
+        assert!(tsx_plan.has_gpu());
+        assert!(tsx_plan.backend_features().contains(&"gpu"));
+
+        let mut full_plan = Plan::full();
+        assert!(!full_plan.has_gpu());
+        assert_eq!(full_plan.backend_features(), vec!["backend"]);
+        assert!(full_plan.merge_crate_features(&CrateFeatures {
+            gpu: true,
+            ..CrateFeatures::default()
+        }));
+        assert!(full_plan.has_gpu());
+        assert_eq!(full_plan.backend_features(), vec!["backend", "gpu"]);
 
         let mut clean = RustSourceHints::default();
         clean.scan_code(

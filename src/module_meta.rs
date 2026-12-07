@@ -209,6 +209,7 @@ impl std::fmt::Display for Clash {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct CrateFeatures {
     pub(crate) shader: bool,
+    pub(crate) gpu: bool,
     pub(crate) updater: bool,
     pub(crate) websocket: bool,
     pub(crate) editor: bool,
@@ -380,6 +381,9 @@ impl ModuleMeta {
             }
             if name == "nsh-extra" && enabled.contains(&"share") {
                 collected.share_enabled = true;
+            }
+            if name == "nsh-gpu" {
+                collected.crate_features.gpu = true;
             }
             if name == "nsh-core" {
                 collected.crate_features.shader |= enabled.contains(&"shader");

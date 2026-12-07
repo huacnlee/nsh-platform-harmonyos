@@ -133,11 +133,34 @@ impl Node {
             || style.outline.is_visible()
     }
 
+    pub(crate) fn has_gpu_view(&self) -> bool {
+        #[cfg(feature = "gpu")]
+        {
+            self.gpu_view.get()
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            false
+        }
+    }
+
+    pub(crate) fn has_gpu_bitmap(&self) -> bool {
+        #[cfg(feature = "gpu")]
+        {
+            self.gpu_bitmap.borrow().is_some()
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            false
+        }
+    }
+
     pub(crate) fn has_native_paint(&self, style: &nsh_core::ViewStyle) -> bool {
         self.id == nsh_core::ROOT_ID
             || self.scene_root.get()
             || self.kind != ViewKind::View
             || self.shaders.contains(self.id)
+            || self.gpus.contains(self.id)
             || Self::style_has_box_paint(style)
             || style.effects.as_ref().is_some_and(|effects| {
                 !effects.background_images.is_empty() || !effects.box_shadows.is_empty()
@@ -165,6 +188,7 @@ impl Node {
             && self.component.borrow().is_none()
             && self.canvas.borrow().is_none()
             && !self.shaders.contains(self.id)
+            && !self.gpus.contains(self.id)
             && !self.navigation_capture.get()
             && !self.has_selection()
             && self.selection.range.get().is_none()
@@ -377,6 +401,7 @@ impl Node {
             self.decoration.clear_paint_cache();
             if !has_area
                 || (self.canvas.borrow().is_none()
+                    && !self.has_gpu_bitmap()
                     && self.text_drawing.borrow().is_none()
                     && self.selection.range.get().is_none())
             {
@@ -399,6 +424,11 @@ impl Node {
                 self.decoration
                     .background(canvas, &style, size, scale, remaining_gradients);
             }
+        }
+        #[cfg(feature = "gpu")]
+        if has_area && let Some(bitmap) = self.gpu_bitmap.borrow().as_ref() {
+            let style = self.style.borrow();
+            self.draw_gpu_bitmap(canvas, bitmap, &style, frame);
         }
         if let Some(drawing) = self.canvas.borrow().as_ref() {
             callback(|| drawing.draw(canvas));
@@ -450,5 +480,52 @@ impl Node {
         if shifted {
             canvas.restore();
         }
+    }
+
+    #[cfg(feature = "gpu")]
+    fn draw_gpu_bitmap(
+        &self,
+        canvas: &PaintCanvas,
+        bitmap: &ohos_drawing_binding::Bitmap,
+        style: &nsh_core::ViewStyle,
+        frame: Rect,
+    ) {
+        use nsh_core::{Points, Size as CoreSize};
+        use ohos_drawing_binding::{
+            ClipOperation, FilterMode, MipmapMode, Rect as DrawingRect, SamplingOptions,
+        };
+
+        let bounds = self.pixel_bounds();
+        let (w_px, h_px) = (bounds.width as f32, bounds.height as f32);
+        if w_px <= 0.0 || h_px <= 0.0 || frame.width <= 0.0 || frame.height <= 0.0 {
+            return;
+        }
+        let radii = nsh_core::canvas::fit_radii(
+            CoreSize::new(Points(frame.width), Points(frame.height)),
+            style
+                .corner_radius
+                .map(|r| r.unwrap_or(style.border_radius)),
+        )
+        .to_array()
+        .map(|r| r.0);
+        let dest = DrawingRect::new(0.0, 0.0, w_px, h_px);
+        canvas.save();
+        if radii.iter().any(|&r| r > 0.0) {
+            let sx = w_px / frame.width;
+            let sy = h_px / frame.height;
+            let corners = radii.map(|r| (r * sx, r * sy));
+            let rrect =
+                crate::render::paint_node::NativeRoundRect::new(0.0, 0.0, w_px, h_px, corners);
+            canvas.clip_round_rect(&rrect, ClipOperation::Intersect, true);
+        } else {
+            canvas.clip_rect(&dest, ClipOperation::Intersect, false);
+        }
+        canvas.draw_bitmap_rect(
+            bitmap,
+            None,
+            &dest,
+            &SamplingOptions::new(FilterMode::Linear, MipmapMode::None),
+        );
+        canvas.restore();
     }
 }

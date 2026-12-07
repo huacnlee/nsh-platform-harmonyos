@@ -54,6 +54,8 @@ dev = ["backend", "dep:nsh-dev", "dep:nsh-testing", "dep:url"]
 # Shaders (`Shader`, `ShaderEffect`, `ShaderTransition`, page/dialog shader
 # transitions), translated from WGSL to GLSL ES 3.00 via `naga`.
 shader = ["nsh-core/shader", "nsh-core/glsl"]
+# GPU views (`MountItem::GpuView` / `nsh-gpu` / `wgpu` on Vulkan or OpenGL ES).
+gpu = ["dep:nsh-gpu", "dep:ash"]
 # Signed OTA package updates (`nsh/updater`).
 updater = ["nsh-engine/updater"]
 # Registers the HarmonyOS HMS speech recognizer with `nsh-extra`'s `speech`
@@ -136,6 +138,8 @@ nsh-package = { workspace = true, optional = true }
 nsh-dev = { workspace = true, features = ["client"], optional = true }
 nsh-testing = { workspace = true, features = ["agent"], optional = true }
 nsh-extra = { workspace = true, features = ["speech"], optional = true }
+nsh-gpu = { workspace = true, optional = true }
+ash = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 nsh-engine.workspace = true
 nsh-base.workspace = true
@@ -211,6 +215,8 @@ nsh-updater = "0.8"
 nsh-dev = "0.8"
 nsh-testing = { version = "0.8", default-features = false }
 nsh-extra = { version = "0.8", default-features = false }
+nsh-gpu = "0.8"
+ash = { version = "0.38", default-features = false, features = ["loaded"] }
 serde = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 ctrlc = { version = "3", features = ["termination"] }

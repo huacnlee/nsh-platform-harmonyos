@@ -142,6 +142,10 @@ pub(crate) struct Node {
     pub(crate) input: RefCell<Option<Rc<Input>>>,
     pub(crate) scroll: RefCell<Option<Rc<Scroller>>>,
     pub(crate) canvas: RefCell<Option<crate::render::canvas::CanvasView>>,
+    #[cfg(feature = "gpu")]
+    pub(crate) gpu_view: Cell<bool>,
+    #[cfg(feature = "gpu")]
+    pub(crate) gpu_bitmap: RefCell<Option<ohos_drawing_binding::Bitmap>>,
     pub(crate) image: RefCell<Option<Rc<crate::media::image::ImageView>>>,
     pub(crate) component: RefCell<Option<crate::interop::component::Instance>>,
     pub(crate) component_slots: RefCell<Vec<std::sync::Arc<str>>>,

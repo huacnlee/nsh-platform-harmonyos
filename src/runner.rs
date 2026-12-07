@@ -164,6 +164,9 @@ fn backend_spec(
     if speech && !enabled.contains(&"speech") {
         enabled.push("speech");
     }
+    if plan.has_gpu() && !enabled.contains(&"gpu") {
+        enabled.push("gpu");
+    }
     if let Some(feature) = api.backend_feature() {
         enabled.push(match feature {
             "api-23" => "api-23",

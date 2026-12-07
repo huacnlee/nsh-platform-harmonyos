@@ -8,6 +8,7 @@ pub(crate) mod decor;
 pub(crate) mod effects;
 pub(crate) mod frame_clock;
 pub(crate) mod geometry;
+pub(crate) mod gpu;
 pub(crate) mod gradient;
 pub(crate) mod layout;
 pub(crate) mod mount;

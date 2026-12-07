@@ -241,21 +241,23 @@ impl Node {
                         }
                         if cache[idx] != Some(next) {
                             cache[idx] = Some(next);
-                            component_props.push((
-                                name,
-                                Some(match next {
-                                    nsh_core::animation::AnimatedPropValue::Number(n) => {
-                                        serde_json::Number::from_f64(n).map_or(
-                                            nsh_core::JsonValue::Null,
-                                            nsh_core::JsonValue::Number,
-                                        )
-                                    }
-                                    nsh_core::animation::AnimatedPropValue::Color(argb) => {
-                                        nsh_core::JsonValue::from(argb)
-                                    }
-                                    _ => nsh_core::JsonValue::Null,
-                                }),
-                            ));
+                            if !self.gpus.set_animated(self.id, &name, next) {
+                                component_props.push((
+                                    name,
+                                    Some(match next {
+                                        nsh_core::animation::AnimatedPropValue::Number(n) => {
+                                            serde_json::Number::from_f64(n).map_or(
+                                                nsh_core::JsonValue::Null,
+                                                nsh_core::JsonValue::Number,
+                                            )
+                                        }
+                                        nsh_core::animation::AnimatedPropValue::Color(argb) => {
+                                            nsh_core::JsonValue::from(argb)
+                                        }
+                                        _ => nsh_core::JsonValue::Null,
+                                    }),
+                                ));
+                            }
                         }
                     }
                 }
@@ -284,7 +286,7 @@ impl Node {
             if !component_props.is_empty() {
                 if let Some(component) = self.component.borrow().as_ref() {
                     component.props(component_props)?;
-                } else {
+                } else if !self.gpus.contains(self.id) {
                     self.component_animated.borrow_mut().clear();
                 }
             }

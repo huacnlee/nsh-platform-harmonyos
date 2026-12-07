@@ -495,7 +495,7 @@ mod slot_coalesce_tests {
 /// ArkUI places it, translations and scroll offsets included) within the
 /// surface's root and within every scroll view around it, which clip their
 /// content (a row scrolled away, a card below the fold).
-fn in_sight(node: &Rc<Node>) -> bool {
+pub(crate) fn in_sight(node: &Rc<Node>) -> bool {
     node.shaders.visibility(node).1
 }
 fn in_sight_uncached(node: &Rc<Node>) -> bool {

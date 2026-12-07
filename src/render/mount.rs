@@ -94,6 +94,7 @@ pub(crate) struct UiContext {
     pub(crate) theme: std::cell::RefCell<Theme>,
     pub(crate) cursor: crate::input::cursor::State,
     pub(crate) shaders: super::shader::Shaders,
+    pub(crate) gpus: super::gpu::GpuViews,
     /// The video whose native Stack is temporarily the root's last child.
     pub(crate) fullscreen_video: std::cell::RefCell<std::rc::Weak<Node>>,
     pub(crate) scroll_reports: std::cell::RefCell<Vec<std::rc::Weak<Node>>>,
@@ -2462,6 +2463,7 @@ impl Mounter {
         if let Ok(node) = self.node(id) {
             self.animator.remove(id);
             self.shaders.remove(id);
+            self.gpus.remove(id);
             *node.navigation_shader.borrow_mut() = None;
             node.deactivate();
             *node.text_drawing.borrow_mut() = None;
@@ -2705,7 +2707,9 @@ impl Mounter {
                         }
                     },
                     MountItem::ComponentProps { id, props } => {
-                        if let Some(component) = self.node(id)?.component.borrow().as_ref() {
+                        if !self.gpus.set_props(id, &props)
+                            && let Some(component) = self.node(id)?.component.borrow().as_ref()
+                        {
                             component.props(props)?;
                         }
                     }
@@ -3541,18 +3545,8 @@ impl Mounter {
                             node.invalidate_scene();
                         }
                     }
-                    // GpuView renders as a normal container view on backends without wgpu.
-                    MountItem::GpuView { id: _, source } => {
-                        if source.is_some() {
-                            static WARNED: std::sync::atomic::AtomicBool =
-                                std::sync::atomic::AtomicBool::new(false);
-                            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                                log::warn!(
-                                    "nsh: GpuView WGSL rendering is not supported on HarmonyOS; \
-                                     rendering container children only"
-                                );
-                            }
-                        }
+                    MountItem::GpuView { id, source } => {
+                        self.gpus.set(self.node(id)?, source)?;
                     }
                 }
                 Ok(())
@@ -3602,6 +3596,7 @@ impl Mounter {
             }
         }
         Self::attribute(self.shaders.frame().map(|_| ()));
+        Self::attribute(self.gpus.frame().map(|_| ()));
         let selected = self
             .selected_text
             .borrow()
@@ -3749,8 +3744,12 @@ impl Mounter {
                 scroll.flush_report()?;
             }
         }
-        // A shader view scrolled into or out of sight starts or stops.
+        // A shader or GPU view scrolled into or out of sight starts or stops.
+        self.gpus.reveal();
         self.shaders.reveal()
+    }
+    pub(crate) fn collect_gpus(&self) -> Result<()> {
+        self.gpus.collect()
     }
     pub(crate) fn frame(&mut self, timestamp: Option<u64>) -> Result<UiDemand> {
         let mut demand = self.animator.tick(timestamp)?;
@@ -3767,6 +3766,7 @@ impl Mounter {
             }
         }
         demand = demand.merge(UiDemand::from_animation(self.shaders.frame()?, None));
+        demand = demand.merge(UiDemand::from_animation(self.gpus.frame()?, None));
         if !self.active_canvases.borrow().is_empty() {
             let now = std::time::Instant::now();
             self.active_canvases.borrow_mut().retain(|weak| {
@@ -3994,6 +3994,7 @@ impl Mounter {
             result = result.and(self.delete_now(id));
         }
         result = result.and(self.shaders.close());
+        result = result.and(self.gpus.close());
         self.sync_pending_deletions();
         result = result.and(self.flush_arkui());
         // Drain independent GPU owners even if one native node failed to

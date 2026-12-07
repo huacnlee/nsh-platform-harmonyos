@@ -21,6 +21,9 @@ mod effects;
 mod features;
 #[path = "../../src/render/geometry.rs"]
 mod geometry;
+#[path = "../../src/render/gpu.rs"]
+#[allow(dead_code)]
+mod gpu;
 #[path = "../../src/render/gradient.rs"]
 mod gradient;
 #[path = "../../src/media/request.rs"]
