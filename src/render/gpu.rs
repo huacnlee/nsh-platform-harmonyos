@@ -2419,7 +2419,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     impl GpuViews {
         pub(crate) fn new(dispatcher: std::sync::Weak<Dispatcher>, rate: Arc<FrameRate>) -> Self {
-            let vote = rate.vote();
+            let vote = rate.gpu_vote();
             Self {
                 dispatcher,
                 rate,

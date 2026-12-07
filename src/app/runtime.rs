@@ -972,7 +972,7 @@ impl State {
             self.is_active(),
             self.engine_wanted || self.engine_in_flight > 0,
             self.native_demand,
-            self.frame_rate.has_shader_demand(),
+            self.frame_rate.has_high_refresh_demand(),
             self.frame_wanted,
         );
         self.frame_rate.set_ui_demand(schedule.rate_demand);

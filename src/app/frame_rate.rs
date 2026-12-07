@@ -168,6 +168,7 @@ impl RateSink for OhosSink {
 
 struct State {
     shader_votes: usize,
+    gpu_votes: usize,
     ui_demand: UiDemand,
     hz: u32,
     applied: Option<RateRange>,
@@ -177,17 +178,17 @@ struct State {
 impl State {
     /// Arbitrates the shared window-associated `NativeVSync` rate range (A08).
     ///
-    /// Intentional policy: while any GPU shader animation holds a vote
-    /// (`shader_votes > 0`), the shared `NativeVSync` handle must run at full
-    /// panel `hz` so active shaders are never down-throttled by a concurrent
-    /// `UiDemand::Capped` UI animation; as soon as the last shader vote drops,
-    /// any active UI cap resumes on the next published frame. If strict
-    /// per-animation UI rate limiting is ever required alongside an active
-    /// shader, throttle that consumer per-deadline inside `Animator` rather than
-    /// lowering the shared VSync rate range here.
+    /// Intentional policy: while any GPU shader or `GpuView` animation holds a
+    /// vote (`shader_votes > 0 || gpu_votes > 0`), the shared `NativeVSync`
+    /// handle must run at full panel `hz` so active GPU work is never
+    /// down-throttled by a concurrent `UiDemand::Capped` UI animation; as soon
+    /// as the last vote drops, any active UI cap resumes on the next published
+    /// frame. If strict per-animation UI rate limiting is ever required
+    /// alongside active GPU work, throttle that consumer per-deadline inside
+    /// `Animator` rather than lowering the shared VSync rate range here.
     fn desired(&self) -> RateRange {
         let hz = self.hz as i32;
-        if self.shader_votes > 0 {
+        if self.shader_votes > 0 || self.gpu_votes > 0 {
             RateRange {
                 min: hz,
                 max: hz,
@@ -350,6 +351,7 @@ impl FrameRate {
         let hz = normalize_display_hz(sink.read_display_hz());
         let state = Arc::new(Mutex::new(State {
             shader_votes: 0,
+            gpu_votes: 0,
             ui_demand: UiDemand::Idle,
             hz,
             applied: None,
@@ -444,22 +446,44 @@ impl FrameRate {
         self.state.lock().unwrap().shader_votes > 0
     }
 
+    pub(crate) fn has_high_refresh_demand(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.shader_votes > 0 || state.gpu_votes > 0
+    }
+
     pub(crate) fn vote(self: &Arc<Self>) -> Vote {
         Vote {
             rate: self.clone(),
+            kind: VoteKind::Shader,
             active: false,
         }
     }
 
-    fn update_vote(&self, delta: isize) {
+    #[cfg(any(not(target_env = "ohos"), feature = "gpu"))]
+    pub(crate) fn gpu_vote(self: &Arc<Self>) -> Vote {
+        Vote {
+            rate: self.clone(),
+            kind: VoteKind::Gpu,
+            active: false,
+        }
+    }
+
+    fn update_vote(&self, kind: VoteKind, delta: isize) {
         let mut state = self.state.lock().unwrap();
+        let slot = match kind {
+            VoteKind::Shader => &mut state.shader_votes,
+            #[cfg(any(not(target_env = "ohos"), feature = "gpu"))]
+            VoteKind::Gpu => &mut state.gpu_votes,
+        };
         if delta > 0 {
-            self.counters
-                .shader_votes_added
-                .fetch_add(delta as u64, Ordering::Relaxed);
-            state.shader_votes = state.shader_votes.saturating_add(delta as usize);
+            if matches!(kind, VoteKind::Shader) {
+                self.counters
+                    .shader_votes_added
+                    .fetch_add(delta as u64, Ordering::Relaxed);
+            }
+            *slot = slot.saturating_add(delta as usize);
         } else if delta < 0 {
-            state.shader_votes = state.shader_votes.saturating_sub((-delta) as usize);
+            *slot = slot.saturating_sub((-delta) as usize);
         }
     }
 
@@ -474,8 +498,16 @@ impl FrameRate {
     }
 }
 
+#[derive(Clone, Copy)]
+enum VoteKind {
+    Shader,
+    #[cfg(any(not(target_env = "ohos"), feature = "gpu"))]
+    Gpu,
+}
+
 pub(crate) struct Vote {
     rate: Arc<FrameRate>,
+    kind: VoteKind,
     active: bool,
 }
 
@@ -485,7 +517,8 @@ impl Vote {
             return false;
         }
         self.active = active;
-        self.rate.update_vote(if active { 1 } else { -1 });
+        self.rate
+            .update_vote(self.kind, if active { 1 } else { -1 });
         true
     }
 }
@@ -494,7 +527,7 @@ impl Drop for Vote {
     fn drop(&mut self) {
         if self.active {
             self.active = false;
-            self.rate.update_vote(-1);
+            self.rate.update_vote(self.kind, -1);
         }
     }
 }
@@ -605,6 +638,7 @@ mod tests {
     fn start(sink: Arc<dyn RateSink>) -> (Arc<FrameRate>, JoinHandle<()>) {
         let state = Arc::new(Mutex::new(State {
             shader_votes: 0,
+            gpu_votes: 0,
             ui_demand: UiDemand::Idle,
             hz: normalize_display_hz(sink.read_display_hz()),
             applied: None,
@@ -965,5 +999,58 @@ mod tests {
         assert_eq!(metrics.setter_calls, 1);
         assert_eq!(finish(rate, worker), Some(IDLE));
         assert_eq!(*sink.calls.lock().unwrap(), [IDLE]);
+    }
+
+    #[test]
+    fn gpu_vote_requests_high_refresh_without_waking_shader_demand() {
+        let (sink, calls, reply) = blocking_sink();
+        let (rate, worker) = start(sink.clone());
+        rate.set_ui_demand(UiDemand::Capped(30));
+
+        let mut gpu = rate.gpu_vote();
+        assert!(!rate.has_shader_demand());
+        assert!(!rate.has_high_refresh_demand());
+
+        assert!(gpu.update(true));
+        assert!(!rate.has_shader_demand());
+        assert!(rate.has_high_refresh_demand());
+        let sched = classify_frame_schedule(
+            true,
+            false,
+            UiDemand::Capped(30),
+            rate.has_high_refresh_demand(),
+            false,
+        );
+        assert!(sched.rate_active);
+        assert!(sched.ui_active);
+        rate.publish_frame();
+        assert_eq!(next(&calls), FULL);
+        reply.send(0).unwrap();
+
+        // Coexisting shader and gpu votes stay isolated on release.
+        let mut shader = rate.vote();
+        assert!(shader.update(true));
+        assert!(rate.has_shader_demand());
+        assert!(rate.has_high_refresh_demand());
+
+        assert!(gpu.update(false));
+        assert!(rate.has_shader_demand());
+        assert!(rate.has_high_refresh_demand());
+
+        assert!(shader.update(false));
+        assert!(!rate.has_shader_demand());
+        assert!(!rate.has_high_refresh_demand());
+        rate.publish_frame();
+        assert_eq!(next(&calls), CAPPED);
+        reply.send(0).unwrap();
+
+        rate.set_ui_demand(UiDemand::Idle);
+        rate.release();
+        assert_eq!(next(&calls), IDLE);
+        reply.send(0).unwrap();
+        drop(gpu);
+        drop(shader);
+        assert_eq!(finish(rate, worker), Some(IDLE));
+        assert_eq!(*sink.calls.lock().unwrap(), [IDLE, FULL, CAPPED, IDLE]);
     }
 }
