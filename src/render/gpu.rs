@@ -79,6 +79,28 @@ mod helpers {
         }
     }
 
+    /// Whether a Vulkan swapchain should be rebuilt for the requested target pixels.
+    ///
+    /// Tracks the swapchain's requested pixel extent rather than the possibly
+    /// clamped `VkExtent2D` returned by the driver, preventing per-frame rebuild
+    /// loops when `caps.max_image_extent` or `current_extent` differs.
+    pub(crate) fn should_recreate_swapchain(
+        needs_recreate: bool,
+        desired_extent: (u32, u32),
+        requested: (u32, u32),
+    ) -> bool {
+        needs_recreate || desired_extent != requested
+    }
+
+    /// Whether an `XComponent` surface-changed callback reported a physical
+    /// surface size different from the active swapchain's extent.
+    pub(crate) fn surface_change_needs_recreate(
+        surface_pixels: Option<(u32, u32)>,
+        swapchain_extent: (u32, u32),
+    ) -> bool {
+        surface_pixels.is_some_and(|pixels| pixels != swapchain_extent)
+    }
+
     /// Converts an animator color (`0xAARRGGBB`) to NSH's normalized `Rgba`.
     pub(crate) fn argb_to_rgba(argb: u32) -> Rgba {
         nsh_core::color::rgba(argb.rotate_left(8))
@@ -86,7 +108,10 @@ mod helpers {
 }
 
 #[cfg(all(target_env = "ohos", feature = "gpu"))]
-use helpers::{argb_to_rgba, choose_swapchain_extent, choose_swapchain_image_count, target_pixels};
+use helpers::{
+    argb_to_rgba, choose_swapchain_extent, choose_swapchain_image_count, should_recreate_swapchain,
+    surface_change_needs_recreate, target_pixels,
+};
 
 #[cfg(all(target_env = "ohos", not(feature = "gpu")))]
 mod runtime {
@@ -200,11 +225,12 @@ mod runtime {
         },
     };
     use ohos_native_window_binding::NativeWindow;
-    use ohos_xcomponent_binding::NativeXComponent;
+    use ohos_xcomponent_binding::{NativeXComponent, WindowRaw, XComponentRaw};
     use rustc_hash::FxHashMap;
 
     use super::{
-        argb_to_rgba, choose_swapchain_extent, choose_swapchain_image_count, target_pixels,
+        argb_to_rgba, choose_swapchain_extent, choose_swapchain_image_count,
+        should_recreate_swapchain, surface_change_needs_recreate, target_pixels,
     };
     use crate::{
         app::{
@@ -218,6 +244,14 @@ mod runtime {
     const VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_OHOS: vk::StructureType =
         vk::StructureType::from_raw(1_000_685_000);
     const FRAMES_IN_FLIGHT: usize = 3;
+    const MAX_PRESENT_RETRIES: u8 = 3;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PresentOutcome {
+        Presented,
+        Retry,
+        Failed,
+    }
 
     #[repr(C)]
     struct VkSurfaceCreateInfoOHOS {
@@ -640,17 +674,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     struct VulkanFrameSync {
         cmd: vk::CommandBuffer,
         render_done: vk::Semaphore,
-        present_ready: vk::Semaphore,
         in_flight: vk::Fence,
         submitted: bool,
     }
 
     struct VulkanSwapchain {
         raw: vk::SwapchainKHR,
+        desired_extent: (u32, u32),
         extent: vk::Extent2D,
         wgpu_format: wgpu::TextureFormat,
         direct_copy: bool,
         images: Vec<vk::Image>,
+        present_ready: Vec<vk::Semaphore>,
         acquire_fence: vk::Fence,
         frames: [VulkanFrameSync; FRAMES_IN_FLIGHT],
         frame_cursor: usize,
@@ -799,14 +834,35 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     return None;
                 }
             };
-            let mut frames_vec = Vec::with_capacity(FRAMES_IN_FLIGHT);
-            for &cmd in &cmds {
-                let render_done = unsafe {
+            let cleanup_base = || unsafe {
+                presenter.raw_device.destroy_fence(acquire_fence, None);
+                presenter
+                    .raw_device
+                    .free_command_buffers(presenter.command_pool, &cmds);
+                presenter.swapchain_loader.destroy_swapchain(raw, None);
+            };
+            let mut present_ready = Vec::with_capacity(images.len());
+            for _ in 0..images.len() {
+                match unsafe {
                     presenter
                         .raw_device
                         .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
-                };
-                let present_ready = unsafe {
+                } {
+                    Ok(sem) => present_ready.push(sem),
+                    Err(_) => {
+                        unsafe {
+                            for sem in present_ready {
+                                presenter.raw_device.destroy_semaphore(sem, None);
+                            }
+                        }
+                        cleanup_base();
+                        return None;
+                    }
+                }
+            }
+            let mut frames_vec = Vec::with_capacity(FRAMES_IN_FLIGHT);
+            for &cmd in &cmds {
+                let render_done = unsafe {
                     presenter
                         .raw_device
                         .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
@@ -816,22 +872,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         .raw_device
                         .create_fence(&vk::FenceCreateInfo::default(), None)
                 };
-                match (render_done, present_ready, in_flight) {
-                    (Ok(render_done), Ok(present_ready), Ok(in_flight)) => {
+                match (render_done, in_flight) {
+                    (Ok(render_done), Ok(in_flight)) => {
                         frames_vec.push(VulkanFrameSync {
                             cmd,
                             render_done,
-                            present_ready,
                             in_flight,
                             submitted: false,
                         });
                     }
-                    (rd, pr, fl) => {
+                    (rd, fl) => {
                         unsafe {
                             if let Ok(s) = rd {
-                                presenter.raw_device.destroy_semaphore(s, None);
-                            }
-                            if let Ok(s) = pr {
                                 presenter.raw_device.destroy_semaphore(s, None);
                             }
                             if let Ok(f) = fl {
@@ -841,17 +893,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                                 presenter
                                     .raw_device
                                     .destroy_semaphore(prev.render_done, None);
-                                presenter
-                                    .raw_device
-                                    .destroy_semaphore(prev.present_ready, None);
                                 presenter.raw_device.destroy_fence(prev.in_flight, None);
                             }
-                            presenter.raw_device.destroy_fence(acquire_fence, None);
-                            presenter
-                                .raw_device
-                                .free_command_buffers(presenter.command_pool, &cmds);
-                            presenter.swapchain_loader.destroy_swapchain(raw, None);
+                            for sem in present_ready {
+                                presenter.raw_device.destroy_semaphore(sem, None);
+                            }
                         }
+                        cleanup_base();
                         return None;
                     }
                 }
@@ -873,10 +921,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             );
             Some(Self {
                 raw,
+                desired_extent: desired,
                 extent,
                 wgpu_format,
                 direct_copy,
                 images,
+                present_ready,
                 acquire_fence,
                 frames,
                 frame_cursor: 0,
@@ -899,10 +949,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     presenter
                         .raw_device
                         .destroy_semaphore(frame.render_done, None);
-                    presenter
-                        .raw_device
-                        .destroy_semaphore(frame.present_ready, None);
                     presenter.raw_device.destroy_fence(frame.in_flight, None);
+                }
+                for sem in self.present_ready {
+                    presenter.raw_device.destroy_semaphore(sem, None);
                 }
                 presenter
                     .raw_device
@@ -1007,7 +1057,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         ) -> Option<&mut VulkanSwapchain> {
             let recreate = match self.swapchain.as_ref() {
                 Some(sc) => {
-                    sc.needs_recreate || sc.extent.width != width || sc.extent.height != height
+                    should_recreate_swapchain(sc.needs_recreate, sc.desired_extent, (width, height))
                 }
                 None => true,
             };
@@ -1382,6 +1432,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         Color(NodeId, Arc<str>, Rgba),
         Size(NodeId, (u32, u32), f32),
         SurfaceCreated(NodeId, NativeWindow, (u32, u32)),
+        SurfaceChanged(NodeId, Option<(u32, u32)>),
         SurfaceDestroyed(NodeId, TeardownBarrier),
         Remove(NodeId, TeardownBarrier),
     }
@@ -1438,6 +1489,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         pixels: (u32, u32),
         scale: f32,
         dirty: bool,
+        retry_count: u8,
         target: Option<OffscreenTarget>,
         window: Option<PresenterWindow>,
     }
@@ -1528,13 +1580,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             }
 
             let mut events = Vec::new();
+            let mut request_retry = false;
             for (&id, view) in &mut views {
-                render_and_present(dev, view, |ev| {
+                request_retry |= render_and_present(dev, view, |ev| {
                     events.push((id, ev.name, ev.data));
                 });
             }
             for view in views.values() {
                 view.update_flags();
+            }
+            if request_retry && let Some(route) = dispatcher.upgrade() {
+                route.request_frame();
             }
             if !events.is_empty() {
                 outbox
@@ -1579,6 +1635,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     pixels: (0, 0),
                     scale: 1.0,
                     dirty: true,
+                    retry_count: 0,
                     target: None,
                     window: None,
                 });
@@ -1586,6 +1643,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 view.prepared = false;
                 view.made = Instant::now();
                 view.dirty = true;
+                view.retry_count = 0;
                 if view.renderer.is_none() {
                     view.target = None;
                 } else if let (Some(dev), Some(renderer)) = (device, view.renderer.as_mut()) {
@@ -1606,6 +1664,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         }
                     }
                     view.dirty = true;
+                    view.retry_count = 0;
                     view.update_flags();
                     return view.window.is_some();
                 }
@@ -1617,6 +1676,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         renderer.set_animated_number(&name, value);
                     }
                     view.dirty = true;
+                    view.retry_count = 0;
                     view.update_flags();
                     return view.window.is_some();
                 }
@@ -1628,6 +1688,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         renderer.set_animated_color(&name, color);
                     }
                     view.dirty = true;
+                    view.retry_count = 0;
                     view.update_flags();
                     return view.window.is_some();
                 }
@@ -1639,6 +1700,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         view.pixels = pixels;
                         view.scale = scale;
                         view.dirty = true;
+                        view.retry_count = 0;
                     }
                     if !has_area(pixels) {
                         view.target = None;
@@ -1664,8 +1726,27 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         None => None,
                     };
                     view.dirty = true;
+                    view.retry_count = 0;
                     view.update_flags();
                     return view.window.is_some() && has_area(view.pixels);
+                }
+                false
+            }
+            Command::SurfaceChanged(id, surface_pixels) => {
+                if let Some(view) = views.get_mut(&id) {
+                    if let Some(PresenterWindow::Vulkan(vk_win)) = view.window.as_mut()
+                        && let Some(sc) = vk_win.swapchain.as_mut()
+                        && surface_change_needs_recreate(
+                            surface_pixels,
+                            (sc.extent.width, sc.extent.height),
+                        )
+                    {
+                        sc.needs_recreate = true;
+                    }
+                    view.dirty = true;
+                    view.retry_count = 0;
+                    view.update_flags();
+                    return has_area(view.pixels) && view.window.is_some();
                 }
                 false
             }
@@ -1687,15 +1768,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    fn render_and_present(dev: &mut Device, view: &mut RenderView, mut emit: impl FnMut(GpuEvent)) {
+    fn render_and_present(
+        dev: &mut Device,
+        view: &mut RenderView,
+        mut emit: impl FnMut(GpuEvent),
+    ) -> bool {
         if !has_area(view.pixels) || view.window.is_none() {
-            return;
+            return false;
         }
         let Some(renderer) = view.renderer.as_mut() else {
-            return;
+            return false;
         };
         if view.shared.hidden.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         if !view.prepared {
             if let Some(BackendPresenter::Gles(egl)) = dev.presenter.as_ref() {
@@ -1705,7 +1790,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             view.prepared = true;
         }
         if !view.dirty && !renderer.animating() {
-            return;
+            return false;
         }
         let (width, height) = view.pixels;
         let target = match view.target.as_mut() {
@@ -1720,7 +1805,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         };
 
         let mut events = Vec::new();
-        match (dev.presenter.as_mut(), view.window.as_mut()) {
+        let outcome = match (dev.presenter.as_mut(), view.window.as_mut()) {
             (Some(BackendPresenter::Vulkan(vk)), Some(PresenterWindow::Vulkan(vk_win))) => {
                 present_vulkan(
                     &dev.device,
@@ -1732,7 +1817,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     view.scale,
                     view.made.elapsed(),
                     &mut events,
-                );
+                )
             }
             (Some(BackendPresenter::Gles(egl)), Some(PresenterWindow::Gles(gles_win))) => {
                 present_gles(
@@ -1745,15 +1830,31 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     view.scale,
                     view.made.elapsed(),
                     &mut events,
-                );
+                )
             }
-            _ => return,
-        }
+            _ => return false,
+        };
 
         for event in events {
             emit(event);
         }
-        view.dirty = false;
+        match outcome {
+            PresentOutcome::Presented | PresentOutcome::Failed => {
+                view.dirty = false;
+                view.retry_count = 0;
+                false
+            }
+            PresentOutcome::Retry => {
+                if view.retry_count < MAX_PRESENT_RETRIES {
+                    view.retry_count += 1;
+                    true
+                } else {
+                    view.dirty = false;
+                    view.retry_count = 0;
+                    false
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1767,303 +1868,319 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         scale: f32,
         elapsed: std::time::Duration,
         events: &mut Vec<GpuEvent>,
-    ) {
+    ) -> PresentOutcome {
         let (width, height) = (target.width, target.height);
-        let Some(swapchain) = vk_win.ensure_swapchain(device, presenter, width, height) else {
-            return;
-        };
-        let slot_idx = swapchain.frame_cursor;
-        let frame_sync = &mut swapchain.frames[slot_idx];
-        if frame_sync.submitted {
-            // SAFETY: `in_flight` fence was submitted by us in a prior frame.
-            let waited = unsafe {
+        for attempt in 0..2 {
+            let Some(swapchain) = vk_win.ensure_swapchain(device, presenter, width, height) else {
+                return PresentOutcome::Failed;
+            };
+            let slot_idx = swapchain.frame_cursor;
+            let frame_sync = &mut swapchain.frames[slot_idx];
+            if frame_sync.submitted {
+                // SAFETY: `in_flight` fence was submitted by us in a prior frame.
+                let waited = unsafe {
+                    presenter
+                        .raw_device
+                        .wait_for_fences(&[frame_sync.in_flight], true, 100_000_000)
+                };
+                if waited.is_err() {
+                    return PresentOutcome::Retry;
+                }
+                let _ = unsafe { presenter.raw_device.reset_fences(&[frame_sync.in_flight]) };
+                frame_sync.submitted = false;
+            }
+            let _ = unsafe {
                 presenter
                     .raw_device
-                    .wait_for_fences(&[frame_sync.in_flight], true, 100_000_000)
+                    .reset_fences(&[swapchain.acquire_fence])
             };
-            if waited.is_err() {
-                return;
-            }
-            let _ = unsafe { presenter.raw_device.reset_fences(&[frame_sync.in_flight]) };
-            frame_sync.submitted = false;
-        }
-        let _ = unsafe {
-            presenter
-                .raw_device
-                .reset_fences(&[swapchain.acquire_fence])
-        };
-        // SAFETY: `swapchain.raw` and `acquire_fence` are valid and unsignaled.
-        let acquire = unsafe {
-            presenter.swapchain_loader.acquire_next_image(
-                swapchain.raw,
-                100_000_000,
-                vk::Semaphore::null(),
-                swapchain.acquire_fence,
-            )
-        };
-        let (image_index, suboptimal) = match acquire {
-            Ok(pair) => pair,
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+            // SAFETY: `swapchain.raw` and `acquire_fence` are valid and unsignaled.
+            let acquire = unsafe {
+                presenter.swapchain_loader.acquire_next_image(
+                    swapchain.raw,
+                    100_000_000,
+                    vk::Semaphore::null(),
+                    swapchain.acquire_fence,
+                )
+            };
+            let (image_index, suboptimal) = match acquire {
+                Ok(pair) => pair,
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                    swapchain.needs_recreate = true;
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return PresentOutcome::Retry;
+                }
+                Err(err) => {
+                    log::debug!("OHOS GPU views: vkAcquireNextImageKHR failed ({err:?})");
+                    return PresentOutcome::Retry;
+                }
+            };
+            if suboptimal {
                 swapchain.needs_recreate = true;
-                return;
             }
-            Err(err) => {
-                log::debug!("OHOS GPU views: vkAcquireNextImageKHR failed ({err:?})");
-                return;
+            if unsafe {
+                presenter
+                    .raw_device
+                    .wait_for_fences(&[swapchain.acquire_fence], true, 100_000_000)
             }
-        };
-        if suboptimal {
-            swapchain.needs_recreate = true;
-        }
-        if unsafe {
-            presenter
-                .raw_device
-                .wait_for_fences(&[swapchain.acquire_fence], true, 100_000_000)
-        }
-        .is_err()
-        {
-            return;
-        }
-
-        let swap_image = swapchain.images[image_index as usize];
-        let swap_extent = swapchain.extent;
-        let swap_format = swapchain.wgpu_format;
-        let direct_copy =
-            swapchain.direct_copy && swap_extent.width == width && swap_extent.height == height;
-        let hal_usage = if direct_copy {
-            wgpu::TextureUses::COPY_DST
-        } else {
-            wgpu::TextureUses::COLOR_TARGET
-        };
-        let wgpu_usage = if direct_copy {
-            wgpu::TextureUsages::COPY_DST
-        } else {
-            wgpu::TextureUsages::RENDER_ATTACHMENT
-        };
-        let hal_desc = wgpu::hal::TextureDescriptor {
-            label: Some("nsh GPU view swapchain image"),
-            size: wgpu::Extent3d {
-                width: swap_extent.width,
-                height: swap_extent.height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: swap_format,
-            usage: hal_usage,
-            memory_flags: wgpu::hal::MemoryFlags::empty(),
-            view_formats: Vec::new(),
-        };
-        let wgpu_desc = wgpu::TextureDescriptor {
-            label: Some("nsh GPU view swapchain image"),
-            size: hal_desc.size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: swap_format,
-            usage: wgpu_usage,
-            view_formats: &[],
-        };
-        // SAFETY: `swap_image` belongs to the active `VkSwapchainKHR`, is acquired
-        // exclusively via `acquire_fence`, and `drop_callback` is a no-op with
-        // `TextureMemory::External` so wgpu never destroys the swapchain image.
-        let hal_tex = unsafe {
-            let Some(hal_dev) = device.as_hal::<wgpu::hal::api::Vulkan>() else {
-                return;
+            .is_err()
+            {
+                return PresentOutcome::Retry;
+            }
+            let Some(&present_ready) = swapchain.present_ready.get(image_index as usize) else {
+                return PresentOutcome::Failed;
             };
-            hal_dev.texture_from_raw(
-                swap_image,
-                &hal_desc,
-                Some(Box::new(|| {})),
-                wgpu::hal::vulkan::TextureMemory::External,
-            )
-        };
-        // SAFETY: `hal_tex` matches `wgpu_desc`.
-        let swap_wgpu_tex = unsafe {
-            device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(hal_tex, &wgpu_desc)
-        };
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("nsh GPU view"),
-        });
-        renderer.render(&mut GpuFrame::new(GpuFrameParts::new(
-            device,
-            queue,
-            &target.view,
-            OffscreenTarget::FORMAT,
-            (width, height),
-            scale,
-            elapsed,
-            &mut encoder,
-            events,
-        )));
-
-        if direct_copy {
-            encoder.copy_texture_to_texture(
-                target.texture.as_image_copy(),
-                swap_wgpu_tex.as_image_copy(),
-                wgpu::Extent3d {
-                    width,
-                    height,
+            let swap_image = swapchain.images[image_index as usize];
+            let swap_extent = swapchain.extent;
+            let swap_format = swapchain.wgpu_format;
+            let direct_copy =
+                swapchain.direct_copy && swap_extent.width == width && swap_extent.height == height;
+            let hal_usage = if direct_copy {
+                wgpu::TextureUses::COPY_DST
+            } else {
+                wgpu::TextureUses::COLOR_TARGET
+            };
+            let wgpu_usage = if direct_copy {
+                wgpu::TextureUsages::COPY_DST
+            } else {
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+            };
+            let hal_desc = wgpu::hal::TextureDescriptor {
+                label: Some("nsh GPU view swapchain image"),
+                size: wgpu::Extent3d {
+                    width: swap_extent.width,
+                    height: swap_extent.height,
                     depth_or_array_layers: 1,
                 },
-            );
-        } else {
-            let blit = presenter
-                .blit
-                .get_or_insert_with(|| BlitPipeline::new(device));
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("nsh GPU view blit bg"),
-                layout: &blit.bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&target.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&blit.sampler),
-                    },
-                ],
-            });
-            let pipeline = blit.pipeline_for(device, swap_format);
-            let swap_view = swap_wgpu_tex.create_view(&wgpu::TextureViewDescriptor::default());
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("nsh GPU view blit"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &swap_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.draw(0..3, 0..1);
-        }
-
-        let render_done = swapchain.frames[slot_idx].render_done;
-        let present_ready = swapchain.frames[slot_idx].present_ready;
-        let in_flight = swapchain.frames[slot_idx].in_flight;
-        let cmd = swapchain.frames[slot_idx].cmd;
-
-        // Attach `render_done` so our transition barrier waits for wgpu's submit.
-        // SAFETY: `render_done` is a valid binary semaphore belonging to `raw_device`.
-        unsafe {
-            if let Some(hal_queue) = queue.as_hal::<wgpu::hal::api::Vulkan>() {
-                hal_queue.add_signal_semaphore(render_done, None);
-            }
-        }
-        queue.submit([encoder.finish()]);
-        drop(swap_wgpu_tex);
-
-        let (src_layout, src_access, src_stage) = if direct_copy {
-            (
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::AccessFlags::TRANSFER_WRITE,
-                vk::PipelineStageFlags::TRANSFER,
-            )
-        } else {
-            (
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-            )
-        };
-
-        // Record a single layout barrier (`src_layout` -> `PRESENT_SRC_KHR`)
-        // and submit on the same Vulkan queue before presenting.
-        // SAFETY: `cmd` is idle (we waited on `in_flight`), `swap_image` is acquired.
-        let submitted_barrier = unsafe {
-            let dev = &presenter.raw_device;
-            dev.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
-                .and_then(|()| {
-                    dev.begin_command_buffer(
-                        cmd,
-                        &vk::CommandBufferBeginInfo::default()
-                            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: swap_format,
+                usage: hal_usage,
+                memory_flags: wgpu::hal::MemoryFlags::empty(),
+                view_formats: Vec::new(),
+            };
+            let wgpu_desc = wgpu::TextureDescriptor {
+                label: Some("nsh GPU view swapchain image"),
+                size: hal_desc.size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: swap_format,
+                usage: wgpu_usage,
+                view_formats: &[],
+            };
+            // SAFETY: `swap_image` belongs to the active `VkSwapchainKHR`, is acquired
+            // exclusively via `acquire_fence`, and `drop_callback` is a no-op with
+            // `TextureMemory::External` so wgpu never destroys the swapchain image.
+            let Some(hal_tex) = (unsafe {
+                device.as_hal::<wgpu::hal::api::Vulkan>().map(|hal_dev| {
+                    hal_dev.texture_from_raw(
+                        swap_image,
+                        &hal_desc,
+                        Some(Box::new(|| {})),
+                        wgpu::hal::vulkan::TextureMemory::External,
                     )
                 })
-                .and_then(|()| {
-                    let barrier = vk::ImageMemoryBarrier::default()
-                        .old_layout(src_layout)
-                        .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
-                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .image(swap_image)
-                        .subresource_range(vk::ImageSubresourceRange {
-                            aspect_mask: vk::ImageAspectFlags::COLOR,
-                            base_mip_level: 0,
-                            level_count: 1,
-                            base_array_layer: 0,
-                            layer_count: 1,
-                        })
-                        .src_access_mask(src_access)
-                        .dst_access_mask(vk::AccessFlags::empty());
-                    dev.cmd_pipeline_barrier(
-                        cmd,
-                        src_stage,
-                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &[],
-                        &[barrier],
-                    );
-                    dev.end_command_buffer(cmd)
-                })
-                .and_then(|()| {
-                    let wait_sems = [render_done];
-                    let wait_stages = [vk::PipelineStageFlags::ALL_COMMANDS];
-                    let cmds = [cmd];
-                    let signal_sems = [present_ready];
-                    let submit_info = vk::SubmitInfo::default()
-                        .wait_semaphores(&wait_sems)
-                        .wait_dst_stage_mask(&wait_stages)
-                        .command_buffers(&cmds)
-                        .signal_semaphores(&signal_sems);
-                    dev.queue_submit(presenter.raw_queue, &[submit_info], in_flight)
-                })
-        };
+            }) else {
+                return PresentOutcome::Failed;
+            };
+            // SAFETY: `hal_tex` matches `wgpu_desc`.
+            let swap_wgpu_tex = unsafe {
+                device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(hal_tex, &wgpu_desc)
+            };
 
-        if let Err(err) = submitted_barrier {
-            log::warn!("OHOS GPU views: Vulkan present barrier submit failed ({err:?})");
-            swapchain.needs_recreate = true;
-            return;
-        }
-        swapchain.frames[slot_idx].submitted = true;
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("nsh GPU view"),
+            });
+            renderer.render(&mut GpuFrame::new(GpuFrameParts::new(
+                device,
+                queue,
+                &target.view,
+                OffscreenTarget::FORMAT,
+                (width, height),
+                scale,
+                elapsed,
+                &mut encoder,
+                events,
+            )));
 
-        let wait_sems = [present_ready];
-        let swapchains = [swapchain.raw];
-        let image_indices = [image_index];
-        let present_info = vk::PresentInfoKHR::default()
-            .wait_semaphores(&wait_sems)
-            .swapchains(&swapchains)
-            .image_indices(&image_indices);
-        // SAFETY: `swapchain.raw` and `present_ready` are valid and `image_index` is acquired.
-        match unsafe {
-            presenter
-                .swapchain_loader
-                .queue_present(presenter.raw_queue, &present_info)
-        } {
-            Ok(false) => {}
-            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                swapchain.needs_recreate = true;
+            if direct_copy {
+                encoder.copy_texture_to_texture(
+                    target.texture.as_image_copy(),
+                    swap_wgpu_tex.as_image_copy(),
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            } else {
+                let blit = presenter
+                    .blit
+                    .get_or_insert_with(|| BlitPipeline::new(device));
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("nsh GPU view blit bg"),
+                    layout: &blit.bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&target.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&blit.sampler),
+                        },
+                    ],
+                });
+                let pipeline = blit.pipeline_for(device, swap_format);
+                let swap_view = swap_wgpu_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("nsh GPU view blit"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &swap_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.draw(0..3, 0..1);
             }
-            Err(err) => {
-                log::debug!("OHOS GPU views: vkQueuePresentKHR failed ({err:?})");
-                swapchain.needs_recreate = true;
+
+            let render_done = swapchain.frames[slot_idx].render_done;
+            let in_flight = swapchain.frames[slot_idx].in_flight;
+            let cmd = swapchain.frames[slot_idx].cmd;
+
+            // Attach `render_done` so our transition barrier waits for wgpu's submit.
+            // SAFETY: `render_done` is a valid binary semaphore belonging to `raw_device`.
+            unsafe {
+                if let Some(hal_queue) = queue.as_hal::<wgpu::hal::api::Vulkan>() {
+                    hal_queue.add_signal_semaphore(render_done, None);
+                }
             }
+            queue.submit([encoder.finish()]);
+            drop(swap_wgpu_tex);
+
+            let (src_layout, src_access, src_stage) = if direct_copy {
+                (
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::PipelineStageFlags::TRANSFER,
+                )
+            } else {
+                (
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                )
+            };
+
+            // Record a single layout barrier (`src_layout` -> `PRESENT_SRC_KHR`)
+            // and submit on the same Vulkan queue before presenting.
+            // SAFETY: `cmd` is idle (we waited on `in_flight`), `swap_image` is acquired.
+            let submitted_barrier = unsafe {
+                let dev = &presenter.raw_device;
+                dev.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                    .and_then(|()| {
+                        dev.begin_command_buffer(
+                            cmd,
+                            &vk::CommandBufferBeginInfo::default()
+                                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                        )
+                    })
+                    .and_then(|()| {
+                        let barrier = vk::ImageMemoryBarrier::default()
+                            .old_layout(src_layout)
+                            .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .image(swap_image)
+                            .subresource_range(vk::ImageSubresourceRange {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                base_mip_level: 0,
+                                level_count: 1,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })
+                            .src_access_mask(src_access)
+                            .dst_access_mask(vk::AccessFlags::empty());
+                        dev.cmd_pipeline_barrier(
+                            cmd,
+                            src_stage,
+                            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &[barrier],
+                        );
+                        dev.end_command_buffer(cmd)
+                    })
+                    .and_then(|()| {
+                        let wait_sems = [render_done];
+                        let wait_stages = [vk::PipelineStageFlags::ALL_COMMANDS];
+                        let cmds = [cmd];
+                        let signal_sems = [present_ready];
+                        let submit_info = vk::SubmitInfo::default()
+                            .wait_semaphores(&wait_sems)
+                            .wait_dst_stage_mask(&wait_stages)
+                            .command_buffers(&cmds)
+                            .signal_semaphores(&signal_sems);
+                        dev.queue_submit(presenter.raw_queue, &[submit_info], in_flight)
+                    })
+            };
+
+            if let Err(err) = submitted_barrier {
+                log::warn!("OHOS GPU views: Vulkan present barrier submit failed ({err:?})");
+                swapchain.needs_recreate = true;
+                return PresentOutcome::Retry;
+            }
+            swapchain.frames[slot_idx].submitted = true;
+
+            let wait_sems = [present_ready];
+            let swapchains = [swapchain.raw];
+            let image_indices = [image_index];
+            let present_info = vk::PresentInfoKHR::default()
+                .wait_semaphores(&wait_sems)
+                .swapchains(&swapchains)
+                .image_indices(&image_indices);
+            // SAFETY: `swapchain.raw` and `present_ready` are valid and `image_index` is acquired.
+            let outcome = match unsafe {
+                presenter
+                    .swapchain_loader
+                    .queue_present(presenter.raw_queue, &present_info)
+            } {
+                Ok(false) => PresentOutcome::Presented,
+                Ok(true) => {
+                    swapchain.needs_recreate = true;
+                    PresentOutcome::Presented
+                }
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                    swapchain.needs_recreate = true;
+                    PresentOutcome::Retry
+                }
+                Err(err) => {
+                    log::debug!("OHOS GPU views: vkQueuePresentKHR failed ({err:?})");
+                    swapchain.needs_recreate = true;
+                    PresentOutcome::Retry
+                }
+            };
+            swapchain.frame_cursor = (slot_idx + 1) % FRAMES_IN_FLIGHT;
+            let _ = device.poll(wgpu::PollType::Poll);
+            return outcome;
         }
-        swapchain.frame_cursor = (slot_idx + 1) % FRAMES_IN_FLIGHT;
-        let _ = device.poll(wgpu::PollType::Poll);
+        PresentOutcome::Retry
     }
 
     enum GlesAttachment {
@@ -2082,7 +2199,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         scale: f32,
         elapsed: std::time::Duration,
         events: &mut Vec<GpuEvent>,
-    ) {
+    ) -> PresentOutcome {
         let (width, height) = (target.width, target.height);
         egl.make_pbuffer_current();
 
@@ -2117,11 +2234,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             }
         };
         let Some(attachment) = attachment else {
-            return;
+            return PresentOutcome::Failed;
         };
 
         let Some(window_surface) = gles_win.ensure_surface(egl, width, height) else {
-            return;
+            return PresentOutcome::Failed;
         };
         if egl
             .egl
@@ -2134,7 +2251,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             .is_err()
         {
             egl.make_pbuffer_current();
-            return;
+            return PresentOutcome::Failed;
         }
         if !gles_win.swap_interval_zero {
             let _ = egl.egl.swap_interval(egl.display, 0);
@@ -2203,8 +2320,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             }
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
         }
-        let _ = egl.egl.swap_buffers(egl.display, window_surface);
+        let outcome = match egl.egl.swap_buffers(egl.display, window_surface) {
+            Ok(()) => PresentOutcome::Presented,
+            Err(_) => PresentOutcome::Retry,
+        };
         egl.make_pbuffer_current();
+        outcome
     }
 
     struct WorkerHandle {
@@ -2227,6 +2348,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 let _ = thread.join();
             }
         }
+    }
+
+    fn surface_size(xc_raw: &XComponentRaw, window_raw: WindowRaw) -> Option<(u32, u32)> {
+        xc_raw
+            .size(window_raw)
+            .ok()
+            .filter(|s| s.width > 0 && s.height > 0)
+            .map(|s| {
+                (
+                    s.width.min(u64::from(u32::MAX)) as u32,
+                    s.height.min(u64::from(u32::MAX)) as u32,
+                )
+            })
     }
 
     static NEXT_SURFACE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -2276,17 +2410,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 // worker's release before returning to ArkUI.
                 let window = unsafe { NativeWindow::retain_from_ptr(raw) }
                     .map_err(|err| napi_ohos::Error::from_reason(err.to_string()))?;
-                let pixels = xc_raw
-                    .size(window_raw)
-                    .ok()
-                    .filter(|s| s.width > 0 && s.height > 0)
-                    .map(|s| {
-                        (
-                            s.width.min(u64::from(u32::MAX)) as u32,
-                            s.height.min(u64::from(u32::MAX)) as u32,
-                        )
-                    })
-                    .unwrap_or_else(|| created_pixels.get());
+                let pixels =
+                    surface_size(&xc_raw, window_raw).unwrap_or_else(|| created_pixels.get());
                 created_worker.push(Command::SurfaceCreated(id, window, pixels));
                 if let Some(route) = created_dispatch.upgrade() {
                     route.request_frame();
@@ -2296,8 +2421,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
             let changed_worker = worker.clone();
             let changed_dispatch = dispatcher;
-            xcomponent.on_surface_changed(move |_, _| {
-                changed_worker.request_frame();
+            xcomponent.on_surface_changed(move |xc_raw, window_raw| {
+                let surface_pixels = surface_size(&xc_raw, window_raw);
+                changed_worker.push(Command::SurfaceChanged(id, surface_pixels));
                 if let Some(route) = changed_dispatch.upgrade() {
                     route.request_frame();
                 }
@@ -2781,6 +2907,27 @@ mod tests {
             choose_swapchain_extent((5000, 10), (u32::MAX, u32::MAX), (64, 64), (4096, 4096)),
             (4096, 64)
         );
+    }
+
+    #[test]
+    fn swapchain_recreate_tracks_desired_extent_and_surface_changes() {
+        assert!(!should_recreate_swapchain(
+            false,
+            (4096, 2160),
+            (4096, 2160)
+        ));
+        assert!(should_recreate_swapchain(true, (4096, 2160), (4096, 2160)));
+        assert!(should_recreate_swapchain(false, (4096, 2160), (3840, 2160)));
+
+        assert!(!surface_change_needs_recreate(None, (1171, 964)));
+        assert!(!surface_change_needs_recreate(
+            Some((1171, 964)),
+            (1171, 964)
+        ));
+        assert!(surface_change_needs_recreate(
+            Some((1333, 1138)),
+            (1171, 964)
+        ));
     }
 
     #[test]
