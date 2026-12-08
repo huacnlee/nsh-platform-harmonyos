@@ -1,29 +1,17 @@
-//! System UI requests are scoped to an engine generation. ArkTS owns their
-//! controllers on the window thread; late completions hold only weak routes.
-use std::collections::BTreeMap;
-#[cfg(target_env = "ohos")]
-use std::sync::{
-    Mutex, Weak,
-    atomic::{AtomicU32, Ordering},
-};
+//! Pure request tracking, payload conversion, filter formatting, and
+//! descriptor-reading helpers for HarmonyOS system UI services.
 
-#[cfg(target_env = "ohos")]
-use nsh_core::Command;
+use std::collections::BTreeMap;
+
 use nsh_core::{EventKind, EventPayload, PayloadValue};
 
-#[cfg(target_env = "ohos")]
-use crate::app::{
-    runtime::{Dispatcher, Message},
-    session::{HostCommand, Services},
-};
-
-struct Request<R> {
-    route: std::sync::Weak<R>,
-    kind: EventKind,
-    id: u32,
-    stream: bool,
-    answer: bool,
-    paste: Option<(u32, bool, Option<u64>, u64)>,
+pub(crate) struct Request<R> {
+    pub(crate) route: std::sync::Weak<R>,
+    pub(crate) kind: EventKind,
+    pub(crate) id: u32,
+    pub(crate) stream: bool,
+    pub(crate) answer: bool,
+    pub(crate) paste: Option<(u32, bool, Option<u64>, u64)>,
 }
 
 impl<R> Clone for Request<R> {
@@ -40,7 +28,7 @@ impl<R> Clone for Request<R> {
 }
 
 impl<R> Request<R> {
-    fn map_payload(&self, value: SystemEvent) -> Option<EventPayload> {
+    pub(crate) fn map_payload(&self, value: SystemEvent) -> Option<EventPayload> {
         let mut fields = Vec::new();
         if self.answer {
             fields.push(("id", PayloadValue::Number(f64::from(self.id))));
@@ -51,7 +39,7 @@ impl<R> Request<R> {
     }
 }
 
-fn insert_request<R>(
+pub(crate) fn insert_request<R>(
     requests: &mut BTreeMap<u32, Request<R>>,
     key: u32,
     request: Request<R>,
@@ -71,476 +59,7 @@ fn insert_request<R>(
     Ok(())
 }
 
-#[cfg(target_env = "ohos")]
-#[derive(Default)]
-pub(crate) struct System {
-    next: AtomicU32,
-    requests: Mutex<BTreeMap<u32, Request<Dispatcher>>>,
-    clipboard: crate::services::clipboard::Clipboard,
-}
-
-#[cfg(target_env = "ohos")]
-impl System {
-    /// Writes plain text (and optional HTML) to the system clipboard on the serialized worker
-    /// without emitting a `ClipboardWrite` receipt to core.
-    pub(crate) fn copy_clipboard(
-        &self,
-        text: String,
-        html: Option<String>,
-    ) -> napi_ohos::Result<()> {
-        self.clipboard.copy_text(text, html)
-    }
-
-    pub(crate) fn command(
-        &self,
-        host: &std::sync::Arc<Services>,
-        route: Weak<Dispatcher>,
-        command: Command,
-    ) -> napi_ohos::Result<()> {
-        use nsh_core::notifications::NotificationCommand as N;
-        match command {
-            Command::SetClipboardItem(item) => {
-                return self.clipboard.write_text(route, item.text, item.html);
-            }
-            Command::SetClipboard(text) => {
-                return self.clipboard.write_text(route, text, None);
-            }
-            Command::SetClipboardImage(uri) => {
-                return self.clipboard.write_image(uri);
-            }
-            Command::ReadClipboard { id, has_only } => {
-                return self.clipboard.read_text(host.clone(), route, id, has_only);
-            }
-            Command::ReadClipboardImage { id, has_only } => {
-                return self.clipboard.read_image(host.clone(), route, id, has_only);
-            }
-            Command::ReadClipboardFiles { id } => {
-                return self.clipboard.read_files(host.clone(), route, id);
-            }
-            _ => {}
-        }
-        let (kind, id, stream, data) = match command {
-            Command::Notification(command) => {
-                let (id, stream, data) = match command {
-                    N::Permission { id, ask } => (
-                        id,
-                        false,
-                        SystemCommand {
-                            op: "notification-permission".into(),
-                            ask: Some(ask),
-                            ..Default::default()
-                        },
-                    ),
-                    N::Show { id, notification } => (
-                        id,
-                        false,
-                        SystemCommand {
-                            op: "notification-show".into(),
-                            name: Some(notification.id),
-                            title: Some(notification.title),
-                            body: Some(notification.body),
-                            silent: Some(notification.silent),
-                            ..Default::default()
-                        },
-                    ),
-                    N::Close(name) => (
-                        0,
-                        false,
-                        SystemCommand {
-                            op: "notification-close".into(),
-                            name: Some(name),
-                            ..Default::default()
-                        },
-                    ),
-                    N::SetBadge(count) => (
-                        0,
-                        false,
-                        SystemCommand {
-                            op: "notification-badge".into(),
-                            count: Some(count),
-                            ..Default::default()
-                        },
-                    ),
-                    N::Listen => (0, true, SystemCommand::notification_listener(command)),
-                    _ => {
-                        return Err(napi_ohos::Error::from_reason(
-                            "unsupported notification command",
-                        ));
-                    }
-                };
-                (EventKind::Notification, id, stream, data)
-            }
-            _ => return Err(napi_ohos::Error::from_reason("unsupported system command")),
-        };
-        let answer = !matches!(
-            data.op.as_str(),
-            "notification-close" | "notification-badge" | "notification-listen"
-        );
-        self.submit(
-            host,
-            Request {
-                route,
-                kind,
-                id,
-                stream,
-                answer,
-                paste: None,
-            },
-            data,
-        )
-    }
-
-    pub(crate) fn open_app_settings(
-        &self,
-        host: &Services,
-        route: Weak<Dispatcher>,
-        id: u32,
-    ) -> napi_ohos::Result<()> {
-        self.submit(
-            host,
-            Request {
-                route,
-                kind: EventKind::OpenAppSettings,
-                id,
-                stream: false,
-                answer: true,
-                paste: None,
-            },
-            SystemCommand {
-                op: "open-app-settings".into(),
-                ..Default::default()
-            },
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn paste_to_input(
-        &self,
-        host: &std::sync::Arc<Services>,
-        route: Weak<Dispatcher>,
-        node_id: u32,
-        report_only: bool,
-        paste_max_size: Option<u64>,
-        expected_edit_gen: u64,
-    ) -> napi_ohos::Result<()> {
-        self.clipboard.paste_to_input(
-            host.clone(),
-            route,
-            node_id,
-            report_only,
-            paste_max_size,
-            expected_edit_gen,
-        )
-    }
-
-    pub(crate) fn file_request(
-        &self,
-        host: &Services,
-        route: Weak<Dispatcher>,
-        id: u32,
-        request: nsh_core::file_dialog::FileRequest,
-    ) -> napi_ohos::Result<()> {
-        use nsh_core::file_dialog::FileRequest as F;
-        let fail = |message: String| {
-            if let Some(route) = route.upgrade() {
-                route.send(Message::HostEvent(
-                    EventKind::FileRequest,
-                    EventPayload::file_failed(id, message),
-                ));
-            }
-            Ok(())
-        };
-        let data = match request {
-            F::OpenPath(path) => {
-                if let Err(err) = validate_existing_file_request_path(&path) {
-                    return fail(err);
-                }
-                SystemCommand {
-                    op: "file-open-path".into(),
-                    uri: Some(path.to_string_lossy().into_owned()),
-                    ..Default::default()
-                }
-            }
-            F::OpenDialog(dialog) => {
-                let mode = match dialog.kind {
-                    nsh_core::file_dialog::OpenDialogKind::Folders => "folders",
-                    nsh_core::file_dialog::OpenDialogKind::FilesAndFolders => "both",
-                    _ => "files",
-                };
-                let filters = format_ohos_open_filters(&dialog.filters);
-                SystemCommand {
-                    op: "file-open-dialog".into(),
-                    name: Some(mode.into()),
-                    count: Some(if dialog.multiple { 500 } else { 1 }),
-                    paths: (!filters.is_empty()).then_some(filters),
-                    uri: dialog.directory.map(|p| p.to_string_lossy().into_owned()),
-                    title: dialog.title,
-                    ..Default::default()
-                }
-            }
-            F::SaveDialog(dialog) => {
-                let choices = format_ohos_save_choices(&dialog.filters);
-                SystemCommand {
-                    op: "file-save-dialog".into(),
-                    name: dialog.file_name,
-                    paths: (!choices.is_empty()).then_some(choices),
-                    uri: dialog.directory.map(|p| p.to_string_lossy().into_owned()),
-                    title: dialog.title,
-                    ..Default::default()
-                }
-            }
-            F::RevealPath(path) => {
-                if let Err(err) = validate_existing_file_request_path(&path) {
-                    return fail(err);
-                }
-                SystemCommand {
-                    op: "file-reveal-path".into(),
-                    uri: Some(path.to_string_lossy().into_owned()),
-                    ..Default::default()
-                }
-            }
-            F::MoveToTrash(path) => {
-                if let Err(err) = validate_existing_file_request_path(&path) {
-                    return fail(err);
-                }
-                SystemCommand {
-                    op: "file-move-to-trash".into(),
-                    uri: Some(path.to_string_lossy().into_owned()),
-                    ..Default::default()
-                }
-            }
-            _ => return fail("unsupported file request on HarmonyOS".into()),
-        };
-        self.submit(
-            host,
-            Request {
-                route,
-                kind: EventKind::FileRequest,
-                id,
-                stream: false,
-                answer: true,
-                paste: None,
-            },
-            data,
-        )
-    }
-
-    #[cfg(feature = "clipboard")]
-    pub(crate) fn submit_clipboard_fallback(
-        &self,
-        host: &Services,
-        route: Weak<Dispatcher>,
-        id: u32,
-        op: &str,
-        paste: Option<(u32, bool, Option<u64>, u64)>,
-    ) -> napi_ohos::Result<()> {
-        self.submit(
-            host,
-            Request {
-                route,
-                kind: EventKind::Clipboard,
-                id,
-                stream: false,
-                answer: paste.is_none(),
-                paste,
-            },
-            SystemCommand {
-                op: op.into(),
-                max_bytes: paste.and_then(|(_, _, max, _)| max).map(|m| m as f64),
-                ..Default::default()
-            },
-        )
-    }
-
-    fn submit(
-        &self,
-        host: &Services,
-        request: Request<Dispatcher>,
-        data: SystemCommand,
-    ) -> napi_ohos::Result<()> {
-        let key = match self
-            .next
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        {
-            Ok(previous) => previous + 1,
-            Err(_) => {
-                let message = "system request IDs exhausted";
-                Self::deliver(
-                    request,
-                    SystemEvent::failure(message, "ERR_NSH_QUOTA_EXCEEDED"),
-                );
-                return Err(napi_ohos::Error::from_reason(message));
-            }
-        };
-        let admitted = insert_request(
-            &mut self.requests.lock().unwrap(),
-            key,
-            request.clone(),
-            |d| d.live.load(Ordering::Acquire),
-        );
-        if let Err(message) = admitted {
-            Self::deliver(
-                request,
-                SystemEvent::failure(&message, "ERR_NSH_QUOTA_EXCEEDED"),
-            );
-            return Err(napi_ohos::Error::from_reason(message));
-        }
-        if let Err(error) = host.send_host_command(HostCommand {
-            kind: "system".into(),
-            open_id: Some(key),
-            system: Some(data),
-            ..Default::default()
-        }) {
-            self.complete(
-                key,
-                SystemEvent::failure(&error.to_string(), "ERR_NSH_HOST_ERROR"),
-            );
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn complete(&self, key: u32, value: SystemEvent) {
-        let request = {
-            let mut requests = self.requests.lock().unwrap();
-            let Some(request) = requests.get(&key).cloned() else {
-                return;
-            };
-            if !request.stream || value.phase.as_deref() == Some("end") {
-                requests.remove(&key);
-            }
-            request
-        };
-        Self::deliver(request, value);
-    }
-
-    fn deliver(request: Request<Dispatcher>, value: SystemEvent) {
-        let Some(route) = request
-            .route
-            .upgrade()
-            .filter(|d| d.live.load(Ordering::Acquire))
-        else {
-            return;
-        };
-        if let Some((node_id, report_only, _paste_max_size, expected_edit_gen)) = request.paste {
-            let text = value.text.unwrap_or_default();
-            let html = value.html.filter(|s| !s.is_empty());
-            let files = value.files.filter(|s| !s.is_empty());
-            let image = value.uri.filter(|s| !s.is_empty());
-            let image_too_large = value
-                .too_large
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .map(|v| v.round() as u64);
-            if !text.is_empty()
-                || html.is_some()
-                || files.is_some()
-                || image.is_some()
-                || image_too_large.is_some()
-            {
-                route.send(Message::InputPaste {
-                    id: node_id,
-                    text,
-                    html,
-                    files,
-                    image,
-                    image_too_large,
-                    report_only,
-                    expected_edit_gen,
-                });
-            }
-            return;
-        }
-        let payload = if request.kind == EventKind::FileRequest {
-            match value.error {
-                Some(error) => EventPayload::file_failed(request.id, error),
-                None => EventPayload::file_answer(
-                    request.id,
-                    parse_file_request_paths(value.files.as_deref()),
-                ),
-            }
-        } else if request.kind == EventKind::Clipboard {
-            if let Some(error) = value.error.as_deref() {
-                log::warn!("OHOS clipboard request failed: {error}");
-            }
-            clipboard_payload(request.id, value)
-        } else if request.kind == EventKind::OpenAppSettings {
-            EventPayload::Map(vec![
-                ("id", PayloadValue::Number(f64::from(request.id))),
-                (
-                    "opened",
-                    PayloadValue::Bool(value.error.is_none() && value.opened.unwrap_or(false)),
-                ),
-            ])
-        } else {
-            if let Some(error) = value.error.as_deref() {
-                route.send(Message::Error(format!("system service: {error}")));
-            }
-            let Some(payload) = request.map_payload(value) else {
-                return;
-            };
-            payload
-        };
-        route.send(Message::HostEvent(request.kind, payload));
-    }
-
-    pub(crate) fn retire(&self, host: &Services, route: &Weak<Dispatcher>) {
-        let retired: Vec<u32> = {
-            let mut requests = self.requests.lock().unwrap();
-            let keys = requests
-                .iter()
-                .filter_map(|(&key, r)| Weak::ptr_eq(&r.route, route).then_some(key))
-                .collect::<Vec<_>>();
-            for key in &keys {
-                requests.remove(key);
-            }
-            keys
-        };
-        for key in retired {
-            let _ = host.send_host_command(HostCommand {
-                kind: "system-cancel".into(),
-                open_id: Some(key),
-                ..Default::default()
-            });
-        }
-    }
-}
-
-/// Typed SDK request; fields cross N-API directly without a JSON envelope.
-#[cfg_attr(target_env = "ohos", napi_derive_ohos::napi(object))]
-#[derive(Clone, Debug, Default)]
-pub(crate) struct SystemCommand {
-    pub op: String,
-    pub paths: Option<Vec<String>>,
-    pub text: Option<String>,
-    pub uri: Option<String>,
-    pub name: Option<String>,
-    pub title: Option<String>,
-    pub body: Option<String>,
-    pub silent: Option<bool>,
-    pub count: Option<u32>,
-    pub max_bytes: Option<f64>,
-    pub ask: Option<bool>,
-    pub lang: Option<String>,
-    pub interim: Option<bool>,
-    pub ephemeral: Option<bool>,
-}
-
-impl SystemCommand {
-    #[cfg(target_env = "ohos")]
-    fn notification_listener(command: nsh_core::notifications::NotificationCommand) -> Self {
-        debug_assert!(matches!(
-            command,
-            nsh_core::notifications::NotificationCommand::Listen
-        ));
-        Self {
-            op: "notification-listen".into(),
-            ..Default::default()
-        }
-    }
-}
-
 /// Typed completion shared by clipboard, notification and system services.
-#[cfg_attr(target_env = "ohos", napi_derive_ohos::napi(object))]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SystemEvent {
     pub permission: Option<String>,
@@ -559,22 +78,10 @@ pub(crate) struct SystemEvent {
     pub error: Option<String>,
     pub code: Option<String>,
     pub phase: Option<String>,
-    #[cfg_attr(target_env = "ohos", napi(js_name = "final"))]
-    pub is_final: Option<bool>,
 }
 
 impl SystemEvent {
-    #[cfg(target_env = "ohos")]
-    fn failure(message: &str, code: &str) -> Self {
-        Self {
-            error: Some(message.into()),
-            code: Some(code.into()),
-            phase: Some("end".into()),
-            ..Default::default()
-        }
-    }
-
-    fn append_fields(self, fields: &mut Vec<(&'static str, PayloadValue)>) {
+    pub(crate) fn append_fields(self, fields: &mut Vec<(&'static str, PayloadValue)>) {
         for (name, value) in [
             ("permission", self.permission),
             ("pressed", self.pressed),
@@ -613,7 +120,6 @@ impl SystemEvent {
 }
 
 #[cfg(unix)]
-#[cfg_attr(target_env = "ohos", napi_derive_ohos::napi(object))]
 pub(crate) struct PickedDescriptor {
     pub fd: i32,
     pub name: String,
@@ -718,7 +224,7 @@ fn read_bounded_file<R: std::io::Read>(
 }
 
 #[cfg(unix)]
-fn read_picked_images_with(
+pub(crate) fn read_picked_images_with(
     handles: Vec<PickedHandle>,
     request: &nsh_core::picker::PickRequest,
     mut prepare: impl FnMut(
@@ -764,7 +270,7 @@ fn read_picked_images_with(
 }
 
 #[cfg(unix)]
-fn read_picked_files(
+pub(crate) fn read_picked_files(
     handles: Vec<PickedHandle>,
     request: &nsh_core::picker::FilePickRequest,
 ) -> Vec<nsh_core::picker::PickedFile> {
@@ -797,23 +303,22 @@ fn read_picked_files(
 }
 
 #[cfg(unix)]
-pub(crate) fn read_picked(
+pub(crate) fn retain_picked_fd(fd: i32, name: String) -> std::io::Result<PickedHandle> {
+    PickedDescriptor { fd, name }.retain()
+}
+
+#[cfg(unix)]
+pub(crate) fn read_picked_with(
     handles: Vec<PickedHandle>,
     request: &nsh_core::picker::Pick,
+    prepare: impl Fn(
+        Vec<u8>,
+        &str,
+        &nsh_core::picker::PickRequest,
+    ) -> Option<nsh_core::picker::PickedFile>,
 ) -> Vec<nsh_core::picker::PickedFile> {
     match request {
-        nsh_core::picker::Pick::Images(r) => {
-            #[cfg(target_env = "ohos")]
-            {
-                read_picked_images_with(handles, r, crate::extensions::prepare_image_owned)
-            }
-            #[cfg(not(target_env = "ohos"))]
-            {
-                read_picked_images_with(handles, r, |bytes, name, _| {
-                    Some(nsh_core::picker::PickedFile::new(name, "", bytes.into()))
-                })
-            }
-        }
+        nsh_core::picker::Pick::Images(r) => read_picked_images_with(handles, r, prepare),
         nsh_core::picker::Pick::Files(r) => read_picked_files(handles, r),
     }
 }
@@ -921,6 +426,16 @@ pub(crate) fn clipboard_payload(id: u32, value: SystemEvent) -> nsh_core::EventP
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn read_picked(
+        handles: Vec<PickedHandle>,
+        request: &nsh_core::picker::Pick,
+    ) -> Vec<nsh_core::picker::PickedFile> {
+        read_picked_with(handles, request, |bytes, name, _| {
+            Some(nsh_core::picker::PickedFile::new(name, "", bytes.into()))
+        })
+    }
 
     #[test]
     fn answer_less_notification_listener_delivers_presses_and_skips_empty_replies() {

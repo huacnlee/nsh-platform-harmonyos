@@ -51,26 +51,13 @@ pub(crate) struct SystemProxy {
 }
 
 impl SystemProxy {
-    #[cfg(target_env = "ohos")]
-    pub(crate) fn read() -> Result<Self, Box<dyn std::error::Error>> {
-        let system = ohos_net_connection_binding::get_default_http_proxy()?;
-        let proxy = if system.host.is_empty() {
-            None
-        } else {
-            let mut builder = ureq::Proxy::builder(ureq::ProxyProtocol::Http)
-                .host(&system.host)
-                .port(system.port);
-            for exclusion in &system.exclusion_list {
-                builder = builder.no_proxy(exclusion);
-            }
-            Some(builder.build()?)
-        };
-        Ok(Self { proxy })
+    pub(crate) fn from_proxy(proxy: Option<ureq::Proxy>) -> Self {
+        Self { proxy }
     }
 
-    #[cfg(not(target_env = "ohos"))]
-    pub(crate) fn read() -> Result<Self, Box<dyn std::error::Error>> {
-        Ok(Self { proxy: None })
+    #[cfg(test)]
+    pub(crate) fn none() -> Self {
+        Self { proxy: None }
     }
 
     pub(crate) fn for_url(&self, url: &str) -> Option<ureq::Proxy> {
@@ -98,51 +85,24 @@ pub(crate) fn is_loopback_url(url: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-fn spawn_fetch(task: impl FnOnce() + Send + 'static) -> Result<(), String> {
-    #[cfg(target_env = "ohos")]
-    {
-        crate::services::executor::Executor::fetch()?.submit(task)
-    }
-    #[cfg(not(target_env = "ohos"))]
-    {
-        std::thread::Builder::new()
-            .name("nsh-fetch-test".into())
-            .spawn(task)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-}
-
-fn spawn_stream(task: impl FnOnce() + Send + 'static) -> Result<(), String> {
-    #[cfg(target_env = "ohos")]
-    {
-        crate::services::executor::Executor::stream(task)
-    }
-    #[cfg(not(target_env = "ohos"))]
-    {
-        std::thread::Builder::new()
-            .name("nsh-fetch-stream-test".into())
-            .spawn(task)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-}
-
-/// Each engine owns its connection reuse and admission budget.
-pub(crate) fn network() -> Arc<dyn Network> {
-    Arc::new(UreqNetwork::new())
+/// Platform runtime hooks supplied by OHOS (`OhosRuntime`) or host tests.
+pub(crate) trait NetRuntime: Send + Sync + 'static {
+    fn read_proxy(&self) -> Result<SystemProxy, Box<dyn std::error::Error>>;
+    fn spawn_fetch(&self, task: Box<dyn FnOnce() + Send + 'static>) -> Result<(), String>;
+    fn spawn_stream(&self, task: Box<dyn FnOnce() + Send + 'static>) -> Result<(), String>;
 }
 
 /// `fetch` on two ureq agents: one follows redirects, one hands on the 3xx
 /// response (`redirect: "manual"`).
-struct UreqNetwork {
+pub(crate) struct UreqNetwork {
     follow: Agent,
     manual: Agent,
     requests: Arc<AtomicUsize>,
+    runtime: Arc<dyn NetRuntime>,
 }
 
 impl UreqNetwork {
-    fn new() -> Self {
+    pub(crate) fn with_runtime(runtime: Arc<dyn NetRuntime>) -> Self {
         let agent = |redirects| {
             let config = Agent::config_builder()
                 .http_status_as_error(false)
@@ -157,6 +117,7 @@ impl UreqNetwork {
             follow: agent(MAX_REDIRECTS),
             manual: agent(0),
             requests: Arc::default(),
+            runtime,
         }
     }
 }
@@ -198,18 +159,20 @@ impl Network for UreqNetwork {
             .and_then(|_| {
                 let permit = RequestPermit(self.requests.clone());
                 let streaming_upload = matches!(request.body, HttpBody::Stream);
+                let runtime = self.runtime.clone();
                 let run = {
                     let events = events.clone();
-                    move || {
-                        if let Err(e) = run(&agent, request, body_rx, &events, permit) {
+                    let runtime = runtime.clone();
+                    Box::new(move || {
+                        if let Err(e) = run(&agent, request, body_rx, &events, permit, &runtime) {
                             events.send(FetchEvent::Failed(e.to_string()));
                         }
-                    }
+                    })
                 };
                 if streaming_upload {
-                    spawn_stream(run)
+                    runtime.spawn_stream(run)
                 } else {
-                    spawn_fetch(run)
+                    runtime.spawn_fetch(run)
                 }
             });
         if let Err(e) = spawned {
@@ -549,6 +512,7 @@ fn run(
     body: Option<Receiver<Option<Vec<u8>>>>,
     events: &Events,
     permit: RequestPermit,
+    runtime: &Arc<dyn NetRuntime>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if events.control.cancelled() {
         return Ok(());
@@ -557,7 +521,7 @@ fn run(
     let requested: http::Uri = request.url.parse()?;
     // Query on the request worker, so proxy changes apply without rebuilding an
     // engine or blocking its thread. A failed query must not bypass host policy.
-    let proxy = SystemProxy::read()?.for_url(&request.url);
+    let proxy = runtime.read_proxy()?.for_url(&request.url);
     let mut builder = http::Request::builder()
         .method(request.method.as_str())
         .uri(requested.clone());
@@ -624,16 +588,17 @@ fn run(
         return Ok(());
     }
     let events = events.clone();
-    spawn_stream(move || {
-        // Hold `permit` until the reader finishes and drops `response`, so the
-        // admission count strictly tracks live I/O threads.
-        let _permit = permit;
-        let _scope = RequestScope::enter(events.control.clone());
-        if let Err(error) = read_response(response, &events) {
-            events.send(FetchEvent::Failed(error.to_string()));
-        }
-    })
-    .map_err(std::io::Error::other)?;
+    runtime
+        .spawn_stream(Box::new(move || {
+            // Hold `permit` until the reader finishes and drops `response`, so the
+            // admission count strictly tracks live I/O threads.
+            let _permit = permit;
+            let _scope = RequestScope::enter(events.control.clone());
+            if let Err(error) = read_response(response, &events) {
+                events.send(FetchEvent::Failed(error.to_string()));
+            }
+        }))
+        .map_err(std::io::Error::other)?;
     // Socket ownership transferred cleanly to the stream reader thread; clear
     // TLS on this pool thread without detaching `control.socket`.
     scope.handoff();
@@ -662,6 +627,34 @@ mod tests {
     use std::{io::Write as _, net::TcpListener, sync::mpsc, time::Instant};
 
     use super::*;
+
+    struct TestRuntime;
+
+    impl NetRuntime for TestRuntime {
+        fn read_proxy(&self) -> Result<SystemProxy, Box<dyn std::error::Error>> {
+            Ok(SystemProxy::none())
+        }
+
+        fn spawn_fetch(&self, task: Box<dyn FnOnce() + Send + 'static>) -> Result<(), String> {
+            std::thread::Builder::new()
+                .name("nsh-fetch-test".into())
+                .spawn(task)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+
+        fn spawn_stream(&self, task: Box<dyn FnOnce() + Send + 'static>) -> Result<(), String> {
+            std::thread::Builder::new()
+                .name("nsh-fetch-stream-test".into())
+                .spawn(task)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    fn test_network() -> UreqNetwork {
+        UreqNetwork::with_runtime(Arc::new(TestRuntime))
+    }
 
     fn wait_zero_permits(requests: &Arc<AtomicUsize>, timeout: Duration) {
         let deadline = Instant::now() + timeout;
@@ -701,7 +694,7 @@ mod tests {
             let _ = done_rx.recv_timeout(Duration::from_secs(5));
         });
 
-        let net = UreqNetwork::new();
+        let net = test_network();
         let (ev_tx, ev_rx) = mpsc::channel();
         let task = net.fetch(
             get_request(format!("http://{addr}/slow-head")),
@@ -749,7 +742,7 @@ mod tests {
             let _ = release_rx.recv_timeout(Duration::from_secs(5));
         });
 
-        let net = UreqNetwork::new();
+        let net = test_network();
         let (ev_tx, ev_rx) = mpsc::channel();
         let task = net.fetch(
             get_request(format!("http://{addr}/stream")),
@@ -829,7 +822,7 @@ mod tests {
             let _ = release_rx.recv_timeout(Duration::from_secs(5));
         });
 
-        let net = UreqNetwork::new();
+        let net = test_network();
 
         // 1. Pause then cancel
         let (tx1, rx1) = mpsc::channel();
@@ -920,7 +913,7 @@ mod tests {
             stream.flush().unwrap();
         });
 
-        let net = UreqNetwork::new();
+        let net = test_network();
         let (tx1, rx1) = mpsc::channel();
         let t1 = net.fetch(
             get_request(format!("http://{addr}/first")),

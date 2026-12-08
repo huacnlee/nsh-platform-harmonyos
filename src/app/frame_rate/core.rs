@@ -10,9 +10,6 @@ use std::sync::{
     mpsc,
 };
 
-#[cfg(target_env = "ohos")]
-use ohos_vsync_binding::{OH_NativeVSync_ExpectedRateRange, Vsync};
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RateRange {
     pub(crate) min: i32,
@@ -142,28 +139,6 @@ impl RateCounters {
 pub(crate) trait RateSink: Send + Sync {
     fn set_range(&self, range: RateRange) -> i32;
     fn read_display_hz(&self) -> u32;
-}
-
-#[cfg(target_env = "ohos")]
-struct OhosSink {
-    vsync: Arc<Vsync>,
-    host: Arc<crate::app::session::Services>,
-}
-
-#[cfg(target_env = "ohos")]
-impl RateSink for OhosSink {
-    fn set_range(&self, range: RateRange) -> i32 {
-        self.vsync
-            .set_expected_frame_rate_range(OH_NativeVSync_ExpectedRateRange {
-                min: range.min,
-                max: range.max,
-                expected: range.expected,
-            })
-    }
-
-    fn read_display_hz(&self) -> u32 {
-        self.host.max_refresh_rate()
-    }
 }
 
 struct State {
@@ -339,15 +314,7 @@ impl RateUpdates {
 }
 
 impl FrameRate {
-    #[cfg(target_env = "ohos")]
-    pub(crate) fn new(
-        vsync: Arc<Vsync>,
-        host: Arc<crate::app::session::Services>,
-    ) -> std::io::Result<Arc<Self>> {
-        let sink: Arc<dyn RateSink> = Arc::new(OhosSink {
-            vsync: vsync.clone(),
-            host,
-        });
+    pub(crate) fn with_sink(sink: Arc<dyn RateSink>) -> std::io::Result<Arc<Self>> {
         let hz = normalize_display_hz(sink.read_display_hz());
         let state = Arc::new(Mutex::new(State {
             shader_votes: 0,
@@ -540,7 +507,7 @@ pub(crate) fn normalize_display_hz(raw: u32) -> u32 {
     }
 }
 
-#[cfg(all(test, not(target_env = "ohos")))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};

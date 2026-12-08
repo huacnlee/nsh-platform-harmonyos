@@ -129,7 +129,6 @@ pub(crate) enum ArbitratedRecognizer {
 ///
 /// System/built-in gestures, `Pinch`, `Rotation`, other recognizers, and
 /// unidentified recognizers always continue.
-#[cfg_attr(not(target_env = "ohos"), allow(dead_code))]
 pub(crate) fn should_reject_gesture_interrupt(
     system_or_built_in: bool,
     recognizer: ArbitratedRecognizer,
