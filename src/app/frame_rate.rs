@@ -459,7 +459,7 @@ impl FrameRate {
         }
     }
 
-    #[cfg(any(not(target_env = "ohos"), feature = "gpu"))]
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) fn gpu_vote(self: &Arc<Self>) -> Vote {
         Vote {
             rate: self.clone(),
@@ -472,7 +472,6 @@ impl FrameRate {
         let mut state = self.state.lock().unwrap();
         let slot = match kind {
             VoteKind::Shader => &mut state.shader_votes,
-            #[cfg(any(not(target_env = "ohos"), feature = "gpu"))]
             VoteKind::Gpu => &mut state.gpu_votes,
         };
         if delta > 0 {
@@ -501,7 +500,7 @@ impl FrameRate {
 #[derive(Clone, Copy)]
 enum VoteKind {
     Shader,
-    #[cfg(any(not(target_env = "ohos"), feature = "gpu"))]
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     Gpu,
 }
 
