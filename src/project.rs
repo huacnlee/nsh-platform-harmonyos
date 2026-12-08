@@ -16,8 +16,8 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     module_meta::{
-        HarmonyMeta, OhpmDep, Permission, PlatformProviders, UsedScene, permission_reason_key,
-        provider_ohpm_package, split_provider_specifier,
+        HarmonyMeta, OhpmDep, Permission, PlatformProviders, UsedScene, is_safe_locale_qualifier,
+        permission_reason_key, provider_ohpm_package, split_provider_specifier,
     },
     paths::{join_all, join_relative},
     prune::{DeclaredCapabilities, HostFeatures},
@@ -631,22 +631,25 @@ fn build_permissions_and_strings(
     web_microphone: bool,
     web_camera: bool,
     system_quit: bool,
-) -> (String, Option<String>) {
+) -> (String, Option<String>, BTreeMap<String, String>) {
     // Haptics has no nsh capability; VIBRATE is a normal permission for every app.
     let mut permissions = vec![
         Permission {
             name: "ohos.permission.INTERNET".to_owned(),
             reason: None,
+            localized_reasons: BTreeMap::new(),
             used_scene: None,
         },
         Permission {
             name: "ohos.permission.GET_NETWORK_INFO".to_owned(),
             reason: None,
+            localized_reasons: BTreeMap::new(),
             used_scene: None,
         },
         Permission {
             name: "ohos.permission.VIBRATE".to_owned(),
             reason: None,
+            localized_reasons: BTreeMap::new(),
             used_scene: None,
         },
     ];
@@ -654,6 +657,7 @@ fn build_permissions_and_strings(
         permissions.push(Permission {
             name: "ohos.permission.PREPARE_APP_TERMINATE".to_owned(),
             reason: None,
+            localized_reasons: BTreeMap::new(),
             used_scene: None,
         });
     }
@@ -663,6 +667,7 @@ fn build_permissions_and_strings(
             Some(existing) => {
                 if extra.reason.is_some() {
                     existing.reason = extra.reason.clone();
+                    existing.localized_reasons = extra.localized_reasons.clone();
                 }
                 if extra.used_scene.is_some() {
                     existing.used_scene = extra.used_scene.clone();
@@ -693,6 +698,7 @@ fn build_permissions_and_strings(
             None => permissions.push(Permission {
                 name: name.to_owned(),
                 reason: Some(default_reason.to_owned()),
+                localized_reasons: BTreeMap::new(),
                 used_scene: Some(default_scene()),
             }),
             Some(existing) => {
@@ -707,6 +713,7 @@ fn build_permissions_and_strings(
     }
 
     let mut strings: BTreeMap<String, String> = BTreeMap::new();
+    let mut localized_maps: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut perm_values = Vec::with_capacity(permissions.len());
     for perm in permissions {
         let mut obj = Map::new();
@@ -722,6 +729,13 @@ fn build_permissions_and_strings(
             } else {
                 let key = permission_reason_key(&perm.name);
                 strings.entry(key.clone()).or_insert(reason);
+                for (locale, text) in perm.localized_reasons {
+                    localized_maps
+                        .entry(locale)
+                        .or_default()
+                        .entry(key.clone())
+                        .or_insert(text);
+                }
                 format!("$string:{key}")
             };
             obj.insert("reason".to_owned(), Value::String(reason_ref));
@@ -742,18 +756,41 @@ fn build_permissions_and_strings(
     for (k, v) in &harmonyos.strings {
         strings.insert(k.clone(), v.clone());
     }
+    for (locale, entries) in &harmonyos.localized_strings {
+        let target = localized_maps.entry(locale.clone()).or_default();
+        for (k, v) in entries {
+            target.insert(k.clone(), v.clone());
+        }
+    }
+
+    let render_entries = |map: BTreeMap<String, String>| -> String {
+        let string_values: Vec<Value> = map
+            .into_iter()
+            .map(|(name, value)| json!({ "name": name, "value": value }))
+            .collect();
+        indent_json(&Value::Array(string_values), 2)
+    };
 
     let entry_strings = if strings.is_empty() {
         None
     } else {
-        let string_values: Vec<Value> = strings
-            .into_iter()
-            .map(|(name, value)| json!({ "name": name, "value": value }))
-            .collect();
-        Some(indent_json(&Value::Array(string_values), 2))
+        Some(render_entries(strings))
     };
 
-    (indent_json(&Value::Array(perm_values), 4), entry_strings)
+    let localized_strings = localized_maps
+        .into_iter()
+        .filter(|(_, entries)| !entries.is_empty())
+        .map(|(locale, entries)| {
+            let rendered = format!("{{\n  \"string\": {}\n}}\n", render_entries(entries));
+            (locale, rendered)
+        })
+        .collect();
+
+    (
+        indent_json(&Value::Array(perm_values), 4),
+        entry_strings,
+        localized_strings,
+    )
 }
 
 /// Characters percent-encoded in RFC 3986 URI path segments (along with all
@@ -1758,11 +1795,21 @@ pub(crate) fn write(
             Ok((dest_rel.as_str(), bytes))
         })
         .collect::<anyhow::Result<_>>()?;
+    let uses_webview = config.webview && contents.host_features.webview;
+    let system_quit = contents.host_features.system_quit;
+    let (request_permissions, entry_strings, localized_entry_strings) =
+        build_permissions_and_strings(
+            &config.harmonyos,
+            config.web_microphone && contents.host_features.webview,
+            config.web_camera && contents.host_features.webview,
+            system_quit,
+        );
     let prev_managed = read_managed_manifest(out);
     let current_managed = ManagedManifest {
         version: MANAGED_MANIFEST_VERSION,
         ability_sources: config.harmonyos.ability_sources.keys().cloned().collect(),
         ohpm_dependencies: config.harmonyos.dependencies.keys().cloned().collect(),
+        localized_strings: localized_entry_strings.keys().cloned().collect(),
     };
 
     let signing = indent_json(&Value::Array(preserved_signing.signing_configs.clone()), 4);
@@ -1812,15 +1859,12 @@ pub(crate) fn write(
         &prev_managed.ability_sources,
         &current_managed.ability_sources,
     )?;
+    cleanup_stale_localized_strings(
+        out,
+        &prev_managed.localized_strings,
+        &current_managed.localized_strings,
+    )?;
 
-    let uses_webview = config.webview && contents.host_features.webview;
-    let system_quit = contents.host_features.system_quit;
-    let (request_permissions, entry_strings) = build_permissions_and_strings(
-        &config.harmonyos,
-        config.web_microphone && contents.host_features.webview,
-        config.web_camera && contents.host_features.webview,
-        system_quit,
-    );
     let module_extras = build_module_extras(&config.harmonyos, system_quit);
     let (entry_dependencies, extra_modules) = stage_ohpm_dependencies(out, &config.harmonyos)?;
     reconcile_ohpm_state(
@@ -1908,6 +1952,21 @@ pub(crate) fn write(
             None => bytes.to_vec(),
         };
         write_file(&target, &out_bytes)?;
+    }
+    for (locale, content) in &localized_entry_strings {
+        let target = join_all(
+            out,
+            [
+                "entry",
+                "src",
+                "main",
+                "resources",
+                locale.as_str(),
+                "element",
+                "string.json",
+            ],
+        );
+        write_file(&target, content.as_bytes())?;
     }
     if config.appearance.as_deref() != Some("light") {
         let dark_color = join_all(
@@ -2019,6 +2078,7 @@ struct ManagedManifest {
     version: u32,
     ability_sources: BTreeSet<String>,
     ohpm_dependencies: BTreeSet<String>,
+    localized_strings: BTreeSet<String>,
 }
 
 fn read_managed_manifest(out: &Path) -> ManagedManifest {
@@ -2031,7 +2091,10 @@ fn read_managed_manifest(out: &Path) -> ManagedManifest {
 
 fn write_managed_manifest(out: &Path, manifest: &ManagedManifest) -> anyhow::Result<()> {
     let path = out.join(MANAGED_MANIFEST);
-    if manifest.ability_sources.is_empty() && manifest.ohpm_dependencies.is_empty() {
+    if manifest.ability_sources.is_empty()
+        && manifest.ohpm_dependencies.is_empty()
+        && manifest.localized_strings.is_empty()
+    {
         match fs::remove_file(&path) {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -2098,6 +2161,44 @@ fn cleanup_stale_ability_sources(
         let mut dir = path.parent();
         while let Some(parent) = dir {
             if parent == ets_root || !parent.starts_with(&ets_root) {
+                break;
+            }
+            if fs::remove_dir(parent).is_err() {
+                break;
+            }
+            dir = parent.parent();
+        }
+    }
+    Ok(())
+}
+
+fn cleanup_stale_localized_strings(
+    out: &Path,
+    previous: &BTreeSet<String>,
+    current: &BTreeSet<String>,
+) -> anyhow::Result<()> {
+    let resources_root = join_all(out, ["entry", "src", "main", "resources"]);
+    for stale_locale in previous.difference(current) {
+        if !is_safe_locale_qualifier(stale_locale) {
+            continue;
+        }
+        let path = join_all(
+            &resources_root,
+            [stale_locale.as_str(), "element", "string.json"],
+        );
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_dir() => {
+                fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("inspecting {}", path.display()));
+            }
+        }
+        let mut dir = path.parent();
+        while let Some(parent) = dir {
+            if parent == resources_root || !parent.starts_with(&resources_root) {
                 break;
             }
             if fs::remove_dir(parent).is_err() {
@@ -4010,7 +4111,7 @@ mod tests {
 
         let render = |json: Value| -> (Value, Option<Value>) {
             let config = AppConfig::from_json(&app_dir, &json).unwrap();
-            let (perms, strings) = build_permissions_and_strings(
+            let (perms, strings, _) = build_permissions_and_strings(
                 &config.harmonyos,
                 config.web_microphone,
                 config.web_camera,
@@ -4063,12 +4164,13 @@ mod tests {
         speech_meta.permissions.push(Permission {
             name: "ohos.permission.MICROPHONE".to_owned(),
             reason: Some("$string:nsh_microphone_reason".to_owned()),
+            localized_reasons: BTreeMap::new(),
             used_scene: Some(UsedScene {
                 abilities: vec!["EntryAbility".to_owned()],
                 when: "inuse".to_owned(),
             }),
         });
-        let (_, speech_strings_raw) =
+        let (_, speech_strings_raw, _) =
             build_permissions_and_strings(&speech_meta, false, false, false);
         let speech_strings: Value = serde_json::from_str(&speech_strings_raw.unwrap()).unwrap();
         assert_eq!(
@@ -5456,6 +5558,164 @@ mod tests {
                 .iter()
                 .any(|p| p["name"] == "ohos.permission.PREPARE_APP_TERMINATE")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writes_and_prunes_per_locale_string_resources() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-hm-locale-strings-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let app_dir = dir.join("app");
+        let build = dir.join("build");
+        let library = dir.join("libnsh_platform_harmonyos.so");
+        let out = dir.join("out");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&build).unwrap();
+        fs::write(build.join("bundle.js"), "console.log('hi');").unwrap();
+        fs::write(&library, b"elf").unwrap();
+
+        let localized_config = AppConfig::from_json(
+            &app_dir,
+            &json!({
+                "name": "LocaleApp",
+                "id": "com.example.localeapp",
+                "harmonyos": {
+                    "permissions": [
+                        {
+                            "name": "CAMERA",
+                            "reason": {
+                                "base": "Take photos.",
+                                "zh-CN": "拍摄照片。",
+                                "ja": "写真を撮ります。"
+                            }
+                        },
+                        {
+                            "name": "MICROPHONE",
+                            "reason": "$string:nsh_microphone_reason"
+                        }
+                    ],
+                    "strings": {
+                        "zh-CN": {
+                            "nsh_microphone_reason": "用于语音输入。"
+                        },
+                        "en-US": {
+                            "nsh_microphone_reason": "Use microphone for speech."
+                        }
+                    }
+                }
+            }),
+        )
+        .unwrap();
+
+        let contents = Contents {
+            arch: Arch::Arm64,
+            library: &library,
+            build: &build,
+            release: true,
+            runtime_os: RuntimeOs::HarmonyOs,
+            min_api: ApiLevel::Api20,
+            compile_api: MIN_API,
+            host_features: HostFeatures::none(),
+        };
+        write(&out, &localized_config, &contents).unwrap();
+
+        let res_string = |locale: &str| {
+            join_all(
+                &out,
+                [
+                    "entry",
+                    "src",
+                    "main",
+                    "resources",
+                    locale,
+                    "element",
+                    "string.json",
+                ],
+            )
+        };
+        let base_json: Value =
+            serde_json::from_str(&fs::read_to_string(res_string("base")).unwrap()).unwrap();
+        assert_eq!(
+            base_json["string"],
+            json!([
+                { "name": "nsh_microphone_reason", "value": "Recognize speech in the Native Shell app." },
+                { "name": "nsh_perm_camera", "value": "Take photos." }
+            ])
+        );
+        let zh_json: Value =
+            serde_json::from_str(&fs::read_to_string(res_string("zh_CN")).unwrap()).unwrap();
+        assert_eq!(
+            zh_json["string"],
+            json!([
+                { "name": "nsh_microphone_reason", "value": "用于语音输入。" },
+                { "name": "nsh_perm_camera", "value": "拍摄照片。" }
+            ])
+        );
+        let en_json: Value =
+            serde_json::from_str(&fs::read_to_string(res_string("en_US")).unwrap()).unwrap();
+        assert_eq!(
+            en_json["string"],
+            json!([
+                { "name": "nsh_microphone_reason", "value": "Use microphone for speech." }
+            ])
+        );
+        let ja_json: Value =
+            serde_json::from_str(&fs::read_to_string(res_string("ja")).unwrap()).unwrap();
+        assert_eq!(
+            ja_json["string"],
+            json!([
+                { "name": "nsh_perm_camera", "value": "写真を撮ります。" }
+            ])
+        );
+
+        // Place an unrelated user file inside `ja/element/` to confirm pruning only
+        // removes our `string.json` and leaves non-empty user directories intact.
+        let user_color = join_all(
+            &out,
+            [
+                "entry",
+                "src",
+                "main",
+                "resources",
+                "ja",
+                "element",
+                "color.json",
+            ],
+        );
+        fs::write(&user_color, "{}").unwrap();
+
+        // Repackage without `ja` and `en_US`: both stale `string.json` files are removed,
+        // `en_US/` is pruned completely because it's empty, while `ja/element/color.json` stays.
+        let narrowed = AppConfig::from_json(
+            &app_dir,
+            &json!({
+                "name": "LocaleApp",
+                "id": "com.example.localeapp",
+                "harmonyos": {
+                    "permissions": [{ "name": "CAMERA", "reason": "Take photos." }],
+                    "strings": {
+                        "zh-CN": {
+                            "nsh_perm_camera": "使用相机。"
+                        }
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        write(&out, &narrowed, &contents).unwrap();
+        assert!(res_string("zh_CN").is_file());
+        let zh_after: Value =
+            serde_json::from_str(&fs::read_to_string(res_string("zh_CN")).unwrap()).unwrap();
+        assert_eq!(
+            zh_after["string"],
+            json!([{ "name": "nsh_perm_camera", "value": "使用相机。" }])
+        );
+        assert!(!res_string("en_US").exists());
+        assert!(!join_all(&out, ["entry", "src", "main", "resources", "en_US"]).exists());
+        assert!(!res_string("ja").exists());
+        assert!(user_color.is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }
