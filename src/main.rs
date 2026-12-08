@@ -452,8 +452,19 @@ fn package(
         }
     };
     let runner = work.join("runner");
+    let local_dirs: Vec<&Path> = match linked {
+        runner::App::Rust(_) => vec![app],
+        runner::App::Tsx => Vec::new(),
+        runner::App::TsxWithCrates { crates, .. } => crates
+            .iter()
+            .filter_map(|krate| match &krate.source {
+                nshm::CrateSource::Path(dir) if krate.package != "nsh-extra" => Some(dir.as_path()),
+                _ => None,
+            })
+            .collect(),
+    };
     let mut plan = if dev || config.updater_json.is_some() {
-        prune::Plan::full()
+        prune::Plan::full_with_gpu_hints(Some(&build), &local_dirs, &config.features)
     } else {
         match linked {
             runner::App::Rust(rust_app_dir) => {
@@ -462,20 +473,11 @@ fn package(
                 if has_app_ui_sets {
                     prune::Plan::for_rust_app(Some(app), &config.features)
                 } else {
-                    prune::Plan::full()
+                    prune::Plan::full_with_gpu_hints(None, &local_dirs, &config.features)
                 }
             }
             runner::App::Tsx => prune::Plan::for_tsx_build(&build, false, &[], &config.features),
-            runner::App::TsxWithCrates { crates, .. } => {
-                let local_dirs: Vec<&Path> = crates
-                    .iter()
-                    .filter_map(|krate| match &krate.source {
-                        nshm::CrateSource::Path(dir) if krate.package != "nsh-extra" => {
-                            Some(dir.as_path())
-                        }
-                        _ => None,
-                    })
-                    .collect();
+            runner::App::TsxWithCrates { .. } => {
                 prune::Plan::for_tsx_build(&build, true, &local_dirs, &config.features)
             }
         }

@@ -542,17 +542,34 @@ impl Plan {
         }
     }
 
+    /// Unpruned full runtime (`features = ["backend", ...]`, full `nsh/base`),
+    /// preserving the optional `gpu` feature when referenced by the app's
+    /// TSX bundle, local Rust crates, or `nsh.json` `"features"`.
+    pub(crate) fn full_with_gpu_hints(
+        build_dir: Option<&Path>,
+        rust_dirs: &[&Path],
+        keep: &[String],
+    ) -> Self {
+        let mut plan = Self::full();
+        let has_gpu = keep.iter().any(|f| f == "gpu")
+            || build_dir
+                .and_then(scan_tsx_build)
+                .is_some_and(|(uses, _)| imported_has(&uses, "nsh", |n| n == "gpuView"))
+            || (!rust_dirs.is_empty() && RustSourceHints::scan_dirs(rust_dirs).gpu);
+        if has_gpu {
+            plan.features.insert("gpu");
+        }
+        plan
+    }
+
     /// Initial pruning plan for a pure Rust root app (`App::Rust` when `!dev`):
     /// no JS runtime, minimal `nsh_base::parts::core` + `nsh_rust_app::app_ui_sets`,
     /// plus any native features referenced by the app's Rust sources or explicitly
     /// retained in `nsh.json` `"features"`.
     pub(crate) fn for_rust_app(app_dir: Option<&Path>, keep: &[String]) -> Self {
         if keep.iter().any(|f| f == "backend") {
-            let mut plan = Self::full();
-            if keep.iter().any(|f| f == "gpu") {
-                plan.features.insert("gpu");
-            }
-            return plan;
+            let dirs: Vec<&Path> = app_dir.into_iter().collect();
+            return Self::full_with_gpu_hints(None, &dirs, keep);
         }
         let mut features = BTreeSet::new();
         let mut host = HostFeatures::none();
@@ -578,52 +595,29 @@ impl Plan {
         linked_crate_dirs: &[&Path],
         keep: &[String],
     ) -> Self {
-        let entry_js = build_dir.join("bundle.js");
-        if !entry_js.is_file() {
-            return Self::full();
+        if !build_dir.join("bundle.js").is_file() {
+            return Self::full_with_gpu_hints(None, linked_crate_dirs, keep);
         }
         // OTA updates via `nsh/updater` may download newer bundles that import
         // modules or UI parts not used by the initial shipped bundle.
         if build_dir.join("assets").join("nsh-updater.json").is_file() {
-            return Self::full();
+            return Self::full_with_gpu_hints(Some(build_dir), linked_crate_dirs, keep);
         }
-        let Ok(entries) = fs::read_dir(build_dir) else {
-            return Self::full();
+        let Some((uses, hints)) = scan_tsx_build(build_dir) else {
+            return Self::full_with_gpu_hints(None, linked_crate_dirs, keep);
         };
-        let mut js_files = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file()
-                && path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|ext| ext == "js")
-            {
-                js_files.push(path);
-            }
-        }
-        js_files.sort();
-        let mut uses = NativeUse::default();
-        let mut hints = JsBundleHints::default();
-        for path in js_files {
-            let Ok(code) = fs::read_to_string(&path) else {
-                return Self::full();
-            };
-            // After rolldown bundling, every remaining bare module specifier is
-            // a native NSH / stdlib / `#[native_module]` import.
-            uses.add(&code, |spec| {
-                !spec.starts_with('.') && !spec.starts_with('/')
-            });
-            hints.scan(&code);
-        }
         let mut plan =
             Self::from_native_use_with_hints_and_keep(&uses, hints, has_linked_rust_crates, keep);
-        if !plan.full_backend && !linked_crate_dirs.is_empty() {
+        if !linked_crate_dirs.is_empty() {
             let rust_hints = RustSourceHints::scan_dirs(linked_crate_dirs);
-            let had_ui_clipboard = plan.host.clipboard && !plan.programmatic_clipboard_only;
-            apply_rust_hints(&mut plan.features, &mut plan.host, rust_hints);
-            if rust_hints.clipboard || rust_hints.editors || had_ui_clipboard {
-                plan.programmatic_clipboard_only = false;
+            if !plan.full_backend {
+                let had_ui_clipboard = plan.host.clipboard && !plan.programmatic_clipboard_only;
+                apply_rust_hints(&mut plan.features, &mut plan.host, rust_hints);
+                if rust_hints.clipboard || rust_hints.editors || had_ui_clipboard {
+                    plan.programmatic_clipboard_only = false;
+                }
+            } else if rust_hints.gpu {
+                plan.features.insert("gpu");
             }
         }
         plan
@@ -987,6 +981,38 @@ impl Plan {
             .filter(|f| self.features.contains(f))
             .collect()
     }
+}
+
+fn scan_tsx_build(build_dir: &Path) -> Option<(NativeUse, JsBundleHints)> {
+    if !build_dir.join("bundle.js").is_file() {
+        return None;
+    }
+    let entries = fs::read_dir(build_dir).ok()?;
+    let mut js_files = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext == "js")
+        {
+            js_files.push(path);
+        }
+    }
+    js_files.sort();
+    let mut uses = NativeUse::default();
+    let mut hints = JsBundleHints::default();
+    for path in js_files {
+        let code = fs::read_to_string(&path).ok()?;
+        // After rolldown bundling, every remaining bare module specifier is
+        // a native NSH / stdlib / `#[native_module]` import.
+        uses.add(&code, |spec| {
+            !spec.starts_with('.') && !spec.starts_with('/')
+        });
+        hints.scan(&code);
+    }
+    Some((uses, hints))
 }
 
 fn imported_has(uses: &NativeUse, module: &str, predicate: impl Fn(&str) -> bool) -> bool {
@@ -1678,5 +1704,56 @@ mod tests {
              }",
         );
         assert_eq!(clean, RustSourceHints::default());
+    }
+
+    #[test]
+    fn full_with_gpu_hints_and_updater_preserve_gpu_without_affecting_bare_apps() {
+        let root = std::env::temp_dir().join(format!("nsh-prune-gpu-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        let bare_build = root.join("bare-build");
+        fs::create_dir_all(&bare_build).unwrap();
+        fs::write(
+            bare_build.join("bundle.js"),
+            r#"import { View, Text } from "nsh"; export default () => null;"#,
+        )
+        .unwrap();
+        let bare_full = Plan::full_with_gpu_hints(Some(&bare_build), &[], &[]);
+        assert!(!bare_full.has_gpu());
+        assert_eq!(bare_full.backend_features(), vec!["backend"]);
+
+        let gpu_build = root.join("gpu-build");
+        fs::create_dir_all(gpu_build.join("assets")).unwrap();
+        fs::write(
+            gpu_build.join("bundle.js"),
+            r#"import { gpuView } from "nsh"; const G = gpuView("demo/scene");"#,
+        )
+        .unwrap();
+        let tsx_full = Plan::full_with_gpu_hints(Some(&gpu_build), &[], &[]);
+        assert!(tsx_full.has_gpu());
+        assert_eq!(tsx_full.backend_features(), vec!["backend", "gpu"]);
+
+        fs::write(gpu_build.join("assets").join("nsh-updater.json"), "{}").unwrap();
+        let updater_tsx = Plan::for_tsx_build(&gpu_build, false, &[], &[]);
+        assert!(updater_tsx.full_backend);
+        assert!(updater_tsx.has_gpu());
+
+        let updater_keep =
+            Plan::for_tsx_build(&bare_build, false, &[], &["updater".into(), "gpu".into()]);
+        assert!(updater_keep.full_backend);
+        assert!(updater_keep.has_gpu());
+
+        let rust_dir = root.join("rust-gpu");
+        fs::create_dir_all(rust_dir.join("src")).unwrap();
+        fs::write(
+            rust_dir.join("src").join("lib.rs"),
+            "fn view() { let _ = gpu_view().renderer(Scene::new); }",
+        )
+        .unwrap();
+        let rust_keep_backend = Plan::for_rust_app(Some(&rust_dir), &["backend".into()]);
+        assert!(rust_keep_backend.full_backend);
+        assert!(rust_keep_backend.has_gpu());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
