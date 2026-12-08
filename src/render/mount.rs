@@ -244,6 +244,11 @@ pub(crate) struct Mounter {
     desktop: crate::services::desktop::DesktopState,
     offscreen_renders: crate::render::canvas_render::OffscreenRenders,
     surface_size: std::cell::Cell<Size>,
+    keyboard_avoiding: std::cell::Cell<Option<NodeId>>,
+    keyboard_panned: std::cell::Cell<Option<(NodeId, f32)>>,
+    keyboard_pending: std::cell::Cell<bool>,
+    keyboard_scroll_pending: std::cell::Cell<bool>,
+    keyboard_height: std::cell::Cell<f32>,
 }
 
 impl std::ops::Deref for Mounter {
@@ -336,6 +341,9 @@ impl Mounter {
             self.scale.replace(environment.pixel_ratio) != environment.pixel_ratio;
         let reduce_motion_changed = self.platform.get().reduce_motion != environment.reduce_motion;
         let was_background = self.platform.get().lifecycle == nsh_engine::Lifecycle::Background;
+        let prev_keyboard = self.keyboard_height.replace(environment.keyboard_height.0);
+        let keyboard_changed = (prev_keyboard - environment.keyboard_height.0).abs() > 0.5
+            || (environment.keyboard_height.0 == 0.0 && prev_keyboard > 0.0);
         self.platform.set(environment);
         if environment
             .window_state
@@ -386,7 +394,268 @@ impl Mounter {
             result = result.and(self.flush_arkui());
             self.animator.request_frame();
         }
+        if keyboard_changed {
+            result = result.and(self.avoid_keyboard(true));
+            if environment.keyboard_height.0 <= 0.0 {
+                self.keyboard_pending.set(false);
+                result = result.and(self.pan_for_keyboard());
+            } else {
+                // Showing or resizing: wait for the engine to finish handling
+                // `keyboardHeight` before panning non-scroll content.
+                self.keyboard_pending.set(true);
+            }
+        }
         result.and(self.system_appearance())
+    }
+    pub(crate) fn keyboard_settled(&self) -> Result<()> {
+        if self.keyboard_pending.replace(false) {
+            let reveal_scroll = self.keyboard_scroll_pending.get();
+            self.avoid_keyboard(reveal_scroll)?;
+            self.pan_for_keyboard()?;
+        }
+        Ok(())
+    }
+    pub(crate) fn keyboard_focus_changed(&self) -> Result<()> {
+        self.avoid_keyboard(true)?;
+        if !self.keyboard_pending.get() || self.focused_input_id().is_none() {
+            self.pan_for_keyboard()?;
+        }
+        Ok(())
+    }
+    fn focused_input_id(&self) -> Option<NodeId> {
+        let id = self
+            .dispatcher
+            .upgrade()
+            .and_then(|route| route.keyboard.lock().unwrap().input)?;
+        let node = self.node(id).ok()?;
+        (node.active.get() && !node.pending_delete.get() && node.input.borrow().is_some())
+            .then_some(id)
+    }
+    fn keyboard_top(&self) -> Option<f32> {
+        let keyboard = self.keyboard_height.get();
+        if keyboard <= 0.0 {
+            return None;
+        }
+        let root_height = self
+            .node(nsh_core::ROOT_ID)
+            .ok()
+            .map(|root| root.frame.get().height)
+            .filter(|h| *h > 0.0)
+            .unwrap_or_else(|| self.surface_size.get().height);
+        (root_height > 0.0).then_some(root_height - keyboard)
+    }
+    fn unpanned_surface_span(&self, node: &Rc<Node>) -> Option<(f32, f32)> {
+        use nsh_core::{Matrix, TransformKind as K};
+        let frame = node.frame.get();
+        if frame.width <= 0.0 && frame.height <= 0.0 {
+            return None;
+        }
+        let root = self.node(nsh_core::ROOT_ID).ok()?;
+        let mut matrix = Matrix::IDENTITY;
+        let mut cur = node.clone();
+        while cur.id != nsh_core::ROOT_ID && cur.kind != ViewKind::Modal {
+            let mut local = cur.input_transform.get();
+            let pan_y = cur.keyboard_pan_y();
+            if pan_y != 0.0 {
+                local = local.mul(&Matrix::of(K::TranslateY, -pan_y as f64));
+            }
+            let cur_frame = cur.frame.get();
+            local = local
+                .mul(&Matrix::of(K::TranslateX, cur_frame.x as f64))
+                .mul(&Matrix::of(K::TranslateY, cur_frame.y as f64));
+            let parent = cur.parent_node.borrow().upgrade()?;
+            if let Some(scroll) = parent.scroll.borrow().as_ref() {
+                let (ox, oy) = scroll.effective_native_offset();
+                let inset = scroll.content_inset();
+                let center = scroll.centering();
+                let mut child_plane = Matrix::of(K::Scale, scroll.scale() as f64)
+                    .mul(&Matrix::of(
+                        K::TranslateX,
+                        (inset.left.0 + center.0 - ox) as f64,
+                    ))
+                    .mul(&Matrix::of(
+                        K::TranslateY,
+                        (inset.top.0 + center.1 - oy) as f64,
+                    ));
+                if scroll.mirrored() {
+                    child_plane = child_plane
+                        .mul(&Matrix::of(K::ScaleX, -1.0))
+                        .mul(&Matrix::of(K::TranslateX, parent.frame.get().width as f64));
+                }
+                local = local.mul(&child_plane);
+            }
+            matrix = matrix.mul(&local);
+            cur = parent;
+        }
+        if cur.kind == ViewKind::Modal {
+            if cur
+                .modal
+                .borrow()
+                .as_ref()
+                .is_some_and(|modal| modal.is_desktop_window())
+            {
+                return None;
+            }
+            let scale = self.scale.get().max(1.0) as f64;
+            if let (Ok(position), Ok(origin)) = (
+                cur.mounted().borrow().layout_position_in_screen(),
+                root.mounted().borrow().layout_position_in_screen(),
+            ) {
+                matrix = matrix
+                    .mul(&Matrix::of(
+                        K::TranslateX,
+                        (position.x - origin.x) as f64 / scale,
+                    ))
+                    .mul(&Matrix::of(
+                        K::TranslateY,
+                        (position.y - origin.y) as f64 / scale,
+                    ));
+            }
+        }
+        let [_, top, _, bottom] =
+            crate::render::composition::geometry::Bounds([0.0, 0.0, frame.width, frame.height])
+                .transformed(matrix)?
+                .0;
+        Some((top, bottom))
+    }
+    fn scroll_around(
+        &self,
+        id: NodeId,
+        keyboard_top: Option<f32>,
+    ) -> Option<(NodeId, Rc<Node>, Rc<crate::scroll::controller::Scroller>)> {
+        let mut cur = self.node(id).ok()?.parent_node.borrow().upgrade();
+        while let Some(node) = cur {
+            if node.kind == ViewKind::Modal {
+                break;
+            }
+            if let Some(scroller) = node.scroll.borrow().as_ref()
+                && scroller.is_vertical_scrollable()
+            {
+                let reachable = keyboard_top.is_none_or(|kb_top| {
+                    self.unpanned_surface_span(&node)
+                        .is_none_or(|(top, _)| top < kb_top)
+                });
+                if reachable {
+                    return Some((node.id, node.clone(), scroller.clone()));
+                }
+            }
+            cur = node.parent_node.borrow().upgrade();
+        }
+        None
+    }
+    fn pan_container(&self, id: NodeId) -> Option<NodeId> {
+        let mut cur = self.node(id).ok()?.parent_node.borrow().upgrade();
+        while let Some(node) = cur {
+            if matches!(node.kind, ViewKind::Screen | ViewKind::Modal) {
+                if node
+                    .modal
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|modal| modal.is_desktop_window())
+                {
+                    return None;
+                }
+                return Some(node.id);
+            }
+            if node.id == nsh_core::ROOT_ID {
+                return Some(nsh_core::ROOT_ID);
+            }
+            cur = node.parent_node.borrow().upgrade();
+        }
+        Some(nsh_core::ROOT_ID)
+    }
+    fn avoid_keyboard(&self, reveal: bool) -> Result<()> {
+        let keyboard_top = self.keyboard_top();
+        let focused_id = self.focused_input_id();
+        let scroll = focused_id.and_then(|id| self.scroll_around(id, keyboard_top));
+        if let Some(previous) = self.keyboard_avoiding.get()
+            && (Some(previous) != scroll.as_ref().map(|(id, _, _)| *id)
+                || self.keyboard_height.get() <= 0.0)
+        {
+            self.keyboard_avoiding.set(None);
+            if let Ok(prev_node) = self.node(previous)
+                && let Some(prev_scroll) = prev_node.scroll.borrow().as_ref()
+            {
+                prev_scroll.set_keyboard_bottom_inset(0.0, true)?;
+            }
+        }
+        let (Some(focused_id), Some((scroll_id, scroll_node, scroller)), Some(keyboard_top)) =
+            (focused_id, scroll, keyboard_top)
+        else {
+            self.keyboard_scroll_pending.set(false);
+            return Ok(());
+        };
+        let Ok(input_node) = self.node(focused_id) else {
+            self.keyboard_scroll_pending.set(false);
+            return Ok(());
+        };
+        let (Some((scroll_top, scroll_bottom)), Some((input_top, input_bottom))) = (
+            self.unpanned_surface_span(&scroll_node),
+            self.unpanned_surface_span(input_node),
+        ) else {
+            if reveal {
+                self.keyboard_scroll_pending.set(true);
+            }
+            return Ok(());
+        };
+        let covered = super::keyboard_avoid::scroll_keyboard_inset(scroll_bottom, keyboard_top);
+        scroller.set_keyboard_bottom_inset(covered, true)?;
+        self.keyboard_avoiding.set(Some(scroll_id));
+        if reveal {
+            let visible_bottom = scroll_bottom.min(keyboard_top);
+            let delta = super::keyboard_avoid::scroll_reveal_delta(
+                scroll_top,
+                visible_bottom,
+                input_top,
+                input_bottom,
+                super::keyboard_avoid::KEYBOARD_MARGIN_VP,
+            );
+            scroller.scroll_vertical_delta(delta, true)?;
+            self.keyboard_scroll_pending.set(false);
+        }
+        Ok(())
+    }
+    fn pan_for_keyboard(&self) -> Result<()> {
+        let keyboard = self.keyboard_height.get();
+        let keyboard_top = self.keyboard_top();
+        let target = self
+            .focused_input_id()
+            .filter(|_| keyboard > 0.0)
+            .and_then(|id| {
+                if self.scroll_around(id, keyboard_top).is_some() {
+                    return None;
+                }
+                let container = self.pan_container(id)?;
+                let input = self.node(id).ok()?;
+                let (_, unpanned_bottom) = self.unpanned_surface_span(input)?;
+                let shift = super::keyboard_avoid::pan_shift(
+                    unpanned_bottom,
+                    keyboard_top?,
+                    keyboard,
+                    super::keyboard_avoid::KEYBOARD_MARGIN_VP,
+                );
+                Some((container, shift))
+            });
+        if let Some((previous, _)) = self.keyboard_panned.get()
+            && target.is_none_or(|(id, _)| id != previous)
+        {
+            self.keyboard_panned.set(None);
+            if let Ok(prev_node) = self.node(previous) {
+                prev_node.set_keyboard_pan(0.0)?;
+            }
+        }
+        let Some((container, shift)) = target else {
+            return Ok(());
+        };
+        let Ok(node) = self.node(container) else {
+            return Ok(());
+        };
+        if super::keyboard_avoid::should_update_pan(node.keyboard_pan_shift(), shift) {
+            node.set_keyboard_pan(shift)?;
+        }
+        self.keyboard_panned
+            .set((shift > 0.0).then_some((container, shift)));
+        Ok(())
     }
     fn apply_main_backdrop(&self) {
         if let Ok(root) = self.node(nsh_core::ROOT_ID) {
@@ -2062,10 +2331,17 @@ impl Mounter {
             return;
         }
         if stale_other_window_focus && let Some(route) = self.dispatcher.upgrade() {
-            let mut keyboard = route.keyboard.lock().unwrap();
-            keyboard.focused = None;
-            keyboard.input = None;
-            keyboard.composing = false;
+            let input_cleared = {
+                let mut keyboard = route.keyboard.lock().unwrap();
+                let had_input = keyboard.input.is_some();
+                keyboard.focused = None;
+                keyboard.input = None;
+                keyboard.composing = false;
+                had_input
+            };
+            if input_cleared {
+                route.send(crate::app::runtime::Message::InputFocusChanged);
+            }
         }
         let target = active_sub_modal.or_else(|| self.node(window_id).ok().cloned());
         if let Some(target) = target {
@@ -2260,6 +2536,11 @@ impl Mounter {
             desktop: Default::default(),
             offscreen_renders: Default::default(),
             surface_size: std::cell::Cell::new(size),
+            keyboard_avoiding: std::cell::Cell::new(None),
+            keyboard_panned: std::cell::Cell::new(None),
+            keyboard_pending: std::cell::Cell::new(false),
+            keyboard_scroll_pending: std::cell::Cell::new(false),
+            keyboard_height: std::cell::Cell::new(context.platform.get().keyboard_height.0),
             context,
             mount,
             nodes: BTreeMap::from([(nsh_core::ROOT_ID, root)]),
@@ -3593,6 +3874,14 @@ impl Mounter {
         for node in self.nodes.values() {
             if let Some(scroll) = node.scroll.borrow().as_ref() {
                 Self::attribute(scroll.update_child_culling());
+            }
+        }
+        if self.keyboard_height.get() > 0.0 {
+            if self.keyboard_scroll_pending.get() || self.keyboard_avoiding.get().is_some() {
+                Self::attribute(self.avoid_keyboard(self.keyboard_scroll_pending.get()));
+            }
+            if !self.keyboard_pending.get() {
+                Self::attribute(self.pan_for_keyboard());
             }
         }
         Self::attribute(self.shaders.frame().map(|_| ()));

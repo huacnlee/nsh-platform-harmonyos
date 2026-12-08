@@ -54,19 +54,26 @@ impl Node {
                 if matches!(self.kind, ViewKind::Input | ViewKind::Native)
                     && let Some(route) = self.dispatcher.upgrade()
                 {
-                    let mut keyboard = route.keyboard.lock().unwrap();
-                    if event == EventKind::Focus {
-                        keyboard.focused = Some(self.id);
-                        if self.kind == ViewKind::Input {
-                            keyboard.input = Some(self.id);
+                    let input_changed = {
+                        let mut keyboard = route.keyboard.lock().unwrap();
+                        let prev = keyboard.input;
+                        if event == EventKind::Focus {
+                            keyboard.focused = Some(self.id);
+                            if self.kind == ViewKind::Input {
+                                keyboard.input = Some(self.id);
+                            }
+                        } else {
+                            if keyboard.focused == Some(self.id) {
+                                keyboard.focused = None;
+                            }
+                            if keyboard.input == Some(self.id) {
+                                keyboard.input = None;
+                            }
                         }
-                    } else {
-                        if keyboard.focused == Some(self.id) {
-                            keyboard.focused = None;
-                        }
-                        if keyboard.input == Some(self.id) {
-                            keyboard.input = None;
-                        }
+                        keyboard.input != prev
+                    };
+                    if input_changed {
+                        route.send(crate::app::runtime::Message::InputFocusChanged);
                     }
                 }
                 callback(|| {

@@ -100,6 +100,7 @@ impl Node {
             overflow: Cell::new(None),
             raster_origin_y: Cell::new(0.0),
             presentation: Cell::new((1.0, 0.0)),
+            keyboard_pan: Cell::new(0.0),
             pinned: Cell::new((0.0, 0.0)),
             sticky_z: Cell::new(None),
             input_transform: Cell::new(nsh_core::Matrix::IDENTITY),
@@ -428,13 +429,21 @@ impl Node {
             *self.key_focus.borrow_mut() = Weak::new();
         }
         if let Some(route) = self.dispatcher.upgrade() {
-            let mut keyboard = route.keyboard.lock().unwrap();
-            if keyboard.focused == Some(self.id) {
-                keyboard.focused = None;
-            }
-            if keyboard.input == Some(self.id) {
-                keyboard.input = None;
-                keyboard.composing = false;
+            let input_cleared = {
+                let mut keyboard = route.keyboard.lock().unwrap();
+                if keyboard.focused == Some(self.id) {
+                    keyboard.focused = None;
+                }
+                if keyboard.input == Some(self.id) {
+                    keyboard.input = None;
+                    keyboard.composing = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if input_cleared {
+                route.send(crate::app::runtime::Message::InputFocusChanged);
             }
         }
         if let Some(canvas) = self.canvas.borrow().as_ref() {

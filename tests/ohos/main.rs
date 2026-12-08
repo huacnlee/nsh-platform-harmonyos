@@ -56,6 +56,9 @@ mod executor;
 #[path = "../../src/media/video/controls.rs"]
 mod video_controls;
 
+#[path = "../../src/render/keyboard_avoid.rs"]
+mod keyboard_avoid;
+
 #[path = "../../src/render/shadow_geometry.rs"]
 mod shadow_geometry;
 
