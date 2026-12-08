@@ -148,6 +148,44 @@ pub(crate) fn window_avoid_insets(
     (insets, keyboard)
 }
 
+/// Clips a container's safe-area insets `[top, right, bottom, left]` to the
+/// portion overlapping a child rectangle `rect` inside `container`, matching
+/// UIKit's safe-area propagation and `clip_side_safe_area`.
+///
+/// Screens beside a sidebar or above a bottom tab bar receive only the edge
+/// insets intersecting their own bounds. When `rect` is not yet measured
+/// (`width <= 0` or `height <= 0`), unmeasured trailing edges fall back to the
+/// container's safe insets rather than clipping to zero.
+pub(crate) fn rect_safe_insets(rect: Rect, container: Size, safe: [f32; 4]) -> [f32; 4] {
+    let [safe_top, safe_right, safe_bottom, safe_left] =
+        safe.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
+    let top = if rect.height > 0.0 {
+        (safe_top - rect.y).max(0.0).min(rect.height)
+    } else {
+        (safe_top - rect.y).max(0.0)
+    };
+    let left = if rect.width > 0.0 {
+        (safe_left - rect.x).max(0.0).min(rect.width)
+    } else {
+        (safe_left - rect.x).max(0.0)
+    };
+    let right = if container.width > 0.0 && rect.width > 0.0 {
+        (rect.x + rect.width - (container.width - safe_right))
+            .max(0.0)
+            .min(rect.width)
+    } else {
+        safe_right
+    };
+    let bottom = if container.height > 0.0 && rect.height > 0.0 {
+        (rect.y + rect.height - (container.height - safe_bottom))
+            .max(0.0)
+            .min(rect.height)
+    } else {
+        safe_bottom
+    };
+    [top, right, bottom, left]
+}
+
 /// Surface-relative reserved regions `(is_division, x, y, width, height)` in vp
 /// computed from window-space display cutouts (`Occlusion`) and fold creases (`Division`).
 pub(crate) fn window_reserved_regions(
@@ -415,8 +453,8 @@ pub(crate) fn image_fit(
 mod tests {
     use super::{
         PixelRect, Rect, Size, WindowRect, clamp_border_radii, full_window_matches, image_fit,
-        local_point, page_point, snap_image_rect, snap_rect, visual_insets, window_avoid_insets,
-        window_reserved_regions, window_visual_avoid_areas,
+        local_point, page_point, rect_safe_insets, snap_image_rect, snap_rect, visual_insets,
+        window_avoid_insets, window_reserved_regions, window_visual_avoid_areas,
     };
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> WindowRect {
@@ -974,5 +1012,87 @@ mod tests {
         assert_eq!(kb, 0.0);
         let regions = window_reserved_regions(viewport, 2.0, Some(visual[1].1), &[]);
         assert_eq!(regions, vec![(false, 210.0, 14.0, 210.0, 38.0)]);
+    }
+
+    #[test]
+    fn rect_safe_insets_clips_screen_edges_for_tabs_split_views_and_modals() {
+        let phone = Size::new(390.0, 844.0);
+        let phone_safe = [52.0, 0.0, 28.0, 0.0];
+        // Full-screen Screen keeps all overlapping edges.
+        assert_eq!(
+            rect_safe_insets(
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 390.0,
+                    height: 844.0
+                },
+                phone,
+                phone_safe,
+            ),
+            [52.0, 0.0, 28.0, 0.0]
+        );
+        // Screen above a 56vp bottom TabBar drops bottom safe area completely.
+        assert_eq!(
+            rect_safe_insets(
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 390.0,
+                    height: 760.0
+                },
+                phone,
+                phone_safe,
+            ),
+            [52.0, 0.0, 0.0, 0.0]
+        );
+        // Landscape split-view: left sidebar keeps left only, detail keeps right only.
+        let tablet = Size::new(1024.0, 768.0);
+        let tablet_safe = [32.0, 44.0, 24.0, 44.0];
+        assert_eq!(
+            rect_safe_insets(
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 300.0,
+                    height: 768.0
+                },
+                tablet,
+                tablet_safe,
+            ),
+            [32.0, 0.0, 24.0, 44.0]
+        );
+        assert_eq!(
+            rect_safe_insets(
+                Rect {
+                    x: 300.0,
+                    y: 0.0,
+                    width: 724.0,
+                    height: 768.0
+                },
+                tablet,
+                tablet_safe,
+            ),
+            [32.0, 44.0, 24.0, 0.0]
+        );
+        // Partial bottom overlap retains exact remaining depth.
+        assert_eq!(
+            rect_safe_insets(
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 390.0,
+                    height: 824.0
+                },
+                phone,
+                phone_safe,
+            ),
+            [52.0, 0.0, 8.0, 0.0]
+        );
+        // Unmeasured 0x0 Screen preserves container trailing safe insets until laid out.
+        assert_eq!(
+            rect_safe_insets(Rect::default(), phone, phone_safe),
+            [52.0, 0.0, 28.0, 0.0]
+        );
     }
 }

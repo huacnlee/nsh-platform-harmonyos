@@ -121,6 +121,7 @@ impl Mounter {
             }
             SceneQuery::Animating => Ok(json!(
                 self.animator.test_animating()
+                    || self.keyboard_pan_animating()
                     || self.dialogs.animating()
                     || self.shaders.animating()
                     || self.leaving_nodes.get() > 0

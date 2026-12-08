@@ -112,6 +112,7 @@ pub(crate) enum Message {
     UpdateBack,
     DismissKeyboard,
     KeyboardSettled,
+    KeyboardBlurSettled(u64),
     InputFocusChanged,
     ReconcileNavigation,
     FlushScrollLayout(nsh_core::NodeId),
@@ -553,9 +554,18 @@ impl State {
             }
             Message::KeyboardSettled => {
                 self.mounter.as_ref().unwrap().keyboard_settled()?;
+                self.request_frame()?;
+            }
+            Message::KeyboardBlurSettled(generation) => {
+                self.mounter
+                    .as_ref()
+                    .unwrap()
+                    .keyboard_blur_settled(generation)?;
+                self.request_frame()?;
             }
             Message::InputFocusChanged => {
                 self.mounter.as_ref().unwrap().keyboard_focus_changed()?;
+                self.request_frame()?;
             }
             Message::FlushScrollLayout(id) => {
                 self.mounter.as_ref().unwrap().flush_scroll_layout(id)?

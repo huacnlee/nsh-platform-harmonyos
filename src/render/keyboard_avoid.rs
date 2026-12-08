@@ -1,4 +1,6 @@
-//! Geometry helpers for keeping a focused input clear of the software keyboard.
+//! Geometry and animation helpers for keeping a focused input clear of the
+//! software keyboard, matching the iOS backend (`avoid_keyboard` /
+//! `pan_for_keyboard`).
 
 /// Clearance kept between a focused input's bottom edge and the top of the
 /// software keyboard (in surface vp), matching the iOS backend.
@@ -7,6 +9,28 @@ pub(crate) const KEYBOARD_MARGIN_VP: f32 = 12.0;
 /// Minimum pan difference (in vp) before updating the container's translation.
 pub(crate) const PAN_EPSILON_VP: f32 = 0.5;
 
+/// Default keyboard transition duration (ms) used when the host reports no
+/// explicit duration (e.g. focus moving between inputs while the keyboard is
+/// already open), matching iOS `KeyboardMotion::now(0.25)`.
+pub(crate) const DEFAULT_KEYBOARD_DURATION_MS: f64 = 250.0;
+
+/// Minimum vertical height cap (in vp) used to decide whether a scroll view
+/// above the keyboard has enough room to reveal at least one line of input
+/// without falling back to container panning.
+const MIN_SCROLL_REVEAL_BAND_VP: f32 = 64.0;
+
+/// Resolves the animation duration (ms) for a keyboard pan transition.
+pub(crate) fn resolve_keyboard_duration_ms(env_duration_ms: f32, reduce_motion: bool) -> f64 {
+    if reduce_motion {
+        return 0.0;
+    }
+    if env_duration_ms.is_finite() && env_duration_ms > 0.0 {
+        f64::from(env_duration_ms)
+    } else {
+        DEFAULT_KEYBOARD_DURATION_MS
+    }
+}
+
 /// Extra bottom inset needed on a scroll view whose bottom edge sits at
 /// `scroll_bottom` when the software keyboard top is at `keyboard_top`.
 pub(crate) fn scroll_keyboard_inset(scroll_bottom: f32, keyboard_top: f32) -> f32 {
@@ -14,6 +38,32 @@ pub(crate) fn scroll_keyboard_inset(scroll_bottom: f32, keyboard_top: f32) -> f3
         return 0.0;
     }
     (scroll_bottom - keyboard_top).max(0.0)
+}
+
+/// Whether a vertical scroll view whose top sits at `scroll_top` has enough
+/// visible vertical space above `keyboard_top` to reveal an input of height
+/// `input_height` with `margin` clearance.
+///
+/// Tall multiline inputs inside a normal scroll view still scroll in place
+/// (the required band is capped at one comfortable input row), while a short
+/// scroll view trapped near or beneath `keyboard_top` falls through to panning
+/// its enclosing Screen, Modal, or Root.
+pub(crate) fn scroll_can_clear_input(
+    scroll_top: f32,
+    keyboard_top: f32,
+    input_height: f32,
+    margin: f32,
+) -> bool {
+    if !scroll_top.is_finite()
+        || !keyboard_top.is_finite()
+        || !input_height.is_finite()
+        || !margin.is_finite()
+    {
+        return false;
+    }
+    let available = keyboard_top - scroll_top;
+    let needed = input_height.clamp(0.0, MIN_SCROLL_REVEAL_BAND_VP) + margin.max(0.0);
+    available >= needed
 }
 
 /// Vertical scroll delta (positive scrolls down to move content up) needed so
@@ -88,9 +138,70 @@ pub(crate) fn should_update_pan(current_shift: f32, next_shift: f32) -> bool {
         || (next_shift == 0.0 && current_shift != 0.0)
 }
 
+/// Smooth ease-out cubic animation for container keyboard panning, ticked from
+/// the surface's VSync frame clock so non-scroll content moves smoothly along
+/// with the software keyboard.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct KeyboardPanAnimation {
+    start_ms: Option<f64>,
+    from: f32,
+    to: f32,
+    duration_ms: f64,
+}
+
+impl KeyboardPanAnimation {
+    pub(crate) fn new(from: f32, to: f32, duration_ms: f64) -> Self {
+        Self {
+            start_ms: None,
+            from,
+            to,
+            duration_ms: if duration_ms.is_finite() {
+                duration_ms.max(0.0)
+            } else {
+                0.0
+            },
+        }
+    }
+
+    pub(crate) fn target(&self) -> f32 {
+        self.to
+    }
+
+    /// Samples the pan shift at VSync timestamp `now_ms`, returning
+    /// `(current_shift, still_running)`.
+    pub(crate) fn sample(&mut self, now_ms: f64) -> (f32, bool) {
+        if self.duration_ms <= 0.0 || !now_ms.is_finite() {
+            return (self.to, false);
+        }
+        let start = *self.start_ms.get_or_insert(now_ms);
+        let t = ((now_ms - start) / self.duration_ms).clamp(0.0, 1.0) as f32;
+        let eased = 1.0 - (1.0 - t).powi(3);
+        let value = self.from + (self.to - self.from) * eased;
+        if t >= 1.0 {
+            (self.to, false)
+        } else {
+            (value, true)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_duration_honoring_reduce_motion_and_default_fallback() {
+        assert_eq!(resolve_keyboard_duration_ms(300.0, false), 300.0);
+        assert_eq!(
+            resolve_keyboard_duration_ms(0.0, false),
+            DEFAULT_KEYBOARD_DURATION_MS
+        );
+        assert_eq!(
+            resolve_keyboard_duration_ms(f32::NAN, false),
+            DEFAULT_KEYBOARD_DURATION_MS
+        );
+        assert_eq!(resolve_keyboard_duration_ms(300.0, true), 0.0);
+    }
 
     #[test]
     fn scroll_inset_measures_only_covered_bottom_band() {
@@ -98,6 +209,37 @@ mod tests {
         assert_eq!(scroll_keyboard_inset(450.0, 490.0), 0.0);
         assert_eq!(scroll_keyboard_inset(490.0, 490.0), 0.0);
         assert_eq!(scroll_keyboard_inset(f32::NAN, 490.0), 0.0);
+    }
+
+    #[test]
+    fn scroll_can_clear_input_handles_normal_tall_and_trapped_scrolls() {
+        // Normal scroll with plenty of space above keyboard
+        assert!(scroll_can_clear_input(
+            100.0,
+            490.0,
+            48.0,
+            KEYBOARD_MARGIN_VP
+        ));
+        // Tall multiline input in a full-screen scroll still uses scroll avoidance
+        assert!(scroll_can_clear_input(
+            100.0,
+            490.0,
+            500.0,
+            KEYBOARD_MARGIN_VP
+        ));
+        // Short scroll trapped right at or below the keyboard edge falls back to pan
+        assert!(!scroll_can_clear_input(
+            470.0,
+            490.0,
+            48.0,
+            KEYBOARD_MARGIN_VP
+        ));
+        assert!(!scroll_can_clear_input(
+            520.0,
+            490.0,
+            48.0,
+            KEYBOARD_MARGIN_VP
+        ));
     }
 
     #[test]
@@ -165,5 +307,25 @@ mod tests {
         assert!(should_update_pan(100.0, 101.0));
         assert!(should_update_pan(0.2, 0.0));
         assert!(!should_update_pan(0.0, 0.0));
+    }
+
+    #[test]
+    fn pan_animation_eases_smoothly_and_settles_at_exact_target() {
+        let mut anim = KeyboardPanAnimation::new(0.0, 200.0, 250.0);
+        assert_eq!(anim.target(), 200.0);
+        let (v0, running0) = anim.sample(1000.0);
+        assert_eq!(v0, 0.0);
+        assert!(running0);
+        let (v_mid, running_mid) = anim.sample(1125.0);
+        // Ease-out cubic at t=0.5 is 1 - 0.125 = 0.875 => 175.0
+        assert!((v_mid - 175.0).abs() < 1e-3, "v_mid={v_mid}");
+        assert!(running_mid);
+        let (v_end, running_end) = anim.sample(1250.0);
+        assert_eq!(v_end, 200.0);
+        assert!(!running_end);
+
+        // Zero-duration animation snaps immediately
+        let mut instant = KeyboardPanAnimation::new(100.0, 0.0, 0.0);
+        assert_eq!(instant.sample(2000.0), (0.0, false));
     }
 }
