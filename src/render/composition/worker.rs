@@ -28,7 +28,7 @@ use crate::{
     },
 };
 
-pub(crate) const MAX_LAYERS: usize = 128;
+pub(crate) const MAX_LAYERS: usize = super::scene_policy::MAX_COMPOSITOR_LAYERS;
 pub(super) const MAX_SURFACE_PIXELS: u64 = 67_108_864;
 
 #[derive(Clone, PartialEq)]
@@ -2402,7 +2402,7 @@ impl Composite {
             .as_ref()
             .is_some_and(super::presentation::Presentation::is_revealed)
     }
-    pub(crate) fn ready(&self, owner: &Node) -> (bool, bool) {
+    pub(crate) fn ready(&self, owner: &Node) -> (bool, bool, Option<String>) {
         let (initialized, can_export, screen_effect) = {
             let mut state = self.shared.state.lock().unwrap();
             let initialized = state.initialized.take();
@@ -2426,9 +2426,11 @@ impl Composite {
             layer.capture_before_export(owner, screen_effect);
         }
         let input_changed = initialized.is_some();
+        let mut init_error = None;
         if let Some(Err(error)) = initialized {
             log::warn!("OHOS compositor initialization: {error}");
             self.failed.set(true);
+            init_error = Some(error);
             if let Some(mut layer) = self.presentation.borrow_mut().take() {
                 layer.hide();
             }
@@ -2454,14 +2456,14 @@ impl Composite {
                 match result {
                     Ok(revealed) => {
                         drop(presentation);
-                        return (input_changed, revealed);
+                        return (input_changed, revealed, init_error);
                     }
                     Err(error) => log::warn!("shader frame presentation: {error}"),
                 }
-                return (input_changed, false);
+                return (input_changed, false, init_error);
             }
         }
-        (input_changed, false)
+        (input_changed, false, init_error)
     }
     pub(crate) fn measure(
         &self,

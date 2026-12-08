@@ -330,6 +330,45 @@ impl Node {
             },
         )
     }
+    pub(crate) fn effects_plan_for_scene(
+        &self,
+        ancestor_captured: bool,
+    ) -> crate::render::effects::EffectsPlan {
+        let style = self.style.borrow();
+        let surface_active = self.shaders.surface_active();
+        let hosts_retainable = self.shaders.hosts_retainable();
+        let unhidden = hosts_retainable && self.unhidden_for_effects(&style);
+        let shaders = self.shader_layers.borrow();
+        let has_shaders = (!shaders.is_empty() || !self.modal_screen_layers.borrow().is_empty())
+            && hosts_retainable
+            && (unhidden || (surface_active && self.shaders.navigation_key(self.id).is_some()));
+        let shader_samples_backdrop = has_shaders
+            && self.id != nsh_core::ROOT_ID
+            && shaders.iter().any(|(_, layer)| {
+                layer
+                    .shader
+                    .inputs()
+                    .contains(nsh_core::shader::ShaderInput::Backdrop)
+            });
+        drop(shaders);
+        let composite_active = self
+            .wrapper
+            .borrow()
+            .as_ref()
+            .is_some_and(|wrapper| wrapper.composite.borrow().as_ref().is_some());
+        crate::render::effects::EffectsPlan::compute(
+            &style,
+            crate::render::effects::EffectsContext {
+                has_shaders,
+                shader_samples_backdrop,
+                navigation_capture: surface_active && self.navigation_capture.get(),
+                scene_active: true,
+                composite_active,
+                has_native_paint: self.needs_scene_texture_snapshot_with(&style, ancestor_captured),
+                supports_image_color_filter: self.supports_image_color_filter(&style),
+            },
+        )
+    }
     pub(crate) fn effects_plan(&self) -> crate::render::effects::EffectsPlan {
         self.effects_plan_for(&self.style.borrow())
     }

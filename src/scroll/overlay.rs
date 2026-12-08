@@ -164,18 +164,21 @@ impl Plane {
         }
         Ok(())
     }
-    pub(crate) fn ready(&self, owner: &Node, generation: u32) -> Result<()> {
+    pub(crate) fn ready(&self, owner: &Node, generation: u32) -> Result<Option<String>> {
         let mut drop_failed = false;
+        let mut init_error = None;
         if let Some(composite) = self.composite.borrow().as_ref()
             && composite.generation == generation
         {
-            composite.ready(owner);
+            let (_, _, err) = composite.ready(owner);
+            init_error = err;
             drop_failed = composite.is_failed();
         }
         if drop_failed {
             self.composite.borrow_mut().take();
         }
-        self.update(owner)
+        self.update(owner)?;
+        Ok(init_error)
     }
     pub(crate) fn restore(&self, owner: &Node) -> Result<()> {
         if let Some(target) = self.target.borrow().as_ref() {

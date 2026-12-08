@@ -704,10 +704,12 @@ impl Node {
         self.mounted()
     }
     pub(crate) fn composite_ready(&self, generation: u32) -> Result<()> {
+        let mut scene_failure = None;
         if let Some(scroll) = self.scroll.borrow().as_ref()
             && let Some(plane) = scroll.overlay.borrow().as_ref()
+            && let Some(error) = plane.ready(self, generation)?
         {
-            plane.ready(self, generation)?;
+            scene_failure = Some(error);
         }
         if let Some(wrapper) = self.wrapper.borrow().as_ref()
             && let Some(composite) = wrapper
@@ -716,7 +718,10 @@ impl Node {
                 .as_ref()
                 .filter(|c| c.generation == generation)
         {
-            composite.ready(self);
+            let (_, _, init_error) = composite.ready(self);
+            if let Some(error) = init_error {
+                scene_failure = Some(error);
+            }
             if let Some(modal) = self.modal.borrow().as_ref() {
                 modal.refresh_presentation()?;
             }
@@ -724,6 +729,13 @@ impl Node {
                 .outer
                 .borrow()
                 .mark_dirty(NodeDirtyFlag::NeedRender)?;
+        }
+        if let Some(error) = scene_failure
+            && self.scene_active()
+            && let Some(scene) = self.scene.borrow().as_ref()
+        {
+            scene.on_composite_failed(self, &error);
+            return Ok(());
         }
         self.update_wrapper()?;
         // The frame is new input for enclosing effects, never for its own producer.
