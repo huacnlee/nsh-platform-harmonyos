@@ -167,6 +167,9 @@ pub(crate) fn nsh_close_session(session_id: u32) {
 
 #[napi]
 pub(crate) fn nsh_set_lifecycle(session_id: u32, lifecycle: String) -> Result<()> {
+    if lifecycle == "background" {
+        nsh_core::image::budget().clear();
+    }
     if let Ok(host) = crate::app::session::get(session_id) {
         host.update(NshEnvironment {
             lifecycle: Some(lifecycle),
@@ -174,6 +177,11 @@ pub(crate) fn nsh_set_lifecycle(session_id: u32, lifecycle: String) -> Result<()
         })?;
     }
     Ok(())
+}
+
+#[napi]
+pub(crate) fn nsh_memory_pressure(_session_id: u32, _level: i32) {
+    nsh_core::image::budget().clear();
 }
 
 #[napi]

@@ -808,6 +808,13 @@ impl Worker {
                             let upgraded = route.upgrade();
                             match result {
                                 Ok(changed) => {
+                                    if let Some(entry) = entries.get_mut(&key.slot())
+                                        && let Some(route) = &upgraded
+                                    {
+                                        for (id, revision) in entry.shaders.take_ready_frames() {
+                                            route.send(Message::ShaderFirstFrame(id, revision));
+                                        }
+                                    }
                                     let is_scene = entries
                                         .get(&key.slot())
                                         .is_some_and(|entry| entry.settings.scene);
@@ -821,6 +828,7 @@ impl Worker {
                                 },
                                 Err(error) => {
                                     let entry = entries.get_mut(&key.slot()).unwrap();
+                                    let refused = entry.shaders.take_refused_frames();
                                     entry.shared.animating.store(false, Ordering::Release);
                                     entry.shared.awaiting_origin.store(false, Ordering::Release);
                                     if let Some(navigation) = entry.navigation.take()
@@ -839,6 +847,9 @@ impl Worker {
                                         upgraded.as_deref(),
                                     );
                                     if let Some(route) = &upgraded {
+                                        for (id, revision) in refused {
+                                            route.send(Message::ShaderPipelineRefused(id, revision));
+                                        }
                                         route.send(Message::Error(format!(
                                             "compositor node {} generation {}: {error}",
                                             key.id, key.generation
@@ -910,6 +921,14 @@ impl Worker {
                                     }
                                 } else {
                                     if let Err(error) = entry.shaders.layers(&shaders) {
+                                        if let Some(route) = route.upgrade() {
+                                            for (id, revision) in entry.shaders.take_refused_frames()
+                                            {
+                                                route.send(Message::ShaderPipelineRefused(
+                                                    id, revision,
+                                                ));
+                                            }
+                                        }
                                         log::warn!("shader layers: {error}");
                                     }
                                     entry.shaders.slot(id, slot, value);
@@ -944,6 +963,14 @@ impl Worker {
                                         .layers(&shaders)
                                         .and_then(|()| entry.shaders.transition(id, duration))
                                     {
+                                        if let Some(route) = route.upgrade() {
+                                            for (id, revision) in entry.shaders.take_refused_frames()
+                                            {
+                                                route.send(Message::ShaderPipelineRefused(
+                                                    id, revision,
+                                                ));
+                                            }
+                                        }
                                         log::warn!("shader transition: {error}");
                                     }
                                     wake(&callback, key, &entry.shared);
@@ -1636,8 +1663,15 @@ impl Entry {
             self.shared.animating.store(true, Ordering::Release);
             return Ok(false);
         }
-        let mut changed =
-            self.settings != settings || std::mem::take(&mut self.window_dirty) || was_waiting;
+        let revision_changed =
+            self.settings.shaders.len() != settings.shaders.len()
+                || self.settings.shaders.iter().zip(&settings.shaders).any(
+                    |((a_id, a), (b_id, b))| a_id != b_id || a.source_revision != b.source_revision,
+                );
+        let mut changed = self.settings != settings
+            || revision_changed
+            || std::mem::take(&mut self.window_dirty)
+            || was_waiting;
         changed |= std::mem::take(&mut self.backdrop_dirty);
         self.shaders.capture_before = settings.first_screen_layer;
         if settings.first_screen_layer.is_none() {
@@ -2019,9 +2053,17 @@ impl super::draw::Sources for SceneEntries<'_> {
         else {
             return Ok(image);
         };
-        entry
+        if let Err(error) = entry
             .shaders
-            .layers(&entry.shared.state.lock().unwrap().settings.shaders)?;
+            .layers(&entry.shared.state.lock().unwrap().settings.shaders)
+        {
+            if let Some(route) = self.dispatcher {
+                for (id, revision) in entry.shaders.take_refused_frames() {
+                    route.send(Message::ShaderPipelineRefused(id, revision));
+                }
+            }
+            return Err(error.to_string());
+        }
         entry.start_navigation()?;
         let box_size = entry.settings.box_size;
         let coverage = super::geometry::Coverage {
@@ -2081,6 +2123,11 @@ impl super::draw::Sources for SceneEntries<'_> {
             coverage,
             backdrop.as_ref().map(super::gles::Target::picture),
         )?;
+        if let Some(route) = self.dispatcher {
+            for (id, revision) in entry.shaders.take_ready_frames() {
+                route.send(Message::ShaderFirstFrame(id, revision));
+            }
+        }
         let Some(output) = entry.shaders.output() else {
             return Ok(image);
         };

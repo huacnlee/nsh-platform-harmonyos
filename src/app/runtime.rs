@@ -168,6 +168,10 @@ pub(crate) enum Message {
     Navigation(crate::render::shader::navigation::Event),
     /// The shader thread left frames (`render::shader`).
     Shader,
+    /// A shader fill or effect drew its first frame for a mounted `source_revision`.
+    ShaderFirstFrame(nsh_core::NodeId, u64),
+    /// The GLES driver refused a fill shader pipeline for a mounted `source_revision`.
+    ShaderPipelineRefused(nsh_core::NodeId, u64),
     /// The GPU view render thread left frames or events (`render::gpu`).
     #[cfg(feature = "gpu")]
     Gpu,
@@ -508,6 +512,16 @@ impl State {
             Message::Scene => self.mounter.as_ref().unwrap().scene_ready()?,
             Message::Navigation(event) => self.mounter.as_ref().unwrap().navigation_event(event)?,
             Message::Shader => self.mounter.as_ref().unwrap().shaders.collect()?,
+            Message::ShaderFirstFrame(id, revision) => {
+                if let Some(engine) = &self.engine {
+                    engine.control().shader_first_frame(id, revision);
+                }
+            }
+            Message::ShaderPipelineRefused(id, revision) => {
+                if let Some(engine) = &self.engine {
+                    engine.control().shader_pipeline_refused(id, revision);
+                }
+            }
             #[cfg(feature = "gpu")]
             Message::Gpu => self.mounter.as_ref().unwrap().collect_gpus()?,
             Message::Arkui => self.mounter.as_ref().unwrap().flush_arkui()?,
@@ -1875,6 +1889,15 @@ impl Runtime {
             .as_ref()
             .ok_or("the test app has no mounted views")?
             .test_type(text)
+    }
+    #[cfg(feature = "dev")]
+    pub(crate) fn test_compose(&self, text: &str) -> std::result::Result<(), String> {
+        let state = self.state.try_borrow().map_err(|e| e.to_string())?;
+        state
+            .mounter
+            .as_ref()
+            .ok_or("the test app has no mounted views")?
+            .test_compose(text)
     }
     #[cfg(feature = "dev")]
     pub(crate) fn test_key(&self, kind: &str) -> std::result::Result<(), String> {

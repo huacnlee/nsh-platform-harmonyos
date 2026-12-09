@@ -879,10 +879,8 @@ pub(crate) fn wire_main_window_launch(
     options: &MainWindowOptions,
     kept: Option<WindowPlacement>,
 ) -> Option<WireCommand> {
-    // HarmonyOS EntryAbility renders directly in its main window rather than a
-    // hidden host window, so only minimize when the app explicitly requests
-    // `defaultVisible: false`.
-    let visible = (options.default_visible == Some(false)).then_some(false);
+    // `MainWindowOptions::default_visible` was retired in NSH 0.9.
+    let visible = None;
     let title_bar_hidden = options.attributes.frame == Some(WindowFrameStyle::None)
         || options
             .attributes
@@ -2680,7 +2678,6 @@ mod tests {
         options.attributes.min_size = None;
 
         options.default_position = Some(WindowPosition::Center);
-        options.default_visible = Some(false);
         let cmd = wire_main_window_launch(&options, None).unwrap();
         let json = serde_json::to_value(cmd).unwrap();
         assert_eq!(json["op"], "applyMainWindowLaunch");
@@ -2688,7 +2685,7 @@ mod tests {
         assert_eq!(json["height"], 500.0);
         assert_eq!(json["contentSized"], true);
         assert_eq!(json["position"], "center");
-        assert_eq!(json["visible"], false);
+        assert!(json.get("visible").is_none());
 
         let mut kept = WindowPlacement::default();
         kept.bounds = Bounds::new(

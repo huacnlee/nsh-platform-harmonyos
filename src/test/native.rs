@@ -304,6 +304,13 @@ impl Native for HdcNative {
             .map(drop),
         );
     }
+    fn compose(&self, text: &str) -> Result<(), String> {
+        self.step(TestStep::Compose {
+            selector: String::new(),
+            text: text.to_owned(),
+        })
+        .map(drop)
+    }
     fn key(&self, key: Key) {
         let name = match key {
             Key::Return => "return",

@@ -227,6 +227,7 @@ impl Touches {
         if let Some(drag) = self.selection.take() {
             drag.unblock()?;
             if let Some(owner) = drag.owner.upgrade() {
+                owner.selection_set_dragging(false)?;
                 owner.selection_menu_show(false)?;
             }
         }
@@ -893,6 +894,7 @@ impl Touches {
                             blocked,
                         });
                         if immediate {
+                            owner.selection_set_dragging(true)?;
                             owner.animator.track_selection(root);
                             return Ok(true);
                         }
@@ -914,6 +916,7 @@ impl Touches {
                 {
                     if owner.selection_handle(point)? {
                         let blocked = self.claim_selection(&owner)?;
+                        owner.selection_set_dragging(true)?;
                         owner.selection_menu_show(false)?;
                         self.selection = Some(SelectionDrag {
                             owner: Rc::downgrade(&owner),
@@ -967,6 +970,7 @@ impl Touches {
                     if drag.desktop && drag.blocked.is_empty() {
                         drag.blocked = self.claim_selection(&owner)?;
                     }
+                    owner.selection_set_dragging(true)?;
                     owner.selection_menu_show(false)?;
                 }
                 if drag.moved && phase == TouchPhase::Move {
@@ -984,8 +988,11 @@ impl Touches {
             } else if drag.desktop {
                 if !owner.has_selection() {
                     owner.selection_clear()?;
+                } else {
+                    owner.selection_set_dragging(false)?;
                 }
             } else {
+                owner.selection_set_dragging(false)?;
                 owner.selection_menu_show(true)?;
             }
         } else {

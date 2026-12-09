@@ -6,6 +6,7 @@
 //! `libnsh_platform_harmonyos.so`, the native library the HAP loads.
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::BufRead as _,
     path::{Path, PathBuf},
@@ -500,9 +501,524 @@ fn merge_patch_entries(base: &str, entries: &[PatchEntry]) -> String {
             toml_key(&entry.package),
             toml_string(&entry.path.to_string_lossy()),
         );
-        insert_patch_line(&mut sections, &header, &entry.package, line);
+        replace_patch_line(&mut sections, &header, &entry.package, line);
     }
     format_patch_sections(sections)
+}
+
+/// NSH crates whose version requirements in third-party nshms are retargeted to
+/// this platform's NSH series (`0.9`) so an nshm built for an earlier NSH does
+/// not pull a second copy of `nsh-core` into the HarmonyOS runner.
+const RETARGET_NSH_CRATES: &[&str] = &[
+    "nsh-core",
+    "nsh-base",
+    "nsh-macros",
+    "nsh-engine",
+    "nsh-js",
+    "nsh-dev",
+    "nsh-testing",
+    "nsh-package",
+    "nsh-bundler",
+    "nsh-i18n",
+    "nsh-updater",
+    "nsh-gpu",
+    "nsh-extra",
+    "nsh-platform-harmonyos",
+];
+
+fn target_nsh_minor() -> String {
+    let mut parts = env!("CARGO_PKG_VERSION").split('.');
+    let major = parts.next().unwrap_or("0");
+    let minor = parts.next().unwrap_or("9");
+    format!("{major}.{minor}")
+}
+
+/// Returns true when a Cargo version requirement string `req` does not accept
+/// `target_minor` (for example `"0.8"`, `"^0.7.2"`, `"~0.8.1"` against `"0.9"`),
+/// while accepting open lower bounds (`">=0.7"`, `"*"`) and matching requirements
+/// (`"0.9"`, `"^0.9.0"`).
+fn version_req_needs_retarget(req: &str, target_minor: &str) -> bool {
+    let (Some(target_major), Some(target_min)) = target_minor
+        .split_once('.')
+        .map(|(a, b)| (a.parse::<u64>().ok(), b.parse::<u64>().ok()))
+        .unwrap_or((None, None))
+    else {
+        return false;
+    };
+    let req = req.trim();
+    if req.is_empty() || req == "*" {
+        return false;
+    }
+    for part in req.split(',') {
+        let part = part.trim();
+        if part.is_empty() || part == "*" {
+            continue;
+        }
+        let (op, ver) = if let Some(v) = part.strip_prefix(">=") {
+            (">=", v.trim())
+        } else if let Some(v) = part.strip_prefix("<=") {
+            ("<=", v.trim())
+        } else if let Some(v) = part.strip_prefix('>') {
+            (">", v.trim())
+        } else if let Some(v) = part.strip_prefix('<') {
+            ("<", v.trim())
+        } else if let Some(v) = part.strip_prefix('~') {
+            ("~", v.trim())
+        } else if let Some(v) = part.strip_prefix('=') {
+            ("=", v.trim())
+        } else if let Some(v) = part.strip_prefix('^') {
+            ("^", v.trim())
+        } else {
+            ("^", part)
+        };
+        let mut nums = ver.split('.');
+        let Ok(maj) = nums.next().unwrap_or_default().parse::<u64>() else {
+            continue;
+        };
+        let min = nums
+            .next()
+            .and_then(|s| s.split('-').next())
+            .and_then(|s| s.parse::<u64>().ok());
+        let matches = match op {
+            ">=" => (target_major, target_min) >= (maj, min.unwrap_or(0)),
+            ">" => match min {
+                Some(m) => (target_major, target_min) > (maj, m),
+                None => target_major > maj,
+            },
+            "<=" => (target_major, target_min) <= (maj, min.unwrap_or(u64::MAX)),
+            "<" => match min {
+                Some(m) => (target_major, target_min) < (maj, m),
+                None => target_major < maj,
+            },
+            "^" | "~" | "=" => {
+                if maj == 0 {
+                    match min {
+                        Some(m) => target_major == 0 && target_min == m,
+                        None => target_major == 0,
+                    }
+                } else {
+                    target_major == maj && min.is_none_or(|m| target_min >= m)
+                }
+            }
+            _ => true,
+        };
+        if !matches {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks whether a crate's manifest asks for an earlier NSH crate series than
+/// `target_minor`.
+fn manifest_needs_retarget(manifest: &str, target_minor: &str) -> bool {
+    let mut section = String::new();
+    for raw in manifest.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_owned();
+            continue;
+        }
+        let is_dep_section = section == "dependencies"
+            || section == "build-dependencies"
+            || section.ends_with(".dependencies")
+            || section.ends_with(".build-dependencies");
+        if is_dep_section {
+            let Some((raw_key, rhs)) = line.split_once('=') else {
+                continue;
+            };
+            let key = unquote_toml_key(raw_key);
+            let rhs = rhs.trim();
+            if rhs.contains("path") && rhs.contains('=') {
+                continue;
+            }
+            let pkg_name = if rhs.starts_with('{') {
+                toml_inline_string(rhs, "package").unwrap_or(key.as_str())
+            } else {
+                key.as_str()
+            };
+            if !RETARGET_NSH_CRATES.contains(&pkg_name) {
+                continue;
+            }
+            if rhs.starts_with('"') || rhs.starts_with('\'') {
+                let req = rhs.trim_matches(['"', '\'']);
+                if version_req_needs_retarget(req, target_minor) {
+                    return true;
+                }
+            } else if rhs.starts_with('{')
+                && let Some(req) = toml_inline_string(rhs, "version")
+                && version_req_needs_retarget(req, target_minor)
+            {
+                return true;
+            }
+        } else if let Some((_, pkg)) = section
+            .rsplit_once(".dependencies.")
+            .or_else(|| section.strip_prefix("dependencies.").map(|p| ("", p)))
+            .or_else(|| section.rsplit_once(".build-dependencies."))
+            .or_else(|| section.strip_prefix("build-dependencies.").map(|p| ("", p)))
+            && RETARGET_NSH_CRATES.contains(&unquote_toml_key(pkg).as_str())
+            && let Some(req) = toml_string_field(line, "version")
+            && version_req_needs_retarget(req, target_minor)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn toml_inline_string<'a>(table: &'a str, key: &str) -> Option<&'a str> {
+    let mut rest = table.trim().strip_prefix('{')?.strip_suffix('}')?;
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        if rest.is_empty() {
+            break;
+        }
+        let (k, after_eq) = rest.split_once('=')?;
+        let val = after_eq.trim_start();
+        let (parsed, next) = if let Some(s) = val.strip_prefix('"') {
+            let end = s.find('"')?;
+            (Some(&s[..end]), &s[end + 1..])
+        } else if let Some(s) = val.strip_prefix('\'') {
+            let end = s.find('\'')?;
+            (Some(&s[..end]), &s[end + 1..])
+        } else if let Some(s) = val.strip_prefix('[') {
+            let end = s.find(']')?;
+            (None, &s[end + 1..])
+        } else {
+            let end = val.find(',').unwrap_or(val.len());
+            (None, &val[end..])
+        };
+        if unquote_toml_key(k) == key {
+            return parsed;
+        }
+        rest = next;
+    }
+    None
+}
+
+fn write_toml_value(out: &mut String, val: &serde_json::Value) {
+    match val {
+        serde_json::Value::Null => out.push_str("\"\""),
+        serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        serde_json::Value::Number(n) => out.push_str(&n.to_string()),
+        serde_json::Value::String(s) => out.push_str(&toml_string(s)),
+        serde_json::Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_toml_value(out, item);
+            }
+            out.push(']');
+        }
+        serde_json::Value::Object(map) => {
+            out.push('{');
+            for (i, (k, v)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&toml_key(k));
+                out.push_str(" = ");
+                write_toml_value(out, v);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn write_metadata_section(out: &mut String, metadata: &serde_json::Value) {
+    let Some(map) = metadata.as_object() else {
+        return;
+    };
+    if map.is_empty() {
+        return;
+    }
+    out.push_str("\n[package.metadata]\n");
+    for (k, v) in map {
+        out.push_str(&toml_key(k));
+        out.push_str(" = ");
+        write_toml_value(out, v);
+        out.push('\n');
+    }
+}
+
+fn package_metadata_json(dir: &Path) -> anyhow::Result<serde_json::Value> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = std::process::Command::new(&cargo)
+        .arg("metadata")
+        .arg("--no-deps")
+        .arg("--format-version")
+        .arg("1")
+        .arg("--manifest-path")
+        .arg(dir.join("Cargo.toml"))
+        .output()
+        .with_context(|| format!("running cargo metadata for {}", dir.display()))?;
+    if !output.status.success() {
+        bail!(
+            "cargo metadata failed for {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let meta: serde_json::Value =
+        serde_json::from_slice(&output.stdout).context("parsing cargo metadata output")?;
+    let target_manifest =
+        fs::canonicalize(dir.join("Cargo.toml")).unwrap_or_else(|_| dir.join("Cargo.toml"));
+    let packages = meta["packages"]
+        .as_array()
+        .context("cargo metadata has no packages")?;
+    packages
+        .iter()
+        .find(|pkg| {
+            pkg["manifest_path"].as_str().is_some_and(|p| {
+                fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p)) == target_manifest
+            })
+        })
+        .or_else(|| packages.first())
+        .cloned()
+        .context("cargo metadata returned no package")
+}
+
+fn format_retargeted_dep(
+    dep: &serde_json::Value,
+    target_minor: &str,
+    local_override: Option<&Path>,
+) -> String {
+    let name = dep["name"].as_str().unwrap_or_default();
+    let mut fields = Vec::new();
+    if RETARGET_NSH_CRATES.contains(&name) {
+        fields.push(format!("version = {}", toml_string(target_minor)));
+    } else if let Some(dir) = local_override {
+        fields.push(format!("path = {}", toml_string(&dir.to_string_lossy())));
+    } else if let Some(path) = dep["path"].as_str() {
+        fields.push(format!("path = {}", toml_string(path)));
+    } else if let Some(source) = dep["source"].as_str().and_then(|s| s.strip_prefix("git+")) {
+        let (url_part, rev) = source.split_once('#').unwrap_or((source, ""));
+        let (url, query) = url_part.split_once('?').unwrap_or((url_part, ""));
+        fields.push(format!("git = {}", toml_string(url)));
+        if let Some(branch) = query.strip_prefix("branch=") {
+            fields.push(format!("branch = {}", toml_string(branch)));
+        } else if let Some(tag) = query.strip_prefix("tag=") {
+            fields.push(format!("tag = {}", toml_string(tag)));
+        } else if !rev.is_empty() {
+            fields.push(format!("rev = {}", toml_string(rev)));
+        }
+    } else {
+        if let Some(req) = dep["req"].as_str() {
+            fields.push(format!("version = {}", toml_string(req)));
+        }
+        if let Some(registry) = dep["registry"].as_str() {
+            fields.push(format!("registry-index = {}", toml_string(registry)));
+        }
+    }
+    fields.push(format!("package = {}", toml_string(name)));
+    if dep["uses_default_features"].as_bool() == Some(false) {
+        fields.push("default-features = false".to_owned());
+    }
+    if dep["optional"].as_bool() == Some(true) {
+        fields.push("optional = true".to_owned());
+    }
+    if let Some(features) = dep["features"].as_array().filter(|f| !f.is_empty()) {
+        let list: Vec<String> = features
+            .iter()
+            .filter_map(|f| f.as_str().map(toml_string))
+            .collect();
+        fields.push(format!("features = [{}]", list.join(", ")));
+    }
+    format!("{{ {} }}", fields.join(", "))
+}
+
+fn write_retargeted_crate(
+    retarget_root: &Path,
+    dir: &Path,
+    target_minor: &str,
+    visited: &mut BTreeMap<PathBuf, PathBuf>,
+) -> anyhow::Result<(String, PathBuf)> {
+    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if let Some(existing) = visited.get(&canonical) {
+        let name = package_version_in(existing)
+            .and_then(|_| {
+                let text = fs::read_to_string(existing.join("Cargo.toml")).ok()?;
+                package_name(&text).map(str::to_owned)
+            })
+            .unwrap_or_default();
+        return Ok((name, existing.clone()));
+    }
+    let package = package_metadata_json(&canonical)?;
+    let name = package["name"]
+        .as_str()
+        .context("retargeted package missing name")?
+        .to_owned();
+    let out = retarget_root.join(&name);
+    visited.insert(canonical.clone(), out.clone());
+
+    let targets = package["targets"]
+        .as_array()
+        .context("retargeted package missing targets")?;
+    let has_kind = |t: &serde_json::Value, kind: &str| {
+        t["kind"]
+            .as_array()
+            .is_some_and(|kinds| kinds.iter().any(|v| v == kind))
+    };
+    let lib = targets
+        .iter()
+        .find(|t| {
+            ["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"]
+                .iter()
+                .any(|kind| has_kind(t, kind))
+        })
+        .with_context(|| format!("retargeted package {name} has no library target"))?;
+
+    let mut text = format!(
+        "# Generated by nsh-platform-harmonyos from {}: do not edit.\n\
+         [package]\nname = {}\nversion = {}\nedition = {}\n",
+        canonical.join("Cargo.toml").display(),
+        toml_string(&name),
+        toml_string(package["version"].as_str().unwrap_or("0.0.0")),
+        toml_string(package["edition"].as_str().unwrap_or("2021")),
+    );
+    if let Some(links) = package["links"].as_str() {
+        text.push_str(&format!("links = {}\n", toml_string(links)));
+    }
+    match targets.iter().find(|t| has_kind(t, "custom-build")) {
+        Some(build) => {
+            if let Some(path) = build["src_path"].as_str() {
+                text.push_str(&format!("build = {}\n", toml_string(path)));
+            }
+        }
+        None => text.push_str("build = false\n"),
+    }
+    if let Some(metadata) = package.get("metadata") {
+        write_metadata_section(&mut text, metadata);
+    }
+    let lib_types: Vec<String> = lib["crate_types"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(toml_string))
+        .collect();
+    text.push_str(&format!(
+        "\n[lib]\nname = {}\npath = {}\ncrate-type = [{}]\n\n[features]\n",
+        toml_string(lib["name"].as_str().unwrap_or(&name)),
+        toml_string(lib["src_path"].as_str().unwrap_or("src/lib.rs")),
+        lib_types.join(", "),
+    ));
+    if let Some(features) = package["features"].as_object() {
+        for (feature, enables) in features {
+            let list: Vec<String> = enables
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(toml_string))
+                .collect();
+            text.push_str(&format!("{} = [{}]\n", toml_key(feature), list.join(", ")));
+        }
+    }
+    let mut tables: BTreeMap<String, String> = BTreeMap::new();
+    for dep in package["dependencies"].as_array().into_iter().flatten() {
+        let kind = dep["kind"].as_str();
+        if kind == Some("dev") {
+            continue;
+        }
+        let dep_name = dep["name"].as_str().unwrap_or_default();
+        let local_override = if let Some(path) = dep["path"].as_str()
+            && !RETARGET_NSH_CRATES.contains(&dep_name)
+        {
+            let dep_dir = Path::new(path);
+            let dep_manifest = fs::read_to_string(dep_dir.join("Cargo.toml")).unwrap_or_default();
+            if manifest_needs_retarget(&dep_manifest, target_minor) {
+                Some(write_retargeted_crate(retarget_root, dep_dir, target_minor, visited)?.1)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let base_table = if kind == Some("build") {
+            "build-dependencies"
+        } else {
+            "dependencies"
+        };
+        let table = match dep["target"].as_str() {
+            Some(target) => format!("target.{}.{base_table}", toml_string(target)),
+            None => base_table.to_owned(),
+        };
+        let key = dep["rename"].as_str().unwrap_or(dep_name);
+        tables.entry(table).or_default().push_str(&format!(
+            "{} = {}\n",
+            toml_key(key),
+            format_retargeted_dep(dep, target_minor, local_override.as_deref()),
+        ));
+    }
+    for (table, lines) in tables {
+        text.push_str(&format!("\n[{table}]\n{lines}"));
+    }
+    fs::create_dir_all(&out)?;
+    fs::write(out.join("Cargo.toml"), text)?;
+    fs::write(
+        out.join("nsh-source-dir"),
+        canonical.to_string_lossy().as_bytes(),
+    )?;
+    Ok((name, out))
+}
+
+fn retarget_tsx_crates(
+    crates: &[LinkedCrate],
+    lock_patches: &[PatchEntry],
+    workspace: &Path,
+    retarget_root: &Path,
+) -> anyhow::Result<(Vec<LinkedCrate>, Vec<PatchEntry>)> {
+    let target_minor = target_nsh_minor();
+    let mut visited = BTreeMap::new();
+    let mut retargeted_by_pkg: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut out_crates = Vec::with_capacity(crates.len());
+
+    for krate in crates {
+        let mut next = krate.clone();
+        if let crate::nshm::CrateSource::Path(dir) = &krate.source {
+            let manifest = fs::read_to_string(dir.join("Cargo.toml")).unwrap_or_default();
+            if manifest_needs_retarget(&manifest, &target_minor) {
+                let has_ohos_metadata = manifest.contains("[package.metadata.nsh.harmonyos]");
+                let ws_copy = workspace.join("app-crates").join(&krate.package);
+                let redirected = if !has_ohos_metadata && ws_copy.join("Cargo.toml").is_file() {
+                    ws_copy
+                } else {
+                    write_retargeted_crate(retarget_root, dir, &target_minor, &mut visited)?.1
+                };
+                retargeted_by_pkg.insert(krate.package.clone(), redirected.clone());
+                next.source = crate::nshm::CrateSource::Path(redirected);
+            }
+        }
+        out_crates.push(next);
+    }
+
+    let mut out_patches: Vec<PatchEntry> = lock_patches
+        .iter()
+        .map(|entry| {
+            let mut next = entry.clone();
+            if let Some(path) = retargeted_by_pkg.get(&entry.package) {
+                next.path = path.clone();
+            }
+            next
+        })
+        .collect();
+    for (pkg, path) in &retargeted_by_pkg {
+        if !out_patches
+            .iter()
+            .any(|p| p.package == *pkg && p.table == crate::nshm::PatchTable::CratesIo)
+        {
+            out_patches.push(PatchEntry {
+                table: crate::nshm::PatchTable::CratesIo,
+                package: pkg.clone(),
+                path: path.clone(),
+            });
+        }
+    }
+    Ok((out_crates, out_patches))
 }
 
 /// Writes the runner crate in `dir` for `app`.
@@ -553,16 +1069,19 @@ pub(crate) fn write(
             patches: lock_patches,
             workspace,
         } => {
+            let retarget_root = dir.join("retargeted");
+            let (effective_crates, effective_patches) =
+                retarget_tsx_crates(crates, lock_patches, workspace, &retarget_root)?;
             let mut dependencies = String::new();
             let mut sets = Vec::new();
-            for (i, krate) in crates.iter().enumerate() {
+            for (i, krate) in effective_crates.iter().enumerate() {
                 // Renamed, so the runner names each crate without knowing its
                 // library's name.
                 let alias = format!("app_{i}");
                 dependencies.push_str(&krate.dependency_line(&alias));
                 sets.push(format!("{alias}::registry"));
             }
-            let mut patches = merge_patch_entries(&patches_of(workspace), lock_patches);
+            let mut patches = merge_patch_entries(&patches_of(workspace), &effective_patches);
             if dev {
                 patches = sibling_nsh_patch(&patches, None, "nsh-testing");
             }
@@ -1630,5 +2149,92 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         assert!(err.contains("0.8.0 (registry+"), "{err}");
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn earlier_nsh_requirement_is_detected_and_retargeted_with_metadata_preserved() {
+        assert!(version_req_needs_retarget("0.8", "0.9"));
+        assert!(version_req_needs_retarget("^0.7.2", "0.9"));
+        assert!(version_req_needs_retarget("~0.8.1", "0.9"));
+        assert!(!version_req_needs_retarget("0.9", "0.9"));
+        assert!(!version_req_needs_retarget("^0.9.0", "0.9"));
+        assert!(!version_req_needs_retarget(">=0.7", "0.9"));
+        assert!(!version_req_needs_retarget("*", "0.9"));
+
+        let old_manifest = r#"
+[package]
+name = "acme-icon"
+version = "0.2.2"
+edition = "2024"
+
+[package.metadata.nsh.harmonyos]
+permissions = [{ name = "ohos.permission.CAMERA" }]
+
+[dependencies]
+nsh-core = "0.8"
+serde = "1"
+"#;
+        assert!(manifest_needs_retarget(old_manifest, "0.9"));
+
+        let new_manifest = r#"
+[package]
+name = "acme-icon"
+version = "0.3.0"
+edition = "2024"
+
+[dependencies]
+nsh-core = "0.9"
+"#;
+        assert!(!manifest_needs_retarget(new_manifest, "0.9"));
+
+        let root = std::env::temp_dir().join(format!(
+            "nsh-harmonyos-retarget-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let crate_dir = root.join("acme-icon");
+        let retarget_root = root.join("retargeted");
+        let ws_dir = root.join("ws");
+        fs::create_dir_all(crate_dir.join("src")).unwrap();
+        fs::write(crate_dir.join("Cargo.toml"), old_manifest).unwrap();
+        fs::write(crate_dir.join("src/lib.rs"), "pub fn ping() {}\n").unwrap();
+
+        let crates = vec![LinkedCrate::path("acme-icon".into(), crate_dir.clone())];
+        let lock_patches = vec![PatchEntry {
+            table: crate::nshm::PatchTable::CratesIo,
+            package: "acme-icon".into(),
+            path: crate_dir.clone(),
+        }];
+        let (retargeted_crates, retargeted_patches) =
+            retarget_tsx_crates(&crates, &lock_patches, &ws_dir, &retarget_root).unwrap();
+
+        let expected_dir = retarget_root.join("acme-icon");
+        assert_eq!(
+            retargeted_crates[0].source,
+            crate::nshm::CrateSource::Path(expected_dir.clone())
+        );
+        assert_eq!(retargeted_patches.len(), 1);
+        assert_eq!(retargeted_patches[0].path, expected_dir);
+
+        let generated = fs::read_to_string(expected_dir.join("Cargo.toml")).unwrap();
+        assert!(
+            generated.contains("version = \"0.9\", package = \"nsh-core\""),
+            "generated:\n{generated}"
+        );
+        assert!(
+            generated.contains("[package.metadata]"),
+            "metadata missing:\n{generated}"
+        );
+        assert!(
+            generated.contains("ohos.permission.CAMERA"),
+            "harmonyos metadata missing:\n{generated}"
+        );
+        let src_dir = fs::read_to_string(expected_dir.join("nsh-source-dir")).unwrap();
+        assert_eq!(
+            PathBuf::from(src_dir),
+            fs::canonicalize(&crate_dir).unwrap()
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1,5 +1,12 @@
 import { BuilderNode, FrameNode } from "@ohos.arkui.node";
 import { UIContext } from "@ohos.arkui.UIContext";
+import image from "@ohos.multimedia.image";
+
+export interface TabSvgIcon {
+  width: number;
+  height: number;
+  pixels: Uint8Array;
+}
 
 export interface TabBarContext {
   readonly name: string;
@@ -7,25 +14,44 @@ export interface TabBarContext {
   valueChanged(value: ESObject): void;
   change(index: number): void;
   height(height: number): void;
+  rasterizeSvg?(markup: string, maxPx: number): TabSvgIcon | null;
 }
+
+interface TabItemWire {
+  title?: string;
+  icon?: string;
+  svg?: string;
+  selectedIcon?: string;
+  selectedSvg?: string;
+  badge?: string;
+}
+
 interface TabItem {
   title: string;
   icon?: string;
+  svg?: string;
+  svgPixelMap?: image.PixelMap;
+  selectedIcon?: string;
+  selectedSvg?: string;
+  selectedSvgPixelMap?: image.PixelMap;
   badge?: string;
 }
+
 interface TabProperty {
   name: string;
   value: ESObject;
   removed: boolean;
 }
+
+@ObservedV2
 class TabSettings {
-  items: TabItem[] = [];
-  selected: number = 0;
+  @Trace items: TabItem[] = [];
+  @Trace selected: number = 0;
   appHidden: boolean = false;
   pushHidden: boolean = false;
-  hidden: boolean = false;
-  tint?: string;
-  colorMode: ThemeColorMode = ThemeColorMode.SYSTEM;
+  @Trace hidden: boolean = false;
+  @Trace tint?: string;
+  @Trace colorMode: ThemeColorMode = ThemeColorMode.SYSTEM;
   readonly controller: TabsController;
   change: (index: number) => void;
   constructor(controller: TabsController, change: (index: number) => void) {
@@ -34,16 +60,63 @@ class TabSettings {
   }
 }
 
+function resolvedPixelMap(item: TabItem, selected: boolean): image.PixelMap | undefined {
+  if (selected) {
+    if (item.selectedSvgPixelMap !== undefined) {
+      return item.selectedSvgPixelMap;
+    }
+    if (item.selectedIcon !== undefined && item.selectedIcon.length > 0) {
+      return undefined;
+    }
+  }
+  return item.svgPixelMap;
+}
+
+function resolvedSymbol(item: TabItem, selected: boolean): string | undefined {
+  if (selected) {
+    if (item.selectedSvgPixelMap !== undefined) {
+      return undefined;
+    }
+    if (item.selectedIcon !== undefined && item.selectedIcon.length > 0) {
+      return item.selectedIcon;
+    }
+  }
+  if (item.svgPixelMap !== undefined) {
+    return undefined;
+  }
+  return item.icon !== undefined && item.icon.length > 0 ? item.icon : undefined;
+}
+
+function hasResolvedIcon(item: TabItem, selected: boolean): boolean {
+  return resolvedPixelMap(item, selected) !== undefined || resolvedSymbol(item, selected) !== undefined;
+}
+
 @Builder
-function tabBadge(item: TabItem, selected: boolean, tint?: string) {
-  if (item.icon && item.icon.length > 0) {
-    Image(item.icon)
+function tabIcon(item: TabItem, selected: boolean, tint?: string) {
+  if (resolvedPixelMap(item, selected) !== undefined) {
+    Image(resolvedPixelMap(item, selected)!)
+      .width(24)
+      .height(24)
+      .objectFit(ImageFit.Contain)
+      .renderMode(ImageRenderMode.Template)
+      .fillColor(
+        selected ? (tint ?? $r("sys.color.icon_emphasize")) : $r("sys.color.icon_secondary"),
+      );
+  } else if (resolvedSymbol(item, selected) !== undefined) {
+    Image(resolvedSymbol(item, selected)!)
       .width(24)
       .height(24)
       .objectFit(ImageFit.Contain)
       .fillColor(
         selected ? (tint ?? $r("sys.color.icon_emphasize")) : $r("sys.color.icon_secondary"),
       );
+  }
+}
+
+@Builder
+function tabBadge(item: TabItem, selected: boolean, tint?: string) {
+  if (hasResolvedIcon(item, selected)) {
+    tabIcon(item, selected, tint);
   } else {
     Text(item.title)
       .fontSize(12)
@@ -62,96 +135,103 @@ function tabBadge(item: TabItem, selected: boolean, tint?: string) {
   }
 }
 
-@Builder
-function tabBarItem(item: TabItem, index: number, settings: TabSettings) {
-  Column({ space: 4 }) {
-    if (item.badge !== undefined) {
-      Badge({
-        value: item.badge,
-        position: BadgePosition.RightTop,
-        style:
-          item.badge.length === 0
-            ? {
-                badgeSize: 6,
-                badgeColor: $r("sys.color.warning"),
-              }
-            : {
-                badgeSize: 15,
-                fontSize: 9,
-                fontWeight: FontWeight.Medium,
-                color: $r("sys.color.font_on_primary"),
-                badgeColor: $r("sys.color.warning"),
-              },
-      }) {
-        tabBadge(item, settings.selected === index, settings.tint)
-      };
-    } else if (item.icon && item.icon.length > 0) {
-      Image(item.icon)
-        .width(24)
-        .height(24)
-        .objectFit(ImageFit.Contain)
-        .fillColor(
-          settings.selected === index
-            ? (settings.tint ?? $r("sys.color.icon_emphasize"))
-            : $r("sys.color.icon_secondary"),
-        );
+@ComponentV2
+struct NativeTabBarView {
+  @Require @Param settings: TabSettings;
+
+  @Builder
+  private tabBarItemView(item: TabItem, index: number) {
+    Column({ space: 4 }) {
+      if (item.badge !== undefined) {
+        Badge({
+          value: item.badge,
+          position: BadgePosition.RightTop,
+          style:
+            item.badge.length === 0
+              ? {
+                  badgeSize: 6,
+                  badgeColor: $r("sys.color.warning"),
+                }
+              : {
+                  badgeSize: 15,
+                  fontSize: 9,
+                  fontWeight: FontWeight.Medium,
+                  color: $r("sys.color.font_on_primary"),
+                  badgeColor: $r("sys.color.warning"),
+                },
+        }) {
+          tabBadge(item, this.settings.selected === index, this.settings.tint);
+        };
+      } else if (hasResolvedIcon(item, this.settings.selected === index)) {
+        tabIcon(item, this.settings.selected === index, this.settings.tint);
+      }
+      if (hasResolvedIcon(item, this.settings.selected === index) || item.badge === undefined) {
+        Text(item.title)
+          .fontSize(hasResolvedIcon(item, this.settings.selected === index) ? 10 : 12)
+          .fontWeight(this.settings.selected === index ? FontWeight.Medium : FontWeight.Regular)
+          .fontColor(
+            this.settings.selected === index
+              ? (this.settings.tint ?? $r("sys.color.font_emphasize"))
+              : $r("sys.color.font_secondary"),
+          )
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis });
+      }
     }
-    if ((item.icon && item.icon.length > 0) || item.badge === undefined) {
-      Text(item.title)
-        .fontSize(item.icon && item.icon.length > 0 ? 10 : 12)
-        .fontWeight(settings.selected === index ? FontWeight.Medium : FontWeight.Regular)
-        .fontColor(
-          settings.selected === index
-            ? (settings.tint ?? $r("sys.color.font_emphasize"))
-            : $r("sys.color.font_secondary"),
-        )
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis });
-    }
+    .width("100%")
+    .constraintSize({ minHeight: 56 })
+    .padding({ top: 4, bottom: 4 })
+    .justifyContent(FlexAlign.Center)
+    .alignItems(HorizontalAlign.Center)
+    .accessibilityText(
+      item.badge !== undefined && item.badge.length > 0 ? `${item.title}, ${item.badge}` : item.title,
+    );
   }
-  .width("100%")
-  .constraintSize({ minHeight: 56 })
-  .padding({ top: 4, bottom: 4 })
-  .justifyContent(FlexAlign.Center)
-  .alignItems(HorizontalAlign.Center)
-  .accessibilityText(
-    item.badge !== undefined && item.badge.length > 0 ? `${item.title}, ${item.badge}` : item.title,
-  );
+
+  build() {
+    WithTheme({ colorMode: this.settings.colorMode }) {
+      Tabs({
+        barPosition: BarPosition.End,
+        index: this.settings.selected,
+        controller: this.settings.controller,
+      }) {
+        ForEach(
+          this.settings.items,
+          (item: TabItem, index: number) => {
+            TabContent() {
+              Column()
+            }.tabBar(this.tabBarItemView(item, index));
+          },
+          (item: TabItem, index: number): string =>
+            `${index}:${item.title}:${item.icon ?? ""}:${item.svg ?? ""}:${item.selectedIcon ?? ""}:${item.selectedSvg ?? ""}:${item.badge ?? ""}`,
+        )
+      }
+      .barMode(BarMode.Fixed)
+      .barHeight(56)
+      .barBackgroundBlurStyle(BlurStyle.COMPONENT_THICK, { colorMode: this.settings.colorMode })
+      .divider({ strokeWidth: "1px", color: $r("sys.color.comp_divider") })
+      .width("100%")
+      .height(this.settings.hidden ? 0 : 56)
+      .visibility(this.settings.hidden ? Visibility.None : Visibility.Visible)
+      .scrollable(false)
+      .onChange(this.settings.change)
+    };
+  }
 }
 
 @Builder
 function tabBar(settings: TabSettings) {
-  WithTheme({ colorMode: settings.colorMode }) {
-    Tabs({ barPosition: BarPosition.End, index: settings.selected, controller: settings.controller }) {
-      ForEach(
-        settings.items,
-        (item: TabItem, index: number) => {
-          TabContent() {
-            Column()
-          }.tabBar(tabBarItem(item, index, settings));
-        },
-        (item: TabItem, index: number): string =>
-          `${index}:${item.title}:${item.icon ?? ""}:${item.badge ?? ""}`,
-      )
-    }
-    .barMode(BarMode.Fixed)
-    .barHeight(56)
-    .barBackgroundBlurStyle(BlurStyle.COMPONENT_THICK, { colorMode: settings.colorMode })
-    .divider({ strokeWidth: "1px", color: $r("sys.color.comp_divider") })
-    .width("100%")
-    .height(settings.hidden ? 0 : 56)
-    .visibility(settings.hidden ? Visibility.None : Visibility.Visible)
-    .scrollable(false)
-    .onChange(settings.change)
-  };
+  NativeTabBarView({ settings });
 }
 
 export class NativeTabBar {
   readonly node: FrameNode;
+  private readonly ui: UIContext;
   private readonly builder: BuilderNode<[TabSettings]>;
   private readonly controller: TabsController = new TabsController();
   private readonly context: TabBarContext;
   private readonly mounted?: Set<NativeTabBar>;
+  private readonly svgCache: Map<string, image.PixelMap | null> = new Map();
   private settings: TabSettings;
   private closed: boolean = false;
   constructor(
@@ -160,12 +240,12 @@ export class NativeTabBar {
     mounted?: Set<NativeTabBar>,
     colorMode: ThemeColorMode = ThemeColorMode.SYSTEM,
   ) {
+    this.ui = ui;
     this.context = context;
     this.mounted = mounted;
     this.settings = new TabSettings(this.controller, (index: number) => {
       if (!this.closed && index !== this.settings.selected) {
         this.settings.selected = index;
-        this.builder.update(this.cloneSettings());
         context.change(index);
       }
     });
@@ -176,25 +256,94 @@ export class NativeTabBar {
     this.mounted?.add(this);
     context.height(56);
   }
-  private cloneSettings(): TabSettings {
-    const next = new TabSettings(this.controller, this.settings.change);
-    next.items = this.settings.items;
-    next.selected = this.settings.selected;
-    next.appHidden = this.settings.appHidden;
-    next.pushHidden = this.settings.pushHidden;
-    next.hidden = this.settings.hidden;
-    next.tint = this.settings.tint;
-    next.colorMode = this.settings.colorMode;
-    return next;
+  private iconPixelSize(): number {
+    try {
+      const px = Math.round(this.ui.vp2px(24));
+      if (Number.isFinite(px) && px >= 24) {
+        return Math.min(256, px);
+      }
+    } catch {}
+    return 72;
+  }
+  private rasterizeSvg(markup: string): image.PixelMap | undefined {
+    const existing = this.svgCache.get(markup);
+    if (existing !== undefined) {
+      return existing ?? undefined;
+    }
+    if (!this.context.rasterizeSvg) {
+      this.svgCache.set(markup, null);
+      return undefined;
+    }
+    try {
+      const raster = this.context.rasterizeSvg(markup, this.iconPixelSize());
+      if (!raster || raster.width <= 0 || raster.height <= 0 || raster.pixels.byteLength === 0) {
+        this.svgCache.set(markup, null);
+        return undefined;
+      }
+      const buffer = raster.pixels.buffer.slice(
+        raster.pixels.byteOffset,
+        raster.pixels.byteOffset + raster.pixels.byteLength,
+      );
+      const opts: image.InitializationOptions = {
+        size: { width: raster.width, height: raster.height },
+        srcPixelFormat: image.PixelMapFormat.RGBA_8888,
+        pixelFormat: image.PixelMapFormat.RGBA_8888,
+        alphaType: image.AlphaType.PREMUL,
+      };
+      const pixelMap = image.createPixelMapSync(buffer, opts);
+      this.svgCache.set(markup, pixelMap);
+      return pixelMap;
+    } catch (error) {
+      console.warn(`[NSH] tab bar SVG rasterization failed: ${String(error)}`);
+      this.svgCache.set(markup, null);
+      return undefined;
+    }
+  }
+  private resolveItems(raw: TabItemWire[], evicted: image.PixelMap[]): TabItem[] {
+    const keep: Set<string> = new Set();
+    const resolved: TabItem[] = [];
+    for (const item of raw) {
+      const svg = typeof item.svg === "string" && item.svg.length > 0 ? item.svg : undefined;
+      const selectedSvg =
+        typeof item.selectedSvg === "string" && item.selectedSvg.length > 0
+          ? item.selectedSvg
+          : undefined;
+      if (svg !== undefined) {
+        keep.add(svg);
+      }
+      if (selectedSvg !== undefined) {
+        keep.add(selectedSvg);
+      }
+      resolved.push({
+        title: typeof item.title === "string" ? item.title : "",
+        icon: typeof item.icon === "string" && item.icon.length > 0 ? item.icon : undefined,
+        svg,
+        svgPixelMap: svg !== undefined ? this.rasterizeSvg(svg) : undefined,
+        selectedIcon:
+          typeof item.selectedIcon === "string" && item.selectedIcon.length > 0
+            ? item.selectedIcon
+            : undefined,
+        selectedSvg,
+        selectedSvgPixelMap:
+          selectedSvg !== undefined ? this.rasterizeSvg(selectedSvg) : undefined,
+        badge: typeof item.badge === "string" ? item.badge : undefined,
+      });
+    }
+    this.svgCache.forEach((pixelMap: image.PixelMap | null, key: string): void => {
+      if (!keep.has(key)) {
+        this.svgCache.delete(key);
+        if (pixelMap !== null) {
+          evicted.push(pixelMap);
+        }
+      }
+    });
+    return resolved;
   }
   setColorMode(colorMode: ThemeColorMode): void {
     if (this.closed || this.settings.colorMode === colorMode) {
       return;
     }
-    const next = this.cloneSettings();
-    next.colorMode = colorMode;
-    this.settings = next;
-    this.builder.update(next);
+    this.settings.colorMode = colorMode;
   }
   refresh(): void {
     if (this.closed) {
@@ -206,39 +355,48 @@ export class NativeTabBar {
     if (this.closed) {
       return;
     }
-    const next = this.cloneSettings();
+    const prevSelected = this.settings.selected;
+    const prevHidden = this.settings.hidden;
+    const evicted: image.PixelMap[] = [];
     for (const change of changes) {
       const propName = change.name.startsWith("$") ? change.name.slice(1) : change.name;
       switch (propName) {
         case "items":
-          next.items = change.removed ? [] : (change.value as TabItem[]);
+          this.settings.items =
+            change.removed || !Array.isArray(change.value)
+              ? this.resolveItems([], evicted)
+              : this.resolveItems(change.value as TabItemWire[], evicted);
           break;
         case "selectedIndex":
-          next.selected = change.removed ? 0 : (change.value as number);
+          this.settings.selected = change.removed ? 0 : (change.value as number);
           break;
         case "hidden":
-          next.appHidden = !change.removed && (change.value as boolean);
+          this.settings.appHidden = !change.removed && (change.value as boolean);
           break;
         case "pushHidden":
-          next.pushHidden = !change.removed && (change.value as boolean);
+          this.settings.pushHidden = !change.removed && (change.value as boolean);
           break;
         case "tint":
-          next.tint = change.removed || change.value == null ? undefined : (change.value as string);
+          this.settings.tint =
+            change.removed || change.value == null ? undefined : (change.value as string);
           break;
       }
     }
-    next.hidden = next.appHidden || next.pushHidden;
-    const prevSelected = this.settings.selected;
-    const prevHidden = this.settings.hidden;
-    this.settings = next;
-    this.builder.update(next);
-    if (next.selected !== prevSelected) {
+    this.settings.hidden = this.settings.appHidden || this.settings.pushHidden;
+    if (this.settings.selected !== prevSelected) {
       try {
-        this.controller.changeIndex(next.selected);
+        this.controller.changeIndex(this.settings.selected);
       } catch {}
     }
-    if (next.hidden !== prevHidden) {
-      this.context.height(next.hidden ? 0 : 56);
+    if (this.settings.hidden !== prevHidden) {
+      this.context.height(this.settings.hidden ? 0 : 56);
+    }
+    if (evicted.length > 0) {
+      setTimeout((): void => {
+        for (const pixelMap of evicted) {
+          pixelMap.release().catch((): void => {});
+        }
+      }, 0);
     }
   }
   dispose(): void {
@@ -246,6 +404,12 @@ export class NativeTabBar {
       this.closed = true;
       this.mounted?.delete(this);
       this.builder.dispose();
+      this.svgCache.forEach((pixelMap: image.PixelMap | null): void => {
+        if (pixelMap !== null) {
+          pixelMap.release().catch((): void => {});
+        }
+      });
+      this.svgCache.clear();
     }
   }
 }

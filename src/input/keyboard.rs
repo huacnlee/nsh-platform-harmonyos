@@ -411,6 +411,7 @@ impl KeyboardWindow {
             }
             details.repeat = repeat;
             details.default_prevented = default_prevented;
+            details.timestamp = input.timestamp as f64 / 1_000_000.0;
             details
         };
 

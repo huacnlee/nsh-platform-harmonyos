@@ -712,8 +712,17 @@ impl Interaction {
                         {
                             let _ = drag.set_suggested_drop_operation(DropOperation::Copy);
                             if owner.interaction.mask().contains(EventKind::FileDragEnter) {
-                                let uris = extract_drag_file_uris(&drag);
-                                owner.emit(EventKind::FileDragEnter, EventPayload::FileDrop(uris));
+                                let (uris, links) = extract_drag_items(&drag);
+                                let payload = if links.is_empty() {
+                                    EventPayload::FileDrop(uris)
+                                } else {
+                                    EventPayload::FileContents(Box::new(
+                                        nsh_core::FileContents::new(Vec::new(), Vec::new(), None)
+                                            .with_uris(uris)
+                                            .with_links(links),
+                                    ))
+                                };
+                                owner.emit(EventKind::FileDragEnter, payload);
                             }
                         }
                         Ok(())
@@ -736,8 +745,8 @@ impl Interaction {
                         if let Some(owner) = weak_drop.upgrade()
                             && let Some(drag) = event.drag_event()
                         {
-                            let uris = extract_drag_file_uris(&drag);
-                            if !uris.is_empty() {
+                            let (uris, links) = extract_drag_items(&drag);
+                            if !uris.is_empty() || !links.is_empty() {
                                 let _ = drag.set_drag_result(DragResult::Successful);
                                 if owner.interaction.mask().contains(EventKind::FileDrop) {
                                     let scale = owner.effective_scale();
@@ -758,13 +767,23 @@ impl Interaction {
                                                 / scale,
                                         ),
                                     );
-                                    owner.emit(
-                                        EventKind::FileDrop,
+                                    let payload = if links.is_empty() {
                                         EventPayload::FileDropAt {
                                             uris,
                                             page_position,
-                                        },
-                                    );
+                                        }
+                                    } else {
+                                        EventPayload::FileContents(Box::new(
+                                            nsh_core::FileContents::new(
+                                                Vec::new(),
+                                                Vec::new(),
+                                                Some(page_position),
+                                            )
+                                            .with_uris(uris)
+                                            .with_links(links),
+                                        ))
+                                    };
+                                    owner.emit(EventKind::FileDrop, payload);
                                 }
                             }
                         }
@@ -1749,6 +1768,7 @@ fn dispatch_context_menu(
             field: node.kind == nsh_core::ViewKind::Input,
             selectable_text: node.selectable(),
             selectable_view: node.interaction.selectable_view(),
+            press_outside: node.interaction.mask().contains(EventKind::PressOutside),
         })
         .collect();
     match context_menu_target(&hops) {
@@ -1762,6 +1782,10 @@ fn dispatch_context_menu(
                     .unwrap_or((x, y))
             };
             node.emit(EventKind::ContextMenu, node.context_menu_payload(lx, ly));
+        }
+        Some(ContextMenuTarget::Dismiss(index)) => {
+            let node = &views[index];
+            node.emit(EventKind::ContextMenu, node.context_menu_payload(x, y));
         }
         Some(ContextMenuTarget::EditMenu(index)) => {
             let target = crate::text::selection::area::Area::root(&views[index]);
@@ -2305,24 +2329,38 @@ fn handle_window_drag_press(
     Ok(())
 }
 
-fn extract_drag_file_uris(drag: &ohos_arkui_binding::api::drag::DragEvent<'_>) -> Vec<String> {
+fn extract_drag_items(
+    drag: &ohos_arkui_binding::api::drag::DragEvent<'_>,
+) -> (Vec<String>, Vec<String>) {
     let Ok(mut data) = ohos_udmf_binding::UdmfData::try_new() else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     if drag.get_udmf_data(&mut data).is_err() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let Ok(records) = data.records() else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let mut uris = Vec::new();
+    let mut links = Vec::new();
     for record in records {
         if let Ok(uds) = record.file_uri()
             && let Ok(uri) = uds.file_uri()
             && !uri.is_empty()
         {
-            uris.push(uri);
+            if let Some(link) = nsh_core::platform::web_link(&uri) {
+                links.push(link);
+            } else {
+                uris.push(uri);
+            }
+            continue;
+        }
+        if let Ok(uds) = record.plain_text()
+            && let Ok(text) = uds.get_content()
+            && let Some(link) = nsh_core::platform::web_link(text.trim())
+        {
+            links.push(link);
         }
     }
-    uris
+    (uris, links)
 }

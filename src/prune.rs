@@ -666,6 +666,7 @@ impl Plan {
         }
         if imported_has(uses, "nsh", |n| n == "gpuView") {
             features.insert("gpu");
+            features.insert("shader");
         }
 
         // Core JS API -> host capability signals.
@@ -841,7 +842,7 @@ impl Plan {
         if self.full_backend {
             return self.features.len() != before;
         }
-        if crates.shader {
+        if crates.shader || crates.gpu {
             self.features.insert("shader");
         }
         if crates.updater {
@@ -1086,6 +1087,7 @@ fn apply_rust_hints(
     }
     if hints.gpu {
         features.insert("gpu");
+        features.insert("shader");
     }
 }
 
@@ -1680,6 +1682,7 @@ mod tests {
         let tsx_plan = Plan::from_native_use_with_keep(&uses, true, &[]);
         assert!(tsx_plan.has_gpu());
         assert!(tsx_plan.backend_features().contains(&"gpu"));
+        assert!(tsx_plan.backend_features().contains(&"shader"));
 
         let mut full_plan = Plan::full();
         assert!(!full_plan.has_gpu());

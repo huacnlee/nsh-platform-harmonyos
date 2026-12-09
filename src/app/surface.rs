@@ -442,6 +442,13 @@ impl State {
                                 .test_type(&text)?;
                             Ok(serde_json::Value::Null)
                         }
+                        TestStep::Compose { text, .. } => {
+                            self.phase
+                                .runtime()
+                                .ok_or("the test app has not started")?
+                                .test_compose(&text)?;
+                            Ok(serde_json::Value::Null)
+                        }
                         TestStep::PressKey { keys } => {
                             self.phase
                                 .runtime()

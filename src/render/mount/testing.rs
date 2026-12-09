@@ -21,6 +21,15 @@ impl Mounter {
         Ok(())
     }
 
+    pub(crate) fn test_compose(&self, text: &str) -> Result<(), String> {
+        let Some((input, _)) = self.focused_input() else {
+            return Err("no input has the focus".into());
+        };
+        input.test_compose(text);
+        self.flush_arkui().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub(crate) fn test_key(&self, kind: &str) -> Result<(), String> {
         if let Some((input, _)) = self.focused_input() {
             input.test_key(kind);

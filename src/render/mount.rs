@@ -1144,6 +1144,9 @@ impl Mounter {
                             items: wire_items,
                         })?;
                     }
+                    DesktopCommand::ClosePopupMenu => {
+                        self.host.desktop_command(&WireCommand::ClosePopupMenu)?;
+                    }
                     _ => {}
                 }
                 return Ok(());
@@ -1162,6 +1165,9 @@ impl Mounter {
                         y: pos.map(|p| p.1),
                         items: wire_items,
                     })?;
+                }
+                DesktopCommand::ClosePopupMenu => {
+                    self.host.desktop_command(&WireCommand::ClosePopupMenu)?;
                 }
                 other => {
                     let Ok(node) = self.node(id) else {
@@ -1319,6 +1325,9 @@ impl Mounter {
                     y: pos.map(|p| p.1),
                     items: wire_items,
                 })?;
+            }
+            DesktopCommand::ClosePopupMenu => {
+                self.host.desktop_command(&WireCommand::ClosePopupMenu)?;
             }
             DesktopCommand::SetTray(Some(tray)) => {
                 let items = serialize_menu_items(&tray.menu, &self.desktop.labels);
@@ -3400,6 +3409,11 @@ impl Mounter {
                         Command::InsertText(text) => {
                             if let Some(input) = self.node(id)?.input.borrow().as_ref() {
                                 input.insert_text(text)?;
+                            }
+                        }
+                        Command::CommitComposition => {
+                            if let Some(input) = self.node(id)?.input.borrow().as_ref() {
+                                input.commit_composition()?;
                             }
                         }
                         Command::OpenEditMenu { bounds, actions } => {

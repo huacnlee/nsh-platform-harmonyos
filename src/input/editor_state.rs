@@ -19,6 +19,12 @@ impl State {
         count != self.count
     }
 
+    pub(crate) fn has_fresh_deferred(&self) -> bool {
+        self.deferred
+            .as_ref()
+            .is_some_and(|(_, count)| !self.is_stale(*count))
+    }
+
     pub(crate) fn controlled(&mut self, text: String, count: u32) -> bool {
         if self.is_stale(count) {
             return false;
@@ -355,7 +361,12 @@ mod tests {
         assert!(!state.is_stale(2));
         assert!(!state.controlled("ab".into(), 2));
         state.composition(true);
+        assert!(!state.has_fresh_deferred());
         assert!(!state.is_stale(2));
         assert!(!state.controlled("abc".into(), 2));
+        assert!(state.has_fresh_deferred());
+        assert!(state.composition(false));
+        assert!(!state.has_fresh_deferred());
+        assert_eq!(state.text, "abc");
     }
 }

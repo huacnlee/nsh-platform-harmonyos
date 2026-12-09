@@ -409,8 +409,17 @@ fn build_typography(
             },
         ));
         style.set_letter_spacing(span.style.letter_spacing.0 as f64);
-        for tag in span.style.font_variant.tags() {
-            style.add_font_feature(tag, 1);
+        for (tag, value) in span
+            .style
+            .font_feature_settings
+            .effective(span.style.font_variant)
+        {
+            if let Ok(tag) = std::str::from_utf8(&tag) {
+                style.add_font_feature(tag, value as i32);
+            }
+        }
+        if let Some(locale) = text.locale {
+            style.set_locale(locale.as_str());
         }
         if let Some(family) = span.style.font_family {
             let family = family.name();

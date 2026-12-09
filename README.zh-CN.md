@@ -21,8 +21,8 @@ NSH 的 Gallery 运行在 OpenHarmony 7.0（API 26）模拟器上。
 
 ## 使用
 
-这个平台是一个提供 `harmonyos` target 的 [nshm](https://nsh.dev/docs/nshm#platform-nshm)。它跟随 NSH 的正式发布版本（`0.8`），
-使用对应的[正式版](https://nsh.dev/docs/installation) `nsh`（`0.8`）即可。在应用目录里执行：
+这个平台是一个提供 `harmonyos` target 的 [nshm](https://nsh.dev/docs/nshm#platform-nshm)。它跟随 NSH 的正式发布版本（`0.9`），
+使用对应的[正式版](https://nsh.dev/docs/installation) `nsh`（`0.9`）即可。在应用目录里执行：
 
 ```sh
 nsh add nsh-platform-harmonyos
@@ -167,12 +167,12 @@ CLI 写出的是标准的 Stage 模型应用：`EntryAbility` 加载 `pages/Inde
 - 后端覆盖了 NSH 移动端后端的全部能力：视图和装饰、文字、图片、canvas、shader 视图、滚动视图和带下拉刷新的列表、文本输入、手势和 responder
   系统、原生动画图、带鸿蒙标题栏的导航栈、模态和 sheet、弹出层、视频、网页、无障碍、签名包，以及 `nsh dev`（特性 `dev`），并在 `2in1`/PC
   桌面设备上支持多窗口、应用菜单和状态栏托盘。
-- 这里已验证：后端针对 NSH `0.8` 正式版能为 `aarch64-unknown-linux-ohos` 编译，所有特性组合（精简 Rust/JS、`backend`、`dev`、`api-23`、`api-26`）都通过；
+- 这里已验证：后端针对 NSH `0.9` 正式版能为 `aarch64-unknown-linux-ohos` 编译，所有特性组合（精简 Rust/JS、`backend`、`dev`、`api-23`、`api-26`）都通过；
   NSH 的 Gallery（TSX）、counter（Rust）与设备端测试套件均已在 OpenHarmony 7.0（API 26）模拟器以及鸿蒙手机和 `2in1`/PC 设备上验证运行。
 
 ## 跟进 NSH
 
-这个平台针对 crates.io 上发布的 NSH `0.8` 系列 crate 构建（如需测试本地 NSH 仓库，可以在 `Cargo.toml` 里临时添加
+这个平台针对 crates.io 上发布的 NSH `0.9` 系列 crate 构建（如需测试本地 NSH 仓库，可以在 `Cargo.toml` 里临时添加
 `[patch.crates-io]` 指向本地路径）。mount item、文本引擎和事件都是 NSH 的协议，会随版本增长；新版 NSH 可能加入这个后端还没处理的
 mount item，在处理之前会被跳过（`render/mount.rs`）。
 

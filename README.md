@@ -24,7 +24,7 @@ NSH's gallery on OpenHarmony 7.0 (API 26), in an emulator.
 ## Usage
 
 The platform is an [nshm](https://nsh.dev/docs/nshm#platform-nshm) that provides the `harmonyos` target. It follows
-NSH's releases (`0.8`), so use a matching [stable](https://nsh.dev/docs/installation) `nsh` release (`0.8`). In the
+NSH's releases (`0.9`), so use a matching [stable](https://nsh.dev/docs/installation) `nsh` release (`0.9`). In the
 app's directory:
 
 ```sh
@@ -190,13 +190,13 @@ existing HarmonyOS project; [docs/architecture.md](docs/architecture.md) describ
   scroll views and lists with pull to refresh, text inputs, gestures and the responder system, the native animation
   graph, navigation stacks with HarmonyOS's headers, modals and sheets, popups, video, web views, accessibility,
   signed packages, `nsh dev` (feature `dev`), plus desktop multi-window, menus and tray support on `2in1`/PC devices.
-- Checked here: the backend builds for `aarch64-unknown-linux-ohos` against NSH `0.8` with every feature set
+- Checked here: the backend builds for `aarch64-unknown-linux-ohos` against NSH `0.9` with every feature set
   (minimal Rust/JS, `backend`, `dev`, `api-23`, `api-26`), and NSH's gallery (TSX), counter (Rust), and device test
   suites run on OpenHarmony 7.0 (API 26) emulators as well as HarmonyOS phones and `2in1`/PC devices.
 
 ## Following NSH
 
-The platform builds against NSH's released `0.8` crates on crates.io (to test a local NSH checkout, add a
+The platform builds against NSH's released `0.9` crates on crates.io (to test a local NSH checkout, add a
 `[patch.crates-io]` section pointing at it). Mount items, the text engine and events are NSH's protocol and grow
 with each release; a new NSH may add mount items this backend skips until it handles them (`render/mount.rs`).
 

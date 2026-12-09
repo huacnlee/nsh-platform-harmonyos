@@ -557,6 +557,8 @@ export declare function nshServiceEvent(sessionId: number, key: number, value: S
 
 export declare function nshSetLifecycle(sessionId: number, lifecycle: string): void
 
+export declare function nshMemoryPressure(sessionId: number, level: number): void
+
 export declare function nshSpeechEvent(sessionId: number, key: number, value: SystemEvent): void
 
 export declare function nshUpdateAccessibility(sessionId: number, screenReader?: boolean | undefined | null, reduceMotion?: boolean | undefined | null): void
@@ -787,6 +789,12 @@ export declare class NshTrust {
   openResource(name: string, uiContext?: import('@ohos.arkui.UIContext').UIContext): Promise<NshPackage>
 }
 
+export interface TabSvgIcon {
+  width: number
+  height: number
+  pixels: Uint8Array
+}
+
 /** Native callback ownership for the system tab bar, scoped to its surface load. */
 export declare class TabBarContext {
   /** The built-in NSH component requested by the engine. */
@@ -799,4 +807,6 @@ export declare class TabBarContext {
   change(index: number): void
   /** Supplies the tab bar's intrinsic height in vp. */
   height(height: number): void
+  /** Rasterizes an inline SVG document into premultiplied RGBA8888 pixels fitted inside a `maxPx` square. */
+  rasterizeSvg(markup: string, maxPx: number): TabSvgIcon | null
 }

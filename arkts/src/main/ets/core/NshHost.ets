@@ -123,6 +123,7 @@ interface NshNativeModule {
     platformWindowId: number,
   ): boolean;
   nshSetLifecycle(sessionId: number, lifecycle: string): void;
+  nshMemoryPressure?(sessionId: number, level: number): void;
   nshUpdateKeyboard(sessionId: number, duration: number): void;
   nshUpdateConfig(
     sessionId: number,
@@ -515,7 +516,9 @@ class HostEnvironmentListener extends EnvironmentCallback {
   onConfigurationUpdated(config: Configuration): void {
     this.owner.onConfigurationUpdated(config);
   }
-  onMemoryLevel(_level: AbilityConstant.MemoryLevel): void {}
+  onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
+    this.owner.onMemoryLevel(level);
+  }
 }
 
 class HostLifecycleListener extends AbilityLifecycleCallback {
@@ -942,6 +945,15 @@ class HostSession {
     } catch (error) {
       this.mod.nshReportHostError(this.sessionId, `OHOS lifecycle update: ${String(error)}`);
     }
+  }
+
+  onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
+    if (this.closed) {
+      return;
+    }
+    try {
+      this.mod.nshMemoryPressure?.(this.sessionId, level);
+    } catch {}
   }
 
   onConfigurationUpdated(newConfig: Configuration): void {

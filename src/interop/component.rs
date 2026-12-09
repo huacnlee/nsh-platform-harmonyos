@@ -11,7 +11,7 @@ use std::{
 use napi_derive_ohos::napi;
 use napi_ohos::{
     Env,
-    bindgen_prelude::{FnArgs, Function, FunctionRef, Object, ObjectRef},
+    bindgen_prelude::{FnArgs, Function, FunctionRef, Object, ObjectRef, Uint8Array},
 };
 use nsh_core::{JsonValue, NodeId};
 use nsh_engine::EngineControl;
@@ -40,6 +40,18 @@ pub struct NshNativeProperty {
 }
 type Factory = FunctionRef<u32, ObjectRef>;
 pub(crate) type TabFactory = FunctionRef<TabBarContext, ObjectRef>;
+
+/// Rasterized premultiplied RGBA8888 bitmap for an inline SVG tab icon.
+#[napi(object)]
+#[allow(unreachable_pub)] // Node-API requires public struct and fields for generated JS object conversion.
+pub struct TabSvgIcon {
+    /// Raster width in physical pixels.
+    pub width: u32,
+    /// Raster height in physical pixels.
+    pub height: u32,
+    /// Premultiplied RGBA8888 pixel bytes (`width * height * 4`).
+    pub pixels: Uint8Array,
+}
 
 /// Native callback ownership for the system tab bar, scoped to its surface load.
 #[napi]
@@ -109,6 +121,22 @@ impl TabBarContext {
                 nsh_core::Size::new(nsh_core::Points::ZERO, nsh_core::Points(height as f32)),
             );
         }
+    }
+    /// Rasterizes an inline SVG document into premultiplied RGBA8888 pixels fitted
+    /// inside a `max_px` square for the tab bar's 24 vp icon slot.
+    #[napi]
+    pub fn rasterize_svg(&self, markup: String, max_px: u32) -> Option<TabSvgIcon> {
+        const MAX_SVG_BYTES: usize = 256 * 1024;
+        if !self.context.active.get() || markup.is_empty() || markup.len() > MAX_SVG_BYTES {
+            return None;
+        }
+        let side = max_px.clamp(1, 256);
+        let raster = nsh_core::svg::rasterize(markup.as_bytes(), side).ok()?;
+        Some(TabSvgIcon {
+            width: raster.width,
+            height: raster.height,
+            pixels: raster.pixels.into(),
+        })
     }
 }
 

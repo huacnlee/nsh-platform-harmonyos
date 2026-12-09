@@ -376,7 +376,7 @@ function editorContent(params: EditorContentParams) {
   if (params.entry.settings.multiline && !params.entry.settings.secure) {
     Scroll(params.entry.scroller) {
       TextArea({
-        text: params.entry.text,
+        text: params.entry.displayText(),
         placeholder: params.entry.settings.placeholder,
         controller: params.entry.area,
       })
@@ -416,7 +416,7 @@ function editorContent(params: EditorContentParams) {
   } else {
     Stack() {
       TextInput({
-        text: params.entry.text,
+        text: params.entry.displayText(),
         placeholder: params.entry.settings.placeholder,
         controller: params.entry.line,
       })
@@ -670,6 +670,7 @@ class EditorEntry {
   private focused: boolean = false;
   private preview: string = "";
   private previewStart: number = 0;
+  private testComposing: boolean = false;
   private revealCaret: boolean = false;
   private caretIndex: number = -1;
   private caretX: number = 0;
@@ -825,6 +826,13 @@ class EditorEntry {
       this.text = SINK_PAD;
     }
     this.refresh();
+  }
+  displayText(): string {
+    if (this.testComposing && this.preview.length > 0 && !this.isSink()) {
+      const at = Math.max(0, Math.min(this.text.length, this.previewStart));
+      return this.text.slice(0, at) + this.preview + this.text.slice(at);
+    }
+    return this.text;
   }
   private refresh(): void {
     this.updating = true;
@@ -1350,6 +1358,9 @@ class EditorEntry {
       return;
     }
     const composed = preview?.value ?? "";
+    if (this.testComposing && composed.length === 0 && text === this.displayText()) {
+      return;
+    }
     const start = Math.max(0, preview?.offset ?? 0);
     const wasComposing = this.preview.length > 0;
     const previewChanged =
@@ -1562,7 +1573,7 @@ class EditorEntry {
       this.contentWidth = width;
       this.contentHeight = height;
       this.emit("size", "", 0, 0, width, height);
-      if (this.preview.length === 0 && oldHeight !== this.editorHeight()) {
+      if ((this.preview.length === 0 || this.testComposing) && oldHeight !== this.editorHeight()) {
         this.refresh();
         return;
       }
@@ -1826,6 +1837,7 @@ class EditorEntry {
       this.focused = false;
       this.preview = "";
       this.previewStart = 0;
+      this.testComposing = false;
       this.pointerFocusing = false;
       this.pointerActive = false;
       this.pointerMoved = false;
@@ -1950,6 +1962,10 @@ class EditorEntry {
       this.scheduleSize();
     } else if (command.kind === "insert") {
       this.insertText(command.text ?? "", true);
+    } else if (command.kind === "commit-composition") {
+      this.commitComposition(command.start !== 0);
+    } else if (command.kind === "compose") {
+      this.testCompose(command.text ?? "");
     } else if (command.kind === "paste-insert") {
       this.applyingPaste = true;
       try {
@@ -2040,14 +2056,95 @@ class EditorEntry {
       throw new Error(`Unsupported editor command '${command.kind}'`);
     }
   }
+  commitComposition(discardComposed = false): void {
+    if (this.closed || this.preview.length === 0) {
+      return;
+    }
+    const composed = this.preview;
+    const start = Math.max(0, Math.min(this.text.length, this.previewStart));
+    const wasTest = this.testComposing;
+    this.preview = "";
+    this.previewStart = 0;
+    this.testComposing = false;
+    if (!wasTest) {
+      try {
+        if (this.settings.multiline && !this.settings.secure) {
+          this.area.clearPreviewText();
+        } else {
+          this.line.clearPreviewText();
+        }
+      } catch {}
+    }
+    if (this.isSink()) {
+      this.emit("composition", "", start, start);
+      if (!discardComposed && composed.length > 0) {
+        this.applySinkDiff(0, composed);
+      }
+      if (this.text.length < SINK_PAD_MIN) {
+        this.text = SINK_PAD;
+      }
+      this.refresh();
+      this.scheduleSize();
+      return;
+    }
+    if (discardComposed) {
+      // Rust already holds a newer controlled value (e.g. Send cleared the input)
+      // that flushes synchronously when we end composition below.
+      this.refresh();
+      this.emit("composition", "", start, start);
+      this.scheduleSize();
+      return;
+    }
+    const next = this.text.slice(0, start) + composed + this.text.slice(start);
+    const caret = start + composed.length;
+    this.pushUndoState(this.text);
+    this.text = next;
+    this.selStart = caret;
+    this.selEnd = caret;
+    this.userContextVersion += 1;
+    this.pendingSelection = undefined;
+    this.refresh();
+    this.applyEditorSelection(caret, caret);
+    this.emit("composition", "", caret, caret);
+    this.emit("change", next);
+    this.scheduleSize();
+  }
+  private testCompose(composed: string): void {
+    if (!this.canEdit() || this.closed) {
+      return;
+    }
+    const wasComposing = this.preview.length > 0;
+    const start = wasComposing
+      ? Math.max(0, Math.min(this.text.length, this.previewStart))
+      : Math.max(0, Math.min(this.text.length, Math.min(this.selStart, this.selEnd)));
+    if (!wasComposing && !this.isSink() && this.selStart !== this.selEnd) {
+      const selStart = Math.max(0, Math.min(this.text.length, Math.min(this.selStart, this.selEnd)));
+      const selEnd = Math.max(selStart, Math.min(this.text.length, Math.max(this.selStart, this.selEnd)));
+      this.text = this.text.slice(0, selStart) + this.text.slice(selEnd);
+      this.selStart = selStart;
+      this.selEnd = selStart;
+    }
+    this.preview = composed;
+    this.previewStart = composed.length > 0 ? start : 0;
+    this.testComposing = composed.length > 0;
+    const end = start + composed.length;
+    if (composed.length > 0) {
+      this.emit("composition", composed, start, end);
+    } else if (wasComposing) {
+      this.emit("composition", "", start, start);
+    }
+    this.refresh();
+    if (!this.isSink()) {
+      this.applyEditorSelection(end, end);
+    }
+    this.scheduleSize();
+  }
   insertText(inserted: string, normalizePaste = false): void {
     if (!this.canEdit() || this.closed) {
       return;
     }
     if (this.preview.length > 0) {
-      this.preview = "";
-      this.previewStart = 0;
-      this.emit("composition", "", this.selStart, this.selStart);
+      this.commitComposition();
     }
     if (this.isSink()) {
       if (inserted.length > 0) {

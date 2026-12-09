@@ -61,6 +61,19 @@ impl Input {
         }
     }
     #[cfg(feature = "dev")]
+    pub(crate) fn test_compose(&self, text: &str) {
+        if let Some(owner) = self.owner.upgrade().filter(|_| !self.closed.get())
+            && let Some(target_id) = self.target_id()
+        {
+            owner.editor_command(EditorCommand {
+                target_id,
+                kind: "compose".into(),
+                text: Some(text.to_owned()),
+                ..Default::default()
+            });
+        }
+    }
+    #[cfg(feature = "dev")]
     pub(crate) fn test_key(&self, kind: &str) {
         if let Some(owner) = self.owner.upgrade().filter(|_| !self.closed.get())
             && let Some(route) = owner.dispatcher.upgrade()
@@ -329,6 +342,18 @@ impl Input {
                 if let Some(route) = owner.dispatcher.upgrade() {
                     route.keyboard.lock().unwrap().composing = composing;
                 }
+                if !self.is_ime_cursor_sink() {
+                    let shown = composing.then(|| {
+                        let base = &self.state.borrow().text;
+                        let at = nsh_core::text_edit::utf16_to_byte(base, event.start);
+                        let mut full = String::with_capacity(base.len() + event.text.len());
+                        full.push_str(&base[..at]);
+                        full.push_str(&event.text);
+                        full.push_str(&base[at..]);
+                        full
+                    });
+                    owner.control.input_composing(owner.id, shown);
+                }
                 owner.emit(
                     EventKind::CompositionChange,
                     EventPayload::Map(vec![
@@ -390,6 +415,7 @@ impl Input {
                     false
                 };
                 if had_composing {
+                    owner.control.input_composing(owner.id, None);
                     owner.emit(
                         EventKind::CompositionChange,
                         EventPayload::Map(vec![
@@ -729,6 +755,9 @@ impl Input {
             } else {
                 self.route.borrow_mut().take();
                 let _ = self.state.borrow_mut().composition(false);
+                if let Some(owner) = self.owner.upgrade() {
+                    owner.control.input_composing(owner.id, None);
+                }
                 // SDK lifecycle cleanup retires its borrowed edge before releasing its BuilderNode.
                 // Keep this target until that cleanup or a later replacement batch acknowledges it.
                 if self.state.borrow_mut().focus(false)
@@ -808,6 +837,11 @@ impl Input {
     pub(crate) fn insert_text(&self, text: String) -> Result<()> {
         self.insert_text_kind("insert", text)
     }
+    pub(crate) fn commit_composition(&self) -> Result<()> {
+        let discard_composed = u32::from(self.state.borrow().has_fresh_deferred());
+        self.command("commit-composition", discard_composed, 0);
+        Ok(())
+    }
     fn insert_text_kind(&self, kind: &str, text: String) -> Result<()> {
         if let Some(owner) = self.owner.upgrade().filter(|_| !self.closed.get())
             && let Some(target_id) = self.target_id()
@@ -815,6 +849,7 @@ impl Input {
             if let Some(route) = owner.dispatcher.upgrade() {
                 route.keyboard.lock().unwrap().composing = false;
             }
+            owner.control.input_composing(owner.id, None);
             if self.state.borrow_mut().composition(false) {
                 self.update();
             }
