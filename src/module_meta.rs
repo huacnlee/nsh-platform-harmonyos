@@ -52,9 +52,13 @@ use serde_json::{Map, Value};
 pub(crate) struct Permission {
     /// Full permission name (e.g. `ohos.permission.CAMERA`).
     pub(crate) name: String,
-    /// Optional reason: either a `$string:<name>` resource reference or plain
-    /// text (which `project::write` turns into an entry in `string.json`).
+    /// Optional base reason: either a `$string:<name>` resource reference or plain
+    /// text (which `project::write` turns into an entry in `resources/base/element/string.json`).
     pub(crate) reason: Option<String>,
+    /// Optional per-locale plain-text reasons keyed by normalized OpenHarmony
+    /// locale qualifier (e.g. `zh_CN`, `en_US`), written to
+    /// `resources/<locale>/element/string.json`.
+    pub(crate) localized_reasons: BTreeMap<String, String>,
     /// Optional `usedScene` (`abilities` and `when`).
     pub(crate) used_scene: Option<UsedScene>,
 }
@@ -153,6 +157,9 @@ pub(crate) struct HarmonyMeta {
     pub(crate) dependencies: BTreeMap<String, OhpmDep>,
     /// Extra `entry/src/main/resources/base/element/string.json` entries.
     pub(crate) strings: BTreeMap<String, String>,
+    /// Per-locale `entry/src/main/resources/<locale>/element/string.json`
+    /// entries, keyed by normalized OpenHarmony locale qualifier (e.g. `zh_CN`).
+    pub(crate) localized_strings: BTreeMap<String, BTreeMap<String, String>>,
     /// Ability / extensionAbility `.ets` source files to stage into
     /// `entry/src/main/<rel_path>` (keyed by normalized `ets/...` path).
     pub(crate) ability_sources: BTreeMap<String, PathBuf>,
@@ -433,6 +440,7 @@ impl ModuleMeta {
                 let perm = Permission {
                     name: "ohos.permission.MICROPHONE".to_owned(),
                     reason: Some("$string:nsh_microphone_reason".to_owned()),
+                    localized_reasons: BTreeMap::new(),
                     used_scene: Some(UsedScene {
                         abilities: vec!["EntryAbility".to_owned()],
                         when: "inuse".to_owned(),
@@ -468,7 +476,13 @@ impl ModuleMeta {
                     .iter()
                     .any(|a| a.get("name").and_then(Value::as_str) == Some(clash.key.as_str())),
                 "harmonyos.dependencies" => app.dependencies.contains_key(&clash.key),
-                "harmonyos.strings" => app.strings.contains_key(&clash.key),
+                "harmonyos.strings" => match clash.key.split_once('.') {
+                    Some((locale, key)) => app
+                        .localized_strings
+                        .get(locale)
+                        .is_some_and(|table| table.contains_key(key)),
+                    None => app.strings.contains_key(&clash.key),
+                },
                 "harmonyos.providers" => {
                     app.providers.get(&clash.key).is_some() || app.providers.all.is_some()
                 }
@@ -487,6 +501,7 @@ impl ModuleMeta {
                     // the crate's reason / usedScene; otherwise the app wins.
                     if existing.reason.is_none() && existing.used_scene.is_none() {
                         existing.reason = perm.reason.clone();
+                        existing.localized_reasons = perm.localized_reasons.clone();
                         existing.used_scene = perm.used_scene.clone();
                     }
                 }
@@ -536,6 +551,12 @@ impl ModuleMeta {
             app.strings
                 .entry(key.clone())
                 .or_insert_with(|| value.clone());
+        }
+        for (locale, entries) in &self.meta.localized_strings {
+            let target = app.localized_strings.entry(locale.clone()).or_default();
+            for (key, value) in entries {
+                target.entry(key.clone()).or_insert_with(|| value.clone());
+            }
         }
         for (dest, src) in &self.meta.ability_sources {
             app.ability_sources
@@ -956,39 +977,99 @@ impl ModuleMeta {
         is_app: bool,
     ) -> anyhow::Result<()> {
         let table = value.as_object().with_context(|| {
-            format!("{owner}: {at} `harmonyos.strings` must be a table of name -> text")
+            format!(
+                "{owner}: {at} `harmonyos.strings` must be a table of name -> text or locale -> {{ name -> text }}"
+            )
         })?;
-        for (key, text) in table {
-            validate_resource_name(key)
-                .with_context(|| format!("{owner}: {at} `harmonyos.strings`"))?;
-            if key == "app_name"
-                || (!is_app && (key == "nsh_microphone_reason" || key.starts_with("nsh_perm_")))
-            {
-                bail!("{owner}: {at} `harmonyos.strings.{key}` is a key NSH sets itself");
+        for (key, entry) in table {
+            if let Some(text) = entry.as_str() {
+                self.insert_string(owner, at, None, key, text, is_app)?;
+            } else if let Some(locale_table) = entry.as_object() {
+                let locale = normalize_locale_qualifier(key).with_context(|| {
+                    format!("{owner}: {at} `harmonyos.strings.{key}`: invalid locale qualifier")
+                })?;
+                let target_locale = (locale != "base").then_some(locale.as_str());
+                for (res_key, res_val) in locale_table {
+                    let text = res_val.as_str().with_context(|| {
+                        format!(
+                            "{owner}: {at} `harmonyos.strings.{key}.{res_key}` must be a string"
+                        )
+                    })?;
+                    self.insert_string(owner, at, target_locale, res_key, text, is_app)?;
+                }
+            } else {
+                bail!(
+                    "{owner}: {at} `harmonyos.strings.{key}` must be a string or a per-locale table of name -> text"
+                );
             }
-            let text = text.as_str().with_context(|| {
-                format!("{owner}: {at} `harmonyos.strings.{key}` must be a string")
-            })?;
-            let owner_key = format!("harmonyos.strings.{key}");
-            match self.meta.strings.get(key) {
-                None => {
-                    self.owners.insert(owner_key, owner.to_owned());
-                    self.meta.strings.insert(key.clone(), text.to_owned());
+        }
+        Ok(())
+    }
+
+    fn insert_string(
+        &mut self,
+        owner: &str,
+        at: &str,
+        locale: Option<&str>,
+        key: &str,
+        text: &str,
+        is_app: bool,
+    ) -> anyhow::Result<()> {
+        let scope = match locale {
+            Some(loc) => format!("harmonyos.strings.{loc}"),
+            None => "harmonyos.strings".to_owned(),
+        };
+        validate_resource_name(key).with_context(|| format!("{owner}: {at} `{scope}`"))?;
+        if key == "app_name"
+            || (!is_app && (key == "nsh_microphone_reason" || key.starts_with("nsh_perm_")))
+        {
+            bail!("{owner}: {at} `{scope}.{key}` is a key NSH sets itself");
+        }
+        let (owner_key, clash_key, existing) = match locale {
+            None => (
+                format!("harmonyos.strings.{key}"),
+                key.to_owned(),
+                self.meta.strings.get(key).map(String::as_str),
+            ),
+            Some(loc) => (
+                format!("harmonyos.strings.{loc}.{key}"),
+                format!("{loc}.{key}"),
+                self.meta
+                    .localized_strings
+                    .get(loc)
+                    .and_then(|map| map.get(key))
+                    .map(String::as_str),
+            ),
+        };
+        match existing {
+            None => {
+                self.owners.insert(owner_key, owner.to_owned());
+                match locale {
+                    None => {
+                        self.meta.strings.insert(key.to_owned(), text.to_owned());
+                    }
+                    Some(loc) => {
+                        self.meta
+                            .localized_strings
+                            .entry(loc.to_owned())
+                            .or_default()
+                            .insert(key.to_owned(), text.to_owned());
+                    }
                 }
-                Some(existing) if existing == text => {}
-                Some(_) => {
-                    let first = self
-                        .owners
-                        .get(&owner_key)
-                        .map_or("another crate", String::as_str)
-                        .to_owned();
-                    self.clashes.push(Clash {
-                        kind: "harmonyos.strings",
-                        key: key.clone(),
-                        first,
-                        second: owner.to_owned(),
-                    });
-                }
+            }
+            Some(prev) if prev == text => {}
+            Some(_) => {
+                let first = self
+                    .owners
+                    .get(&owner_key)
+                    .map_or("another crate", String::as_str)
+                    .to_owned();
+                self.clashes.push(Clash {
+                    kind: "harmonyos.strings",
+                    key: clash_key,
+                    first,
+                    second: owner.to_owned(),
+                });
             }
         }
         Ok(())
@@ -1136,6 +1217,86 @@ fn validate_provider_specifier(raw: &str) -> anyhow::Result<String> {
     })
 }
 
+/// Normalizes a BCP 47 or OpenHarmony locale qualifier (such as `zh-CN`,
+/// `zh_CN`, `zh-Hans-CN`, `en-US`, `es-419`, `ja`, or `base`) to OpenHarmony's
+/// canonical `resources/<qualifier>` directory name (`zh_CN`, `zh_Hans_CN`,
+/// `en_US`, `es_419`, `ja`, `base`).
+pub(crate) fn normalize_locale_qualifier(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed == "base" {
+        return Ok("base".to_owned());
+    }
+    if trimmed.is_empty()
+        || !trimmed.is_ascii()
+        || trimmed.starts_with(['_', '-'])
+        || trimmed.ends_with(['_', '-'])
+    {
+        bail!(
+            "invalid locale {raw:?} (expected `base` or an OpenHarmony/BCP-47 locale like `zh_CN`, `zh-CN`, `en_US`, `zh_Hans_CN`)"
+        );
+    }
+    let parts: Vec<&str> = trimmed.split(['_', '-']).collect();
+    if parts.is_empty() || parts.len() > 3 || parts.iter().any(|p| p.is_empty()) {
+        bail!(
+            "invalid locale {raw:?} (expected `base` or `language[_Script][_REGION]` like `zh_CN`, `en_US`, `zh_Hans_CN`)"
+        );
+    }
+    let lang = parts[0];
+    if !(2..=3).contains(&lang.len()) || !lang.bytes().all(|b| b.is_ascii_alphabetic()) {
+        bail!("invalid locale language subtag {lang:?} in {raw:?}");
+    }
+    let lang = lang.to_ascii_lowercase();
+    let format_script = |s: &str| -> String {
+        let mut chars = s.chars();
+        let mut out = String::with_capacity(s.len());
+        if let Some(first) = chars.next() {
+            out.push(first.to_ascii_uppercase());
+            for c in chars {
+                out.push(c.to_ascii_lowercase());
+            }
+        }
+        out
+    };
+    let is_script = |s: &str| s.len() == 4 && s.bytes().all(|b| b.is_ascii_alphabetic());
+    let is_region = |s: &str| {
+        (s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic()))
+            || (s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()))
+    };
+    match parts.as_slice() {
+        [_] => Ok(lang),
+        [_, second] => {
+            if is_script(second) {
+                Ok(format!("{lang}_{}", format_script(second)))
+            } else if is_region(second) {
+                Ok(format!("{lang}_{}", second.to_ascii_uppercase()))
+            } else {
+                bail!("invalid locale script or region subtag {second:?} in {raw:?}");
+            }
+        }
+        [_, script, region] => {
+            if !is_script(script) {
+                bail!("invalid locale script subtag {script:?} in {raw:?}");
+            }
+            if !is_region(region) {
+                bail!("invalid locale region subtag {region:?} in {raw:?}");
+            }
+            Ok(format!(
+                "{lang}_{}_{}",
+                format_script(script),
+                region.to_ascii_uppercase()
+            ))
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Returns whether `qualifier` is a canonical non-`base` OpenHarmony locale
+/// qualifier directory name safe to join under `entry/src/main/resources/`.
+pub(crate) fn is_safe_locale_qualifier(qualifier: &str) -> bool {
+    qualifier != "base"
+        && normalize_locale_qualifier(qualifier).is_ok_and(|normalized| normalized == qualifier)
+}
+
 /// Deterministic `string.json` resource key for a permission's plain-text reason.
 pub(crate) fn permission_reason_key(permission_name: &str) -> String {
     let suffix = permission_name
@@ -1163,6 +1324,7 @@ fn parse_permission(
         return Ok(Permission {
             name,
             reason: None,
+            localized_reasons: BTreeMap::new(),
             used_scene: None,
         });
     }
@@ -1183,29 +1345,77 @@ fn parse_permission(
         .with_context(|| format!("{owner}: {at} `harmonyos.permissions` entry requires `name`"))?;
     let name = normalize_permission_name(owner, at, raw_name, warnings)?;
 
-    let reason = match obj.get("reason") {
-        None => None,
-        Some(v) => {
-            let s = v
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .with_context(|| {
-                    format!("{owner}: {at} `harmonyos.permissions` `{name}`: `reason` must be a non-empty string")
-                })?;
+    let (reason, localized_reasons) = match obj.get("reason") {
+        None => (None, BTreeMap::new()),
+        Some(Value::String(raw)) => {
+            let s = raw.trim();
+            if s.is_empty() {
+                bail!(
+                    "{owner}: {at} `harmonyos.permissions` `{name}`: `reason` must be a non-empty string or a table of locale -> text"
+                );
+            }
             if let Some(res_key) = s.strip_prefix("$string:") {
                 validate_resource_name(res_key).with_context(|| {
                     format!("{owner}: {at} `harmonyos.permissions` `{name}`: invalid `reason` resource {s:?}")
                 })?;
             }
-            Some(s.to_owned())
+            (Some(s.to_owned()), BTreeMap::new())
         }
+        Some(Value::Object(map)) => {
+            if map.is_empty() {
+                bail!(
+                    "{owner}: {at} `harmonyos.permissions` `{name}`: localized `reason` table must not be empty"
+                );
+            }
+            let mut base_reason = None;
+            let mut localized = BTreeMap::new();
+            for (raw_locale, val) in map {
+                let locale = normalize_locale_qualifier(raw_locale).with_context(|| {
+                    format!("{owner}: {at} `harmonyos.permissions` `{name}`: invalid `reason` locale {raw_locale:?}")
+                })?;
+                let text = val
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .with_context(|| {
+                        format!(
+                            "{owner}: {at} `harmonyos.permissions` `{name}`: `reason.{raw_locale}` must be a non-empty string"
+                        )
+                    })?;
+                if text.starts_with("$string:") {
+                    bail!(
+                        "{owner}: {at} `harmonyos.permissions` `{name}`: `reason.{raw_locale}` must be plain text (for `$string:...` references, put translations under `harmonyos.strings`)"
+                    );
+                }
+                if locale == "base" {
+                    if base_reason.replace(text.to_owned()).is_some() {
+                        bail!(
+                            "{owner}: {at} `harmonyos.permissions` `{name}`: duplicate `base` entry in `reason`"
+                        );
+                    }
+                } else if localized.insert(locale.clone(), text.to_owned()).is_some() {
+                    bail!(
+                        "{owner}: {at} `harmonyos.permissions` `{name}`: duplicate locale `{locale}` in `reason`"
+                    );
+                }
+            }
+            let base = base_reason.with_context(|| {
+                format!(
+                    "{owner}: {at} `harmonyos.permissions` `{name}`: localized `reason` table must include a `base` fallback entry"
+                )
+            })?;
+            (Some(base), localized)
+        }
+        Some(_) => bail!(
+            "{owner}: {at} `harmonyos.permissions` `{name}`: `reason` must be a non-empty string or a table of locale -> text"
+        ),
     };
 
     let used_scene = parse_used_scene(owner, at, &name, obj, reason.is_some())?;
     Ok(Permission {
         name,
         reason,
+        localized_reasons,
         used_scene,
     })
 }
@@ -1993,6 +2203,180 @@ mod tests {
             json!({ "harmonyos": { "backgroundModes": ["AudioPlayback"] } }),
             json!({ "harmonyos": { "backgroundModes": ["audio_playback"] } }),
             json!({ "harmonyos": { "backgroundModes": ["audio playback"] } }),
+        ] {
+            assert!(
+                HarmonyMeta::from_app_json(Path::new("/app"), &bad).is_err(),
+                "expected error for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalizes_and_validates_locale_qualifiers() {
+        for (raw, expected) in [
+            ("base", "base"),
+            ("en", "en"),
+            ("ZH", "zh"),
+            ("fil", "fil"),
+            ("zh-CN", "zh_CN"),
+            ("zh_cn", "zh_CN"),
+            ("en-US", "en_US"),
+            ("zh-Hans", "zh_Hans"),
+            ("zh-hant-hk", "zh_Hant_HK"),
+            ("sr-Latn-RS", "sr_Latn_RS"),
+            ("es-419", "es_419"),
+        ] {
+            assert_eq!(normalize_locale_qualifier(raw).unwrap(), expected);
+        }
+
+        assert!(is_safe_locale_qualifier("zh_CN"));
+        assert!(is_safe_locale_qualifier("zh_Hans_CN"));
+        assert!(!is_safe_locale_qualifier("base"));
+        assert!(!is_safe_locale_qualifier("zh-CN"));
+        assert!(!is_safe_locale_qualifier("../dark"));
+
+        for bad in [
+            "",
+            "dark",
+            "rawfile",
+            "../etc",
+            "zh/CN",
+            "zh--CN",
+            "_zh",
+            "zh_",
+            "en-12",
+            "zh-CN-extra",
+            "english",
+        ] {
+            assert!(
+                normalize_locale_qualifier(bad).is_err(),
+                "expected invalid locale qualifier error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn merges_and_settles_per_locale_strings_and_permission_reasons() {
+        let a = json!({
+            "nsh": {
+                "harmonyos": {
+                    "permissions": [
+                        {
+                            "name": "CAMERA",
+                            "reason": {
+                                "base": "Take photos.",
+                                "zh-CN": "拍摄照片。"
+                            }
+                        }
+                    ],
+                    "strings": {
+                        "custom_prompt": "Base A",
+                        "zh-CN": {
+                            "custom_prompt": "中文 A"
+                        },
+                        "ja": {
+                            "custom_prompt": "日本語 A"
+                        }
+                    }
+                }
+            }
+        });
+        let b = json!({
+            "nsh": {
+                "harmonyos": {
+                    "strings": {
+                        "zh_CN": {
+                            "custom_prompt": "中文 B"
+                        }
+                    }
+                }
+            }
+        });
+        let (meta, warnings) = ModuleMeta::from_metadata(&metadata(&[
+            ("crate-a", "/work/a/Cargo.toml", a, &[]),
+            ("crate-b", "/work/b/Cargo.toml", b, &[]),
+        ]))
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // Unsettled per-locale clash between crate-a and crate-b fails.
+        let mut unsettled = HarmonyMeta::default();
+        let err = meta.apply(&mut unsettled).unwrap_err().to_string();
+        assert!(err.contains("zh_CN.custom_prompt"), "{err}");
+
+        // App nsh.json settles the clash and can also localize NSH's own permission keys.
+        let mut app = HarmonyMeta::from_app_json(
+            Path::new("/app"),
+            &json!({
+                "harmonyos": {
+                    "strings": {
+                        "base": {
+                            "nsh_microphone_reason": "Voice input."
+                        },
+                        "zh-CN": {
+                            "custom_prompt": "应用中文",
+                            "nsh_microphone_reason": "使用麦克风进行语音输入。"
+                        },
+                        "en-US": {
+                            "nsh_microphone_reason": "Use the microphone for voice input."
+                        }
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        meta.apply(&mut app).unwrap();
+        assert_eq!(
+            app.strings.get("custom_prompt").map(String::as_str),
+            Some("Base A")
+        );
+        assert_eq!(
+            app.strings.get("nsh_microphone_reason").map(String::as_str),
+            Some("Voice input.")
+        );
+        assert_eq!(
+            app.localized_strings["zh_CN"]
+                .get("custom_prompt")
+                .map(String::as_str),
+            Some("应用中文")
+        );
+        assert_eq!(
+            app.localized_strings["zh_CN"]
+                .get("nsh_microphone_reason")
+                .map(String::as_str),
+            Some("使用麦克风进行语音输入。")
+        );
+        assert_eq!(
+            app.localized_strings["ja"]
+                .get("custom_prompt")
+                .map(String::as_str),
+            Some("日本語 A")
+        );
+        let cam = app
+            .permissions
+            .iter()
+            .find(|p| p.name == "ohos.permission.CAMERA")
+            .unwrap();
+        assert_eq!(cam.reason.as_deref(), Some("Take photos."));
+        assert_eq!(
+            cam.localized_reasons.get("zh_CN").map(String::as_str),
+            Some("拍摄照片。")
+        );
+
+        // Invalid per-locale declarations are rejected.
+        for bad in [
+            // Missing `base` fallback in localized permission reason
+            json!({ "harmonyos": { "permissions": [{ "name": "CAMERA", "reason": { "zh-CN": "拍照" } }] } }),
+            // Duplicate normalized locale in permission reason
+            json!({ "harmonyos": { "permissions": [{ "name": "CAMERA", "reason": { "base": "Photo", "zh-CN": "A", "zh_CN": "B" } }] } }),
+            // Resource reference inside localized reason map
+            json!({ "harmonyos": { "permissions": [{ "name": "CAMERA", "reason": { "base": "$string:cam" } }] } }),
+            // Invalid locale qualifier in strings
+            json!({ "harmonyos": { "strings": { "../dark": { "foo": "bar" } } } }),
+            // Reserved key in localized strings
+            json!({ "harmonyos": { "strings": { "zh-CN": { "app_name": "X" } } } }),
+            // Conflicting flat base string and `base` locale table in same nsh.json
+            json!({ "harmonyos": { "strings": { "foo": "a", "base": { "foo": "b" } } } }),
         ] {
             assert!(
                 HarmonyMeta::from_app_json(Path::new("/app"), &bad).is_err(),
