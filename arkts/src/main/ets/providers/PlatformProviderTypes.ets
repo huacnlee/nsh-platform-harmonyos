@@ -172,6 +172,7 @@ export function defaultMapSpeechError(code?: number): string {
       return "not-allowed";
     case 1002200006:
     case 1002200008:
+    case 1002200009:
       return "unavailable";
     default:
       return "failed";

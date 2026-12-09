@@ -13,17 +13,45 @@ import {
 export { SpeechReply };
 
 const STOP_TIMEOUT_MS = 3000;
+const CREATE_ENGINE_PARAMS_REJECTED = 1002200001;
+const INVALID_PARAM_ERROR = 401;
 
-interface ErrorCodeCarrier {
+interface ErrorCarrier {
   code?: number;
+  message?: string;
 }
 
 function extractErrorCode(error: Object | undefined | null): number | undefined {
   if (error === undefined || error === null || typeof error !== "object") {
     return undefined;
   }
-  const code = (error as ErrorCodeCarrier).code;
+  const code = (error as ErrorCarrier).code;
   return typeof code === "number" && Number.isFinite(code) ? code : undefined;
+}
+
+function formatError(error: Object | undefined | null): string {
+  if (error === undefined || error === null) {
+    return String(error);
+  }
+  if (typeof error === "object") {
+    const carrier = error as ErrorCarrier;
+    const code =
+      typeof carrier.code === "number" && Number.isFinite(carrier.code) ? carrier.code : undefined;
+    const message =
+      typeof carrier.message === "string" && carrier.message.length > 0
+        ? carrier.message
+        : undefined;
+    if (code !== undefined && message !== undefined) {
+      return `${code}: ${message}`;
+    }
+    if (code !== undefined) {
+      return `code ${code}`;
+    }
+    if (message !== undefined) {
+      return message;
+    }
+  }
+  return String(error);
 }
 
 function mapSpeechError(code?: number): string {
@@ -133,7 +161,7 @@ export class NativeSpeech implements SpeechDriver {
   private enqueueRelease(work: () => Promise<void>): void {
     this.teardown = this.teardown
       .then(work)
-      .catch((reason: Error) => console.error(`NSH speech release: ${reason}`));
+      .catch((reason: Object) => console.error(`NSH speech release: ${formatError(reason)}`));
   }
 
   async start(
@@ -174,16 +202,66 @@ export class NativeSpeech implements SpeechDriver {
         return;
       }
       const requested = language || i18n.System.getSystemLanguage();
-      const lower = requested.toLowerCase();
-      const locale = ["zh", "zh-hans", "zh-hans-cn", "zh-cn"].includes(lower) ? "zh-CN" : requested;
+      const normalized = requested.replace(/_/g, "-");
+      const lower = normalized.toLowerCase();
+      const locale = ["zh", "zh-hans", "zh-hans-cn", "zh-cn"].includes(lower)
+        ? "zh-CN"
+        : normalized;
       let engine: NshSpeechEngine | undefined = undefined;
       try {
         engine = await provider.createEngine({ language: locale, online: 1 });
       } catch (error) {
-        if (live()) {
-          console.warn(`NSH speech createEngine: ${String(error)}`);
-          session.end(mapSpeechError(extractErrorCode(error as Object)));
+        console.warn(`NSH speech createEngine(${locale}): ${formatError(error as Object)}`);
+        if (!live()) {
+          return;
         }
+        const code = extractErrorCode(error as Object);
+        const mapped = mapSpeechError(code);
+        if (mapped !== "failed") {
+          session.end(mapped);
+          return;
+        }
+        if (
+          (code === CREATE_ENGINE_PARAMS_REJECTED || code === INVALID_PARAM_ERROR) &&
+          locale !== "zh-CN"
+        ) {
+          // Core Speech Kit rejects unsupported locales in createEngine with
+          // 1002200001 before listLanguages can run. Probe the baseline locale
+          // to distinguish an unsupported language from an unavailable service.
+          let probe: NshSpeechEngine | undefined = undefined;
+          try {
+            probe = await provider.createEngine({ language: "zh-CN", online: 1 });
+          } catch (probeError) {
+            console.warn(`NSH speech probe(zh-CN): ${formatError(probeError as Object)}`);
+            if (live()) {
+              const probeMapped = mapSpeechError(extractErrorCode(probeError as Object));
+              session.end(probeMapped !== "failed" ? probeMapped : "unavailable");
+            }
+            return;
+          }
+          let outcome = "language-not-supported";
+          try {
+            if (!live()) {
+              return;
+            }
+            const supported = await probe.listLanguages({ sessionId: String(key) });
+            const isSupported =
+              supported.length > 0 &&
+              supported.some(
+                (s: string) => s.replace(/_/g, "-").toLowerCase() === locale.toLowerCase(),
+              );
+            outcome = isSupported ? "unavailable" : "language-not-supported";
+          } catch {
+            outcome = "language-not-supported";
+          } finally {
+            probe.shutdown();
+          }
+          if (live()) {
+            session.end(outcome);
+          }
+          return;
+        }
+        session.end(code === CREATE_ENGINE_PARAMS_REJECTED ? "unavailable" : "failed");
         return;
       }
       if (engine === undefined) {
@@ -201,7 +279,7 @@ export class NativeSpeech implements SpeechDriver {
       }
       if (
         supported.length > 0 &&
-        !supported.some((s: string) => s.toLowerCase() === locale.toLowerCase())
+        !supported.some((s: string) => s.replace(/_/g, "-").toLowerCase() === locale.toLowerCase())
       ) {
         session.end("language-not-supported");
         return;
@@ -275,7 +353,7 @@ export class NativeSpeech implements SpeechDriver {
           }
           session.pending = bytes.slice(offset);
         } catch (error) {
-          console.warn(`NSH speech audio: ${error}`);
+          console.warn(`NSH speech audio: ${formatError(error as Object)}`);
           session.end("audio-capture");
         }
       });
@@ -290,7 +368,7 @@ export class NativeSpeech implements SpeechDriver {
       }
     } catch (error) {
       if (live()) {
-        console.warn(`NSH speech start: ${String(error)}`);
+        console.warn(`NSH speech start: ${formatError(error as Object)}`);
         const code = extractErrorCode(error as Object);
         session.end(code !== undefined ? mapSpeechError(code) : "failed");
       }
@@ -316,7 +394,7 @@ export class NativeSpeech implements SpeechDriver {
       }
     } catch (error) {
       if (!session.ended) {
-        console.warn(`NSH speech stop: ${error}`);
+        console.warn(`NSH speech stop: ${formatError(error as Object)}`);
         session.end("failed");
       }
     }
