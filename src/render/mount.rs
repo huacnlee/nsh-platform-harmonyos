@@ -2306,6 +2306,12 @@ impl Mounter {
                     .map_err(|error| Error::Tree(Box::new(error.into())))?;
             }
         }
+        if !retain && let Some(owner) = node.retained_owner.borrow().upgrade() {
+            owner
+                .retained_children
+                .borrow_mut()
+                .retain(|entry| entry.upgrade().is_some_and(|child| child.id != id));
+        }
         if let Some(parent) = parent {
             let index = parent
                 .children
@@ -2459,6 +2465,41 @@ impl Mounter {
                 .and_then(|n| n.upgrade());
             let Some(child) = child else { break };
             self.orphan_subtree_inner(child.id)?;
+        }
+        // Removed-but-live children retained on this dying parent still belong
+        // to their engine slots. Detach their native edges now so this parent
+        // can dispose cleanly while the retained children stay reusable.
+        let retained_children: Vec<Rc<Node>> = self
+            .node(id)?
+            .retained_children
+            .borrow_mut()
+            .drain(..)
+            .filter_map(|child| child.upgrade())
+            .collect();
+        for child in retained_children {
+            if child
+                .retained_owner
+                .borrow()
+                .upgrade()
+                .is_some_and(|owner| owner.id == id)
+            {
+                if let Some(container) = child.mount_parent.borrow().upgrade() {
+                    let mounted = child.mounted();
+                    let index = container
+                        .borrow()
+                        .children()
+                        .iter()
+                        .rposition(|entry| Rc::ptr_eq(entry, &mounted));
+                    if let Some(index) = index {
+                        container
+                            .borrow_mut()
+                            .remove_child(index)
+                            .map_err(|error| Error::Tree(Box::new(error.into())))?;
+                    }
+                }
+                *child.mount_parent.borrow_mut() = std::rc::Weak::new();
+                *child.retained_owner.borrow_mut() = std::rc::Weak::new();
+            }
         }
         if let Ok(node) = self.node(id) {
             self.animator.remove(id);
@@ -2750,7 +2791,14 @@ impl Mounter {
                         child,
                         before,
                     } => {
-                        if self.node(child)?.parent.get().is_some() {
+                        let needs_detach = {
+                            let node = self.node(child)?;
+                            node.parent.get().is_some()
+                                || (node.modal.borrow().is_none()
+                                    && (node.mount_parent.borrow().upgrade().is_some()
+                                        || node.retained_owner.borrow().upgrade().is_some()))
+                        };
+                        if needs_detach {
                             self.detach(child).map_err(|error| match error {
                                 Error::InvalidNode(_) => Error::Tree(Box::new(error)),
                                 error => error,
