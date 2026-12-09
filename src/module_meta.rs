@@ -602,6 +602,7 @@ impl ModuleMeta {
                 "dependencies" => self.merge_dependencies(owner, dir, at, value, is_app)?,
                 "strings" => self.merge_strings(owner, at, value, is_app)?,
                 "provider" | "providers" => self.merge_providers(owner, at, key, value)?,
+                "launchScreen" if is_app => {}
                 _ => warnings.push(format!(
                     "{owner}: {at} `harmonyos.{key}` is not something this nsh-platform-harmonyos reads: left out"
                 )),
