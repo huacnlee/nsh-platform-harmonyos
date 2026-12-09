@@ -21,6 +21,7 @@ pub(crate) struct Pixels {
 #[derive(Default)]
 pub(crate) struct Shared {
     pub(crate) output: Mutex<Option<Vec<Pixels>>>,
+    pub(crate) failed: Mutex<Option<String>>,
     pub(crate) posted: AtomicBool,
 }
 pub(crate) struct Scene {
@@ -55,8 +56,11 @@ impl Scene {
             }
             Ok(None) => false,
             Err(error) => {
-                if let Some(route) = route {
-                    route.send(Message::Error(format!("scene compositor: {error}")));
+                *self.shared.failed.lock().unwrap() = Some(error);
+                if let Some(route) = route
+                    && !self.shared.posted.swap(true, Ordering::AcqRel)
+                {
+                    route.send(Message::Scene);
                 }
                 true
             }

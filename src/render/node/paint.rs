@@ -157,8 +157,12 @@ impl Node {
             })
     }
 
-    pub(crate) fn needs_scene_texture_snapshot(&self, style: &nsh_core::ViewStyle) -> bool {
-        if self.scene_ancestor_captured.get() {
+    pub(crate) fn needs_scene_texture_snapshot_with(
+        &self,
+        style: &nsh_core::ViewStyle,
+        ancestor_captured: bool,
+    ) -> bool {
+        if ancestor_captured {
             return self.has_native_paint(style);
         }
         if self.id != nsh_core::ROOT_ID
@@ -181,6 +185,10 @@ impl Node {
             }
         }
         self.has_native_paint(style)
+    }
+
+    pub(crate) fn needs_scene_texture_snapshot(&self, style: &nsh_core::ViewStyle) -> bool {
+        self.needs_scene_texture_snapshot_with(style, self.scene_ancestor_captured.get())
     }
 
     pub(crate) fn direct_scene_text(&self) -> Option<crate::render::composition::draw::DirectText> {

@@ -7,6 +7,37 @@ use std::time::{Duration, Instant};
 use nsh_core::{Color, NodeId, ViewStyle};
 use rustc_hash::FxHashSet;
 
+/// Maximum simultaneous compositor layers per surface worker.
+pub(crate) const MAX_COMPOSITOR_LAYERS: usize = 128;
+
+/// Tracks compositor layer reservations against [`MAX_COMPOSITOR_LAYERS`] before
+/// mutating native nodes into an active `Scene`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LayerBudget {
+    occupied: usize,
+    limit: usize,
+}
+
+impl LayerBudget {
+    pub(crate) fn new(occupied: usize, limit: usize) -> Self {
+        Self { occupied, limit }
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.limit.saturating_sub(self.occupied)
+    }
+
+    pub(crate) fn try_reserve(&mut self, needed: usize) -> bool {
+        match self.occupied.checked_add(needed) {
+            Some(next) if next <= self.limit => {
+                self.occupied = next;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Unsupported inputs are reconsidered when their requirement changes. Transient
 /// errors only suppress duplicate diagnostics; they never block a new invalidation.
 #[derive(Default, Debug)]
@@ -328,5 +359,22 @@ mod tests {
         assert_eq!(next.window_frames, 3);
         assert_eq!(next.window_readback_bytes, 4096 + 4096 + 8192);
         assert_eq!(next.window_upload_bytes, 1024 + 512);
+    }
+
+    #[test]
+    fn layer_budget_enforces_limit_across_non_scene_and_candidate_roots() {
+        let mut budget = LayerBudget::new(8, MAX_COMPOSITOR_LAYERS);
+        assert_eq!(budget.remaining(), 120);
+
+        // A small sibling candidate fits; a subsequent oversized subtree is rejected
+        // without consuming the remaining budget.
+        assert!(budget.try_reserve(12));
+        assert_eq!(budget.remaining(), 108);
+        assert!(!budget.try_reserve(109));
+        assert_eq!(budget.remaining(), 108);
+        assert!(budget.try_reserve(108));
+        assert_eq!(budget.remaining(), 0);
+        assert!(!budget.try_reserve(1));
+        assert!(!budget.try_reserve(usize::MAX));
     }
 }

@@ -18,8 +18,8 @@ use crate::{
             geometry::{Bounds, target_size},
             raster::Shared as SceneShared,
             scene_policy::{
-                SceneRequirements, bounds_overflow_box, is_opaque_color,
-                opaque_background_covers_bounds,
+                LayerBudget, MAX_COMPOSITOR_LAYERS, SceneRequirements, bounds_overflow_box,
+                is_opaque_color, opaque_background_covers_bounds,
             },
         },
         effects::has_active_filters,
@@ -81,7 +81,7 @@ pub(crate) struct Scene {
     inactive_requirements: Cell<bool>,
     shared: Arc<SceneShared>,
     bitmaps: RefCell<FxHashMap<u32, RootBitmap>>,
-    roots: RefCell<Vec<Weak<Node>>>,
+    roots: RefCell<Vec<(Weak<Node>, Vec<NodeId>)>>,
     pending_restore: RefCell<Vec<Weak<Node>>>,
     requirements: RefCell<Vec<Weak<Node>>>,
     eligibility: RefCell<SceneRequirements>,
@@ -114,7 +114,10 @@ impl Scene {
             return false;
         }
         let target = node as *const Node;
-        for root in self.roots.borrow().iter().filter_map(Weak::upgrade) {
+        for (root, _) in self.roots.borrow().iter() {
+            let Some(root) = root.upgrade() else {
+                continue;
+            };
             let mut cur = Some(root);
             while let Some(current) = cur {
                 if std::ptr::eq(Rc::as_ptr(&current), target) {
@@ -326,6 +329,7 @@ impl Scene {
                 }
                 self.bitmaps.borrow_mut().clear();
                 self.shared.output.lock().unwrap().take();
+                self.shared.failed.lock().unwrap().take();
             }
             let old_roots = std::mem::take(&mut *self.roots.borrow_mut());
             let mut first_error = None;
@@ -333,8 +337,10 @@ impl Scene {
             for node in prior_failed.into_iter().filter_map(|w| w.upgrade()) {
                 restore_native_node(&node, &mut first_error, &mut restore_failed);
             }
-            for old in old_roots.into_iter().filter_map(|w| w.upgrade()) {
-                restore_subtree(&old, &mut first_error, &mut restore_failed);
+            for (old, _) in old_roots {
+                if let Some(old) = old.upgrade() {
+                    restore_subtree(&old, &mut first_error, &mut restore_failed);
+                }
             }
             if previous {
                 restore_subtree(&root, &mut first_error, &mut restore_failed);
@@ -354,13 +360,97 @@ impl Scene {
         root: &Rc<Node>,
         initial_roots: Vec<CandidateRoot>,
     ) -> std::result::Result<(), ReconcileFailure> {
+        // Pre-check compositor layer budget BEFORE mutating native nodes into
+        // `scene_prepared` so oversized subtrees fall back cleanly to native
+        // rendering rather than leaving a blank screen on worker rejection.
+        fn count_candidate_layers(
+            node: &Rc<Node>,
+            ancestor_captures_texture: bool,
+            depth: usize,
+            limit: usize,
+        ) -> Result<usize> {
+            if depth > 256 {
+                return Err(Error::Unsupported("scene hierarchy exceeds 256 levels"));
+            }
+            if !node.paint_visible() {
+                return Ok(0);
+            }
+            let captures_texture = node
+                .effects_plan_for_scene(ancestor_captures_texture)
+                .requires_texture;
+            let mut count =
+                usize::from(captures_texture) + usize::from(node.scroll.borrow().is_some());
+            if count > limit {
+                return Err(Error::Unsupported("compositor layer budget exceeded"));
+            }
+            let next_ancestor_captures = if node.kind == ViewKind::Modal {
+                captures_texture
+            } else {
+                ancestor_captures_texture || captures_texture
+            };
+            for child in node.children.borrow().iter().filter_map(Weak::upgrade) {
+                count = count.saturating_add(count_candidate_layers(
+                    &child,
+                    next_ancestor_captures,
+                    depth + 1,
+                    limit.saturating_sub(count),
+                )?);
+                if count > limit {
+                    return Err(Error::Unsupported("compositor layer budget exceeded"));
+                }
+            }
+            Ok(count)
+        }
+
+        let occupied_non_scene = root
+            .composite_nodes
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|node| {
+                !node.scene_active()
+                    && node
+                        .wrapper
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|w| w.composite.borrow().is_some())
+                    && !initial_roots.iter().any(|candidate| {
+                        Rc::ptr_eq(node, &candidate.root)
+                            || is_scene_ancestor(&candidate.root, node)
+                    })
+            })
+            .count();
+        let mut budget = LayerBudget::new(occupied_non_scene, MAX_COMPOSITOR_LAYERS);
+        for candidate in &initial_roots {
+            match count_candidate_layers(&candidate.root, false, 0, budget.remaining()) {
+                Ok(needed) if budget.try_reserve(needed) => {}
+                Ok(_) => {
+                    self.rollback(root, &[], &[]);
+                    return Err(ReconcileFailure {
+                        error: Error::Unsupported("compositor layer budget exceeded"),
+                        culprit_ids: candidate.req_ids.clone(),
+                    });
+                }
+                Err(error) => {
+                    self.rollback(root, &[], &[]);
+                    return Err(ReconcileFailure {
+                        error,
+                        culprit_ids: candidate.req_ids.clone(),
+                    });
+                }
+            }
+        }
+
         let mut first_old_restore_err = None;
         let mut restore_failed = Vec::new();
         let prior_failed = std::mem::take(&mut *self.pending_restore.borrow_mut());
         for node in prior_failed.into_iter().filter_map(|w| w.upgrade()) {
             restore_native_node(&node, &mut first_old_restore_err, &mut restore_failed);
         }
-        for old in self.roots.borrow().iter().filter_map(Weak::upgrade) {
+        for (old, _) in self.roots.borrow().iter() {
+            let Some(old) = old.upgrade() else {
+                continue;
+            };
             if !initial_roots
                 .iter()
                 .any(|next| Rc::ptr_eq(&old, &next.root) || is_scene_ancestor(&next.root, &old))
@@ -476,9 +566,52 @@ impl Scene {
                 });
             }
         };
-        *self.roots.borrow_mut() = roots.iter().map(|(n, _)| Rc::downgrade(n)).collect();
+        *self.roots.borrow_mut() = roots
+            .into_iter()
+            .map(|(n, req_ids)| (Rc::downgrade(&n), req_ids))
+            .collect();
         worker.plan(Arc::new(plan), self.shared.clone());
         Ok(())
+    }
+    pub(crate) fn on_composite_failed(&self, failed_node: &Node, reason: &str) {
+        if !self.active.get() {
+            return;
+        }
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let mut culprit_ids = Vec::new();
+        let mut all_ids = Vec::new();
+        for (root_weak, req_ids) in self.roots.borrow().iter() {
+            for &id in req_ids {
+                if !all_ids.contains(&id) {
+                    all_ids.push(id);
+                }
+            }
+            if let Some(scene_root) = root_weak.upgrade()
+                && (failed_node.id == scene_root.id || failed_node.is_descendant_of(scene_root.id))
+            {
+                for &id in req_ids {
+                    if !culprit_ids.contains(&id) {
+                        culprit_ids.push(id);
+                    }
+                }
+            }
+        }
+        if culprit_ids.is_empty() {
+            culprit_ids = all_ids;
+        }
+        let emit = self.eligibility.borrow_mut().mark_unsupported(&culprit_ids);
+        if emit {
+            log::warn!(
+                "OHOS scene composite failed for {:?}; falling back to native: {reason}",
+                culprit_ids
+            );
+        }
+        self.rollback(&root, &[], &[]);
+        if !self.requirements.borrow().is_empty() {
+            self.invalidate();
+        }
     }
     fn rollback(&self, root: &Rc<Node>, candidate_roots: &[Rc<Node>], touched: &[Rc<Node>]) {
         // Unconditionally clear `scene_prepared` and `scene_root` across every
@@ -490,14 +623,17 @@ impl Scene {
         }
         self.bitmaps.borrow_mut().clear();
         self.shared.output.lock().unwrap().take();
+        self.shared.failed.lock().unwrap().take();
         let old_roots = std::mem::take(&mut *self.roots.borrow_mut());
         let mut ignored = None;
         let mut restore_failed = std::mem::take(&mut *self.pending_restore.borrow_mut());
         for node in touched {
             restore_node_only(node, &mut ignored, &mut restore_failed);
         }
-        for old in old_roots.into_iter().filter_map(|w| w.upgrade()) {
-            restore_subtree(&old, &mut ignored, &mut restore_failed);
+        for (old, _) in old_roots {
+            if let Some(old) = old.upgrade() {
+                restore_subtree(&old, &mut ignored, &mut restore_failed);
+            }
         }
         for candidate in candidate_roots {
             restore_subtree(candidate, &mut ignored, &mut restore_failed);
@@ -507,8 +643,30 @@ impl Scene {
     }
     pub(crate) fn ready(&self) -> Result<()> {
         self.shared.posted.store(false, Ordering::Release);
+        let failed = self.shared.failed.lock().unwrap().take();
         let frames = self.shared.output.lock().unwrap().take();
         if !self.active.get() {
+            return Ok(());
+        }
+        if let Some(error) = failed {
+            if let Some(root) = self.root.upgrade() {
+                let mut all_ids = Vec::new();
+                for (_, req_ids) in self.roots.borrow().iter() {
+                    for &id in req_ids {
+                        if !all_ids.contains(&id) {
+                            all_ids.push(id);
+                        }
+                    }
+                }
+                let emit = self.eligibility.borrow_mut().mark_unsupported(&all_ids);
+                if emit {
+                    log::warn!(
+                        "OHOS scene render failed for {:?}; falling back to native: {error}",
+                        all_ids
+                    );
+                }
+                self.rollback(&root, &[], &[]);
+            }
             return Ok(());
         }
         if let Some(frames) = frames {
@@ -562,7 +720,7 @@ impl Scene {
                 .roots
                 .borrow()
                 .iter()
-                .filter_map(Weak::upgrade)
+                .filter_map(|(w, _)| w.upgrade())
                 .collect();
             for root in &roots {
                 root.mounted()
