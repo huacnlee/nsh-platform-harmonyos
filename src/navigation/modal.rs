@@ -1451,10 +1451,14 @@ impl Modal {
         // ArkUI's default modal mask would dim that backdrop a second time.
         // Sheets still need the native mask outside their smaller content bounds.
         dialog.modal_mode(!full)?;
-        // A full-screen surface paints to the keyboard edge. Restore ArkUI's
-        // default 16vp spacing when this controller changes back to a sheet.
+        // A full-screen surface paints to the keyboard edge. Non-fullscreen
+        // sheets keep the same 12 vp keyboard clearance as the iOS backend.
         dialog.keyboard_avoid_distance(
-            if full { 0.0 } else { 16.0 },
+            if full {
+                0.0
+            } else {
+                crate::render::keyboard_avoid::KEYBOARD_MARGIN_VP
+            },
             ohos_arkui_binding::types::advanced::LengthMetricUnit::Vp,
         )?;
         // `owner.native` paints the sheet's background, rounded corners and slide/fade
@@ -1848,8 +1852,8 @@ impl Modal {
         }
         Ok(())
     }
-    pub(crate) fn safe_top(&self) -> f32 {
-        self.insets.get().top.0
+    pub(crate) fn safe_insets(&self) -> EdgeInsets {
+        self.insets.get()
     }
     pub(crate) fn closing(&self) -> bool {
         self.closing.get() && self.shown.get()

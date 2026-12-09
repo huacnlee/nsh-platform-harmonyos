@@ -121,6 +121,7 @@ impl Mounter {
             }
             SceneQuery::Animating => Ok(json!(
                 self.animator.test_animating()
+                    || self.keyboard_pan_animating()
                     || self.dialogs.animating()
                     || self.shaders.animating()
                     || self.leaving_nodes.get() > 0
@@ -165,6 +166,10 @@ impl Mounter {
             plane = parent;
         }
         let mut matrix = node.input_in_root(&plane).ok()??;
+        let plane_transform = plane.input_transform.get();
+        if plane_transform != nsh_core::Matrix::IDENTITY {
+            matrix = matrix.mul(&plane_transform);
+        }
         if plane.kind == nsh_core::ViewKind::Modal {
             let position = plane.mounted().borrow().layout_position_in_screen().ok()?;
             let origin = root.mounted().borrow().layout_position_in_screen().ok()?;

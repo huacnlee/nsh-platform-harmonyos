@@ -10,6 +10,7 @@ pub(crate) mod frame_clock;
 pub(crate) mod geometry;
 pub(crate) mod gpu;
 pub(crate) mod gradient;
+pub(crate) mod keyboard_avoid;
 pub(crate) mod layout;
 pub(crate) mod mount;
 pub(crate) mod node;

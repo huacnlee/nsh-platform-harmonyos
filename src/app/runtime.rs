@@ -111,6 +111,9 @@ pub(crate) enum Message {
     /// Native controls changed Back priority outside an engine commit.
     UpdateBack,
     DismissKeyboard,
+    KeyboardSettled,
+    KeyboardBlurSettled(u64),
+    InputFocusChanged,
     ReconcileNavigation,
     FlushScrollLayout(nsh_core::NodeId),
     InputPaste {
@@ -549,6 +552,21 @@ impl State {
             Message::DismissKeyboard => {
                 self.mounter.as_ref().unwrap().dismiss_keyboard()?;
             }
+            Message::KeyboardSettled => {
+                self.mounter.as_ref().unwrap().keyboard_settled()?;
+                self.request_frame()?;
+            }
+            Message::KeyboardBlurSettled(generation) => {
+                self.mounter
+                    .as_ref()
+                    .unwrap()
+                    .keyboard_blur_settled(generation)?;
+                self.request_frame()?;
+            }
+            Message::InputFocusChanged => {
+                self.mounter.as_ref().unwrap().keyboard_focus_changed()?;
+                self.request_frame()?;
+            }
             Message::FlushScrollLayout(id) => {
                 self.mounter.as_ref().unwrap().flush_scroll_layout(id)?
             }
@@ -901,6 +919,8 @@ impl State {
             engine.control().set_environment(effective);
         }
         let lifecycle_changed = self.environment.lifecycle != environment.lifecycle;
+        let keyboard_shown_or_resized = environment.keyboard_height.0 > 0.0
+            && (environment.keyboard_height.0 - self.environment.keyboard_height.0).abs() > 0.5;
         self.environment = environment;
         let mut updated = Ok(());
         if let Some(mounter) = &self.mounter {
@@ -913,6 +933,14 @@ impl State {
             // Lifecycle metadata must reach the compositor even if stopping
             // an independent input/scroll owner failed.
             updated = updated.and(mounter.environment(effective));
+        }
+        if keyboard_shown_or_resized && let Some(engine) = &self.engine {
+            let dispatcher = self.dispatcher.clone();
+            engine.control().flush(move |_| {
+                if let Some(dispatcher) = dispatcher.upgrade() {
+                    dispatcher.send(Message::KeyboardSettled);
+                }
+            });
         }
         // A failed native cleanup must not leave the old active frame vote or
         // worker visibility in place after the lifecycle has already changed.

@@ -123,6 +123,22 @@ impl Node {
         }
         Ok(())
     }
+    pub(crate) fn set_keyboard_pan(&self, shift: f32) -> Result<()> {
+        let pan_y = -shift.max(0.0);
+        if self.keyboard_pan.replace(pan_y) != pan_y {
+            let style = self.style.borrow();
+            self.transform(&style, |_| None)?;
+            drop(style);
+            self.animator.apply_node(self)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn keyboard_pan_shift(&self) -> f32 {
+        (-self.keyboard_pan.get()).max(0.0)
+    }
+    pub(crate) fn keyboard_pan_y(&self) -> f32 {
+        self.keyboard_pan.get()
+    }
     pub(crate) fn transform(
         &self,
         style: &ViewStyle,
@@ -137,7 +153,8 @@ impl Node {
         // Snap screen-slide and modal-sheet offsets to physical pixels (matching
         // Android StackBox.place) so glyph & shadow caches do not miss per frame.
         let nav_x_px = (self.navigation_presentation.get().1 as f64 * scale).round();
-        let pres_y_px = (self.presentation.get().1 as f64 * scale).round();
+        let pres_y_px =
+            ((self.presentation.get().1 + self.keyboard_pan.get()) as f64 * scale).round();
         let nav_x = nav_x_px / scale;
         let pres_y = pres_y_px / scale;
         let parent_mirrored = self.parent_node.borrow().upgrade().is_some_and(|parent| {

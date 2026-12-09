@@ -49,21 +49,96 @@ impl Node {
             })
         });
     }
-    pub(crate) fn top_overlap(&self) -> f32 {
-        let mut y = self.frame.get().y;
+    pub(crate) fn safe_area_overlap(&self) -> nsh_core::EdgeInsets {
+        let frame = self.frame.get();
+        let mut x = frame.x;
+        let mut y = frame.y;
         let mut parent = self.parent_node.borrow().upgrade();
         while let Some(node) = parent {
             if node.kind == ViewKind::Modal {
-                return node
+                let modal_frame = node.frame.get();
+                let safe = node
                     .modal
                     .borrow()
                     .as_ref()
-                    .map_or(0.0, |modal| (modal.safe_top() - y).max(0.0));
+                    .map_or_else(nsh_core::EdgeInsets::default, |modal| modal.safe_insets());
+                let [top, right, bottom, left] = crate::render::geometry::rect_safe_insets(
+                    Rect {
+                        x,
+                        y,
+                        width: frame.width,
+                        height: frame.height,
+                    },
+                    Size::new(modal_frame.width, modal_frame.height),
+                    [safe.top.0, safe.right.0, safe.bottom.0, safe.left.0],
+                );
+                return nsh_core::EdgeInsets {
+                    top: nsh_core::Points(top),
+                    right: nsh_core::Points(right),
+                    bottom: nsh_core::Points(bottom),
+                    left: nsh_core::Points(left),
+                };
             }
-            y += node.frame.get().y;
+            if node.id == nsh_core::ROOT_ID {
+                let root_frame = node.frame.get();
+                let env = self.platform.get();
+                let container = if root_frame.width > 0.0 || root_frame.height > 0.0 {
+                    Size::new(root_frame.width, root_frame.height)
+                } else {
+                    Size::new(env.window.width.0, env.window.height.0)
+                };
+                let [top, right, bottom, left] = crate::render::geometry::rect_safe_insets(
+                    Rect {
+                        x,
+                        y,
+                        width: frame.width,
+                        height: frame.height,
+                    },
+                    container,
+                    [
+                        env.safe_area.top.0,
+                        env.safe_area.right.0,
+                        env.safe_area.bottom.0,
+                        env.safe_area.left.0,
+                    ],
+                );
+                return nsh_core::EdgeInsets {
+                    top: nsh_core::Points(top),
+                    right: nsh_core::Points(right),
+                    bottom: nsh_core::Points(bottom),
+                    left: nsh_core::Points(left),
+                };
+            }
+            let pf = node.frame.get();
+            x += pf.x;
+            y += pf.y;
             parent = node.parent_node.borrow().upgrade();
         }
-        (self.platform.get().safe_area.top.0 - y).max(0.0)
+        let env = self.platform.get();
+        let [top, right, bottom, left] = crate::render::geometry::rect_safe_insets(
+            Rect {
+                x,
+                y,
+                width: frame.width,
+                height: frame.height,
+            },
+            Size::new(env.window.width.0, env.window.height.0),
+            [
+                env.safe_area.top.0,
+                env.safe_area.right.0,
+                env.safe_area.bottom.0,
+                env.safe_area.left.0,
+            ],
+        );
+        nsh_core::EdgeInsets {
+            top: nsh_core::Points(top),
+            right: nsh_core::Points(right),
+            bottom: nsh_core::Points(bottom),
+            left: nsh_core::Points(left),
+        }
+    }
+    pub(crate) fn top_overlap(&self) -> f32 {
+        self.safe_area_overlap().top.0
     }
     pub(super) fn adjusted_frame(&self, mut frame: Rect) -> Rect {
         if let Some(modal) = self.modal.borrow().as_ref()
@@ -125,7 +200,15 @@ impl Node {
         }
         self.invalidate_ink(self.applied.get().ink_outset)?;
         let size_changed = old.width != frame.width || old.height != frame.height;
+        let position_changed = old.x != frame.x || old.y != frame.y;
         let px_size_changed = old_px.width != new_px.width || old_px.height != new_px.height;
+        if !size_changed
+            && position_changed
+            && let Some(screen) = self.screen.borrow().as_ref()
+            && screen.insets_initialized()
+        {
+            screen.sync_insets()?;
+        }
         if size_changed {
             if self.shaders.contains(self.id) {
                 self.animator.request_frame();

@@ -77,6 +77,7 @@ pub(crate) struct Scroller {
     indicator: Cell<bool>,
     mirrored: Cell<bool>,
     keyboard_dismiss: Cell<nsh_core::KeyboardDismissMode>,
+    keyboard_bottom_inset: Cell<f32>,
     behavior: RefCell<ScrollBehavior>,
     sticky: RefCell<Vec<(nsh_core::StickyCell, Weak<Node>)>>,
     blocked: Cell<bool>,
@@ -214,6 +215,7 @@ impl Scroller {
             indicator: Cell::new(true),
             mirrored: Cell::new(false),
             keyboard_dismiss: Cell::new(nsh_core::KeyboardDismissMode::None),
+            keyboard_bottom_inset: Cell::new(0.0),
             behavior: RefCell::default(),
             sticky: RefCell::default(),
             blocked: Cell::new(false),
@@ -544,6 +546,105 @@ impl Scroller {
     pub(crate) fn current_offset(&self) -> (f32, f32) {
         self.offset.get()
     }
+    pub(crate) fn is_vertical_scrollable(&self) -> bool {
+        let behavior = self.behavior.borrow();
+        behavior.enabled && !self.blocked.get() && (!self.horizontal.get() || behavior.zooms())
+    }
+    pub(crate) fn content_inset(&self) -> nsh_core::EdgeInsets {
+        self.behavior.borrow().content_inset
+    }
+    fn effective_bottom_inset(&self) -> f32 {
+        self.behavior.borrow().content_inset.bottom.0 + self.keyboard_bottom_inset.get()
+    }
+    pub(crate) fn effective_native_offset(&self) -> (f32, f32) {
+        if let Some((x, y, _)) = self.zoom_offset.get() {
+            return (x, y);
+        }
+        self.read_native_offset()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| self.offset.get())
+    }
+    fn apply_padding_and_scrollbar(&self) -> Result<()> {
+        let behavior = self.behavior.borrow();
+        let extra = self.keyboard_bottom_inset.get();
+        let native = self.native.borrow();
+        native.set_attribute(
+            A::Padding,
+            vec![
+                behavior.content_inset.top.0,
+                behavior.content_inset.right.0,
+                behavior.content_inset.bottom.0 + extra,
+                behavior.content_inset.left.0,
+            ]
+            .into(),
+        )?;
+        let zooms = behavior.zooms();
+        let (start, end) = if !zooms && self.horizontal.get() {
+            (
+                behavior.scrollbar_inset.left.0.max(0.0),
+                behavior.scrollbar_inset.right.0.max(0.0),
+            )
+        } else {
+            (
+                behavior.scrollbar_inset.top.0.max(0.0),
+                behavior.scrollbar_inset.bottom.0.max(0.0) + extra,
+            )
+        };
+        apply_scrollbar_margin(&native, start, end)?;
+        Ok(())
+    }
+    pub(crate) fn set_keyboard_bottom_inset(&self, inset: f32, animated: bool) -> Result<bool> {
+        let inset = inset.max(0.0);
+        let previous = self.keyboard_bottom_inset.get();
+        if (previous - inset).abs() <= 0.5 && (inset > 0.0 || previous == 0.0) {
+            return Ok(false);
+        }
+        self.keyboard_bottom_inset.set(inset);
+        self.apply_padding_and_scrollbar()?;
+        self.layout_pending.set(true);
+        self.native
+            .borrow()
+            .mark_dirty(NodeDirtyFlag::NeedMeasure)?;
+        self.native.borrow().mark_dirty(NodeDirtyFlag::NeedLayout)?;
+        self.content
+            .borrow()
+            .mark_dirty(NodeDirtyFlag::NeedLayout)?;
+        if inset < previous {
+            let current = self.effective_native_offset();
+            let behavior = self.behavior.borrow();
+            let top = behavior.content_inset.top.0;
+            let bottom = behavior.content_inset.bottom.0 + inset;
+            let left = behavior.content_inset.left.0;
+            drop(behavior);
+            let max_y = native_max_offset(
+                self.size.get().height,
+                self.zoom.get(),
+                self.viewport_size.get().height,
+                top,
+                bottom,
+            );
+            if current.1 > max_y + 0.5 {
+                self.command_to(
+                    native_to_nsh_offset(current.0, left),
+                    native_to_nsh_offset(max_y, top),
+                    animated,
+                )?;
+            }
+        }
+        self.update_child_culling()?;
+        Ok(true)
+    }
+    pub(crate) fn scroll_vertical_delta(&self, delta_y: f32, animated: bool) -> Result<()> {
+        if delta_y.abs() <= 0.5 {
+            return Ok(());
+        }
+        let current = self.effective_native_offset();
+        let inset = self.behavior.borrow().content_inset;
+        let nsh_x = native_to_nsh_offset(current.0, inset.left.0);
+        let nsh_y = native_to_nsh_offset(current.1, inset.top.0);
+        self.command_to(nsh_x, nsh_y + delta_y, animated)
+    }
     /// NSH/UIKit-convention scroll offset (`-inset.lead` at rest).
     pub(crate) fn nsh_offset(&self) -> (f32, f32) {
         let (x, y) = self.offset.get();
@@ -614,18 +715,13 @@ impl Scroller {
                 ),
             )
         } else {
+            let bottom = self.effective_bottom_inset();
             (
                 y,
                 viewport.height,
                 -inset.top.0,
                 native_to_nsh_offset(
-                    native_max_offset(
-                        size.height,
-                        zoom,
-                        viewport.height,
-                        inset.top.0,
-                        inset.bottom.0,
-                    ),
+                    native_max_offset(size.height, zoom, viewport.height, inset.top.0, bottom),
                     inset.top.0,
                 ),
             )
@@ -725,19 +821,7 @@ impl Scroller {
                 .set_i32_attribute(A::ScrollBarDisplayMode, if indicator { 1 } else { 0 })?;
         }
         drop(native);
-        let behavior = self.behavior.borrow();
-        let (start, end) = if !behavior.zooms() && horizontal {
-            (
-                behavior.scrollbar_inset.left.0.max(0.0),
-                behavior.scrollbar_inset.right.0.max(0.0),
-            )
-        } else {
-            (
-                behavior.scrollbar_inset.top.0.max(0.0),
-                behavior.scrollbar_inset.bottom.0.max(0.0),
-            )
-        };
-        apply_scrollbar_margin(&self.native.borrow(), start, end)?;
+        self.apply_padding_and_scrollbar()?;
         Ok(())
     }
     pub(crate) fn behavior(self: &Rc<Self>, behavior: &ScrollBehavior) -> Result<()> {
@@ -776,7 +860,7 @@ impl Scroller {
             vec![
                 behavior.content_inset.top.0,
                 behavior.content_inset.right.0,
-                behavior.content_inset.bottom.0,
+                behavior.content_inset.bottom.0 + self.keyboard_bottom_inset.get(),
                 behavior.content_inset.left.0,
             ]
             .into(),
@@ -830,7 +914,7 @@ impl Scroller {
             zoom,
             viewport.height,
             inset.top.0,
-            inset.bottom.0,
+            inset.bottom.0 + self.keyboard_bottom_inset.get(),
         );
         let animated = animated
             && self
@@ -1036,7 +1120,12 @@ impl Scroller {
         let vx0 = (offset.0 - center.0 - inset.left.0) / zoom - margin;
         let vy0 = (offset.1 - center.1 - inset.top.0) / zoom - margin;
         let vx1 = (offset.0 - center.0 + viewport.width + inset.right.0) / zoom + margin;
-        let vy1 = (offset.1 - center.1 + viewport.height + inset.bottom.0) / zoom + margin;
+        let vy1 = (offset.1 - center.1
+            + viewport.height
+            + inset.bottom.0
+            + self.keyboard_bottom_inset.get())
+            / zoom
+            + margin;
 
         // Single-pass bottom-up traversal: every node is visited at most once,
         // preserving exact equivalence with nested outside + can_cull_subtree walks.
@@ -1609,7 +1698,7 @@ impl Scroller {
                     size.height,
                     viewport.height,
                     inset.top.0,
-                    inset.bottom.0,
+                    inset.bottom.0 + self.keyboard_bottom_inset.get(),
                     next_centering.1,
                 ),
             ),
@@ -1812,7 +1901,7 @@ impl Scroller {
         } else {
             (
                 behavior.scrollbar_inset.top.0.max(0.0),
-                behavior.scrollbar_inset.bottom.0.max(0.0),
+                behavior.scrollbar_inset.bottom.0.max(0.0) + self.keyboard_bottom_inset.get(),
             )
         };
         apply_scrollbar_margin(&self.native.borrow(), start, end)?;
@@ -1930,7 +2019,7 @@ impl Scroller {
                                             size.height,
                                             viewport.height,
                                             inset.top.0,
-                                            inset.bottom.0,
+                                            inset.bottom.0 + scroll.keyboard_bottom_inset.get(),
                                             next_centering.1,
                                         ),
                                     ),

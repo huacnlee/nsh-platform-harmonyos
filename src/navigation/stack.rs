@@ -255,6 +255,48 @@ impl Screen {
         }
         self.update(self.has_back.get())
     }
+    /// Refreshes safe-area insets and header positioning when this screen's
+    /// ancestors move or resize without changing the screen's own size.
+    pub(crate) fn sync_insets(&self) -> Result<()> {
+        let Some(owner) = self.owner.upgrade() else {
+            return Ok(());
+        };
+        if owner.parent.get().is_none() {
+            return Ok(());
+        }
+        let c = self.config.borrow();
+        let desktop = owner.platform.get().os.is_desktop();
+        let show_native_header = c.header_visible && !desktop;
+        let screen_safe = owner.safe_area_overlap();
+        let height = if show_native_header {
+            52.0 + screen_safe.top.0
+        } else {
+            0.0
+        };
+        let next = EdgeInsets {
+            top: if show_native_header {
+                if c.header_transparent {
+                    Points(height)
+                } else {
+                    Points::ZERO
+                }
+            } else {
+                screen_safe.top
+            },
+            right: screen_safe.right,
+            bottom: screen_safe.bottom,
+            left: screen_safe.left,
+        };
+        let header_changed = !desktop
+            && !c.large_title
+            && !c.header_transparent
+            && (c.header_height.0 - height).abs() > 0.01;
+        drop(c);
+        if self.insets.get() != Some(next) || header_changed {
+            self.update(self.has_back.get())?;
+        }
+        Ok(())
+    }
     pub(crate) fn update(&self, has_back: bool) -> Result<()> {
         let Some(owner) = self.owner.upgrade() else {
             return Ok(());
@@ -269,7 +311,8 @@ impl Screen {
         let fg = owner.theme.borrow().color("foreground", dark);
         let desktop = owner.platform.get().os.is_desktop();
         let show_native_header = c.header_visible && !desktop;
-        let overlap = owner.top_overlap();
+        let screen_safe = owner.safe_area_overlap();
+        let overlap = screen_safe.top.0;
         let height = if show_native_header {
             52.0 + overlap
         } else {
@@ -285,16 +328,19 @@ impl Screen {
                     .control
                     .set_screen_header(owner.id, Some(Points(height)));
             }
-            let safe = owner.platform.get().safe_area;
             let insets = EdgeInsets {
-                top: if show_native_header && !c.header_transparent {
-                    Points::ZERO
+                top: if show_native_header {
+                    if c.header_transparent {
+                        Points(height)
+                    } else {
+                        Points::ZERO
+                    }
                 } else {
-                    Points(overlap)
+                    screen_safe.top
                 },
-                right: safe.right,
-                bottom: safe.bottom,
-                left: safe.left,
+                right: screen_safe.right,
+                bottom: screen_safe.bottom,
+                left: screen_safe.left,
             };
             if self.insets.replace(Some(insets)) != Some(insets) {
                 owner.emit(

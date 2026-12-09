@@ -1,6 +1,7 @@
 //! Applies each engine commit on the ArkUI thread. Deleted boxes stay alive
 //! until a native frame and a subsequent event-loop turn have completed.
 
+mod keyboard;
 #[cfg(feature = "dev")]
 mod testing;
 
@@ -244,6 +245,7 @@ pub(crate) struct Mounter {
     desktop: crate::services::desktop::DesktopState,
     offscreen_renders: crate::render::canvas_render::OffscreenRenders,
     surface_size: std::cell::Cell<Size>,
+    keyboard: keyboard::State,
 }
 
 impl std::ops::Deref for Mounter {
@@ -386,6 +388,11 @@ impl Mounter {
             result = result.and(self.flush_arkui());
             self.animator.request_frame();
         }
+        result =
+            result.and(self.on_keyboard_environment(
+                environment.keyboard_height.0,
+                environment.keyboard_duration,
+            ));
         result.and(self.system_appearance())
     }
     fn apply_main_backdrop(&self) {
@@ -2062,10 +2069,17 @@ impl Mounter {
             return;
         }
         if stale_other_window_focus && let Some(route) = self.dispatcher.upgrade() {
-            let mut keyboard = route.keyboard.lock().unwrap();
-            keyboard.focused = None;
-            keyboard.input = None;
-            keyboard.composing = false;
+            let input_cleared = {
+                let mut keyboard = route.keyboard.lock().unwrap();
+                let had_input = keyboard.input.is_some();
+                keyboard.focused = None;
+                keyboard.input = None;
+                keyboard.composing = false;
+                had_input
+            };
+            if input_cleared {
+                route.send(crate::app::runtime::Message::InputFocusChanged);
+            }
         }
         let target = active_sub_modal.or_else(|| self.node(window_id).ok().cloned());
         if let Some(target) = target {
@@ -2260,6 +2274,10 @@ impl Mounter {
             desktop: Default::default(),
             offscreen_renders: Default::default(),
             surface_size: std::cell::Cell::new(size),
+            keyboard: keyboard::State::new(
+                context.platform.get().keyboard_height.0,
+                context.platform.get().keyboard_duration,
+            ),
             context,
             mount,
             nodes: BTreeMap::from([(nsh_core::ROOT_ID, root)]),
@@ -3642,7 +3660,13 @@ impl Mounter {
             if let Some(scroll) = node.scroll.borrow().as_ref() {
                 Self::attribute(scroll.update_child_culling());
             }
+            if let Some(screen) = node.screen.borrow().as_ref()
+                && screen.insets_initialized()
+            {
+                Self::attribute(screen.sync_insets());
+            }
         }
+        Self::attribute(self.after_mount_batch_keyboard());
         Self::attribute(self.shaders.frame().map(|_| ()));
         Self::attribute(self.gpus.frame().map(|_| ()));
         let selected = self
@@ -3842,6 +3866,10 @@ impl Mounter {
                 None,
             ));
         }
+        demand = demand.merge(UiDemand::from_animation(
+            self.tick_keyboard_pan(self.animator.frame_time())?,
+            None,
+        ));
         let closing_modals_after = self
             .modals
             .iter()
