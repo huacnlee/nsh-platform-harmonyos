@@ -218,6 +218,189 @@ pub(crate) fn selection(text: &str, start: u32, end: u32) -> (i32, i32) {
     (start, boundary(text, end).max(start))
 }
 
+/// Formats effective OpenType features (`fontFeatureSettings` merged with `fontVariant`)
+/// into ArkUI `.fontFeature(...)` CSS syntax (`"tag" val, ...`), or `None` when default.
+pub(crate) fn format_font_features(
+    settings: nsh_core::FontFeatureSettings,
+    variant: nsh_core::FontVariant,
+) -> Option<String> {
+    let mut out = String::new();
+    for (tag, value) in settings.effective(variant) {
+        if let Ok(tag_str) = std::str::from_utf8(&tag) {
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            out.push('"');
+            out.push_str(tag_str);
+            out.push_str("\" ");
+            out.push_str(&value.to_string());
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Resolves `(auto_correct, capitalize_mode)` for an `<Input>`, suppressing auto-correct
+/// and auto-capitalization when `InputConfig::visible_password()` holds (a plain-text
+/// password field after a "show password" toggle).
+pub(crate) fn resolve_input_typing_flags(config: &nsh_core::InputConfig) -> (bool, u32) {
+    if config.visible_password() {
+        return (false, 0);
+    }
+    let capitalize = match config.auto_capitalize {
+        nsh_core::AutoCapitalize::None => 0,
+        nsh_core::AutoCapitalize::Words => 1,
+        nsh_core::AutoCapitalize::Sentences => 2,
+        nsh_core::AutoCapitalize::Characters => 3,
+    };
+    (config.auto_correct, capitalize)
+}
+
+#[derive(serde::Deserialize)]
+struct WirePastedFile {
+    name: String,
+    mime: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default, rename = "tooLarge")]
+    too_large: bool,
+    #[serde(default)]
+    data: Option<String>,
+}
+
+pub(crate) fn infer_paste_mime(name: &str) -> &'static str {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "txt" | "log" => "text/plain",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "md" | "markdown" => "text/markdown",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" => "text/javascript",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "ico" => "image/x-icon",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+pub(crate) fn file_uri_to_local_path(uri: &str) -> Option<std::path::PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let raw_path = if rest.starts_with('/') {
+        rest
+    } else {
+        let idx = rest.find('/')?;
+        &rest[idx..]
+    };
+    let clean = raw_path.split(['?', '#']).next().unwrap_or(raw_path);
+    let decoded = percent_encoding::percent_decode_str(clean)
+        .decode_utf8()
+        .ok()?;
+    (!decoded.is_empty()).then(|| std::path::PathBuf::from(decoded.as_ref()))
+}
+
+/// Populates `paste.files` and `paste.too_large` from pre-read ArkTS FileKit descriptors
+/// (`pasted_files_json`) or by reading local `file://` URIs in `paste.uris`, honoring
+/// `paste_max_size` (`#4638`).
+pub(crate) fn populate_pasted_files(
+    paste: &mut nsh_core::PasteEvent,
+    pasted_files_json: Option<&str>,
+    paste_max_size: Option<u64>,
+) {
+    const MAX_PASTED_FILE_BYTES: u64 = 48 * 1024 * 1024;
+    let limit = paste_max_size.map_or(MAX_PASTED_FILE_BYTES, |m| m.min(MAX_PASTED_FILE_BYTES));
+
+    if let Some(raw) = pasted_files_json.filter(|s| !s.is_empty())
+        && let Ok(items) = serde_json::from_str::<Vec<WirePastedFile>>(raw)
+    {
+        for item in items {
+            let mime = if item.mime.is_empty() {
+                infer_paste_mime(&item.name).to_owned()
+            } else {
+                item.mime
+            };
+            if item.too_large || item.size > limit {
+                paste
+                    .too_large
+                    .push(nsh_core::PastedFile::too_large(item.name, mime, item.size));
+                continue;
+            }
+            if let Some(b64) = item.data.as_deref()
+                && let Ok(bytes) =
+                    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64.trim())
+            {
+                if bytes.len() as u64 > limit {
+                    paste.too_large.push(nsh_core::PastedFile::too_large(
+                        item.name,
+                        mime,
+                        bytes.len() as u64,
+                    ));
+                } else {
+                    paste
+                        .files
+                        .push(nsh_core::PastedFile::new(item.name, mime, bytes));
+                }
+            }
+        }
+        return;
+    }
+
+    for uri in &paste.uris {
+        let Some(path) = file_uri_to_local_path(uri) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_owned();
+        let mime = infer_paste_mime(&name).to_owned();
+        let len = meta.len();
+        if len > limit {
+            paste
+                .too_large
+                .push(nsh_core::PastedFile::too_large(name, mime, len));
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(&path) {
+            if bytes.len() as u64 > limit {
+                paste.too_large.push(nsh_core::PastedFile::too_large(
+                    name,
+                    mime,
+                    bytes.len() as u64,
+                ));
+            } else {
+                paste
+                    .files
+                    .push(nsh_core::PastedFile::new(name, mime, bytes));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,5 +551,88 @@ mod tests {
         assert!(state.composition(false));
         assert!(!state.has_fresh_deferred());
         assert_eq!(state.text, "abc");
+    }
+
+    #[test]
+    fn formats_effective_font_features_and_suppresses_visible_password_suggestions() {
+        let explicit =
+            nsh_core::FontFeatureSettings::parse("\"liga\" 0, \"ss01\" 1").expect("valid features");
+        let css = format_font_features(
+            explicit,
+            nsh_core::FontVariant(nsh_core::FontVariant::TABULAR_NUMS),
+        )
+        .expect("non-empty feature css");
+        assert!(css.contains("\"liga\" 0"), "css={css}");
+        assert!(css.contains("\"ss01\" 1"), "css={css}");
+        assert!(css.contains("\"tnum\" 1"), "css={css}");
+        assert_eq!(
+            format_font_features(
+                nsh_core::FontFeatureSettings::default(),
+                nsh_core::FontVariant::default()
+            ),
+            None
+        );
+
+        let mut cfg = nsh_core::InputConfig {
+            auto_correct: true,
+            auto_capitalize: nsh_core::AutoCapitalize::Sentences,
+            ..nsh_core::InputConfig::default()
+        };
+        assert_eq!(resolve_input_typing_flags(&cfg), (true, 2));
+        cfg.auto_fill = nsh_core::AutoFill::Password;
+        cfg.secure = false;
+        assert!(cfg.visible_password());
+        assert_eq!(resolve_input_typing_flags(&cfg), (false, 0));
+    }
+
+    #[test]
+    fn pasted_files_preserve_names_mimes_and_max_size_from_json_and_local_uris() {
+        let dir = std::env::temp_dir().join(format!("nsh-paste-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let csv_path = dir.join("notes 1.csv");
+        std::fs::write(&csv_path, b"col1,col2\n1,2\n").unwrap();
+        let uri = format!("file://{}", csv_path.to_str().unwrap().replace(' ', "%20"));
+
+        let mut paste = nsh_core::PasteEvent::new(String::new());
+        paste.uris = vec![uri.clone()];
+        populate_pasted_files(&mut paste, None, None);
+        assert_eq!(paste.files.len(), 1);
+        assert_eq!(paste.files[0].name, "notes 1.csv");
+        assert_eq!(paste.files[0].mime, "text/csv");
+        assert_eq!(paste.files[0].data, b"col1,col2\n1,2\n");
+        assert!(paste.too_large.is_empty());
+
+        // Exceeding pasteMaxSize records `too_large` without reading file bytes.
+        let mut limited = nsh_core::PasteEvent::new(String::new());
+        limited.uris = vec![uri];
+        populate_pasted_files(&mut limited, None, Some(4));
+        assert!(limited.files.is_empty());
+        assert_eq!(limited.too_large.len(), 1);
+        assert_eq!(limited.too_large[0].name, "notes 1.csv");
+        assert_eq!(limited.too_large[0].mime, "text/csv");
+        assert_eq!(limited.too_large[0].len, 14);
+
+        // Preloaded JSON from ArkTS FileKit (`file://docs/...`) preserves name, MIME, and bytes.
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"hello");
+        let json = serde_json::json!([
+            { "name": "doc.md", "mime": "text/markdown", "size": 5, "data": b64 },
+            { "name": "huge.pdf", "mime": "application/pdf", "size": 9999, "tooLarge": true }
+        ])
+        .to_string();
+        let mut from_arkts = nsh_core::PasteEvent::new(String::new());
+        from_arkts.uris = vec![
+            "file://docs/storage/Users/currentUser/doc.md".into(),
+            "file://docs/storage/Users/currentUser/huge.pdf".into(),
+        ];
+        populate_pasted_files(&mut from_arkts, Some(&json), Some(100));
+        assert_eq!(from_arkts.files.len(), 1);
+        assert_eq!(from_arkts.files[0].name, "doc.md");
+        assert_eq!(from_arkts.files[0].mime, "text/markdown");
+        assert_eq!(from_arkts.files[0].data, b"hello");
+        assert_eq!(from_arkts.too_large.len(), 1);
+        assert_eq!(from_arkts.too_large[0].name, "huge.pdf");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

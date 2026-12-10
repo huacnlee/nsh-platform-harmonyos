@@ -785,9 +785,7 @@ impl Services {
 
     #[cfg(feature = "api-23")]
     fn try_native_cursor(&self, window_id: Option<u32>, cursor: nsh_core::Cursor) -> bool {
-        use ohos_multi_modal_input_binding::{
-            PointerStyle, set_pointer_style, set_pointer_visible,
-        };
+        use ohos_multi_modal_input_binding::{set_pointer_style, set_pointer_visible};
         if cursor == nsh_core::Cursor::None {
             if set_pointer_visible(false).is_ok() {
                 self.native_pointer_hidden.store(true, Ordering::Release);
@@ -813,26 +811,7 @@ impl Services {
         let Some(platform_id) = platform_id.filter(|&id| id > 0) else {
             return false;
         };
-        let style = match cursor {
-            nsh_core::Cursor::Auto | nsh_core::Cursor::Default => PointerStyle::Default,
-            nsh_core::Cursor::Pointer => PointerStyle::HandPointing,
-            nsh_core::Cursor::Text => PointerStyle::TextCursor,
-            nsh_core::Cursor::Wait => PointerStyle::Loading,
-            nsh_core::Cursor::Progress => PointerStyle::Running,
-            nsh_core::Cursor::Help => PointerStyle::Help,
-            nsh_core::Cursor::Crosshair => PointerStyle::Cross,
-            nsh_core::Cursor::Move => PointerStyle::Move,
-            nsh_core::Cursor::Grab => PointerStyle::HandOpen,
-            nsh_core::Cursor::Grabbing => PointerStyle::HandGrabbing,
-            nsh_core::Cursor::NotAllowed => PointerStyle::CursorForbid,
-            nsh_core::Cursor::ZoomIn => PointerStyle::ZoomIn,
-            nsh_core::Cursor::ZoomOut => PointerStyle::ZoomOut,
-            nsh_core::Cursor::ColResize => PointerStyle::WestEast,
-            nsh_core::Cursor::RowResize => PointerStyle::NorthSouth,
-            nsh_core::Cursor::NwseResize => PointerStyle::NorthWestSouthEast,
-            nsh_core::Cursor::NeswResize => PointerStyle::NorthEastSouthWest,
-            _ => PointerStyle::Default,
-        };
+        let style = pointer_style_for_cursor(cursor);
         set_pointer_style(platform_id, style).is_ok()
     }
 
@@ -1586,6 +1565,43 @@ fn environment_from_init(init: &HostInit) -> NshEnvironment {
     env
 }
 
+#[cfg(feature = "api-23")]
+fn pointer_style_for_cursor(
+    cursor: nsh_core::Cursor,
+) -> ohos_multi_modal_input_binding::PointerStyle {
+    use ohos_multi_modal_input_binding::PointerStyle;
+    match cursor {
+        nsh_core::Cursor::Auto | nsh_core::Cursor::Default => PointerStyle::Default,
+        nsh_core::Cursor::Pointer => PointerStyle::HandPointing,
+        nsh_core::Cursor::Text => PointerStyle::TextCursor,
+        nsh_core::Cursor::Wait => PointerStyle::Loading,
+        nsh_core::Cursor::Progress => PointerStyle::Running,
+        nsh_core::Cursor::Help => PointerStyle::Help,
+        nsh_core::Cursor::Crosshair => PointerStyle::Cross,
+        nsh_core::Cursor::Move => PointerStyle::Move,
+        nsh_core::Cursor::Grab => PointerStyle::HandOpen,
+        nsh_core::Cursor::Grabbing => PointerStyle::HandGrabbing,
+        nsh_core::Cursor::NotAllowed => PointerStyle::CursorForbid,
+        nsh_core::Cursor::ZoomIn => PointerStyle::ZoomIn,
+        nsh_core::Cursor::ZoomOut => PointerStyle::ZoomOut,
+        nsh_core::Cursor::ColResize => PointerStyle::ResizeLeftRight,
+        nsh_core::Cursor::RowResize => PointerStyle::ResizeUpDown,
+        nsh_core::Cursor::EwResize => PointerStyle::WestEast,
+        nsh_core::Cursor::NsResize => PointerStyle::NorthSouth,
+        nsh_core::Cursor::NResize => PointerStyle::North,
+        nsh_core::Cursor::EResize => PointerStyle::East,
+        nsh_core::Cursor::SResize => PointerStyle::South,
+        nsh_core::Cursor::WResize => PointerStyle::West,
+        nsh_core::Cursor::NeResize => PointerStyle::NorthEast,
+        nsh_core::Cursor::NwResize => PointerStyle::NorthWest,
+        nsh_core::Cursor::SeResize => PointerStyle::SouthEast,
+        nsh_core::Cursor::SwResize => PointerStyle::SouthWest,
+        nsh_core::Cursor::NwseResize => PointerStyle::NorthWestSouthEast,
+        nsh_core::Cursor::NeswResize => PointerStyle::NorthEastSouthWest,
+        _ => PointerStyle::Default,
+    }
+}
+
 pub(crate) fn resource_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.contains(['\0', '\\'])
@@ -1633,5 +1649,60 @@ impl Drop for ResourceReader {
     fn drop(&mut self) {
         let _lock = self.host.resource_lock.lock().unwrap();
         self.file.take();
+    }
+}
+
+#[cfg(all(test, feature = "api-23"))]
+mod tests {
+    use super::*;
+    use ohos_multi_modal_input_binding::PointerStyle;
+
+    #[test]
+    fn maps_every_css_resize_cursor_to_its_own_native_pointer_style() {
+        use nsh_core::Cursor as C;
+        assert_eq!(
+            pointer_style_for_cursor(C::ColResize),
+            PointerStyle::ResizeLeftRight
+        );
+        assert_eq!(
+            pointer_style_for_cursor(C::RowResize),
+            PointerStyle::ResizeUpDown
+        );
+        assert_eq!(
+            pointer_style_for_cursor(C::EwResize),
+            PointerStyle::WestEast
+        );
+        assert_eq!(
+            pointer_style_for_cursor(C::NsResize),
+            PointerStyle::NorthSouth
+        );
+        assert_eq!(pointer_style_for_cursor(C::NResize), PointerStyle::North);
+        assert_eq!(pointer_style_for_cursor(C::EResize), PointerStyle::East);
+        assert_eq!(pointer_style_for_cursor(C::SResize), PointerStyle::South);
+        assert_eq!(pointer_style_for_cursor(C::WResize), PointerStyle::West);
+        assert_eq!(
+            pointer_style_for_cursor(C::NeResize),
+            PointerStyle::NorthEast
+        );
+        assert_eq!(
+            pointer_style_for_cursor(C::NwResize),
+            PointerStyle::NorthWest
+        );
+        assert_eq!(
+            pointer_style_for_cursor(C::SeResize),
+            PointerStyle::SouthEast
+        );
+        assert_eq!(
+            pointer_style_for_cursor(C::SwResize),
+            PointerStyle::SouthWest
+        );
+        assert_eq!(
+            pointer_style_for_cursor(C::NwseResize),
+            PointerStyle::NorthWestSouthEast
+        );
+        assert_eq!(
+            pointer_style_for_cursor(C::NeswResize),
+            PointerStyle::NorthEastSouthWest
+        );
     }
 }

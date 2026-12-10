@@ -30,7 +30,7 @@ impl Node {
         let frame = self.frame.get();
         let scale = self.scale.get();
         let bounds = self.pixel_bounds();
-        if has_non_native_outer_shadow(style, scale) {
+        let base = if has_non_native_outer_shadow(style, scale) {
             let b = PaintBounds::shadows_for_box(
                 style,
                 frame.width,
@@ -40,7 +40,19 @@ impl Node {
             [b.x, b.y, b.width, b.height]
         } else {
             [0, 0, bounds.width, bounds.height]
-        }
+        };
+        let text_rect = self.text_drawing.borrow().is_some().then(|| {
+            let content = self.content.get();
+            let (rec_w, rec_h) = self.raster_size_px.get();
+            let tx = (content.x * scale).round() as i32;
+            let ty = ((content.y + self.raster_origin_y.get()) * scale).round() as i32;
+            [tx, ty, rec_w, rec_h]
+        });
+        crate::text::layout_geometry::union_text_drawing_bounds(
+            base,
+            self.clips_children(),
+            text_rect,
+        )
     }
 
     /// Custom ink belongs to a retained native modifier, so moving its tree to
@@ -308,8 +320,9 @@ impl Node {
             .borrow()
             .as_ref()
             .is_some_and(|old| std::sync::Arc::ptr_eq(&old.0, &layout.0));
-        let same_placement =
-            self.content.get() == content && self.raster_origin_y.get() == raster.origin_y;
+        let same_placement = self.content.get() == content
+            && self.raster_origin_y.get() == raster.origin_y
+            && self.raster_size_px.get() == raster.recording_size_px;
         if !same_layout {
             let change = self
                 .raster
@@ -355,6 +368,7 @@ impl Node {
         *self.raster.borrow_mut() = Some(layout);
         self.content.set(content);
         self.raster_origin_y.set(raster.origin_y);
+        self.raster_size_px.set(raster.recording_size_px);
         if self.has_selection() || self.wrapper.borrow().is_some() {
             self.ensure_wrapper()?;
         }

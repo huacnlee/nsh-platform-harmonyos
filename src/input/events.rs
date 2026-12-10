@@ -1026,6 +1026,12 @@ impl Interaction {
                     .borrow()
                     .set_i32_attribute(A::HitTestBehavior, internal_i32)?;
             }
+            if let Some(component) = owner.component.borrow().as_ref() {
+                component
+                    .native
+                    .borrow()
+                    .set_i32_attribute(A::HitTestBehavior, internal_i32)?;
+            }
         }
         if force_self || inherited_changed || owner.raster.borrow().is_some() {
             self.events(owner, self.events.get())?;

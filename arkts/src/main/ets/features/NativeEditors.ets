@@ -223,6 +223,7 @@ class EditorEvent implements EditorEventPayload {
   readonly y: number;
   readonly html?: string | null;
   readonly files?: string | null;
+  readonly pastedFiles?: string | null;
   readonly image?: string | null;
   readonly imageTooLarge?: number | null;
   constructor(
@@ -239,6 +240,7 @@ class EditorEvent implements EditorEventPayload {
     files?: string | null,
     image?: string | null,
     imageTooLarge?: number | null,
+    pastedFiles?: string | null,
   ) {
     this.kind = kind;
     this.text = text;
@@ -251,6 +253,7 @@ class EditorEvent implements EditorEventPayload {
     this.y = y;
     this.html = html;
     this.files = files;
+    this.pastedFiles = pastedFiles;
     this.image = image;
     this.imageTooLarge = imageTooLarge;
   }
@@ -335,6 +338,8 @@ class EditorModifier implements AttributeModifier<TextInputAttribute | TextAreaA
     if (s.fontFamily) {
       node.fontFamily(s.fontFamily);
     }
+    node.fontFeature(s.fontFeature ?? "");
+    node.letterSpacing(`${s.letterSpacing ?? 0}vp`);
     if (s.multiline && !s.secure) {
       (node as TextAreaAttribute).type(areaType(s.keyboard));
     } else {
@@ -1182,10 +1187,11 @@ class EditorEntry {
     files?: string | null,
     image?: string | null,
     tooLarge?: number | null,
+    pastedFiles?: string | null,
   ): void {
     this.applyingPaste = true;
     try {
-      this.emit("paste", text, 0, 0, 0, 0, 0, 0, html, files, image, tooLarge);
+      this.emit("paste", text, 0, 0, 0, 0, 0, 0, html, files, image, tooLarge, pastedFiles);
       if (!this.settings.reportPaste && this.canEdit() && text.length > 0) {
         this.insertText(text, true);
       }
@@ -1225,8 +1231,21 @@ class EditorEntry {
           }
           return;
         }
-        const pastedText = rich.text.length > 0 ? rich.text : (fallbackPlain ?? "");
-        this.finishPaste(pastedText, rich.html, rich.files, rich.image, rich.tooLarge);
+        const hasRichNonText =
+          rich.files !== undefined ||
+          rich.pastedFiles !== undefined ||
+          rich.image !== undefined ||
+          rich.tooLarge !== undefined;
+        const pastedText =
+          rich.text.length > 0 ? rich.text : hasRichNonText ? "" : (fallbackPlain ?? "");
+        this.finishPaste(
+          pastedText,
+          rich.html,
+          rich.files,
+          rich.image,
+          rich.tooLarge,
+          rich.pastedFiles,
+        );
       })
       .catch((): void => {});
   }
@@ -1772,6 +1791,7 @@ class EditorEntry {
     files?: string | null,
     image?: string | null,
     imageTooLarge?: number | null,
+    pastedFiles?: string | null,
   ): void {
     if (
       !this.attached ||
@@ -1881,6 +1901,7 @@ class EditorEntry {
         files,
         image,
         imageTooLarge,
+        pastedFiles,
       ),
     );
     if (response.accepted) {

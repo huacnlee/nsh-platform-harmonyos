@@ -1132,6 +1132,10 @@ impl Mounter {
                     DesktopCommand::PopupMenu { items, at } => {
                         let generation = self.desktop.next_popup_generation();
                         let wire_items = serialize_menu_items(&items, &self.desktop.labels);
+                        #[cfg(feature = "dev")]
+                        {
+                            self.desktop.popup_items = wire_items.clone();
+                        }
                         let inset = self.desktop.menu_bar_inset.get();
                         let pos = at
                             .map(|p| (p.x.0, p.y.0 + inset))
@@ -1145,6 +1149,8 @@ impl Mounter {
                         })?;
                     }
                     DesktopCommand::ClosePopupMenu => {
+                        #[cfg(feature = "dev")]
+                        self.desktop.popup_items.clear();
                         self.host.desktop_command(&WireCommand::ClosePopupMenu)?;
                     }
                     _ => {}
@@ -1155,6 +1161,10 @@ impl Mounter {
                 DesktopCommand::PopupMenu { items, at } => {
                     let generation = self.desktop.next_popup_generation();
                     let wire_items = serialize_menu_items(&items, &self.desktop.labels);
+                    #[cfg(feature = "dev")]
+                    {
+                        self.desktop.popup_items = wire_items.clone();
+                    }
                     let pos = at
                         .map(|p| (p.x.0, p.y.0))
                         .or_else(|| self.touches.borrow().last_pointer_for(id));
@@ -1167,6 +1177,8 @@ impl Mounter {
                     })?;
                 }
                 DesktopCommand::ClosePopupMenu => {
+                    #[cfg(feature = "dev")]
+                    self.desktop.popup_items.clear();
                     self.host.desktop_command(&WireCommand::ClosePopupMenu)?;
                 }
                 other => {
@@ -1315,6 +1327,10 @@ impl Mounter {
             DesktopCommand::PopupMenu { items, at } => {
                 let generation = self.desktop.next_popup_generation();
                 let wire_items = serialize_menu_items(&items, &self.desktop.labels);
+                #[cfg(feature = "dev")]
+                {
+                    self.desktop.popup_items = wire_items.clone();
+                }
                 let pos = at
                     .map(|p| (p.x.0, p.y.0 + self.desktop.menu_bar_inset.get()))
                     .or_else(|| self.touches.borrow().last_pointer_for(nsh_core::ROOT_ID));
@@ -1327,6 +1343,8 @@ impl Mounter {
                 })?;
             }
             DesktopCommand::ClosePopupMenu => {
+                #[cfg(feature = "dev")]
+                self.desktop.popup_items.clear();
                 self.host.desktop_command(&WireCommand::ClosePopupMenu)?;
             }
             DesktopCommand::SetTray(Some(tray)) => {
@@ -2544,6 +2562,7 @@ impl Mounter {
             *node.navigation_shader.borrow_mut() = None;
             node.deactivate();
             *node.text_drawing.borrow_mut() = None;
+            node.raster_size_px.set((0, 0));
             *node.raster.borrow_mut() = None;
         }
         Ok(())
@@ -4004,6 +4023,7 @@ impl Mounter {
         text: String,
         html: Option<String>,
         files: Option<String>,
+        pasted_files: Option<String>,
         image: Option<String>,
         image_too_large: Option<u64>,
         report_only: bool,
@@ -4016,6 +4036,7 @@ impl Mounter {
                 text,
                 html,
                 files,
+                pasted_files,
                 image,
                 image_too_large,
                 report_only,

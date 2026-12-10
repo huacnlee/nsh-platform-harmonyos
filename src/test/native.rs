@@ -9,7 +9,7 @@ use nsh_dev::{
     DevServer,
     protocol::{SceneQuery, TestStep},
 };
-use nsh_testing::agent::{Key, Native};
+use nsh_testing::agent::{Key, Native, SystemName};
 use serde::de::DeserializeOwned;
 use std::{
     io::Cursor,
@@ -67,6 +67,9 @@ pub(super) struct HdcNative {
     device: Arc<Device>,
     server: Arc<DevServer>,
     geometry: Arc<Mutex<Geometry>>,
+    target_window: Arc<Mutex<NodeId>>,
+    is_desktop: Arc<Mutex<Option<bool>>>,
+    held_touch: Arc<Mutex<Option<(i32, i32)>>>,
     error: Arc<Mutex<Option<String>>>,
     unanswered: Arc<Mutex<Option<String>>>,
 }
@@ -77,6 +80,9 @@ impl HdcNative {
             device,
             server,
             geometry: Arc::default(),
+            target_window: Arc::new(Mutex::new(nsh_core::ROOT_ID)),
+            is_desktop: Arc::default(),
+            held_touch: Arc::default(),
             error: Arc::default(),
             unanswered: Arc::default(),
         }
@@ -105,10 +111,53 @@ impl HdcNative {
     }
 
     fn read_geometry(&self) -> Result<Geometry, String> {
+        let target = *self.target_window.lock().unwrap_or_else(|e| e.into_inner());
+        if target != nsh_core::ROOT_ID {
+            let geom: Option<([f32; 4], [f32; 2])> =
+                self.ext_query(&format!("window_geom:{target}"))?;
+            let (pixels, logical) = geom.ok_or("target test window is not laid out on screen")?;
+            return Geometry::from_surface(pixels, logical);
+        }
         let logical: [f32; 2] = self.query(SceneQuery::Viewport)?;
         let pixels: Option<[f32; 4]> = self.query(SceneQuery::Bounds { id: u32::MAX })?;
         let pixels = pixels.ok_or("test surface is not laid out on screen")?;
         Geometry::from_surface(pixels, logical)
+    }
+
+    fn ext_query<T: DeserializeOwned>(&self, spec: &str) -> Result<T, String> {
+        if self
+            .device
+            .cancelled
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err("test run interrupted".into());
+        }
+        let value = self.step(TestStep::Press {
+            selector: format!("__nsh_test__:{spec}"),
+        })?;
+        serde_json::from_value(value).map_err(|e| format!("invalid native test reply: {e}"))
+    }
+
+    fn crop_screen(&self, geometry: Geometry) -> Result<Vec<u8>, String> {
+        let bytes = self
+            .device
+            .artifact("png", &["uitest", "screenCap"])
+            .map_err(|e| format!("{e:#}"))?;
+        let image = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+        let [x, y, width, height] = geometry.pixels;
+        if width == 0
+            || height == 0
+            || x.saturating_add(width) > image.width()
+            || y.saturating_add(height) > image.height()
+        {
+            return Err("the test surface moved outside the captured screen".into());
+        }
+        let mut output = Cursor::new(Vec::new());
+        image
+            .crop_imm(x, y, width, height)
+            .write_to(&mut output, image::ImageFormat::Png)
+            .map_err(|e| e.to_string())?;
+        Ok(output.into_inner())
     }
 
     pub(super) fn take_error(&self) -> Option<String> {
@@ -200,7 +249,223 @@ impl HdcNative {
 
 impl Native for HdcNative {
     fn bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+        let target = *self.target_window.lock().unwrap_or_else(|e| e.into_inner());
+        if target != nsh_core::ROOT_ID {
+            let b: Option<[f32; 4]> =
+                self.track(self.ext_query(&format!("bounds_in:{target}:{id}")));
+            return b.map(|[x, y, w, h]| {
+                Bounds::new(
+                    Point::new(Points(x), Points(y)),
+                    Size::new(Points(w), Points(h)),
+                )
+            });
+        }
         self.track(self.bounds_query(SceneQuery::Bounds { id }))
+    }
+    fn scroll_room(&self, id: NodeId, horizontal: bool) -> Option<(Points, Points)> {
+        let flag = if horizontal { 1 } else { 0 };
+        let room: Option<[f32; 2]> =
+            self.track(self.ext_query(&format!("scroll_room:{id}:{flag}")));
+        room.map(|[back, forward]| (Points(back), Points(forward)))
+    }
+    fn scroll_insets(&self, id: NodeId, horizontal: bool) -> (Points, Points) {
+        let flag = if horizontal { 1 } else { 0 };
+        let insets: [f32; 2] = self.track(self.ext_query(&format!("scroll_insets:{id}:{flag}")));
+        (Points(insets[0]), Points(insets[1]))
+    }
+    fn target_window(&self, window: NodeId) -> Result<(), String> {
+        if window != nsh_core::ROOT_ID {
+            let geom: Option<([f32; 4], [f32; 2])> =
+                self.ext_query(&format!("window_geom:{window}"))?;
+            let (pixels, logical) = geom.ok_or("target window is not visible on screen")?;
+            let parsed = Geometry::from_surface(pixels, logical)?;
+            *self.target_window.lock().unwrap_or_else(|e| e.into_inner()) = window;
+            *self.geometry.lock().unwrap_or_else(|e| e.into_inner()) = parsed;
+            return Ok(());
+        }
+        *self.target_window.lock().unwrap_or_else(|e| e.into_inner()) = nsh_core::ROOT_ID;
+        let _ = self.geometry();
+        Ok(())
+    }
+    fn window_state(
+        &self,
+        window: NodeId,
+    ) -> Result<Option<nsh_core::desktop::WindowState>, String> {
+        let id = if window == nsh_core::ROOT_ID {
+            "main".to_owned()
+        } else {
+            window.to_string()
+        };
+        let value = self.step(TestStep::WindowState { id })?;
+        decode_window_state_json(&value)
+    }
+    fn press_window_close(&self, window: NodeId) -> Result<(), String> {
+        let id = if window == nsh_core::ROOT_ID {
+            "main".to_owned()
+        } else {
+            window.to_string()
+        };
+        self.step(TestStep::PressWindowClose { id }).map(drop)
+    }
+    fn window_screenshot(&self, window: NodeId) -> Result<Vec<u8>, String> {
+        if window == nsh_core::ROOT_ID {
+            let logical: [f32; 2] = self.query(SceneQuery::Viewport)?;
+            let pixels: Option<[f32; 4]> = self.query(SceneQuery::Bounds { id: u32::MAX })?;
+            let pixels = pixels.ok_or("main window is not laid out on screen")?;
+            let geom = Geometry::from_surface(pixels, logical)?;
+            return self.crop_screen(geom);
+        }
+        let geom: Option<([f32; 4], [f32; 2])> =
+            self.ext_query(&format!("window_geom:{window}"))?;
+        let (pixels, logical) = geom.ok_or("window is not open on screen")?;
+        self.crop_screen(Geometry::from_surface(pixels, logical)?)
+    }
+    fn mouse(&self) -> bool {
+        let cached = *self.is_desktop.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(desktop) = cached {
+            return desktop;
+        }
+        let desktop = self.ext_query::<bool>("is_desktop").unwrap_or(false);
+        *self.is_desktop.lock().unwrap_or_else(|e| e.into_inner()) = Some(desktop);
+        desktop
+    }
+    fn hover(&self, at: Point<Points>) -> Result<(), String> {
+        let (x, y) = self.geometry().point(at);
+        self.shell(&["uinput", "-M", "-m", &x.to_string(), &y.to_string()])
+    }
+    fn right_click(&self, at: Point<Points>) -> Result<(), String> {
+        let (x, y) = self.geometry().point(at);
+        self.shell(&[
+            "uinput",
+            "-M",
+            "-m",
+            &x.to_string(),
+            &y.to_string(),
+            "-c",
+            "1",
+        ])
+    }
+    fn system_control(&self, name: SystemName<'_>) -> Option<Bounds<Points>> {
+        let spec = match name {
+            SystemName::TestId(id) => format!("sys_ctrl:id:{id}"),
+            SystemName::Label(label) => format!("sys_ctrl:label:{label}"),
+            _ => return None,
+        };
+        let bounds: Option<[f32; 4]> = self.track(self.ext_query(&spec));
+        bounds.map(|[x, y, w, h]| {
+            Bounds::new(
+                Point::new(Points(x), Points(y)),
+                Size::new(Points(w), Points(h)),
+            )
+        })
+    }
+    fn system_menu_open(&self) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            let open = self
+                .step(TestStep::Menu)
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if open || Instant::now() >= deadline {
+                return open;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    fn choose_menu_item(&self, path: &[String]) -> Result<(), String> {
+        let joined = path.join("\u{1f}");
+        self.step(TestStep::ChooseMenuItem { label: joined })
+            .map(drop)
+    }
+    fn close_menu(&self) -> Result<(), String> {
+        self.step(TestStep::CloseMenu).map(drop)
+    }
+    fn drag_and_hold(
+        &self,
+        from: Point<Points>,
+        to: Point<Points>,
+        options: nsh_testing::DragOptions,
+    ) -> Result<(), String> {
+        let geometry = self.geometry();
+        let min_x = geometry.pixels[0] as i32;
+        let min_y = geometry.pixels[1] as i32;
+        let max_x = (geometry.pixels[0] + geometry.pixels[2]).saturating_sub(1) as i32;
+        let max_y = (geometry.pixels[1] + geometry.pixels[3]).saturating_sub(1) as i32;
+        let clamp_pt = |pt: Point<Points>| -> (i32, i32) {
+            let (px, py) = geometry.point(pt);
+            (px.clamp(min_x, max_x), py.clamp(min_y, max_y))
+        };
+        let (sx, sy) = clamp_pt(from);
+        let (ex, ey) = clamp_pt(to);
+        // Use mouse button 0 + `--trace` so the pointer stays pressed across
+        // invocations until `drop_at` releases button 0 (`uinput -T -m` always lifts).
+        self.shell(&[
+            "uinput",
+            "-M",
+            "-m",
+            &sx.to_string(),
+            &sy.to_string(),
+            "-d",
+            "0",
+        ])?;
+        *self.held_touch.lock().unwrap_or_else(|e| e.into_inner()) = Some((sx, sy));
+        std::thread::sleep(options.hold.unwrap_or(nsh_testing::agent::LANDING));
+        if (ex, ey) != (sx, sy) {
+            if let Err(err) = self.shell(&[
+                "uinput",
+                "-M",
+                "-m",
+                &sx.to_string(),
+                &sy.to_string(),
+                &ex.to_string(),
+                &ey.to_string(),
+                "160",
+                "--trace",
+            ]) {
+                let _ = self.shell(&["uinput", "-M", "-u", "0"]);
+                *self.held_touch.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                return Err(err);
+            }
+            *self.held_touch.lock().unwrap_or_else(|e| e.into_inner()) = Some((ex, ey));
+        }
+        Ok(())
+    }
+    fn drop_at(&self, at: Point<Points>) -> Result<(), String> {
+        let geometry = self.geometry();
+        let (tx, ty) = geometry.point(at);
+        let held = self
+            .held_touch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some((hx, hy)) = held
+            && (hx, hy) != (tx, ty)
+        {
+            let _ = self.shell(&[
+                "uinput",
+                "-M",
+                "-m",
+                &hx.to_string(),
+                &hy.to_string(),
+                &tx.to_string(),
+                &ty.to_string(),
+                "32",
+                "--trace",
+            ]);
+        }
+        self.shell(&["uinput", "-M", "-u", "0"])
+    }
+    fn drop_files(&self, at: Point<Points>, uris: Vec<String>) -> Result<(), String> {
+        let target = *self.target_window.lock().unwrap_or_else(|e| e.into_inner());
+        self.step(TestStep::DropFiles {
+            selector: format!("{target},{},{}", at.x.0, at.y.0),
+            uris,
+        })
+        .map(drop)
+    }
+    fn opening(&self) -> bool {
+        self.ext_query::<bool>("opening").unwrap_or(false)
     }
     fn text_bounds(&self, id: NodeId, start: u32, end: u32) -> Option<Bounds<Points>> {
         self.track(self.bounds_query(SceneQuery::TextBounds { id, start, end }))
@@ -379,25 +644,7 @@ impl Native for HdcNative {
         self.track(self.query(SceneQuery::Animating))
     }
     fn screenshot(&self) -> Result<Vec<u8>, String> {
-        let bytes = self
-            .device
-            .artifact("png", &["uitest", "screenCap"])
-            .map_err(|e| format!("{e:#}"))?;
-        let image = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
-        let [x, y, width, height] = self.geometry().pixels;
-        if width == 0
-            || height == 0
-            || x.saturating_add(width) > image.width()
-            || y.saturating_add(height) > image.height()
-        {
-            return Err("the test surface moved outside the captured screen".into());
-        }
-        let mut output = Cursor::new(Vec::new());
-        image
-            .crop_imm(x, y, width, height)
-            .write_to(&mut output, image::ImageFormat::Png)
-            .map_err(|e| e.to_string())?;
-        Ok(output.into_inner())
+        self.crop_screen(self.geometry())
     }
     fn resize(&self, _: Points, _: Points) -> Result<(), String> {
         Err("ERR_NSH_TEST_UNSUPPORTED: a HarmonyOS test fills the device screen".into())
@@ -414,6 +661,52 @@ impl Native for HdcNative {
     fn quit(&self) {
         self.track(self.step(TestStep::Quit).map(drop));
     }
+}
+
+fn decode_window_state_json(
+    value: &serde_json::Value,
+) -> Result<Option<nsh_core::desktop::WindowState>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let rect = |v: &serde_json::Value| -> Result<Bounds<Points>, String> {
+        let x = v["x"].as_f64().ok_or("missing x")? as f32;
+        let y = v["y"].as_f64().ok_or("missing y")? as f32;
+        let w = v["width"].as_f64().ok_or("missing width")? as f32;
+        let h = v["height"].as_f64().ok_or("missing height")? as f32;
+        Ok(Bounds::new(
+            Point::new(Points(x), Points(y)),
+            Size::new(Points(w), Points(h)),
+        ))
+    };
+    let mode = match value["mode"].as_str().unwrap_or("normal") {
+        "maximized" => nsh_core::desktop::WindowMode::Maximized,
+        "fullscreen" => nsh_core::desktop::WindowMode::FullScreen,
+        _ => nsh_core::desktop::WindowMode::Normal,
+    };
+    let bounds = rect(&value["bounds"])?;
+    let content_bounds = if value["contentBounds"].is_object() {
+        rect(&value["contentBounds"])?
+    } else {
+        bounds
+    };
+    let normal_bounds = if value["normalBounds"].is_object() {
+        rect(&value["normalBounds"])?
+    } else {
+        bounds
+    };
+    let placement = nsh_core::desktop::WindowPlacement::new(mode, normal_bounds);
+    let mut state = nsh_core::desktop::WindowState::new(bounds, placement);
+    state.content_bounds = content_bounds;
+    state.minimized = value["minimized"].as_bool().unwrap_or(false);
+    state.visible = value["visible"].as_bool().unwrap_or(true) && !state.minimized;
+    state.focused = value["focused"].as_bool().unwrap_or(false) && state.visible;
+    state.scale_factor = value["scaleFactor"]
+        .as_f64()
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0);
+    Ok(Some(state))
 }
 
 fn key_codes(keys: &str) -> Result<Vec<u32>, String> {
@@ -440,9 +733,23 @@ fn key_codes(keys: &str) -> Result<Vec<u32>, String> {
             "end" => 2082,
             "comma" | "," => 2043,
             "period" | "." => 2044,
+            "grave" | "`" => 2056,
             "minus" | "-" => 2057,
             "equal" | "equals" | "=" => 2058,
+            "bracketleft" | "[" => 2059,
+            "bracketright" | "]" => 2060,
+            "backslash" | "\\" => 2061,
+            "semicolon" | ";" => 2062,
+            "quote" | "'" => 2063,
             "slash" | "/" => 2064,
+            "numpaddivide" => 2111,
+            "numpadmultiply" | "*" => 2112,
+            "numpadsubtract" => 2113,
+            "numpadadd" => 2114,
+            "numpaddecimal" => 2115,
+            "numpadcomma" => 2116,
+            "numpadenter" => 2117,
+            "numpadequal" => 2118,
             "f1" => 2090,
             "f2" => 2091,
             "f3" => 2092,

@@ -552,7 +552,13 @@ impl Node {
         style: &ViewStyle,
     ) -> Result<()> {
         let (color, _) = crate::render::shadow_geometry::effective_background(base_color, style);
-        let default_surface_bg = self.kind == ViewKind::Screen
+        let default_surface_bg = (self.kind == ViewKind::Screen
+            && (!self.platform.get().os.is_desktop()
+                || self
+                    .screen
+                    .borrow()
+                    .as_ref()
+                    .is_none_or(|screen| screen.config.borrow().content_background)))
             || self.modal.borrow().as_ref().is_some_and(|modal| {
                 if modal.is_main_window_host() || modal.is_sub_window_modal() {
                     false
@@ -744,6 +750,9 @@ impl Node {
                 self.native
                     .borrow()
                     .mark_dirty(NodeDirtyFlag::NeedMeasure)?;
+            }
+            if self.drawing.borrow().is_some() {
+                self.invalidate_paint()?;
             }
         }
         let next_clip_path = self.style.borrow().clip_path().copied().map(|clip_path| {

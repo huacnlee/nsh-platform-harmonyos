@@ -1359,10 +1359,40 @@ class HostSession {
           style = pointer.PointerStyle.ZOOM_OUT;
           break;
         case "col-resize":
-          style = pointer.PointerStyle.WEST_EAST;
+          style = pointer.PointerStyle.RESIZE_LEFT_RIGHT;
           break;
         case "row-resize":
+          style = pointer.PointerStyle.RESIZE_UP_DOWN;
+          break;
+        case "ew-resize":
+          style = pointer.PointerStyle.WEST_EAST;
+          break;
+        case "ns-resize":
           style = pointer.PointerStyle.NORTH_SOUTH;
+          break;
+        case "n-resize":
+          style = pointer.PointerStyle.NORTH;
+          break;
+        case "e-resize":
+          style = pointer.PointerStyle.EAST;
+          break;
+        case "s-resize":
+          style = pointer.PointerStyle.SOUTH;
+          break;
+        case "w-resize":
+          style = pointer.PointerStyle.WEST;
+          break;
+        case "ne-resize":
+          style = pointer.PointerStyle.NORTH_EAST;
+          break;
+        case "nw-resize":
+          style = pointer.PointerStyle.NORTH_WEST;
+          break;
+        case "se-resize":
+          style = pointer.PointerStyle.SOUTH_EAST;
+          break;
+        case "sw-resize":
+          style = pointer.PointerStyle.SOUTH_WEST;
           break;
         case "nwse-resize":
           style = pointer.PointerStyle.NORTH_WEST_SOUTH_EAST;

@@ -775,7 +775,7 @@ impl Effects {
     }
     fn note_refusal(&mut self, id: NodeId, layer: &ShaderLayer, error: &Error) {
         if matches!(error, Error::Shader(_) | Error::Driver(_))
-            && matches!(layer.role, ShaderRole::Fill | ShaderRole::Effect)
+            && layer.role == ShaderRole::Fill
             && layer.source_revision != 0
             && self.reported_refusals.get(&id).copied() != Some(layer.source_revision)
         {

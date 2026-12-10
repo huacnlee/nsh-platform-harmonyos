@@ -25,6 +25,8 @@ pub(crate) struct EditorSettings {
     pub font_size: f64,
     pub font_weight: u32,
     pub font_family: Option<String>,
+    pub font_feature: Option<String>,
+    pub letter_spacing: f64,
     pub italic: bool,
     pub color: u32,
     pub placeholder_color: u32,
@@ -95,6 +97,7 @@ pub(crate) struct EditorEvent {
     pub height: f64,
     pub html: Option<String>,
     pub files: Option<String>,
+    pub pasted_files: Option<String>,
     pub image: Option<String>,
     pub image_too_large: Option<f64>,
 }

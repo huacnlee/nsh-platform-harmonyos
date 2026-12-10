@@ -1140,6 +1140,7 @@ fn apply_direct_keep_features(
             }
             "gpu" => {
                 features.insert("gpu");
+                features.insert("shader");
             }
             "updater" => {
                 features.insert("updater");
@@ -1756,6 +1757,10 @@ mod tests {
         let rust_keep_backend = Plan::for_rust_app(Some(&rust_dir), &["backend".into()]);
         assert!(rust_keep_backend.full_backend);
         assert!(rust_keep_backend.has_gpu());
+
+        let bare_keep_gpu = Plan::for_tsx_build(&bare_build, false, &[], &["gpu".into()]);
+        assert!(bare_keep_gpu.has_gpu());
+        assert!(bare_keep_gpu.backend_features().contains(&"shader"));
 
         let _ = fs::remove_dir_all(&root);
     }

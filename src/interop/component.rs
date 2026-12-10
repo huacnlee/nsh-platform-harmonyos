@@ -57,6 +57,7 @@ pub struct TabSvgIcon {
 #[napi]
 pub(crate) struct TabBarContext {
     context: Context,
+    host: Arc<crate::app::session::Services>,
     name: String,
 }
 #[napi]
@@ -126,6 +127,11 @@ impl TabBarContext {
     #[napi]
     pub fn emit(&self, name: String, data: serde_json::Value) {
         if self.context.active.get() {
+            if name == "open" && data.as_str() == Some("touch") {
+                let _ = self
+                    .host
+                    .haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Medium));
+            }
             self.context.control.dispatch_event(
                 self.context.node,
                 nsh_core::EventKind::NativeEvent,
@@ -231,7 +237,7 @@ impl Components {
         name: &str,
         node: NodeId,
         control: EngineControl,
-        host: &crate::app::session::Services,
+        host: &Arc<crate::app::session::Services>,
         scale: f32,
         frame_rate: Arc<crate::app::frame_rate::FrameRate>,
         dispatcher: std::sync::Weak<crate::app::runtime::Dispatcher>,
@@ -258,9 +264,14 @@ impl Components {
                     .gpu_surfaces
                     .push(Rc::downgrade(&surface));
                 return Ok(Some(Instance {
+                    name: Arc::from(name),
                     native,
                     kind: InstanceKind::GpuSurface(surface),
                     disposed: Cell::new(false),
+                    #[cfg(feature = "dev")]
+                    accessibility_label: RefCell::new(None),
+                    #[cfg(feature = "dev")]
+                    disabled: Cell::new(false),
                 }));
             }
             let is_builtin_mobile = matches!(
@@ -299,6 +310,7 @@ impl Components {
                 .borrow_back(&env)?
                 .call(TabBarContext {
                     context,
+                    host: host.clone(),
                     name: name.to_owned(),
                 })?
         };
@@ -323,6 +335,7 @@ impl Components {
         let target = NativeAttachment::new(&native)?;
         NativeAttachment::attach(&env, target.id(), &node)?;
         Ok(Some(Instance {
+            name: Arc::from(name),
             native,
             kind: InstanceKind::Host {
                 target,
@@ -330,6 +343,10 @@ impl Components {
                 registration,
             },
             disposed: Cell::new(false),
+            #[cfg(feature = "dev")]
+            accessibility_label: RefCell::new(None),
+            #[cfg(feature = "dev")]
+            disabled: Cell::new(false),
         }))
     }
 }
@@ -392,11 +409,133 @@ enum InstanceKind {
 }
 
 pub(crate) struct Instance {
+    #[cfg_attr(not(feature = "dev"), allow(dead_code))]
+    name: Arc<str>,
     pub(crate) native: NativeNode,
     kind: InstanceKind,
     disposed: Cell<bool>,
+    #[cfg(feature = "dev")]
+    accessibility_label: RefCell<Option<String>>,
+    #[cfg(feature = "dev")]
+    disabled: Cell<bool>,
 }
 impl Instance {
+    #[cfg(feature = "dev")]
+    pub(crate) fn component_name(&self) -> &str {
+        &self.name
+    }
+    #[cfg(feature = "dev")]
+    pub(crate) fn is_disabled(&self) -> bool {
+        self.disabled.get()
+    }
+    #[cfg(feature = "dev")]
+    pub(crate) fn accessibility_label(&self) -> Option<String> {
+        self.accessibility_label.borrow().clone()
+    }
+    #[cfg(feature = "dev")]
+    pub(crate) fn test_menu_open(&self) -> bool {
+        if self.disposed.get() {
+            return false;
+        }
+        let InstanceKind::Host {
+            retained: Some(retained),
+            ..
+        } = &self.kind
+        else {
+            return false;
+        };
+        retained
+            .env
+            .run_in_scope(|| {
+                let object = retained.object()?;
+                let is_open: Option<Function<'_, (), bool>> = object.get("testIsOpen")?;
+                match is_open {
+                    Some(fn_ref) => fn_ref.apply(object, ()),
+                    None => Ok(false),
+                }
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(feature = "dev")]
+    pub(crate) fn test_choose_menu_item(
+        &self,
+        path: &[String],
+    ) -> Option<std::result::Result<(), String>> {
+        if !self.test_menu_open() {
+            return None;
+        }
+        let InstanceKind::Host {
+            retained: Some(retained),
+            ..
+        } = &self.kind
+        else {
+            return None;
+        };
+        retained
+            .env
+            .run_in_scope(|| {
+                let object = retained.object()?;
+                let choose: Option<Function<'_, Vec<String>, Option<String>>> =
+                    object.get("testChooseItem")?;
+                match choose {
+                    Some(fn_ref) => match fn_ref.apply(object, path.to_vec())? {
+                        None => Ok(Some(Ok(()))),
+                        Some(err) => Ok(Some(Err(err))),
+                    },
+                    None => Ok(None),
+                }
+            })
+            .ok()
+            .flatten()
+    }
+    #[cfg(feature = "dev")]
+    pub(crate) fn test_close_menu(&self) -> bool {
+        if !self.test_menu_open() {
+            return false;
+        }
+        let InstanceKind::Host {
+            retained: Some(retained),
+            ..
+        } = &self.kind
+        else {
+            return false;
+        };
+        retained
+            .env
+            .run_in_scope(|| {
+                let object = retained.object()?;
+                let close: Option<Function<'_, (), bool>> = object.get("testClose")?;
+                match close {
+                    Some(fn_ref) => fn_ref.apply(object, ()),
+                    None => Ok(false),
+                }
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(feature = "dev")]
+    pub(crate) fn test_menu_animating(&self) -> bool {
+        if self.disposed.get() {
+            return false;
+        }
+        let InstanceKind::Host {
+            retained: Some(retained),
+            ..
+        } = &self.kind
+        else {
+            return false;
+        };
+        retained
+            .env
+            .run_in_scope(|| {
+                let object = retained.object()?;
+                let animating: Option<Function<'_, (), bool>> = object.get("testIsAnimating")?;
+                match animating {
+                    Some(fn_ref) => fn_ref.apply(object, ()),
+                    None => Ok(false),
+                }
+            })
+            .unwrap_or(false)
+    }
     fn object(&self) -> napi_ohos::Result<Object<'_>> {
         match &self.kind {
             InstanceKind::Host { retained, .. } => retained
@@ -412,10 +551,30 @@ impl Instance {
     pub(crate) fn set_frame(&self, width: f32, height: f32, scale: f32) -> Result<()> {
         match &self.kind {
             InstanceKind::GpuSurface(surface) => surface.set_frame(width, height, scale),
-            InstanceKind::Host { .. } => {
+            InstanceKind::Host {
+                target, retained, ..
+            } => {
                 let node = self.native.borrow();
                 node.width(width)?;
                 node.height(height)?;
+                drop(node);
+                let _ = target.with_child(|child| {
+                    let _ = child.width(width);
+                    let _ = child.height(height);
+                });
+                if !self.disposed.get()
+                    && let Some(retained) = retained
+                {
+                    let _ = retained.env.run_in_scope(|| {
+                        let object = retained.object()?;
+                        let set_size: Option<Function<'_, FnArgs<(f64, f64)>, ()>> =
+                            object.get("setSize")?;
+                        if let Some(fn_ref) = set_size {
+                            fn_ref.apply(object, (f64::from(width), f64::from(height)).into())?;
+                        }
+                        Ok(())
+                    });
+                }
                 Ok(())
             }
         }
@@ -435,6 +594,24 @@ impl Instance {
         if let InstanceKind::GpuSurface(surface) = &self.kind {
             surface.props(props);
             return Ok(());
+        }
+        #[cfg(feature = "dev")]
+        for (name, value) in &props {
+            let key = name.strip_prefix('$').unwrap_or(name.as_ref());
+            match key {
+                "accessibilityLabel" => {
+                    *self.accessibility_label.borrow_mut() = value
+                        .as_ref()
+                        .and_then(JsonValue::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                }
+                "disabled" => {
+                    self.disabled
+                        .set(value.as_ref().and_then(JsonValue::as_bool) == Some(true));
+                }
+                _ => {}
+            }
         }
         let object = self.object()?;
         let update: Option<Function<'_, Vec<NshNativeProperty>, ()>> = object.get("updateProps")?;

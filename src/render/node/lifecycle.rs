@@ -99,6 +99,7 @@ impl Node {
             content: Cell::new(Rect::default()),
             overflow: Cell::new(None),
             raster_origin_y: Cell::new(0.0),
+            raster_size_px: Cell::new((0, 0)),
             presentation: Cell::new((1.0, 0.0)),
             keyboard_pan: Cell::new(0.0),
             pinned: Cell::new((0.0, 0.0)),

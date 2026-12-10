@@ -9,6 +9,9 @@ import {
   TabBarContext,
 } from "./NativeTabBar";
 
+const MAX_MENU_DEPTH: number = 8;
+const DISABLED_OPACITY: number = 0.38;
+
 interface MobileMenuProperty {
   name: string;
   value: ESObject;
@@ -37,6 +40,13 @@ interface MobileMenuItem {
   destructive: boolean;
   items: MobileMenuItem[];
   inline: boolean;
+  singleSelection: boolean;
+}
+
+interface FlattenedMenuGroup {
+  header?: string;
+  singleSelection: boolean;
+  items: MobileMenuItem[];
 }
 
 interface MobileMenuPoint {
@@ -48,6 +58,7 @@ interface MobileMenuContentParams {
   ui: UIContext;
   title?: string;
   items: MobileMenuItem[];
+  singleSelection: boolean;
   colorMode: ThemeColorMode;
   onSelect: (id: string) => void;
 }
@@ -59,6 +70,7 @@ interface MobileMenuLease {
   closed: boolean;
   selected: boolean;
   disappeared: boolean;
+  unmounted: boolean;
 }
 
 export interface MobileMenuHost {
@@ -67,22 +79,35 @@ export interface MobileMenuHost {
   dispose(): void;
 }
 
-function flattenMenuGroups(items: MobileMenuItem[]): MobileMenuItem[][] {
-  const groups: MobileMenuItem[][] = [];
+function flattenMenuGroups(
+  items: MobileMenuItem[],
+  inheritedSingle: boolean = false,
+): FlattenedMenuGroup[] {
+  const groups: FlattenedMenuGroup[] = [];
   let current: MobileMenuItem[] = [];
   const flush = (): void => {
     if (current.length > 0) {
-      groups.push(current);
+      groups.push({
+        header: undefined,
+        singleSelection: inheritedSingle,
+        items: current,
+      });
       current = [];
     }
   };
   for (const item of items) {
     if (item.inline && item.items.length > 0) {
       flush();
-      const nested = flattenMenuGroups(item.items);
+      const nested = flattenMenuGroups(item.items, item.singleSelection);
+      let appliedHeader = item.label.length > 0 ? item.label : undefined;
       for (const group of nested) {
-        if (group.length > 0) {
-          groups.push(group);
+        if (group.items.length > 0) {
+          groups.push({
+            header: group.header ?? appliedHeader,
+            singleSelection: group.singleSelection,
+            items: group.items,
+          });
+          appliedHeader = undefined;
         }
       }
     } else {
@@ -93,8 +118,23 @@ function flattenMenuGroups(items: MobileMenuItem[]): MobileMenuItem[][] {
   return groups;
 }
 
-function menuItemKey(item: MobileMenuItem, index: number): string {
-  return `${index}:${item.id}:${item.label}:${item.checked === true ? 1 : item.checked === false ? 0 : -1}:${item.disabled ? 1 : 0}:${item.destructive ? 1 : 0}:${item.items.length}`;
+function visibleLevelEntries(items: MobileMenuItem[]): MobileMenuItem[] {
+  const out: MobileMenuItem[] = [];
+  for (const item of items) {
+    if (item.inline && item.items.length > 0) {
+      const nested = visibleLevelEntries(item.items);
+      for (const child of nested) {
+        out.push(child);
+      }
+    } else {
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+function menuItemKey(item: MobileMenuItem, singleSelection: boolean, index: number): string {
+  return `${index}:${item.id}:${item.label}:${singleSelection ? 1 : 0}:${item.checked === true ? 1 : item.checked === false ? 0 : -1}:${item.disabled ? 1 : 0}:${item.destructive ? 1 : 0}:${item.items.length}`;
 }
 
 function resolveMenuIconFilter(
@@ -117,21 +157,23 @@ struct MobileMenuSubView {
   @Require @Param ui: UIContext;
   @Param title?: string = undefined;
   @Require @Param items: MobileMenuItem[];
+  @Param singleSelection: boolean = false;
   @Require @Param colorMode: ThemeColorMode;
   @Require @Param onSelect: (id: string) => void;
 
   @Builder
-  private subMenuBuilder(children: MobileMenuItem[]) {
+  private subMenuBuilder(children: MobileMenuItem[], singleSelection: boolean) {
     MobileMenuSubView({
       ui: this.ui,
       items: children,
+      singleSelection,
       colorMode: this.colorMode,
       onSelect: this.onSelect,
     });
   }
 
   @Builder
-  private customIconRow(item: MobileMenuItem) {
+  private customActionRow(item: MobileMenuItem, singleSelection: boolean) {
     Row({ space: 10 }) {
       if (item.svgPixelMap !== undefined) {
         Image(item.svgPixelMap)
@@ -146,8 +188,16 @@ struct MobileMenuSubView {
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1);
-      if (item.checked === true) {
-        Text("✓")
+      if (singleSelection) {
+        Text(item.checked === true ? "●" : "○")
+          .fontSize(14)
+          .fontColor(
+            item.checked === true ? $r("sys.color.font_emphasize") : $r("sys.color.font_secondary"),
+          );
+      } else if (item.checked !== undefined) {
+        Text(item.checked === true ? "✓" : "")
+          .width(16)
+          .textAlign(TextAlign.Center)
           .fontSize(15)
           .fontWeight(FontWeight.Medium)
           .fontColor($r("sys.color.font_emphasize"));
@@ -155,7 +205,8 @@ struct MobileMenuSubView {
     }
     .width("100%")
     .padding({ left: 12, right: 12, top: 10, bottom: 10 })
-    .alignItems(VerticalAlign.Center);
+    .alignItems(VerticalAlign.Center)
+    .opacity(item.disabled ? DISABLED_OPACITY : 1.0);
   }
 
   build() {
@@ -167,23 +218,27 @@ struct MobileMenuSubView {
           .contentFontColor($r("sys.color.font_secondary"));
       }
       ForEach(
-        flattenMenuGroups(this.items),
-        (group: MobileMenuItem[], groupIndex: number) => {
-          MenuItemGroup() {
+        flattenMenuGroups(this.items, this.singleSelection),
+        (group: FlattenedMenuGroup, groupIndex: number) => {
+          MenuItemGroup(group.header !== undefined ? { header: group.header } : undefined) {
             ForEach(
-              group,
+              group.items,
               (item: MobileMenuItem, index: number) => {
                 if (item.items.length > 0) {
                   MenuItem({
                     content: item.label,
                     builder: !item.disabled
                       ? (): void => {
-                          this.subMenuBuilder(item.items);
+                          this.subMenuBuilder(item.items, item.singleSelection);
                         }
                       : undefined,
-                  }).enabled(!item.disabled);
-                } else if (item.svgPixelMap !== undefined) {
-                  MenuItem(this.customIconRow(item))
+                  })
+                    .enabled(!item.disabled)
+                    .contentFontColor(
+                      item.destructive ? $r("sys.color.warning") : $r("sys.color.font_primary"),
+                    );
+                } else if (item.svgPixelMap !== undefined || group.singleSelection) {
+                  MenuItem(this.customActionRow(item, group.singleSelection))
                     .enabled(!item.disabled)
                     .onClick((): void => {
                       if (!item.disabled) {
@@ -213,11 +268,13 @@ struct MobileMenuSubView {
                     });
                 }
               },
-              (item: MobileMenuItem, index: number): string => menuItemKey(item, index),
+              (item: MobileMenuItem, index: number): string =>
+                menuItemKey(item, group.singleSelection, index),
             );
           };
         },
-        (_group: MobileMenuItem[], groupIndex: number): string => `mg:${groupIndex}`,
+        (group: FlattenedMenuGroup, groupIndex: number): string =>
+          `mg:${groupIndex}:${group.header ?? ""}:${group.singleSelection ? 1 : 0}`,
       );
     };
   }
@@ -230,6 +287,7 @@ function mobileMenuBuilder(params: MobileMenuContentParams) {
       ui: params.ui,
       title: params.title,
       items: params.items,
+      singleSelection: params.singleSelection,
       colorMode: params.colorMode,
       onSelect: params.onSelect,
     });
@@ -238,6 +296,8 @@ function mobileMenuBuilder(params: MobileMenuContentParams) {
 
 @ObservedV2
 class MenuButtonState {
+  @Trace widthVp: number = 0;
+  @Trace heightVp: number = 0;
   @Trace disabled: boolean = false;
   @Trace accessibilityLabel: string = "";
   @Trace accessibilityHint: string = "";
@@ -253,9 +313,10 @@ struct NativeMenuButtonView {
 
   build() {
     Stack()
-      .width("100%")
-      .height("100%")
+      .width(this.state.widthVp > 0 ? this.state.widthVp : "100%")
+      .height(this.state.heightVp > 0 ? this.state.heightVp : "100%")
       .backgroundColor(Color.Transparent)
+      .hitTestBehavior(HitTestMode.Block)
       .enabled(!this.state.disabled)
       .accessibilityText(this.state.accessibilityLabel)
       .accessibilityDescription(this.state.accessibilityHint)
@@ -272,13 +333,28 @@ function menuButtonBuilder(state: MenuButtonState) {
   NativeMenuButtonView({ state });
 }
 
+@ObservedV2
+class ContextMenuAnchorState {
+  @Trace widthVp: number = 0;
+  @Trace heightVp: number = 0;
+}
+
+@ComponentV2
+struct NativeContextMenuAnchorView {
+  @Require @Param state: ContextMenuAnchorState;
+
+  build() {
+    Stack()
+      .width(this.state.widthVp > 0 ? this.state.widthVp : "100%")
+      .height(this.state.heightVp > 0 ? this.state.heightVp : "100%")
+      .backgroundColor(Color.Transparent)
+      .hitTestBehavior(HitTestMode.None);
+  }
+}
+
 @Builder
-function contextMenuAnchorBuilder() {
-  Stack()
-    .width("100%")
-    .height("100%")
-    .backgroundColor(Color.Transparent)
-    .hitTestBehavior(HitTestMode.None);
+function contextMenuAnchorBuilder(state: ContextMenuAnchorState) {
+  NativeContextMenuAnchorView({ state });
 }
 
 abstract class BaseMobileMenu implements MobileMenuHost {
@@ -293,6 +369,7 @@ abstract class BaseMobileMenu implements MobileMenuHost {
   protected closed: boolean = false;
   protected lease?: MobileMenuLease = undefined;
   protected generation: number = 0;
+  private readonly closingLeases: Set<MobileMenuLease> = new Set<MobileMenuLease>();
 
   constructor(
     ui: UIContext,
@@ -326,18 +403,22 @@ abstract class BaseMobileMenu implements MobileMenuHost {
     raw: MobileMenuItemWire[],
     evicted: image.PixelMap[],
     keep: Set<string> = new Set(),
-    isRoot: boolean = true,
+    depth: number = 0,
   ): MobileMenuItem[] {
     const resolved: MobileMenuItem[] = [];
     const maxPx = this.iconPixelSize();
     for (const wire of raw) {
+      if (wire == null || typeof wire !== "object") {
+        continue;
+      }
       const svg = typeof wire.svg === "string" && wire.svg.length > 0 ? wire.svg : undefined;
       if (svg !== undefined) {
         keep.add(svg);
       }
-      const children = Array.isArray(wire.items)
-        ? this.resolveMenuItems(wire.items, evicted, keep, false)
-        : [];
+      const children =
+        depth + 1 < MAX_MENU_DEPTH && Array.isArray(wire.items)
+          ? this.resolveMenuItems(wire.items, evicted, keep, depth + 1)
+          : [];
       resolved.push({
         id: typeof wire.id === "string" ? wire.id : "",
         label: typeof wire.label === "string" ? wire.label : "",
@@ -350,9 +431,10 @@ abstract class BaseMobileMenu implements MobileMenuHost {
         destructive: wire.destructive === true,
         items: children,
         inline: wire.inline === true,
+        singleSelection: wire.singleSelection === true,
       });
     }
-    if (isRoot) {
+    if (depth === 0) {
       this.svgCache.forEach((pixelMap: image.PixelMap | null, key: string): void => {
         if (!keep.has(key)) {
           this.svgCache.delete(key);
@@ -397,6 +479,7 @@ abstract class BaseMobileMenu implements MobileMenuHost {
         ui: this.ui,
         title: this.title,
         items: this.items,
+        singleSelection: false,
         colorMode: this.colorMode,
         onSelect: (id: string): void => {
           const active = this.lease;
@@ -417,6 +500,7 @@ abstract class BaseMobileMenu implements MobileMenuHost {
       closed: false,
       selected: false,
       disappeared: false,
+      unmounted: false,
     };
     this.lease = lease;
     const options: MenuOptions = {
@@ -428,13 +512,16 @@ abstract class BaseMobileMenu implements MobileMenuHost {
       showInSubWindow: false,
       backgroundBlurStyleOptions: { colorMode: this.colorMode },
       onDisappear: (): void => {
+        lease.unmounted = true;
+        this.closingLeases.delete(lease);
+        const wasDisappeared = lease.disappeared;
         lease.disappeared = true;
         const selected = lease.selected;
         if (this.lease === lease) {
           this.lease = undefined;
         }
         this.disposeLeaseContent(lease);
-        if (!this.closed) {
+        if (!wasDisappeared && !this.closed) {
           this.onMenuDismissed(selected);
         }
       },
@@ -443,18 +530,23 @@ abstract class BaseMobileMenu implements MobileMenuHost {
       lease.opening = this.ui.getPromptAction().openMenu(content, { id: uniqueId }, options);
       this.onMenuOpened();
       lease.opening.catch((error: Error): void => {
+        lease.unmounted = true;
+        this.closingLeases.delete(lease);
+        const wasDisappeared = lease.disappeared;
         lease.disappeared = true;
         console.warn(`[NSH] mobile menu open failed: ${String(error)}`);
         if (this.lease === lease) {
           this.lease = undefined;
         }
         this.disposeLeaseContent(lease);
-        if (!this.closed) {
+        if (!wasDisappeared && !this.closed) {
           this.onMenuDismissed(false);
         }
       });
       return true;
     } catch (error) {
+      lease.unmounted = true;
+      this.closingLeases.delete(lease);
       lease.disappeared = true;
       console.warn(`[NSH] mobile menu open threw: ${String(error)}`);
       if (this.lease === lease) {
@@ -481,15 +573,34 @@ abstract class BaseMobileMenu implements MobileMenuHost {
     if (this.lease === lease) {
       this.lease = undefined;
     }
+    if (!lease.unmounted) {
+      this.closingLeases.add(lease);
+    }
     lease.opening
       .then((): Promise<void> =>
-        lease.disappeared
+        lease.disappeared || lease.unmounted
           ? Promise.resolve()
           : this.ui.getPromptAction().closeMenu(lease.content),
       )
       .catch((): void => {})
       .finally((): void => {
-        this.disposeLeaseContent(lease);
+        const wasDisappeared = lease.disappeared;
+        lease.disappeared = true;
+        if (!wasDisappeared && !this.closed) {
+          this.onMenuDismissed(lease.selected);
+        }
+        if (lease.unmounted) {
+          this.closingLeases.delete(lease);
+          this.disposeLeaseContent(lease);
+        } else {
+          setTimeout((): void => {
+            if (!lease.unmounted) {
+              lease.unmounted = true;
+              this.closingLeases.delete(lease);
+              this.disposeLeaseContent(lease);
+            }
+          }, 350);
+        }
       });
   }
 
@@ -500,6 +611,67 @@ abstract class BaseMobileMenu implements MobileMenuHost {
     try {
       lease.content.dispose();
     } catch {}
+  }
+
+  testIsOpen(): boolean {
+    return (
+      !this.closed &&
+      this.lease !== undefined &&
+      !this.lease.closed &&
+      !this.lease.disappeared
+    );
+  }
+
+  testIsAnimating(): boolean {
+    return !this.closed && this.closingLeases.size > 0;
+  }
+
+  testChooseItem(path: string[]): string | null {
+    const active = this.lease;
+    if (!this.testIsOpen() || active === undefined) {
+      return "no context menu is open";
+    }
+    if (path.length === 0) {
+      return "menu item path is empty";
+    }
+    let level: MobileMenuItem[] = this.items;
+    for (let i = 0; i < path.length; i++) {
+      const target = path[i];
+      const entries = visibleLevelEntries(level);
+      const found = entries.find(
+        (entry: MobileMenuItem): boolean => !entry.disabled && entry.label === target,
+      );
+      if (found === undefined) {
+        const labels = entries
+          .filter((entry: MobileMenuItem): boolean => !entry.disabled)
+          .map((entry: MobileMenuItem): string => entry.label);
+        return `the menu has no item ${JSON.stringify(target)}; it shows: ${labels.join(", ")}`;
+      }
+      if (i + 1 < path.length) {
+        if (found.items.length === 0) {
+          return `menu item ${JSON.stringify(target)} is not a submenu`;
+        }
+        level = found.items;
+      } else {
+        if (found.items.length > 0) {
+          return `menu item ${JSON.stringify(target)} is a submenu`;
+        }
+        active.selected = true;
+        this.onMenuSelected(found.id);
+        this.closeLease(active);
+        return null;
+      }
+    }
+    return "no context menu is open";
+  }
+
+  testClose(): boolean {
+    const active = this.lease;
+    if (!this.testIsOpen() || active === undefined) {
+      return false;
+    }
+    this.closeLease(active);
+    return true;
   }
 
   setColorMode(colorMode: ThemeColorMode): void {
@@ -518,6 +690,7 @@ abstract class BaseMobileMenu implements MobileMenuHost {
     this.closed = true;
     this.mounted?.delete(this);
     this.closePopup();
+    this.closingLeases.clear();
     this.svgCache.forEach((pixelMap: image.PixelMap | null): void => {
       if (pixelMap !== null) {
         pixelMap.release().catch((): void => {});
@@ -547,6 +720,13 @@ export class NativeMenuButton extends BaseMobileMenu {
     this.builder = new BuilderNode<[MenuButtonState]>(ui);
     this.builder.build(wrapBuilder(menuButtonBuilder), this.state);
     this.node = this.builder.getFrameNode()!;
+  }
+
+  setSize(width: number, height: number): void {
+    if (!this.closed && Number.isFinite(width) && Number.isFinite(height)) {
+      this.state.widthVp = Math.max(0, width);
+      this.state.heightVp = Math.max(0, height);
+    }
   }
 
   protected anchorFrameNode(): FrameNode | null {
@@ -611,8 +791,10 @@ export class NativeMenuButton extends BaseMobileMenu {
 
 export class NativeContextMenu extends BaseMobileMenu {
   readonly node: FrameNode;
-  private readonly builder: BuilderNode<[]>;
+  private readonly builder: BuilderNode<[ContextMenuAnchorState]>;
+  private readonly anchorState: ContextMenuAnchorState = new ContextMenuAnchorState();
   private isOpenRequested: boolean = false;
+  private touchAt?: MobileMenuPoint = undefined;
 
   constructor(
     ui: UIContext,
@@ -621,9 +803,16 @@ export class NativeContextMenu extends BaseMobileMenu {
     colorMode: ThemeColorMode = ThemeColorMode.SYSTEM,
   ) {
     super(ui, context, mounted, colorMode);
-    this.builder = new BuilderNode<[]>(ui);
-    this.builder.build(wrapBuilder(contextMenuAnchorBuilder));
+    this.builder = new BuilderNode<[ContextMenuAnchorState]>(ui);
+    this.builder.build(wrapBuilder(contextMenuAnchorBuilder), this.anchorState);
     this.node = this.builder.getFrameNode()!;
+  }
+
+  setSize(width: number, height: number): void {
+    if (!this.closed && Number.isFinite(width) && Number.isFinite(height)) {
+      this.anchorState.widthVp = Math.max(0, width);
+      this.anchorState.heightVp = Math.max(0, height);
+    }
   }
 
   protected anchorFrameNode(): FrameNode | null {
@@ -631,7 +820,7 @@ export class NativeContextMenu extends BaseMobileMenu {
   }
 
   protected onMenuOpened(): void {
-    this.context.emit?.("open", "longPress");
+    this.context.emit?.("open", this.touchAt !== undefined ? "touch" : "longPress");
   }
 
   protected onMenuSelected(id: string): void {
@@ -643,6 +832,45 @@ export class NativeContextMenu extends BaseMobileMenu {
     this.isOpenRequested = false;
     if (!selected) {
       this.context.emit?.("close", null);
+    }
+  }
+
+  private parsePoint(raw: ESObject): MobileMenuPoint | undefined {
+    if (raw == null || typeof raw !== "object") {
+      return undefined;
+    }
+    const candidate = raw as MobileMenuPoint;
+    if (
+      typeof candidate.x === "number" &&
+      Number.isFinite(candidate.x) &&
+      typeof candidate.y === "number" &&
+      Number.isFinite(candidate.y)
+    ) {
+      return { x: candidate.x, y: candidate.y };
+    }
+    return undefined;
+  }
+
+  private computeAnchorOffset(): MobileMenuPoint | undefined {
+    const at = this.touchAt;
+    if (at === undefined || at.x === undefined || at.y === undefined) {
+      return undefined;
+    }
+    try {
+      const winPos = this.node.getPositionToWindow();
+      const pxSize = this.node.getMeasuredSize();
+      const widthVp = this.ui.px2vp(pxSize.width);
+      const heightVp = this.ui.px2vp(pxSize.height);
+      if (!Number.isFinite(widthVp) || !Number.isFinite(heightVp) || heightVp <= 64) {
+        return undefined;
+      }
+      const localX = Math.max(0, Math.min(widthVp, at.x - winPos.x));
+      const localY = Math.max(0, Math.min(heightVp, at.y - winPos.y));
+      // `Placement.BottomLeft` anchors at `(winPos.x, winPos.y + heightVp)`; shift up
+      // so tall triggers drop the menu right beneath the held touch point.
+      return { x: localX, y: localY - heightVp + 4 };
+    } catch {
+      return undefined;
     }
   }
 
@@ -674,6 +902,7 @@ export class NativeContextMenu extends BaseMobileMenu {
           }
           break;
         case "at":
+          this.touchAt = change.removed ? undefined : this.parsePoint(change.value);
           break;
         case "open":
           this.isOpenRequested = !change.removed && change.value === true;
@@ -683,8 +912,7 @@ export class NativeContextMenu extends BaseMobileMenu {
     this.releaseEvicted(evicted);
 
     if (this.isOpenRequested && !prevOpen) {
-      // Let ArkUI finish mounting/laying out the anchor node if open arrives on first batch.
-      if (!this.openPopup()) {
+      if (!this.openPopup(this.computeAnchorOffset())) {
         this.isOpenRequested = false;
         this.context.emit?.("close", null);
       }

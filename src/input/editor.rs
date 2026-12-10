@@ -5,8 +5,8 @@ use std::{
 };
 
 use nsh_core::{
-    AutoCapitalize, EventKind, EventPayload, InputConfig, KeyboardType, PayloadValue,
-    ReturnKeyType, SubmitBehavior, TextAlign,
+    EventKind, EventPayload, InputConfig, KeyboardType, PayloadValue, ReturnKeyType,
+    SubmitBehavior, TextAlign,
 };
 use ohos_arkui_binding::{
     api::node_custom_event::NodeCustomEvent, component::attribute::ArkUICommonAttribute,
@@ -295,6 +295,7 @@ impl Input {
                     event.text,
                     event.html,
                     event.files,
+                    event.pasted_files,
                     event.image,
                     event
                         .image_too_large
@@ -651,6 +652,11 @@ impl Input {
             let win = owner.key_window_id();
             (win != nsh_core::ROOT_ID).then_some(win)
         };
+        let (auto_correct, capitalize) = super::editor_state::resolve_input_typing_flags(&config);
+        let font_feature = super::editor_state::format_font_features(
+            config.style.font_feature_settings,
+            config.style.font_variant,
+        );
         owner.editor_update(EditorSettings {
             below_viewport: false,
             accessibility: Some(EditorAccessibility {
@@ -678,6 +684,8 @@ impl Input {
             font_size: config.style.font_size.0 as f64,
             font_weight: config.style.font_weight as u32,
             font_family: editor_font_family(config.style.font_family),
+            font_feature,
+            letter_spacing: config.style.letter_spacing.0 as f64,
             italic: config.style.italic,
             color: argb(config.style.color),
             placeholder_color: argb(config.placeholder_color.unwrap_or(config.style.color)),
@@ -691,7 +699,7 @@ impl Input {
             }),
             selection_color: argb(selection),
             editable: config.editable,
-            auto_correct: config.auto_correct,
+            auto_correct,
             report_paste: config.paste_behavior == nsh_core::PasteBehavior::Report,
             listens_paste: owner.interaction.mask().contains(EventKind::Paste),
             paste_max_size: config.paste_max_size.map(|m| m as f64),
@@ -705,12 +713,7 @@ impl Input {
                 _ => 0,
             },
             rtl: config.rtl,
-            capitalize: match config.auto_capitalize {
-                AutoCapitalize::None => 0,
-                AutoCapitalize::Words => 1,
-                AutoCapitalize::Sentences => 2,
-                AutoCapitalize::Characters => 3,
-            },
+            capitalize,
             keyboard: keyboard.to_owned(),
             enter_key: enter.to_owned(),
             blur_on_submit: config.submit() == SubmitBehavior::BlurAndSubmit,
@@ -868,6 +871,7 @@ impl Input {
         text: String,
         html: Option<String>,
         files: Option<String>,
+        pasted_files: Option<String>,
         image: Option<String>,
         image_too_large: Option<u64>,
         _report_only: bool,
@@ -899,6 +903,7 @@ impl Input {
             text.clone(),
             html,
             files,
+            pasted_files,
             image,
             image_too_large,
             paste_max_size,
@@ -1000,6 +1005,7 @@ fn build_paste_event(
     text: String,
     html: Option<String>,
     files: Option<String>,
+    pasted_files: Option<String>,
     image: Option<String>,
     image_too_large: Option<u64>,
     paste_max_size: Option<u64>,
@@ -1014,6 +1020,7 @@ fn build_paste_event(
             .map(str::to_owned)
             .collect();
     }
+    super::editor_state::populate_pasted_files(&mut paste, pasted_files.as_deref(), paste_max_size);
     if let Some(image) = image {
         let encoded = image
             .strip_prefix("data:image/png;base64,")

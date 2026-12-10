@@ -121,6 +121,7 @@ pub(crate) enum Message {
         text: String,
         html: Option<String>,
         files: Option<String>,
+        pasted_files: Option<String>,
         image: Option<String>,
         image_too_large: Option<u64>,
         report_only: bool,
@@ -593,6 +594,7 @@ impl State {
                 text,
                 html,
                 files,
+                pasted_files,
                 image,
                 image_too_large,
                 report_only,
@@ -602,6 +604,7 @@ impl State {
                 text,
                 html,
                 files,
+                pasted_files,
                 image,
                 image_too_large,
                 report_only,
@@ -1964,6 +1967,18 @@ impl Runtime {
             .as_ref()
             .ok_or("the test app has no mounted views")?
             .test_paste(content)
+    }
+    #[cfg(feature = "dev")]
+    pub(crate) fn test_step(
+        &self,
+        step: nsh_dev::protocol::TestStep,
+    ) -> std::result::Result<serde_json::Value, String> {
+        let mut state = self.state.try_borrow_mut().map_err(|e| e.to_string())?;
+        state
+            .mounter
+            .as_mut()
+            .ok_or("the test app has no mounted views")?
+            .test_step(step)
     }
     pub(crate) fn resize(&self, size: Size) -> napi_ohos::Result<()> {
         let mut state = self.state.try_borrow_mut().map_err(reentry)?;

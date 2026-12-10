@@ -290,9 +290,10 @@ impl Clipboard {
                 Some((node_id, report_only, paste_max_size, expected_edit_gen)),
                 |board, _| board.has_data(),
                 move |data, d| {
-                    let text = extract_plain_text(data).unwrap_or_default();
-                    let html = extract_html(data);
                     let uris = extract_file_uris(data);
+                    let text =
+                        extract_plain_text_for_paste(data, !uris.is_empty()).unwrap_or_default();
+                    let html = extract_html(data);
                     let files = (!uris.is_empty()).then(|| uris.join("\n"));
                     let (image, image_too_large) = match extract_first_pixelmap(data)
                         .and_then(|pm| pack_pixelmap_png_limited(&pm, max_bytes).ok())
@@ -312,6 +313,7 @@ impl Clipboard {
                             text,
                             html,
                             files,
+                            pasted_files: None,
                             image,
                             image_too_large,
                             report_only,
@@ -512,6 +514,36 @@ fn pack_pixelmap_png_limited(pixel_map: &PixelMap, max_bytes: usize) -> Result<P
         }
     }
     Ok(PackedPng::TooLarge(max_buf))
+}
+
+fn extract_plain_text_for_paste(data: &mut UdmfData, has_file_uris: bool) -> Option<String> {
+    if !has_file_uris {
+        return extract_plain_text(data);
+    }
+    // Skip file-URI records so a copied `.csv`/`.txt` file arrives in `PasteEvent.files`
+    // rather than having its text/URI coerced into `PasteEvent.text` (`#4638`).
+    data.records().ok()?.into_iter().find_map(|record| {
+        if record
+            .file_uri()
+            .ok()
+            .and_then(|u| u.file_uri().ok())
+            .is_some_and(|uri| uri.starts_with("file:"))
+        {
+            return None;
+        }
+        record
+            .plain_text()
+            .ok()
+            .and_then(|p| p.get_content().ok())
+            .filter(|t| !t.is_empty())
+            .or_else(|| {
+                record
+                    .html()
+                    .ok()
+                    .and_then(|h| h.get_primary_content().ok())
+                    .filter(|t| !t.is_empty())
+            })
+    })
 }
 
 fn extract_plain_text(data: &mut UdmfData) -> Option<String> {

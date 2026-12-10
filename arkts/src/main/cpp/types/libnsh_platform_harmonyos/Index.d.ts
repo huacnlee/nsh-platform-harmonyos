@@ -64,6 +64,7 @@ export interface EditorEvent {
   height: number
   html?: string
   files?: string
+  pastedFiles?: string
   image?: string
   imageTooLarge?: number
 }
@@ -107,6 +108,8 @@ export interface EditorSettings {
   fontSize: number
   fontWeight: number
   fontFamily?: string
+  fontFeature?: string
+  letterSpacing: number
   italic: boolean
   color: number
   placeholderColor: number
@@ -406,10 +409,21 @@ export interface SystemEvent {
   height?: number
   tooLarge?: number
   files?: string
+  pastedFiles?: string
   error?: string
   code?: string
   phase?: string
   final?: boolean
+}
+
+/** Rasterized premultiplied RGBA8888 bitmap for an inline SVG tab icon. */
+export interface TabSvgIcon {
+  /** Raster width in physical pixels. */
+  width: number
+  /** Raster height in physical pixels. */
+  height: number
+  /** Premultiplied RGBA8888 pixel bytes (`width * height * 4`). */
+  pixels: Uint8Array
 }
 
 export interface TextureInsets {
@@ -541,6 +555,8 @@ export declare function nshEditorPlanEdit(targetId: number, current: string, sta
 
 export declare function nshEditorPlanReplace(targetId: number, previous: string, candidate: string): EditorPlannedEdit
 
+export declare function nshMemoryPressure(sessionId: number, level: number): void
+
 export declare function nshOpenUrlResult(sessionId: number, openId: number, opened: boolean): void
 
 export declare function nshPickImagesResult(sessionId: number, pickId: number, files: Array<PickedDescriptor>): void
@@ -556,8 +572,6 @@ export declare function nshRunUiTask(sessionId: number, taskId: number, uiContex
 export declare function nshServiceEvent(sessionId: number, key: number, value: SystemEvent): void
 
 export declare function nshSetLifecycle(sessionId: number, lifecycle: string): void
-
-export declare function nshMemoryPressure(sessionId: number, level: number): void
 
 export declare function nshSpeechEvent(sessionId: number, key: number, value: SystemEvent): void
 
@@ -789,12 +803,6 @@ export declare class NshTrust {
   openResource(name: string, uiContext?: import('@ohos.arkui.UIContext').UIContext): Promise<NshPackage>
 }
 
-export interface TabSvgIcon {
-  width: number
-  height: number
-  pixels: Uint8Array
-}
-
 /** Native callback ownership for the system tab bar, scoped to its surface load. */
 export declare class TabBarContext {
   /** The built-in NSH component requested by the engine. */
@@ -809,6 +817,9 @@ export declare class TabBarContext {
   height(height: number): void
   /** Reports a named native event from a built-in mobile component (`open`, `select`, `close`). */
   emit(name: string, data: any): void
-  /** Rasterizes an inline SVG document into premultiplied RGBA8888 pixels fitted inside a `maxPx` square. */
+  /**
+  * Rasterizes an inline SVG document into premultiplied RGBA8888 pixels fitted
+  * inside a `max_px` square for the tab bar's 24 vp icon slot.
+  */
   rasterizeSvg(markup: string, maxPx: number): TabSvgIcon | null
 }

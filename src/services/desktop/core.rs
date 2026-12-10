@@ -235,6 +235,47 @@ pub(crate) fn parse_role(name: &str) -> Option<MenuRole> {
     })
 }
 
+/// Resolves an enabled leaf action `(id, role)` along `path` in a serialized desktop popup menu.
+#[cfg_attr(not(any(test, feature = "dev")), allow(dead_code))]
+pub(crate) fn find_wire_menu_item_by_path(
+    items: &[WireMenuItem],
+    path: &[String],
+) -> Result<(u32, Option<MenuRole>), String> {
+    if path.is_empty() {
+        return Err("menu item path is empty".into());
+    }
+    let mut level = items;
+    for (idx, target) in path.iter().enumerate() {
+        let found = level
+            .iter()
+            .find(|item| item.kind != "separator" && item.enabled && item.label == *target);
+        let Some(found) = found else {
+            let labels: Vec<&str> = level
+                .iter()
+                .filter(|item| item.kind != "separator" && item.enabled)
+                .map(|item| item.label.as_str())
+                .collect();
+            return Err(format!(
+                "the menu has no item {target:?}; it shows: {}",
+                labels.join(", ")
+            ));
+        };
+        if idx + 1 < path.len() {
+            if found.kind != "submenu" || found.items.is_empty() {
+                return Err(format!("menu item {target:?} is not a submenu"));
+            }
+            level = &found.items;
+        } else {
+            if found.kind == "submenu" {
+                return Err(format!("menu item {target:?} is a submenu"));
+            }
+            let role = found.role.as_deref().and_then(parse_role);
+            return Ok((found.id, role));
+        }
+    }
+    Err("no context menu is open".into())
+}
+
 /// Serialized menu item crossed to `NativeDesktop.ets` as JSON.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -3122,5 +3163,53 @@ mod tests {
             parse_desktop_event("system-quit-timeout", r#"{"token":5}"#),
             Some(DesktopEvent::SystemQuitTimeout { token: 5 })
         );
+    }
+
+    #[test]
+    fn find_wire_menu_item_by_path_resolves_nested_actions_and_reports_missing_labels() {
+        let items = vec![
+            WireMenuItem {
+                kind: "item".into(),
+                id: 10,
+                label: "Copy".into(),
+                enabled: true,
+                checked: None,
+                shortcut: None,
+                role: Some("copy".into()),
+                destructive: false,
+                items: Vec::new(),
+            },
+            WireMenuItem {
+                kind: "submenu".into(),
+                id: 0,
+                label: "Share".into(),
+                enabled: true,
+                checked: None,
+                shortcut: None,
+                role: None,
+                destructive: false,
+                items: vec![WireMenuItem {
+                    kind: "item".into(),
+                    id: 22,
+                    label: "Mail".into(),
+                    enabled: true,
+                    checked: None,
+                    shortcut: None,
+                    role: None,
+                    destructive: false,
+                    items: Vec::new(),
+                }],
+            },
+        ];
+        assert_eq!(
+            find_wire_menu_item_by_path(&items, &["Copy".into()]),
+            Ok((10, Some(MenuRole::Copy)))
+        );
+        assert_eq!(
+            find_wire_menu_item_by_path(&items, &["Share".into(), "Mail".into()]),
+            Ok((22, None))
+        );
+        let err = find_wire_menu_item_by_path(&items, &["Missing".into()]).unwrap_err();
+        assert!(err.contains("Copy, Share"), "err={err}");
     }
 }

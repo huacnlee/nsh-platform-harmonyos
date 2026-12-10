@@ -203,6 +203,8 @@ mod ohos {
         pub(crate) quit_requests: super::core::QuitRequests,
         pub(crate) popup_generation: u32,
         pub(crate) popup_open: bool,
+        #[cfg(feature = "dev")]
+        pub(crate) popup_items: Vec<super::core::WireMenuItem>,
         pub(crate) close_on_press: bool,
         pub(crate) selection_menu_target: Option<nsh_core::NodeId>,
         pub(crate) hosted_main_window: Option<nsh_core::NodeId>,
@@ -228,6 +230,8 @@ mod ohos {
                 quit_requests: super::core::QuitRequests::default(),
                 popup_generation: 0,
                 popup_open: false,
+                #[cfg(feature = "dev")]
+                popup_items: Vec::new(),
                 close_on_press: true,
                 selection_menu_target: None,
                 hosted_main_window: None,

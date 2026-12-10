@@ -467,7 +467,17 @@ impl State {
                             content.html = html;
                             content.files = files
                                 .into_iter()
-                                .map(|f| nsh_core::PastedFile::new(f.name, f.mime, f.data))
+                                .map(|f| {
+                                    let mime = if f.mime.is_empty()
+                                        || f.mime == "application/octet-stream"
+                                    {
+                                        crate::input::editor_state::infer_paste_mime(&f.name)
+                                            .to_owned()
+                                    } else {
+                                        f.mime
+                                    };
+                                    nsh_core::PastedFile::new(f.name, mime, f.data)
+                                })
                                 .collect();
                             content.uris = uris;
                             self.phase
@@ -492,10 +502,11 @@ impl State {
                                 .map_err(|e| e.to_string())?;
                             Ok(serde_json::Value::Null)
                         }
-                        _ => Err(
-                            "this surface answers scene queries; test input is injected by hdc"
-                                .into(),
-                        ),
+                        other => self
+                            .phase
+                            .runtime()
+                            .ok_or("the test app has not started")?
+                            .test_step(other),
                     }
                 })();
                 let outcome = match result {

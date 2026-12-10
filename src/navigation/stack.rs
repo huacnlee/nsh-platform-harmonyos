@@ -243,7 +243,11 @@ impl Screen {
         }
     }
     pub(crate) fn configure(&self, config: ScreenConfig) -> Result<()> {
+        let backdrop_changed = self.config.borrow().content_background != config.content_background;
         *self.config.borrow_mut() = config;
+        if backdrop_changed && let Some(owner) = self.owner.upgrade() {
+            owner.restore_style()?;
+        }
         if self.insets.get().is_some() {
             self.update(self.has_back.get())?;
         }

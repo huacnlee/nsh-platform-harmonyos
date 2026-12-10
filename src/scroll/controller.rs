@@ -553,6 +553,50 @@ impl Scroller {
     pub(crate) fn content_inset(&self) -> nsh_core::EdgeInsets {
         self.behavior.borrow().content_inset
     }
+    #[cfg(feature = "dev")]
+    pub(crate) fn test_scroll_room(&self, horizontal: bool) -> Option<[f32; 2]> {
+        let behavior = self.behavior.borrow();
+        if !behavior.enabled
+            || self.blocked.get()
+            || (horizontal != self.horizontal.get() && !behavior.zooms())
+        {
+            return Some([0.0, 0.0]);
+        }
+        let size = self.size.get();
+        let viewport = self.viewport_size.get();
+        let (length, view_len, lead, trail) = if horizontal {
+            (
+                size.width,
+                viewport.width,
+                behavior.content_inset.left.0,
+                behavior.content_inset.right.0,
+            )
+        } else {
+            (
+                size.height,
+                viewport.height,
+                behavior.content_inset.top.0,
+                self.effective_bottom_inset(),
+            )
+        };
+        let max = super::motion::native_max_offset(length, self.zoom.get(), view_len, lead, trail);
+        let raw = if horizontal {
+            self.effective_native_offset().0
+        } else {
+            self.effective_native_offset().1
+        };
+        let current = raw.clamp(0.0, max);
+        Some([current.max(0.0), (max - current).max(0.0)])
+    }
+    #[cfg(feature = "dev")]
+    pub(crate) fn test_scroll_insets(&self, horizontal: bool) -> [f32; 2] {
+        let inset = self.behavior.borrow().content_inset;
+        if horizontal {
+            [inset.left.0.max(0.0), inset.right.0.max(0.0)]
+        } else {
+            [inset.top.0.max(0.0), self.effective_bottom_inset().max(0.0)]
+        }
+    }
     fn effective_bottom_inset(&self) -> f32 {
         self.behavior.borrow().content_inset.bottom.0 + self.keyboard_bottom_inset.get()
     }
