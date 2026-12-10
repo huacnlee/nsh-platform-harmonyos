@@ -1,3 +1,5 @@
+import { common2D, drawing } from "@kit.ArkGraphics2D";
+import { resourceManager } from "@kit.LocalizationKit";
 import { BuilderNode, FrameNode } from "@ohos.arkui.node";
 import { UIContext } from "@ohos.arkui.UIContext";
 import image from "@ohos.multimedia.image";
@@ -43,6 +45,188 @@ interface TabProperty {
   removed: boolean;
 }
 
+const NAMED_CSS_COLORS: Map<string, number> = new Map<string, number>([
+  ["red", 0xffff0000],
+  ["green", 0xff008000],
+  ["blue", 0xff0000ff],
+  ["white", 0xffffffff],
+  ["black", 0xff000000],
+  ["orange", 0xffffa500],
+  ["yellow", 0xffffff00],
+  ["purple", 0xff800080],
+  ["pink", 0xffffc0cb],
+  ["cyan", 0xff00ffff],
+  ["gray", 0xff808080],
+  ["grey", 0xff808080],
+  ["transparent", 0x00000000],
+]);
+
+const COLOR_FILTER_CACHE: Map<number, drawing.ColorFilter> = new Map();
+
+function clampByte(value: number): number {
+  if (!Number.isFinite(value)) {
+    return 0;
+  }
+  return Math.max(0, Math.min(255, Math.round(value)));
+}
+
+function parseRgbChannel(token: string): number | undefined {
+  const trimmed = token.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  if (trimmed.endsWith("%")) {
+    const pct = Number.parseFloat(trimmed.slice(0, -1));
+    if (!Number.isFinite(pct)) {
+      return undefined;
+    }
+    return clampByte((pct / 100.0) * 255.0);
+  }
+  const num = Number.parseFloat(trimmed);
+  return Number.isFinite(num) ? clampByte(num) : undefined;
+}
+
+function parseAlphaChannel(token: string): number | undefined {
+  const trimmed = token.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  if (trimmed.endsWith("%")) {
+    const pct = Number.parseFloat(trimmed.slice(0, -1));
+    if (!Number.isFinite(pct)) {
+      return undefined;
+    }
+    return clampByte((pct / 100.0) * 255.0);
+  }
+  const num = Number.parseFloat(trimmed);
+  if (!Number.isFinite(num)) {
+    return undefined;
+  }
+  return num <= 1.0 ? clampByte(num * 255.0) : clampByte(num);
+}
+
+function parseCssColorArgb(raw: string): number | undefined {
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  const named = NAMED_CSS_COLORS.get(trimmed);
+  if (named !== undefined) {
+    return named >>> 0;
+  }
+  if (trimmed.startsWith("#")) {
+    const hex = trimmed.slice(1);
+    if (!/^[0-9a-f]+$/.test(hex)) {
+      return undefined;
+    }
+    if (hex.length === 3 || hex.length === 4) {
+      const r = Number.parseInt(hex[0] + hex[0], 16);
+      const g = Number.parseInt(hex[1] + hex[1], 16);
+      const b = Number.parseInt(hex[2] + hex[2], 16);
+      const a = hex.length === 4 ? Number.parseInt(hex[3] + hex[3], 16) : 0xff;
+      return (((a & 0xff) << 24) | ((r & 0xff) << 16) | ((g & 0xff) << 8) | (b & 0xff)) >>> 0;
+    }
+    if (hex.length === 6 || hex.length === 8) {
+      const r = Number.parseInt(hex.slice(0, 2), 16);
+      const g = Number.parseInt(hex.slice(2, 4), 16);
+      const b = Number.parseInt(hex.slice(4, 6), 16);
+      const a = hex.length === 8 ? Number.parseInt(hex.slice(6, 8), 16) : 0xff;
+      return (((a & 0xff) << 24) | ((r & 0xff) << 16) | ((g & 0xff) << 8) | (b & 0xff)) >>> 0;
+    }
+    return undefined;
+  }
+  const fnMatch = /^rgba?\(\s*([^)]+)\s*\)$/.exec(trimmed);
+  if (fnMatch) {
+    const body = fnMatch[1];
+    let channels: string[];
+    let alphaPart: string | undefined = undefined;
+    if (body.includes(",")) {
+      channels = body.split(",").map((part: string): string => part.trim());
+      if (channels.length === 4) {
+        alphaPart = channels[3];
+        channels = channels.slice(0, 3);
+      }
+    } else {
+      const slashIdx = body.indexOf("/");
+      const rgbStr = slashIdx >= 0 ? body.slice(0, slashIdx).trim() : body;
+      alphaPart = slashIdx >= 0 ? body.slice(slashIdx + 1).trim() : undefined;
+      channels = rgbStr.split(/\s+/).filter((part: string): boolean => part.length > 0);
+    }
+    if (channels.length !== 3) {
+      return undefined;
+    }
+    const r = parseRgbChannel(channels[0]);
+    const g = parseRgbChannel(channels[1]);
+    const b = parseRgbChannel(channels[2]);
+    const a = alphaPart !== undefined ? parseAlphaChannel(alphaPart) : 0xff;
+    if (r === undefined || g === undefined || b === undefined || a === undefined) {
+      return undefined;
+    }
+    return (((a & 0xff) << 24) | ((r & 0xff) << 16) | ((g & 0xff) << 8) | (b & 0xff)) >>> 0;
+  }
+  return undefined;
+}
+
+function argbToCommon2DColor(argb: number): common2D.Color {
+  const normalized = argb >>> 0;
+  return {
+    alpha: (normalized >>> 24) & 0xff,
+    red: (normalized >>> 16) & 0xff,
+    green: (normalized >>> 8) & 0xff,
+    blue: normalized & 0xff,
+  };
+}
+
+function colorFilterForArgb(argb: number): drawing.ColorFilter {
+  const key = argb >>> 0;
+  const cached = COLOR_FILTER_CACHE.get(key);
+  if (cached !== undefined) {
+    return cached;
+  }
+  if (COLOR_FILTER_CACHE.size >= 64) {
+    COLOR_FILTER_CACHE.clear();
+  }
+  const filter = drawing.ColorFilter.createBlendModeColorFilter(
+    argbToCommon2DColor(key),
+    drawing.BlendMode.SRC_IN,
+  );
+  COLOR_FILTER_CACHE.set(key, filter);
+  return filter;
+}
+
+function isImageSource(sym: string): boolean {
+  const clean = sym.split(/[?#]/)[0].toLowerCase();
+  if (
+    sym.startsWith("/") ||
+    sym.includes("://") ||
+    sym.startsWith("data:") ||
+    sym.startsWith("file:")
+  ) {
+    return true;
+  }
+  return (
+    clean.endsWith(".png") ||
+    clean.endsWith(".jpg") ||
+    clean.endsWith(".jpeg") ||
+    clean.endsWith(".webp") ||
+    clean.endsWith(".gif") ||
+    clean.endsWith(".bmp") ||
+    clean.endsWith(".svg")
+  );
+}
+
+function symbolResource(sym: string): Resource {
+  const cleanName = sym.startsWith("sys.symbol.") ? sym.slice("sys.symbol.".length) : sym;
+  const res: Resource = {
+    id: -1,
+    type: 40000,
+    params: [`sys.symbol.${cleanName}`],
+    bundleName: "",
+    moduleName: "",
+  };
+  return res;
+}
+
 @ObservedV2
 class TabSettings {
   @Trace items: TabItem[] = [];
@@ -51,6 +235,8 @@ class TabSettings {
   pushHidden: boolean = false;
   @Trace hidden: boolean = false;
   @Trace tint?: string;
+  @Trace selectedArgb: number = 0xff0a59f7;
+  @Trace unselectedArgb: number = 0x99000000;
   @Trace colorMode: ThemeColorMode = ThemeColorMode.SYSTEM;
   readonly controller: TabsController;
   change: (index: number) => void;
@@ -91,63 +277,95 @@ function hasResolvedIcon(item: TabItem, selected: boolean): boolean {
   return resolvedPixelMap(item, selected) !== undefined || resolvedSymbol(item, selected) !== undefined;
 }
 
-@Builder
-function tabIcon(item: TabItem, selected: boolean, tint?: string) {
-  if (resolvedPixelMap(item, selected) !== undefined) {
-    Image(resolvedPixelMap(item, selected)!)
-      .width(24)
-      .height(24)
-      .objectFit(ImageFit.Contain)
-      .renderMode(ImageRenderMode.Template)
-      .fillColor(
-        selected ? (tint ?? $r("sys.color.icon_emphasize")) : $r("sys.color.icon_secondary"),
-      );
-  } else if (resolvedSymbol(item, selected) !== undefined) {
-    Image(resolvedSymbol(item, selected)!)
-      .width(24)
-      .height(24)
-      .objectFit(ImageFit.Contain)
-      .fillColor(
-        selected ? (tint ?? $r("sys.color.icon_emphasize")) : $r("sys.color.icon_secondary"),
-      );
-  }
-}
-
-@Builder
-function tabBadge(item: TabItem, selected: boolean, tint?: string) {
-  if (hasResolvedIcon(item, selected)) {
-    tabIcon(item, selected, tint);
-  } else {
-    Text(item.title)
-      .fontSize(12)
-      .fontWeight(selected ? FontWeight.Medium : FontWeight.Regular)
-      .fontColor(
-        selected ? (tint ?? $r("sys.color.font_emphasize")) : $r("sys.color.font_secondary"),
-      )
-      .maxLines(1)
-      .textOverflow({ overflow: TextOverflow.Ellipsis })
-      .padding({
-        left: item.badge !== undefined && item.badge.length > 0 ? 16 : 10,
-        right: item.badge !== undefined && item.badge.length > 0 ? 16 : 10,
-        top: 4,
-        bottom: 4,
-      });
-  }
-}
-
 @ComponentV2
-struct NativeTabBarView {
+struct TabBarItemView {
+  @Require @Param item: TabItem;
+  @Require @Param index: number;
   @Require @Param settings: TabSettings;
 
+  private isSelected(): boolean {
+    return this.settings.selected === this.index;
+  }
+
+  private currentPixelMap(): image.PixelMap | undefined {
+    return resolvedPixelMap(this.item, this.isSelected());
+  }
+
+  private currentSymbol(): string | undefined {
+    return resolvedSymbol(this.item, this.isSelected());
+  }
+
+  private hasIcon(): boolean {
+    return hasResolvedIcon(this.item, this.isSelected());
+  }
+
+  private currentArgb(): number {
+    return this.isSelected() ? this.settings.selectedArgb : this.settings.unselectedArgb;
+  }
+
+  private currentIconColor(): ResourceColor {
+    return this.isSelected()
+      ? (this.settings.tint ?? $r("sys.color.icon_emphasize"))
+      : $r("sys.color.icon_secondary");
+  }
+
+  private currentFontColor(): ResourceColor {
+    return this.isSelected()
+      ? (this.settings.tint ?? $r("sys.color.font_emphasize"))
+      : $r("sys.color.font_secondary");
+  }
+
   @Builder
-  private tabBarItemView(item: TabItem, index: number) {
+  private itemIcon() {
+    if (this.currentPixelMap() !== undefined) {
+      Image(this.currentPixelMap()!)
+        .width(24)
+        .height(24)
+        .objectFit(ImageFit.Contain)
+        .colorFilter(colorFilterForArgb(this.currentArgb()));
+    } else if (this.currentSymbol() !== undefined) {
+      if (isImageSource(this.currentSymbol()!)) {
+        Image(this.currentSymbol()!)
+          .width(24)
+          .height(24)
+          .objectFit(ImageFit.Contain)
+          .colorFilter(colorFilterForArgb(this.currentArgb()));
+      } else {
+        SymbolGlyph(symbolResource(this.currentSymbol()!))
+          .fontSize(24)
+          .fontColor([this.currentIconColor()]);
+      }
+    }
+  }
+
+  @Builder
+  private itemBadgeContent() {
+    if (this.hasIcon()) {
+      this.itemIcon();
+    } else {
+      Text(this.item.title)
+        .fontSize(12)
+        .fontWeight(this.isSelected() ? FontWeight.Medium : FontWeight.Regular)
+        .fontColor(this.currentFontColor())
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .padding({
+          left: this.item.badge !== undefined && this.item.badge.length > 0 ? 16 : 10,
+          right: this.item.badge !== undefined && this.item.badge.length > 0 ? 16 : 10,
+          top: 4,
+          bottom: 4,
+        });
+    }
+  }
+
+  build() {
     Column({ space: 4 }) {
-      if (item.badge !== undefined) {
+      if (this.item.badge !== undefined) {
         Badge({
-          value: item.badge,
+          value: this.item.badge,
           position: BadgePosition.RightTop,
           style:
-            item.badge.length === 0
+            this.item.badge.length === 0
               ? {
                   badgeSize: 6,
                   badgeColor: $r("sys.color.warning"),
@@ -160,20 +378,16 @@ struct NativeTabBarView {
                   badgeColor: $r("sys.color.warning"),
                 },
         }) {
-          tabBadge(item, this.settings.selected === index, this.settings.tint);
+          this.itemBadgeContent();
         };
-      } else if (hasResolvedIcon(item, this.settings.selected === index)) {
-        tabIcon(item, this.settings.selected === index, this.settings.tint);
+      } else if (this.hasIcon()) {
+        this.itemIcon();
       }
-      if (hasResolvedIcon(item, this.settings.selected === index) || item.badge === undefined) {
-        Text(item.title)
-          .fontSize(hasResolvedIcon(item, this.settings.selected === index) ? 10 : 12)
-          .fontWeight(this.settings.selected === index ? FontWeight.Medium : FontWeight.Regular)
-          .fontColor(
-            this.settings.selected === index
-              ? (this.settings.tint ?? $r("sys.color.font_emphasize"))
-              : $r("sys.color.font_secondary"),
-          )
+      if (this.hasIcon() || this.item.badge === undefined) {
+        Text(this.item.title)
+          .fontSize(this.hasIcon() ? 10 : 12)
+          .fontWeight(this.isSelected() ? FontWeight.Medium : FontWeight.Regular)
+          .fontColor(this.currentFontColor())
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis });
       }
@@ -184,8 +398,20 @@ struct NativeTabBarView {
     .justifyContent(FlexAlign.Center)
     .alignItems(HorizontalAlign.Center)
     .accessibilityText(
-      item.badge !== undefined && item.badge.length > 0 ? `${item.title}, ${item.badge}` : item.title,
+      this.item.badge !== undefined && this.item.badge.length > 0
+        ? `${this.item.title}, ${this.item.badge}`
+        : this.item.title,
     );
+  }
+}
+
+@ComponentV2
+struct NativeTabBarView {
+  @Require @Param settings: TabSettings;
+
+  @Builder
+  private tabBarItemView(item: TabItem, index: number) {
+    TabBarItemView({ item, index, settings: this.settings });
   }
 
   build() {
@@ -203,7 +429,7 @@ struct NativeTabBarView {
             }.tabBar(this.tabBarItemView(item, index));
           },
           (item: TabItem, index: number): string =>
-            `${index}:${item.title}:${item.icon ?? ""}:${item.svg ?? ""}:${item.selectedIcon ?? ""}:${item.selectedSvg ?? ""}:${item.badge ?? ""}`,
+            `${index}:${item.title}:${item.icon ?? ""}:${item.svg ?? ""}:${item.selectedIcon ?? ""}:${item.selectedSvg ?? ""}:${item.badge ?? ""}:${item.svgPixelMap !== undefined ? 1 : 0}:${item.selectedSvgPixelMap !== undefined ? 1 : 0}`,
         )
       }
       .barMode(BarMode.Fixed)
@@ -250,11 +476,55 @@ export class NativeTabBar {
       }
     });
     this.settings.colorMode = colorMode;
+    this.updateIconColors();
     this.builder = new BuilderNode<[TabSettings]>(ui);
     this.builder.build(wrapBuilder(tabBar), this.settings);
     this.node = this.builder.getFrameNode()!;
     this.mounted?.add(this);
     context.height(56);
+  }
+  private resolveSystemColor(res: Resource, fallbackLight: number, fallbackDark: number): number {
+    const resMgr = this.ui.getHostContext()?.resourceManager;
+    let isDark = this.settings.colorMode === ThemeColorMode.DARK;
+    if (!isDark && this.settings.colorMode === ThemeColorMode.SYSTEM && resMgr !== undefined) {
+      try {
+        isDark = resMgr.getConfigurationSync().colorMode === resourceManager.ColorMode.DARK;
+      } catch {}
+    }
+    if (resMgr !== undefined) {
+      try {
+        let targetMgr: resourceManager.ResourceManager = resMgr;
+        if (
+          this.settings.colorMode === ThemeColorMode.DARK ||
+          this.settings.colorMode === ThemeColorMode.LIGHT
+        ) {
+          const config = resMgr.getConfigurationSync();
+          config.colorMode =
+            this.settings.colorMode === ThemeColorMode.DARK
+              ? resourceManager.ColorMode.DARK
+              : resourceManager.ColorMode.LIGHT;
+          targetMgr = resMgr.getOverrideResourceManager(config);
+        }
+        return targetMgr.getColorSync(res.id) >>> 0;
+      } catch {}
+    }
+    return (isDark ? fallbackDark : fallbackLight) >>> 0;
+  }
+  private updateIconColors(): void {
+    const sysSelected = this.resolveSystemColor(
+      $r("sys.color.icon_emphasize"),
+      0xff0a59f7,
+      0xff317af7,
+    );
+    const sysUnselected = this.resolveSystemColor(
+      $r("sys.color.icon_secondary"),
+      0x99000000,
+      0x99ffffff,
+    );
+    const parsedTint =
+      this.settings.tint !== undefined ? parseCssColorArgb(this.settings.tint) : undefined;
+    this.settings.selectedArgb = parsedTint !== undefined ? parsedTint : sysSelected;
+    this.settings.unselectedArgb = sysUnselected;
   }
   private iconPixelSize(): number {
     try {
@@ -344,11 +614,13 @@ export class NativeTabBar {
       return;
     }
     this.settings.colorMode = colorMode;
+    this.updateIconColors();
   }
   refresh(): void {
     if (this.closed) {
       return;
     }
+    this.updateIconColors();
     this.builder.updateConfiguration();
   }
   updateProps(changes: TabProperty[]): void {
@@ -358,6 +630,7 @@ export class NativeTabBar {
     const prevSelected = this.settings.selected;
     const prevHidden = this.settings.hidden;
     const evicted: image.PixelMap[] = [];
+    let tintChanged = false;
     for (const change of changes) {
       const propName = change.name.startsWith("$") ? change.name.slice(1) : change.name;
       switch (propName) {
@@ -379,8 +652,12 @@ export class NativeTabBar {
         case "tint":
           this.settings.tint =
             change.removed || change.value == null ? undefined : (change.value as string);
+          tintChanged = true;
           break;
       }
+    }
+    if (tintChanged) {
+      this.updateIconColors();
     }
     this.settings.hidden = this.settings.appHidden || this.settings.pushHidden;
     if (this.settings.selected !== prevSelected) {
