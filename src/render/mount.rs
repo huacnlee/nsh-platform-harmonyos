@@ -6,7 +6,7 @@ mod keyboard;
 mod testing;
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     rc::Rc,
     sync::Arc,
 };
@@ -2443,7 +2443,7 @@ impl Mounter {
         self.unreclaimed_delete_count
             .set(self.removed.len() + self.retired.len());
     }
-    fn delete(&mut self, id: NodeId) -> Result<()> {
+    fn delete(&mut self, id: NodeId, preserved: &HashSet<NodeId>) -> Result<()> {
         if let Some(modal) = self.node(id)?.modal.borrow().as_ref() {
             Self::attribute(modal.close(true));
         }
@@ -2459,9 +2459,9 @@ impl Mounter {
             }
             return Ok(());
         }
-        self.delete_now(id)
+        self.delete_now(id, preserved)
     }
-    fn mark_subtree_dying(&self, id: NodeId) {
+    fn mark_subtree_dying(&self, id: NodeId, preserved: &HashSet<NodeId>) {
         let Ok(node) = self.node(id) else { return };
         node.pending_delete.set(true);
         let children: Vec<NodeId> = node
@@ -2471,18 +2471,23 @@ impl Mounter {
             .filter_map(|w| w.upgrade().map(|c| c.id))
             .collect();
         for child in children {
-            self.mark_subtree_dying(child);
+            if !preserved.contains(&child) {
+                self.mark_subtree_dying(child, preserved);
+            }
         }
     }
-    fn orphan_subtree(&mut self, id: NodeId) -> Result<()> {
-        self.mark_subtree_dying(id);
-        self.orphan_subtree_inner(id)
+    fn orphan_subtree(&mut self, id: NodeId, preserved: &HashSet<NodeId>) -> Result<()> {
+        self.mark_subtree_dying(id, preserved);
+        self.orphan_subtree_inner(id, preserved)
     }
-    fn orphan_subtree_inner(&mut self, id: NodeId) -> Result<()> {
+    fn orphan_subtree_inner(&mut self, id: NodeId, preserved: &HashSet<NodeId>) -> Result<()> {
         self.detach(id)?;
         // Children can be deleted later in the batch (or when QuickJS collects a
         // reference cycle). Sever every native edge and release native attachments
         // across the orphaned subtree before any endpoint is eligible for disposal.
+        // Live children scheduled for re-insertion later in this batch (e.g. a
+        // `sharedBounds` view lifted out of a dying parent for crossfade) are only
+        // detached from this dying parent while keeping their own subtree intact.
         loop {
             let child = self
                 .node(id)?
@@ -2491,7 +2496,11 @@ impl Mounter {
                 .last()
                 .and_then(|n| n.upgrade());
             let Some(child) = child else { break };
-            self.orphan_subtree_inner(child.id)?;
+            if preserved.contains(&child.id) {
+                self.detach(child.id)?;
+            } else {
+                self.orphan_subtree_inner(child.id, preserved)?;
+            }
         }
         // Removed-but-live children retained on this dying parent still belong
         // to their engine slots. Detach their native edges now so this parent
@@ -2539,12 +2548,12 @@ impl Mounter {
         }
         Ok(())
     }
-    fn delete_now(&mut self, id: NodeId) -> Result<()> {
-        self.delete_now_inner(id)?;
+    fn delete_now(&mut self, id: NodeId, preserved: &HashSet<NodeId>) -> Result<()> {
+        self.delete_now_inner(id, preserved)?;
         self.sync_pending_deletions();
         Ok(())
     }
-    fn delete_now_inner(&mut self, id: NodeId) -> Result<()> {
+    fn delete_now_inner(&mut self, id: NodeId, preserved: &HashSet<NodeId>) -> Result<()> {
         self.uncreated_scroll_content.remove(&id);
         if self.desktop.hosted_main_window == Some(id) {
             self.close_hosted_main_window(id, None)?;
@@ -2552,7 +2561,7 @@ impl Mounter {
         if !self.nodes.contains_key(&id) {
             return Ok(());
         }
-        self.orphan_subtree(id)?;
+        self.orphan_subtree(id, preserved)?;
         self.nodes_index.borrow_mut().remove(&id);
         if let Some(node) = self.nodes.remove(&id) {
             if node.kind == ViewKind::Stack
@@ -2630,6 +2639,7 @@ impl Mounter {
         let crate::render::transition::BatchPrepass {
             deletions,
             deleted,
+            preserved,
             removals,
             removed,
             mut motion,
@@ -2974,7 +2984,7 @@ impl Mounter {
                             if let Some(modal) = self.node(id)?.modal.borrow().as_ref() {
                                 Self::attribute(modal.close(true));
                             }
-                            self.delete_now(id)?;
+                            self.delete_now(id, &preserved)?;
                         } else {
                             if !self.frozen(id) {
                                 Self::attribute(
@@ -2983,7 +2993,7 @@ impl Mounter {
                                         .map(|_| ()),
                                 );
                             }
-                            self.delete(id)?;
+                            self.delete(id, &preserved)?;
                         }
                     }
                     MountItem::Frame { id, frame } => {
@@ -3901,6 +3911,7 @@ impl Mounter {
         let mut pending = std::mem::take(&mut self.pending_delete);
         let mut reconcile_capture = settled_leaving;
         let mut result = Ok(());
+        let no_preserved = HashSet::new();
         if !pending.is_empty() && can_unfreeze {
             let _batch_guard = BatchGuard::new(self.context.clone());
             // Detaching in reverse mount order removes trailing native siblings
@@ -3912,7 +3923,7 @@ impl Mounter {
                 } else {
                     // Even a failed detach may already have removed effects.
                     reconcile_capture = true;
-                    if let Err(error) = self.delete_now_inner(id) {
+                    if let Err(error) = self.delete_now_inner(id, &no_preserved) {
                         pending.push(id);
                         result = Err(error);
                         break;
@@ -4083,9 +4094,10 @@ impl Mounter {
         self.pending_delete.clear();
         self.deferred.clear();
         self.uncreated_scroll_content.clear();
+        let no_preserved = HashSet::new();
         let ids: Vec<_> = self.nodes.keys().rev().copied().collect();
         for id in ids {
-            result = result.and(self.delete_now(id));
+            result = result.and(self.delete_now(id, &no_preserved));
         }
         result = result.and(self.shaders.close());
         result = result.and(self.gpus.close());

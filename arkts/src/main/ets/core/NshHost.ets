@@ -32,6 +32,7 @@ import {
 } from "./NshRuntimeTypes";
 import { Batch, NshPlugin } from "./NshPlugin";
 import { NativeTabBar, TabBarContext } from "./NativeTabBar";
+import { MobileMenuHost, NativeContextMenu, NativeMenuButton } from "./NativeMobileMenus";
 import { createFrameSource, FrameCallbacks, FrameRequest } from "./NativeFrames";
 
 import { NativeAlertOptions, showNativeAlert } from "./NativeAlerts";
@@ -556,6 +557,7 @@ class HostSession {
   private readonly windowStage?: window.WindowStage;
   private readonly mainWindow: window.Window;
   private readonly tabBars: Set<NativeTabBar> = new Set();
+  private readonly mobileMenus: Set<MobileMenuHost> = new Set();
   private colorMode: ThemeColorMode = ThemeColorMode.SYSTEM;
   private systemColorMode: number = -1;
   private lastFontSizeScale: number = 1.0;
@@ -803,8 +805,15 @@ class HostSession {
       (command: HostCommandPayload): void => {
         this.handleHostCommand(command);
       },
-      (context: TabBarContext): object =>
-        new NativeTabBar(uiContext, context, this.tabBars, this.colorMode),
+      (context: TabBarContext): object => {
+        if (context.name === "nsh/menu-button") {
+          return new NativeMenuButton(uiContext, context, this.mobileMenus, this.colorMode);
+        }
+        if (context.name === "nsh/context-menu") {
+          return new NativeContextMenu(uiContext, context, this.mobileMenus, this.colorMode);
+        }
+        return new NativeTabBar(uiContext, context, this.tabBars, this.colorMode);
+      },
       (callbacks: FrameCallbacks): ((request: FrameRequest) => void) =>
         createFrameSource(uiContext, callbacks),
     );
@@ -992,6 +1001,7 @@ class HostSession {
         fontChanged,
       );
       this.tabBars.forEach((bar: NativeTabBar): void => bar.refresh());
+      this.mobileMenus.forEach((menu: MobileMenuHost): void => menu.refresh());
     } catch {}
   }
 
@@ -1007,6 +1017,7 @@ class HostSession {
       } catch {}
     }
     this.tabBars.clear();
+    this.mobileMenus.clear();
     if (this.isDesktop) {
       try {
         this.abilityContext.eventHub.off("nsh.secondInstance", this.onSecondInstance);
@@ -1497,6 +1508,7 @@ class HostSession {
           this.appContext?.setColorMode(appMode);
         } catch {}
         this.tabBars.forEach((bar: NativeTabBar): void => bar.setColorMode(mode));
+        this.mobileMenus.forEach((menu: MobileMenuHost): void => menu.setColorMode(mode));
         this.desktop?.setColorMode(mode);
         this.system.setColorMode(mode);
         this.runtimeContext.setColorMode(mode);

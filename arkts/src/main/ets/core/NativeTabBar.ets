@@ -16,6 +16,7 @@ export interface TabBarContext {
   valueChanged(value: ESObject): void;
   change(index: number): void;
   height(height: number): void;
+  emit?(name: string, data: ESObject): void;
   rasterizeSvg?(markup: string, maxPx: number): TabSvgIcon | null;
 }
 
@@ -177,7 +178,7 @@ function argbToCommon2DColor(argb: number): common2D.Color {
   };
 }
 
-function colorFilterForArgb(argb: number): drawing.ColorFilter {
+export function colorFilterForArgb(argb: number): drawing.ColorFilter {
   const key = argb >>> 0;
   const cached = COLOR_FILTER_CACHE.get(key);
   if (cached !== undefined) {
@@ -192,6 +193,77 @@ function colorFilterForArgb(argb: number): drawing.ColorFilter {
   );
   COLOR_FILTER_CACHE.set(key, filter);
   return filter;
+}
+
+export function resolveSystemThemeColor(
+  ui: UIContext,
+  colorMode: ThemeColorMode,
+  res: Resource,
+  fallbackLight: number,
+  fallbackDark: number,
+): number {
+  const resMgr = ui.getHostContext()?.resourceManager;
+  let isDark = colorMode === ThemeColorMode.DARK;
+  if (!isDark && colorMode === ThemeColorMode.SYSTEM && resMgr !== undefined) {
+    try {
+      isDark = resMgr.getConfigurationSync().colorMode === resourceManager.ColorMode.DARK;
+    } catch {}
+  }
+  if (resMgr !== undefined) {
+    try {
+      let targetMgr: resourceManager.ResourceManager = resMgr;
+      if (colorMode === ThemeColorMode.DARK || colorMode === ThemeColorMode.LIGHT) {
+        const config = resMgr.getConfigurationSync();
+        config.colorMode =
+          colorMode === ThemeColorMode.DARK
+            ? resourceManager.ColorMode.DARK
+            : resourceManager.ColorMode.LIGHT;
+        targetMgr = resMgr.getOverrideResourceManager(config);
+      }
+      return targetMgr.getColorSync(res.id) >>> 0;
+    } catch {}
+  }
+  return (isDark ? fallbackDark : fallbackLight) >>> 0;
+}
+
+export function rasterizeSvgPixelMap(
+  context: TabBarContext,
+  markup: string,
+  maxPx: number,
+  cache: Map<string, image.PixelMap | null>,
+): image.PixelMap | undefined {
+  const existing = cache.get(markup);
+  if (existing !== undefined) {
+    return existing ?? undefined;
+  }
+  if (!context.rasterizeSvg) {
+    cache.set(markup, null);
+    return undefined;
+  }
+  try {
+    const raster = context.rasterizeSvg(markup, maxPx);
+    if (!raster || raster.width <= 0 || raster.height <= 0 || raster.pixels.byteLength === 0) {
+      cache.set(markup, null);
+      return undefined;
+    }
+    const buffer = raster.pixels.buffer.slice(
+      raster.pixels.byteOffset,
+      raster.pixels.byteOffset + raster.pixels.byteLength,
+    );
+    const opts: image.InitializationOptions = {
+      size: { width: raster.width, height: raster.height },
+      srcPixelFormat: image.PixelMapFormat.RGBA_8888,
+      pixelFormat: image.PixelMapFormat.RGBA_8888,
+      alphaType: image.AlphaType.PREMUL,
+    };
+    const pixelMap = image.createPixelMapSync(buffer, opts);
+    cache.set(markup, pixelMap);
+    return pixelMap;
+  } catch (error) {
+    console.warn(`[NSH] SVG rasterization failed: ${String(error)}`);
+    cache.set(markup, null);
+    return undefined;
+  }
 }
 
 function isImageSource(sym: string): boolean {

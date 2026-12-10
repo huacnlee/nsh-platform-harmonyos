@@ -807,6 +807,8 @@ export declare class TabBarContext {
   change(index: number): void
   /** Supplies the tab bar's intrinsic height in vp. */
   height(height: number): void
+  /** Reports a named native event from a built-in mobile component (`open`, `select`, `close`). */
+  emit(name: string, data: any): void
   /** Rasterizes an inline SVG document into premultiplied RGBA8888 pixels fitted inside a `maxPx` square. */
   rasterizeSvg(markup: string, maxPx: number): TabSvgIcon | null
 }

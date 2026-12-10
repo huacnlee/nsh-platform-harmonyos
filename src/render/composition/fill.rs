@@ -142,6 +142,7 @@ impl View {
     }
     fn handle_render_error(&mut self, key: Key, error: &gles::Error, route: Option<&Dispatcher>) {
         log::warn!("shader fill: {error}");
+        let _ = self.effects.take_refused_frames();
         self.failed = true;
         self.dirty = false;
         self.window_dirty = false;
@@ -249,6 +250,12 @@ impl Fills {
                     super::geometry::normalized_render_scale(layer.render_scale);
                 if (view.render_scale - next_render_scale).abs() > f32::EPSILON {
                     view.render_scale = next_render_scale;
+                    if view.box_size.width.0 > 0.0 && view.box_size.height.0 > 0.0 {
+                        let (w, h, _) =
+                            super::geometry::Coverage::shader(view.box_size, view.overflow)
+                                .pixels(view.effective_scale());
+                        view.size = (w, h);
+                    }
                     view.window_dirty = true;
                 }
                 if view.source_revision != layer.source_revision {

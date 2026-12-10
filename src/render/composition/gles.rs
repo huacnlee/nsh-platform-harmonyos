@@ -1211,6 +1211,7 @@ impl Effects {
                 .as_ref()
                 .is_none_or(|t| (t.width, t.height) != size)
             {
+                self.output = None;
                 self.output = Some(Target::new(&self.gpu, size.0, size.1)?);
             }
             self.output

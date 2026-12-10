@@ -1834,6 +1834,8 @@ class EditorEntry {
       if (this.focused) {
         this.focusGen += 1;
       }
+      const hadPreview = this.preview.length > 0;
+      const wasTestComposing = this.testComposing;
       this.focused = false;
       this.preview = "";
       this.previewStart = 0;
@@ -1849,6 +1851,18 @@ class EditorEntry {
       this.consumedPasteKey = false;
       this.closeEditMenu();
       this.caretIndex = -1;
+      if (hadPreview) {
+        if (!wasTestComposing) {
+          try {
+            if (this.settings.multiline && !this.settings.secure) {
+              this.area.clearPreviewText();
+            } else {
+              this.line.clearPreviewText();
+            }
+          } catch {}
+        }
+        this.refresh();
+      }
       this.scheduleSize();
     }
     const response = this.context.editorEvent(

@@ -22,6 +22,7 @@ use crate::render::geometry::Rect;
 pub(crate) struct BatchPrepass {
     pub(crate) deletions: Vec<NodeId>,
     pub(crate) deleted: HashSet<NodeId>,
+    pub(crate) preserved: HashSet<NodeId>,
     pub(crate) removals: Vec<(NodeId, Option<LayoutAnimation>)>,
     pub(crate) removed: HashSet<NodeId>,
     pub(crate) motion: BatchMotion,
@@ -46,6 +47,7 @@ impl BatchMotion {
         let mut created_so_far = HashSet::with_capacity(created_any.len());
         let mut deletions = Vec::new();
         let mut deleted = HashSet::new();
+        let mut reinserted = HashSet::new();
         let mut removals = Vec::new();
         let mut removed = HashSet::new();
         for item in items {
@@ -53,6 +55,9 @@ impl BatchMotion {
                 MountItem::LayoutAnimation(animation) => layout = Some(*animation),
                 MountItem::Create { id, .. } => {
                     created_so_far.insert(*id);
+                }
+                MountItem::Insert { child, .. } if !created_any.contains(child) => {
+                    reinserted.insert(*child);
                 }
                 MountItem::Delete { id } => {
                     if !created_so_far.contains(id) && deleted.insert(*id) {
@@ -68,10 +73,15 @@ impl BatchMotion {
                 _ => {}
             }
         }
+        // Existing nodes reparented later in the same batch (e.g. a `sharedBounds`
+        // old view lifted into a surviving ancestor while its old parent is deleted)
+        // must stay alive when that dying ancestor is orphaned before the Insert runs.
+        reinserted.retain(|id| !deleted.contains(id));
         let capacity = created_any.len();
         BatchPrepass {
             deletions,
             deleted,
+            preserved: reinserted,
             removals,
             removed,
             motion: Self {
@@ -711,5 +721,40 @@ mod tests {
 
         let done = live.step(260.0, mid_rect, &mut style);
         assert!(done.removed);
+    }
+
+    #[test]
+    fn shared_bounds_reparented_child_is_preserved_when_old_parent_is_deleted() {
+        let host = 14;
+        let old_parent = 16;
+        let old_card = 24;
+        let transient_child = 30;
+        let items = vec![
+            MountItem::Remove { id: old_parent },
+            MountItem::Create {
+                id: transient_child,
+                kind: ViewKind::View,
+            },
+            MountItem::Insert {
+                parent: host,
+                child: transient_child,
+                before: None,
+            },
+            MountItem::Delete { id: old_parent },
+            MountItem::Insert {
+                parent: host,
+                child: old_card,
+                before: None,
+            },
+            MountItem::Remove { id: old_card },
+            MountItem::Delete {
+                id: transient_child,
+            },
+        ];
+        let prepass = BatchMotion::scan(&items);
+        assert!(prepass.deleted.contains(&old_parent));
+        assert!(prepass.preserved.contains(&old_card));
+        assert!(!prepass.preserved.contains(&old_parent));
+        assert!(!prepass.preserved.contains(&transient_child));
     }
 }

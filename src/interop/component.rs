@@ -122,6 +122,20 @@ impl TabBarContext {
             );
         }
     }
+    /// Reports a named native event from a built-in mobile component (`open`, `select`, `close`).
+    #[napi]
+    pub fn emit(&self, name: String, data: serde_json::Value) {
+        if self.context.active.get() {
+            self.context.control.dispatch_event(
+                self.context.node,
+                nsh_core::EventKind::NativeEvent,
+                nsh_core::EventPayload::Native {
+                    name: name.into(),
+                    data,
+                },
+            );
+        }
+    }
     /// Rasterizes an inline SVG document into premultiplied RGBA8888 pixels fitted
     /// inside a `max_px` square for the tab bar's 24 vp icon slot.
     #[napi]
@@ -249,7 +263,13 @@ impl Components {
                     disposed: Cell::new(false),
                 }));
             }
-            if factory.is_none() && name != nsh_core::platform::TAB_BAR_COMPONENT {
+            let is_builtin_mobile = matches!(
+                name,
+                nsh_core::platform::TAB_BAR_COMPONENT
+                    | nsh_core::platform::MENU_BUTTON_COMPONENT
+                    | nsh_core::platform::CONTEXT_MENU_COMPONENT
+            );
+            if factory.is_none() && !is_builtin_mobile {
                 log::warn!("OHOS native component is not registered: {name}");
                 return Ok(None);
             }

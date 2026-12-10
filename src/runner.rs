@@ -632,7 +632,7 @@ fn manifest_needs_retarget(manifest: &str, target_minor: &str) -> bool {
             };
             let key = unquote_toml_key(raw_key);
             let rhs = rhs.trim();
-            if rhs.contains("path") && rhs.contains('=') {
+            if rhs.starts_with('{') && toml_inline_string(rhs, "path").is_some() {
                 continue;
             }
             let pkg_name = if rhs.starts_with('{') {
@@ -2175,6 +2175,28 @@ nsh-core = "0.8"
 serde = "1"
 "#;
         assert!(manifest_needs_retarget(old_manifest, "0.9"));
+
+        let feature_with_path_manifest = r#"
+[package]
+name = "acme-xpath"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+nsh-core = { version = "0.8", features = ["xpath"] }
+"#;
+        assert!(manifest_needs_retarget(feature_with_path_manifest, "0.9"));
+
+        let path_dep_manifest = r#"
+[package]
+name = "acme-local"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+nsh-core = { path = "../nsh-core" }
+"#;
+        assert!(!manifest_needs_retarget(path_dep_manifest, "0.9"));
 
         let new_manifest = r#"
 [package]
