@@ -3556,8 +3556,12 @@ impl Mounter {
                             self.host.haptic(haptic)?;
                         }
                         Command::PerfMonitor(enabled) => {
-                            self.control
-                                .set_perf_monitor(enabled.then(Default::default));
+                            let monitor =
+                                enabled.then(|| Arc::new(nsh_engine::perf::PerfMonitor::new()));
+                            self.control.set_perf_monitor(monitor.clone());
+                            if let Some(route) = self.dispatcher.upgrade() {
+                                route.send(crate::app::runtime::Message::PerfMonitor(monitor));
+                            }
                         }
                         Command::ScrollToIndex { .. }
                         | Command::ScrollToEnd { .. }

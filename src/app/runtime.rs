@@ -189,6 +189,7 @@ pub(crate) enum Message {
     EngineFrameCompleted,
     Reclaim(u64),
     CompositeDemand,
+    PerfMonitor(Option<Arc<nsh_engine::perf::PerfMonitor>>),
     VideoRetired(u64),
     VideoUi(u64, crate::media::video::UiState),
     #[cfg(feature = "webview")]
@@ -451,6 +452,9 @@ struct State {
     visible: bool,
     frame_wanted: bool,
     ui_active: bool,
+    perf: Option<Arc<nsh_engine::perf::PerfMonitor>>,
+    perf_process: nsh_engine::perf::ProcessSampler,
+    perf_last_process: Option<std::time::Instant>,
     retiring_dispatcher: Option<Arc<Dispatcher>>,
     #[cfg(feature = "dev")]
     reload: Option<(u64, std::sync::Weak<crate::app::surface::Queue>)>,
@@ -795,6 +799,16 @@ impl State {
                 }
                 self.schedule_frame()?;
             }
+            Message::PerfMonitor(monitor) => {
+                self.perf_process = nsh_engine::perf::ProcessSampler::new();
+                self.perf_last_process = None;
+                if let Some(ref monitor) = monitor {
+                    monitor.set_process(self.perf_process.sample());
+                    self.perf_last_process = Some(std::time::Instant::now());
+                }
+                self.perf = monitor;
+                self.schedule_frame()?;
+            }
             Message::ShadersUnavailable => {
                 if let Some(engine) = &self.engine {
                     engine.control().shaders_unavailable();
@@ -818,6 +832,7 @@ impl State {
         Ok(())
     }
     fn apply_batch(&mut self, batch: MountBatch) -> Result<()> {
+        let perf_start = self.perf.is_some().then(std::time::Instant::now);
         #[cfg(feature = "dev")]
         if let Some(testing) = &self.testing {
             // Scene queries also run on this UI thread, after the
@@ -856,6 +871,9 @@ impl State {
         }
         self.frame_rate.record_mount_request();
         self.request_frame()?;
+        if let (Some(monitor), Some(start)) = (&self.perf, perf_start) {
+            monitor.record_work(start.elapsed(), true);
+        }
         Ok(())
     }
     fn is_active(&self) -> bool {
@@ -981,13 +999,19 @@ impl State {
         if !self.is_active() || !self.ui_active {
             return Ok(false);
         }
-        if std::mem::take(&mut self.engine_wanted) {
+        let perf = self.perf.clone();
+        let frame_start = perf.as_ref().map(|_| std::time::Instant::now());
+        let had_engine = std::mem::take(&mut self.engine_wanted);
+        if had_engine {
             self.dispatch_engine_frame();
         }
-        self.frame_wanted = false;
+        let had_frame_wanted = std::mem::take(&mut self.frame_wanted);
+        let has_shader = self.frame_rate.has_shader_demand();
+        // Attribute this frame to the refresh rate it actually ran under, before re-scheduling.
+        let expected_hz = self.frame_rate.desired_range().expected.max(1);
         let mounter = self.mounter.as_mut().unwrap();
         let sampled = mounter.frame(Some(timestamp));
-        if self.frame_rate.has_shader_demand() {
+        if has_shader {
             if let Some(worker) = mounter.compositor.borrow().as_ref() {
                 worker.frame(timestamp);
             }
@@ -1000,6 +1024,22 @@ impl State {
         let retired = self.retire();
         let scheduled = self.schedule_frame();
         self.update_back();
+        if let (Some(monitor), Some(start)) = (perf, frame_start) {
+            let now = std::time::Instant::now();
+            let dirty = had_frame_wanted
+                || had_engine
+                || self.native_demand != super::frame_rate::UiDemand::Idle
+                || has_shader;
+            monitor.record_work(now.saturating_duration_since(start), dirty);
+            if self.perf_last_process.is_none_or(|last| {
+                now.saturating_duration_since(last) >= std::time::Duration::from_millis(500)
+            }) {
+                monitor.set_process(self.perf_process.sample());
+                self.perf_last_process = Some(now);
+            }
+            let period = std::time::Duration::from_secs_f64(1.0 / f64::from(expected_hz));
+            monitor.vsync(now, period);
+        }
         sampled?;
         retired?;
         scheduled?;
@@ -1015,7 +1055,7 @@ impl State {
             self.engine_wanted || self.engine_in_flight > 0,
             self.native_demand,
             self.frame_rate.has_high_refresh_demand(),
-            self.frame_wanted,
+            self.frame_wanted || self.perf.is_some(),
         );
         self.frame_rate.set_ui_demand(schedule.rate_demand);
         let rate_driver = self.rate_driver.as_ref().unwrap();
@@ -1053,6 +1093,8 @@ impl State {
         self.engine_in_flight = 0;
         self.frame_wanted = false;
         self.ui_active = false;
+        self.perf = None;
+        self.perf_last_process = None;
         self.native_demand = super::frame_rate::UiDemand::Idle;
         self.frame_rate
             .set_ui_demand(crate::app::frame_rate::UiDemand::Idle);
@@ -1600,6 +1642,9 @@ impl Runtime {
             visible,
             frame_wanted: false,
             ui_active: false,
+            perf: None,
+            perf_process: nsh_engine::perf::ProcessSampler::new(),
+            perf_last_process: None,
             retiring_dispatcher: None,
             environment: Environment::default(),
             #[cfg(feature = "dev")]
