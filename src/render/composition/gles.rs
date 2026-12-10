@@ -14,7 +14,7 @@ use nsh_core::{
 };
 
 use super::{
-    geometry::{Coverage, target_size},
+    geometry::{Coverage, normalized_render_scale, target_size},
     readback::{RgbaFrame, TextureContext, Window},
 };
 
@@ -249,8 +249,16 @@ impl Target {
         Ok(())
     }
     pub(super) fn present(&self, window: &mut Window) -> Result<bool> {
+        self.present_scaled(window, (self.width, self.height))
+    }
+    pub(super) fn present_scaled(&self, window: &mut Window, dst_size: (u32, u32)) -> Result<bool> {
         let result = (|| -> Result<()> {
-            let _current = window.enter(self.width, self.height)?;
+            let _current = window.enter(dst_size.0, dst_size.1)?;
+            let filter = if (self.width, self.height) == dst_size {
+                glow::NEAREST
+            } else {
+                glow::LINEAR
+            };
             // SAFETY: this native window and the source target use the same EGL context.
             unsafe {
                 let gl = &self.gpu.gl;
@@ -264,10 +272,10 @@ impl Target {
                     0,
                     0,
                     0,
-                    self.width as i32,
-                    self.height as i32,
+                    dst_size.0 as i32,
+                    dst_size.1 as i32,
                     glow::COLOR_BUFFER_BIT,
-                    glow::NEAREST,
+                    filter,
                 );
             }
             window.present().map_err(Error::Native)
@@ -1022,11 +1030,7 @@ impl Effects {
                 }
             }
             let layer_coverage = Coverage::shader(coverage.box_size, view.layer.overflow.0);
-            let render_scale = if view.layer.render_scale.is_finite() {
-                view.layer.render_scale.clamp(f32::MIN_POSITIVE, 1.0)
-            } else {
-                1.0
-            };
+            let render_scale = normalized_render_scale(view.layer.render_scale);
             let (width, height, effective_scale) = layer_coverage.pixels(scale * render_scale);
             let layer_size = (width.max(1), height.max(1));
             let align = view.layer.role != ShaderRole::Fill
@@ -1198,6 +1202,7 @@ impl Effects {
         self.direct_output =
             shown.is_some() && current_coverage == coverage && (picture.1, picture.2) == size;
         if self.direct_output {
+            self.output = None;
             return Ok(changed);
         }
         if changed || self.output.is_none() {

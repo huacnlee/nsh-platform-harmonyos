@@ -50,12 +50,7 @@ struct View {
 }
 impl View {
     fn effective_scale(&self) -> f32 {
-        let factor = if self.render_scale.is_finite() {
-            self.render_scale.clamp(f32::MIN_POSITIVE, 1.0)
-        } else {
-            1.0
-        };
-        self.scale * factor
+        self.scale * super::geometry::normalized_render_scale(self.render_scale)
     }
     /// Only live output work requests a compositor frame.
     fn needs_wake(&self) -> bool {
@@ -113,14 +108,23 @@ impl View {
         }
         let (full_w, full_h, _) =
             super::geometry::Coverage::shader(self.box_size, self.overflow).pixels(self.scale);
+        let (render_w, render_h, _) = super::geometry::scaled_fill_target(
+            self.box_size,
+            self.overflow,
+            self.scale,
+            self.render_scale,
+        );
         let needs_redraw = self.dirty || self.window_dirty;
-        let rendered =
-            self.effects
-                .render_fill((full_w, full_h), self.scale, needs_redraw, self.box_size)?;
+        let rendered = self.effects.render_fill(
+            (render_w, render_h),
+            self.scale,
+            needs_redraw,
+            self.box_size,
+        )?;
         if (rendered || self.window_dirty)
             && let Some(output) = self.effects.output()
             && let Some(window) = &mut self.window
-            && !output.present(window)?
+            && !output.present_scaled(window, (full_w.max(1), full_h.max(1)))?
         {
             self.dirty = true;
             self.window_dirty = true;
@@ -195,11 +199,7 @@ impl Fills {
                     return;
                 }
                 if let Some(view) = self.views.get(&key) {
-                    let render_scale = if layer.render_scale.is_finite() {
-                        layer.render_scale.clamp(f32::MIN_POSITIVE, 1.0)
-                    } else {
-                        1.0
-                    };
+                    let render_scale = super::geometry::normalized_render_scale(layer.render_scale);
                     let (w, h, _) =
                         super::geometry::Coverage::shader(view.box_size, layer.overflow.0)
                             .pixels(view.scale * render_scale);
@@ -245,11 +245,8 @@ impl Fills {
                     failed: false,
                 });
                 view.overflow = layer.overflow.0.max(0.0);
-                let next_render_scale = if layer.render_scale.is_finite() {
-                    layer.render_scale.clamp(f32::MIN_POSITIVE, 1.0)
-                } else {
-                    1.0
-                };
+                let next_render_scale =
+                    super::geometry::normalized_render_scale(layer.render_scale);
                 if (view.render_scale - next_render_scale).abs() > f32::EPSILON {
                     view.render_scale = next_render_scale;
                     view.window_dirty = true;
