@@ -20,6 +20,79 @@ impl SurfaceHit {
     }
 }
 
+/// Normalized ArkUI pointer tool category for cross-target testing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InputTool {
+    Mouse,
+    Touchpad,
+    Pen,
+    Other,
+}
+
+/// Resolves an event's logical pointer type from ArkUI's source and tool metadata.
+///
+/// HarmonyOS ArkUI C-API often reports `source_type == Mouse` with `tool_type`
+/// left at `Unknown` or `Finger` for real mice and `uinput -M` injections.
+pub(crate) fn resolve_pointer_type(
+    is_mouse_source: bool,
+    tool: InputTool,
+) -> nsh_core::PointerType {
+    match tool {
+        InputTool::Mouse | InputTool::Touchpad => nsh_core::PointerType::Mouse,
+        InputTool::Pen => nsh_core::PointerType::Pen,
+        InputTool::Other if is_mouse_source => nsh_core::PointerType::Mouse,
+        InputTool::Other => nsh_core::PointerType::Touch,
+    }
+}
+
+/// Deduplicates a single ArkUI touch event bubbling from a hosted `<Window>`
+/// modal root up to `ROOT_ID`, while never suppressing distinct events on the
+/// same root or synthetic zero-timestamp events.
+#[derive(Debug, Default)]
+pub(crate) struct TouchBubbleDedup {
+    last: Option<(
+        i64,
+        nsh_core::TouchPhase,
+        Option<u32>,
+        u32,
+        nsh_core::NodeId,
+    )>,
+}
+
+impl TouchBubbleDedup {
+    pub(crate) fn clear(&mut self) {
+        self.last = None;
+    }
+
+    pub(crate) fn is_duplicate_bubble(
+        &mut self,
+        event_time_ns: i64,
+        phase: nsh_core::TouchPhase,
+        changed: Option<u32>,
+        count: u32,
+        root_id: nsh_core::NodeId,
+    ) -> bool {
+        if event_time_ns != 0
+            && let Some((last_time, last_phase, last_changed, last_count, last_root)) = self.last
+            && last_time == event_time_ns
+            && last_phase == phase
+            && last_changed == changed
+            && last_count == count
+            && last_root != root_id
+        {
+            return true;
+        }
+        self.last = Some((event_time_ns, phase, changed, count, root_id));
+        false
+    }
+}
+
+/// Returns true when a `NODE_ON_MOUSE` press and its paired synthetic
+/// `NODE_TOUCH_EVENT` down share the same OS input timestamp (within 5 ms).
+pub(crate) fn same_mouse_press_time(a: i64, b: i64) -> bool {
+    a != 0 && b != 0 && a.abs_diff(b) <= 5_000_000
+}
+
 /// Converts a viewport-local physical-pixel coordinate into root logical `vp`.
 pub(crate) fn viewport_px_to_root_vp(point_px: (f32, f32), scale: f32) -> Option<(f32, f32)> {
     if !point_px.0.is_finite() || !point_px.1.is_finite() || !scale.is_finite() || scale <= 0.0 {
@@ -531,5 +604,66 @@ mod tests {
             response_region_percent(0.0, 0.0, EdgeInsets::default(), Some(inset_box)),
             Some([0.0, 0.0, 0.0, 0.0])
         );
+    }
+
+    #[test]
+    fn resolve_pointer_type_maps_mouse_source_and_tool_uniformly() {
+        use super::{InputTool, resolve_pointer_type};
+        use nsh_core::PointerType;
+
+        assert_eq!(
+            resolve_pointer_type(false, InputTool::Mouse),
+            PointerType::Mouse
+        );
+        assert_eq!(
+            resolve_pointer_type(false, InputTool::Touchpad),
+            PointerType::Mouse
+        );
+        assert_eq!(resolve_pointer_type(true, InputTool::Pen), PointerType::Pen);
+        assert_eq!(
+            resolve_pointer_type(true, InputTool::Other),
+            PointerType::Mouse
+        );
+        assert_eq!(
+            resolve_pointer_type(false, InputTool::Other),
+            PointerType::Touch
+        );
+    }
+
+    #[test]
+    fn touch_bubble_dedup_skips_bubbled_root_without_dropping_real_events() {
+        use super::TouchBubbleDedup;
+        use nsh_core::TouchPhase;
+
+        let mut dedup = TouchBubbleDedup::default();
+        assert!(!dedup.is_duplicate_bubble(1000, TouchPhase::Start, Some(0), 1, 10));
+        // Exact same event bubbling from Modal (10) -> ROOT_ID (0) is skipped.
+        assert!(dedup.is_duplicate_bubble(1000, TouchPhase::Start, Some(0), 1, 0));
+        // Different phase or timestamp on another root is processed normally.
+        assert!(!dedup.is_duplicate_bubble(1000, TouchPhase::Move, None, 1, 10));
+        assert!(dedup.is_duplicate_bubble(1000, TouchPhase::Move, None, 1, 0));
+        assert!(!dedup.is_duplicate_bubble(2000, TouchPhase::Move, None, 1, 0));
+        // Same timestamp on the exact same root is never treated as a cross-root bubble.
+        assert!(!dedup.is_duplicate_bubble(2000, TouchPhase::Move, None, 1, 0));
+        // Zero-timestamp synthetic events are never suppressed.
+        assert!(!dedup.is_duplicate_bubble(0, TouchPhase::Start, Some(0), 1, 10));
+        assert!(!dedup.is_duplicate_bubble(0, TouchPhase::Start, Some(0), 1, 0));
+        // `clear()` resets prior bubble state.
+        assert!(!dedup.is_duplicate_bubble(3000, TouchPhase::End, Some(0), 1, 10));
+        dedup.clear();
+        assert!(!dedup.is_duplicate_bubble(3000, TouchPhase::End, Some(0), 1, 0));
+    }
+
+    #[test]
+    fn same_mouse_press_time_matches_paired_mouse_and_touch_events() {
+        use super::same_mouse_press_time;
+
+        assert!(same_mouse_press_time(100_000_000, 100_000_000));
+        assert!(same_mouse_press_time(100_000_000, 105_000_000));
+        assert!(same_mouse_press_time(105_000_000, 100_000_000));
+        assert!(!same_mouse_press_time(100_000_000, 105_000_001));
+        assert!(!same_mouse_press_time(0, 100_000_000));
+        assert!(!same_mouse_press_time(100_000_000, 0));
+        assert!(!same_mouse_press_time(0, 0));
     }
 }

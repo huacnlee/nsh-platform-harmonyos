@@ -274,6 +274,11 @@ impl Node {
         }
         self.update_wrapper()
     }
+    pub(crate) fn selection_mark_dragging(&self, dragging: bool) {
+        if let Some(area) = self.selection_area.borrow_mut().as_mut() {
+            area.mark_dragging(dragging);
+        }
+    }
     pub(crate) fn selection_set_dragging(&self, dragging: bool) -> Result<()> {
         if let Some(area) = self.selection_area.borrow_mut().as_mut() {
             area.set_dragging(self, dragging)?;

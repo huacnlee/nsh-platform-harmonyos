@@ -577,11 +577,14 @@ impl Interaction {
                             match input.mouse_action() {
                                 UIMouseEventAction::Move => {
                                     if is_root {
-                                        let left_pressed = pressed_mouse_button(&input)
-                                            == Some(nsh_core::MouseButton::Left);
+                                        let left_pressed = left_mouse_pressed(&input);
                                         if !left_pressed {
                                             owner.touches.borrow_mut().end_window_resize();
                                             owner.touches.borrow_mut().clear_pending_window_drag();
+                                            owner
+                                                .touches
+                                                .borrow_mut()
+                                                .selection_mouse_release(&owner)?;
                                         } else {
                                             if owner
                                                 .touches
@@ -597,6 +600,10 @@ impl Interaction {
                                             {
                                                 return Ok(());
                                             }
+                                            owner
+                                                .touches
+                                                .borrow_mut()
+                                                .selection_mouse_move(&owner, (x, y))?;
                                         }
                                         if desktop {
                                             update_desktop_pointer_cursor(&owner, x, y)?;
@@ -615,6 +622,12 @@ impl Interaction {
                                         let was_resizing = owner.touches.borrow().window_resizing();
                                         owner.touches.borrow_mut().end_window_resize();
                                         owner.touches.borrow_mut().clear_pending_window_drag();
+                                        if input.mouse_button() == UIMouseEventButton::Left {
+                                            owner
+                                                .touches
+                                                .borrow_mut()
+                                                .selection_mouse_release(&owner)?;
+                                        }
                                         if was_resizing && desktop {
                                             update_desktop_pointer_cursor(&owner, x, y)?;
                                         }
@@ -631,12 +644,18 @@ impl Interaction {
                                         capture_mouse_up_targets(&owner, x, y)?;
                                     }
                                     match input.mouse_button() {
-                                        UIMouseEventButton::Left if is_root && desktop => {
+                                        UIMouseEventButton::Left if is_root => {
                                             let clicks = owner
                                                 .touches
                                                 .borrow_mut()
                                                 .record_mouse_press(input.event_time(), (wx, wy));
-                                            if !handle_window_resize_press(&owner, x, y, (dx, dy))?
+                                            if desktop
+                                                && !handle_window_resize_press(
+                                                    &owner,
+                                                    x,
+                                                    y,
+                                                    (dx, dy),
+                                                )?
                                             {
                                                 handle_window_drag_press(
                                                     &owner,
@@ -646,6 +665,16 @@ impl Interaction {
                                                     clicks,
                                                 )?;
                                                 blur_desktop_focus_on_empty_press(&owner, x, y)?;
+                                            }
+                                            if !owner.touches.borrow().window_resizing()
+                                                && !owner.touches.borrow().has_pending_window_drag()
+                                            {
+                                                owner.touches.borrow_mut().selection_mouse_press(
+                                                    &owner,
+                                                    (x, y),
+                                                    clicks,
+                                                    input.event_time(),
+                                                )?;
                                             }
                                         }
                                         UIMouseEventButton::Right if is_root => {
@@ -1577,6 +1606,16 @@ fn pressed_mouse_button(input: &ArkUIInputEvent) -> Option<nsh_core::MouseButton
     }
 }
 
+fn left_mouse_pressed(input: &ArkUIInputEvent) -> bool {
+    let mut raw = [0_i32; 8];
+    match input.mouse_pressed_buttons(&mut raw) {
+        Ok(count) => raw[..count.min(raw.len())].iter().any(|&code| {
+            UIMouseEventButton::try_from_raw(code as u32) == Some(UIMouseEventButton::Left)
+        }),
+        Err(_) => input.mouse_button() == UIMouseEventButton::Left,
+    }
+}
+
 fn capture_mouse_up_targets(root: &Rc<Node>, x: f32, y: f32) -> Result<()> {
     let mut targets = Vec::new();
     if let Some(mut cur) = crate::input::touch::hit(root, (x, y), &nsh_core::Matrix::IDENTITY)? {
@@ -1771,21 +1810,25 @@ fn dispatch_context_menu(
             press_outside: node.interaction.mask().contains(EventKind::PressOutside),
         })
         .collect();
+    let local_for = |node: &Node| -> Result<(f32, f32)> {
+        if node.id == root.id {
+            return Ok((x, y));
+        }
+        Ok(node
+            .input_in_root(root)?
+            .and_then(|matrix| crate::render::geometry::local_point(&matrix.0, (x, y)))
+            .unwrap_or((x, y)))
+    };
     match context_menu_target(&hops) {
         Some(ContextMenuTarget::Listener(index)) => {
             let node = &views[index];
-            let (lx, ly) = if node.id == root.id {
-                (x, y)
-            } else {
-                node.input_in_root(root)?
-                    .and_then(|matrix| crate::render::geometry::local_point(&matrix.0, (x, y)))
-                    .unwrap_or((x, y))
-            };
+            let (lx, ly) = local_for(node)?;
             node.emit(EventKind::ContextMenu, node.context_menu_payload(lx, ly));
         }
         Some(ContextMenuTarget::Dismiss(index)) => {
             let node = &views[index];
-            node.emit(EventKind::ContextMenu, node.context_menu_payload(x, y));
+            let (lx, ly) = local_for(node)?;
+            node.emit(EventKind::ContextMenu, node.context_menu_payload(lx, ly));
         }
         Some(ContextMenuTarget::EditMenu(index)) => {
             let target = crate::text::selection::area::Area::root(&views[index]);

@@ -7,7 +7,9 @@ use std::{
 use nsh_core::{
     EventKind, EventPayload, PointerEvents, PointerType, TouchEvent, TouchPhase, TouchPoint,
 };
-use ohos_arkui_binding::arkui_input_binding::{ArkUIInputEvent, UIInputAction, UIInputToolType};
+use ohos_arkui_binding::arkui_input_binding::{
+    ArkUIInputEvent, UIInputAction, UIInputSourceType, UIInputToolType,
+};
 
 use crate::render::node::{Node, Result};
 
@@ -45,10 +47,12 @@ struct BackSwipe {
 }
 struct SelectionDrag {
     owner: Weak<Node>,
+    root_id: nsh_core::NodeId,
     finger: u32,
     start: (f32, f32),
     moved: bool,
     desktop: bool,
+    mouse_driven: bool,
     pointer: Option<(f32, f32)>,
     frame_time: f64,
     blocked: Vec<Weak<crate::scroll::controller::Scroller>>,
@@ -138,9 +142,11 @@ pub(crate) struct Touches {
     last_pointer: rustc_hash::FxHashMap<nsh_core::NodeId, (f32, f32)>,
     last_tap: Option<LastTap>,
     last_mouse_press: Option<LastTap>,
+    last_mouse_selection_time_ns: Option<i64>,
     handled_context_menu: Option<(i64, i32, i32)>,
     down_recorded: bool,
     last_down_time_ns: Option<i64>,
+    touch_dedup: crate::input::intercept::TouchBubbleDedup,
     pan_tracker: crate::input::pan::PanTracker,
 }
 impl Touches {
@@ -216,9 +222,11 @@ impl Touches {
         self.primary = None;
         self.last_tap = None;
         self.last_mouse_press = None;
+        self.last_mouse_selection_time_ns = None;
         self.handled_context_menu = None;
         self.down_recorded = false;
         self.last_down_time_ns = None;
+        self.touch_dedup.clear();
         self.window_resize = None;
         self.pending_window_drag = None;
         self.mouse_up_targets.clear();
@@ -246,6 +254,11 @@ impl Touches {
         self.keyboard_tap = None;
         self.suppressed_presses.clear();
         self.suppressed_keyboard_presses.clear();
+        self.cancel_active_fingers(root)?;
+        Ok(())
+    }
+
+    fn cancel_active_fingers(&mut self, root: &Node) -> Result<()> {
         if !self.fingers.is_empty() {
             let points = self
                 .fingers
@@ -276,8 +289,7 @@ impl Touches {
     }
 
     pub(crate) fn input(&mut self, root: &Rc<Node>, input: &ArkUIInputEvent) -> Result<()> {
-        self.record_down(root.key_window_id(), input);
-        self.timestamp = input.event_time() as f64 / 1_000_000.0;
+        let event_time_ns = input.event_time();
         let phase = match input.action {
             UIInputAction::Down => TouchPhase::Start,
             UIInputAction::Move => TouchPhase::Move,
@@ -285,14 +297,6 @@ impl Touches {
             UIInputAction::Cancel => TouchPhase::Cancel,
         };
         let count = input.pointer_count().min(32);
-        if phase == TouchPhase::Start {
-            self.modifiers = root.host.modifiers();
-            self.keyboard_tap = None;
-            if count == 1 {
-                self.suppressed_presses.clear();
-                self.suppressed_keyboard_presses.clear();
-            }
-        }
         let changed = if matches!(phase, TouchPhase::Start | TouchPhase::End) {
             input.get_changed_pointer_id().ok()
         } else {
@@ -303,6 +307,22 @@ impl Touches {
         } else {
             phase
         };
+        if self
+            .touch_dedup
+            .is_duplicate_bubble(event_time_ns, phase, changed, count, root.id)
+        {
+            return Ok(());
+        }
+        self.record_down(root.key_window_id(), input);
+        self.timestamp = event_time_ns as f64 / 1_000_000.0;
+        if phase == TouchPhase::Start {
+            self.modifiers = root.host.modifiers();
+            self.keyboard_tap = None;
+            if count == 1 {
+                self.suppressed_presses.clear();
+                self.suppressed_keyboard_presses.clear();
+            }
+        }
         let mut surface = root.clone();
         loop {
             if surface.kind == nsh_core::ViewKind::Modal {
@@ -321,6 +341,7 @@ impl Touches {
             // Clear any orphaned pointer left behind if a previous native gesture
             // or child consumed its terminal Up/Cancel before reaching root.
             self.pan_tracker.clear();
+            self.cancel_active_fingers(root)?;
         }
         if self.window_resize.is_some() {
             if matches!(phase, TouchPhase::End | TouchPhase::Cancel) {
@@ -329,6 +350,7 @@ impl Touches {
             return Ok(());
         }
         if self.selection_input(root, input, phase, changed, count)? {
+            self.cancel_active_fingers(root)?;
             return Ok(());
         }
         if matches!(phase, TouchPhase::End | TouchPhase::Cancel) {
@@ -392,6 +414,7 @@ impl Touches {
                 self.pan_tracker
                     .down(id, page, (sf.width, sf.height), tracker_candidates);
                 if !path.is_empty() {
+                    self.fingers.retain(|f| f.point.id != id);
                     self.fingers.push(Finger {
                         point: TouchPoint {
                             id,
@@ -406,13 +429,7 @@ impl Touches {
                             pressure: 0.5,
                             tilt_x: 0.0,
                             tilt_y: 0.0,
-                            pointer_type: match input.tool_type {
-                                UIInputToolType::Mouse | UIInputToolType::Touchpad => {
-                                    PointerType::Mouse
-                                }
-                                UIInputToolType::Pen => PointerType::Pen,
-                                _ => PointerType::Touch,
-                            },
+                            pointer_type: pointer_type_for(input.source_type, input.tool_type),
                             coalesced: Vec::new(),
                             // HarmonyOS ArkUI C-API does not yet expose stylus eraser tool type
                             // or barrel button state on touch pointer events.
@@ -764,6 +781,9 @@ impl Touches {
     pub(crate) fn clear_pending_window_drag(&mut self) {
         self.pending_window_drag = None;
     }
+    pub(crate) fn has_pending_window_drag(&self) -> bool {
+        self.pending_window_drag.is_some()
+    }
     pub(crate) fn capture_mouse_up(&mut self, targets: Vec<Weak<Node>>) {
         self.mouse_up_targets = targets;
     }
@@ -777,10 +797,12 @@ impl Touches {
         let blocked = self.claim_selection(owner)?;
         self.selection = Some(SelectionDrag {
             owner: Rc::downgrade(owner),
+            root_id: owner.key_surface_root().id,
             finger,
             start: point,
             moved: false,
             desktop: false,
+            mouse_driven: false,
             pointer: None,
             frame_time: owner.animator.now(),
             blocked,
@@ -843,68 +865,192 @@ impl Touches {
         }
         Ok(blocked)
     }
+    fn start_desktop_selection(
+        &mut self,
+        root: &Rc<Node>,
+        local: (f32, f32),
+        clicks: u32,
+        finger: u32,
+        mouse_driven: bool,
+    ) -> Result<bool> {
+        if let Some(old) = self.selection.take() {
+            old.unblock()?;
+        }
+        if let Some(target) = hit(root, local, &nsh_core::Matrix::IDENTITY)?
+            && target.selectable()
+            && let Some(point) = target
+                .input_in_root(root)?
+                .and_then(|m| crate::render::geometry::local_point(&m.0, local))
+        {
+            let extend = self.modifiers.shift;
+            if target.selection_press(point.0, point.1, clicks, extend)? {
+                let owner = target
+                    .selected_text
+                    .borrow()
+                    .as_ref()
+                    .and_then(Weak::upgrade);
+                let owner = owner.unwrap_or(target);
+                let immediate = clicks >= 2 || extend;
+                let blocked = if immediate {
+                    self.claim_selection(&owner)?
+                } else {
+                    Vec::new()
+                };
+                self.selection = Some(SelectionDrag {
+                    owner: Rc::downgrade(&owner),
+                    root_id: root.id,
+                    finger,
+                    start: point,
+                    moved: immediate,
+                    desktop: true,
+                    mouse_driven,
+                    pointer: Some(local),
+                    frame_time: owner.animator.now(),
+                    blocked,
+                });
+                if immediate {
+                    owner.selection_set_dragging(true)?;
+                    owner.animator.track_selection(root);
+                    return Ok(true);
+                }
+                // Plain single click passes through so links/buttons still fire onPress;
+                // moving past the drag threshold claims the gesture below.
+                return Ok(false);
+            }
+        }
+        root.clear_text_selection()?;
+        Ok(false)
+    }
+    fn finish_selection_drag(&mut self, drag: SelectionDrag, cancelled: bool) -> Result<bool> {
+        let consumed = !drag.desktop || drag.moved;
+        self.primary = None;
+        drag.unblock()?;
+        if let Some(owner) = drag.owner.upgrade() {
+            if cancelled {
+                owner.selection_clear()?;
+            } else if drag.desktop {
+                if !owner.has_selection() {
+                    owner.selection_clear()?;
+                } else {
+                    owner.selection_set_dragging(false)?;
+                }
+            } else {
+                owner.selection_set_dragging(false)?;
+                owner.selection_menu_show(true)?;
+            }
+        }
+        Ok(consumed)
+    }
+    pub(crate) fn selection_mouse_press(
+        &mut self,
+        root: &Rc<Node>,
+        local: (f32, f32),
+        clicks: u32,
+        event_time_ns: i64,
+    ) -> Result<bool> {
+        self.modifiers = root.host.modifiers();
+        if self
+            .last_mouse_selection_time_ns
+            .is_some_and(|t| crate::input::intercept::same_mouse_press_time(t, event_time_ns))
+        {
+            if let Some(drag) = self.selection.as_mut()
+                && drag.desktop
+                && drag.root_id == root.id
+            {
+                drag.mouse_driven = true;
+                return Ok(drag.moved);
+            }
+            return Ok(false);
+        }
+        self.last_mouse_selection_time_ns = (event_time_ns != 0).then_some(event_time_ns);
+        self.start_desktop_selection(root, local, clicks, 0, true)
+    }
+    pub(crate) fn selection_mouse_move(
+        &mut self,
+        root: &Rc<Node>,
+        local: (f32, f32),
+    ) -> Result<bool> {
+        if self
+            .selection
+            .as_ref()
+            .is_none_or(|d| !d.desktop || d.root_id != root.id)
+        {
+            return Ok(false);
+        }
+        let mut drag = self.selection.take().unwrap();
+        let Some(owner) = drag.owner.upgrade() else {
+            drag.unblock()?;
+            return Ok(false);
+        };
+        if !owner.visible_in_tree() {
+            return self.finish_selection_drag(drag, true);
+        }
+        drag.mouse_driven = true;
+        drag.pointer = Some(local);
+        if let Some(point) = owner
+            .input_in_root(root)?
+            .and_then(|m| crate::render::geometry::local_point(&m.0, local))
+        {
+            if !drag.moved && (point.0 - drag.start.0).hypot(point.1 - drag.start.1) > 4.0 {
+                drag.moved = true;
+                if drag.blocked.is_empty() {
+                    drag.blocked = self.claim_selection(&owner)?;
+                }
+                owner.selection_mark_dragging(true);
+                owner.selection_menu_show(false)?;
+            }
+            if drag.moved {
+                owner.selection_extend(point)?;
+                owner.animator.track_selection(root);
+            }
+        }
+        let moved = drag.moved;
+        self.selection = Some(drag);
+        Ok(moved)
+    }
+    pub(crate) fn selection_mouse_release(&mut self, root: &Rc<Node>) -> Result<bool> {
+        if self
+            .selection
+            .as_ref()
+            .is_none_or(|d| !d.desktop || d.root_id != root.id)
+        {
+            return Ok(false);
+        }
+        let drag = self.selection.take().unwrap();
+        self.finish_selection_drag(drag, false)
+    }
     fn selection_input(
         &mut self,
         root: &Rc<Node>,
         input: &ArkUIInputEvent,
         phase: TouchPhase,
-        changed: Option<u32>,
+        _changed: Option<u32>,
         count: u32,
     ) -> Result<bool> {
-        let is_mouse = matches!(
-            input.tool_type,
-            UIInputToolType::Mouse | UIInputToolType::Touchpad
-        );
+        let is_mouse = is_mouse_pointer(input);
         if phase == TouchPhase::Start && count == 1 {
+            let local = (input.pointer_x_by_index(0), input.pointer_y_by_index(0));
+            let finger = input.pointer_id(0) as u32;
+            if is_mouse {
+                let event_time_ns = input.event_time();
+                if self.last_mouse_selection_time_ns.is_some_and(|t| {
+                    crate::input::intercept::same_mouse_press_time(t, event_time_ns)
+                }) || self.selection.as_ref().is_some_and(|d| d.mouse_driven)
+                {
+                    if let Some(drag) = self.selection.as_mut()
+                        && drag.root_id == root.id
+                    {
+                        drag.finger = finger;
+                        return Ok(drag.moved);
+                    }
+                    return Ok(false);
+                }
+                self.last_mouse_selection_time_ns = (event_time_ns != 0).then_some(event_time_ns);
+                return self.start_desktop_selection(root, local, self.clicks(), finger, false);
+            }
             // A popup can consume the preceding contact's release.
             if let Some(old) = self.selection.take() {
                 old.unblock()?;
-            }
-            let local = (input.pointer_x_by_index(0), input.pointer_y_by_index(0));
-            if is_mouse {
-                if let Some(target) = hit(root, local, &nsh_core::Matrix::IDENTITY)?
-                    && target.selectable()
-                    && let Some(point) = target
-                        .input_in_root(root)?
-                        .and_then(|m| crate::render::geometry::local_point(&m.0, local))
-                {
-                    let clicks = self.clicks();
-                    let extend = self.modifiers.shift;
-                    if target.selection_press(point.0, point.1, clicks, extend)? {
-                        let owner = target
-                            .selected_text
-                            .borrow()
-                            .as_ref()
-                            .and_then(Weak::upgrade);
-                        let owner = owner.unwrap_or(target);
-                        let immediate = clicks >= 2 || extend;
-                        let blocked = if immediate {
-                            self.claim_selection(&owner)?
-                        } else {
-                            Vec::new()
-                        };
-                        self.selection = Some(SelectionDrag {
-                            owner: Rc::downgrade(&owner),
-                            finger: changed.unwrap_or(0),
-                            start: point,
-                            moved: immediate,
-                            desktop: true,
-                            pointer: Some(local),
-                            frame_time: owner.animator.now(),
-                            blocked,
-                        });
-                        if immediate {
-                            owner.selection_set_dragging(true)?;
-                            owner.animator.track_selection(root);
-                            return Ok(true);
-                        }
-                        // Plain single click passes through so links/buttons still fire onPress;
-                        // moving past the drag threshold claims the gesture below.
-                        return Ok(false);
-                    }
-                }
-                root.clear_text_selection()?;
-                return Ok(false);
             }
             let selected = root.selected_text.borrow().as_ref().and_then(Weak::upgrade);
             if let Some(owner) = selected {
@@ -920,10 +1066,12 @@ impl Touches {
                         owner.selection_menu_show(false)?;
                         self.selection = Some(SelectionDrag {
                             owner: Rc::downgrade(&owner),
-                            finger: changed.unwrap_or(0),
+                            root_id: root.id,
+                            finger,
                             start: point,
                             moved: true,
                             desktop: false,
+                            mouse_driven: false,
                             pointer: Some(local),
                             frame_time: owner.animator.now(),
                             blocked,
@@ -945,6 +1093,14 @@ impl Touches {
         let Some(mut drag) = self.selection.take() else {
             return Ok(false);
         };
+        if drag.mouse_driven {
+            if phase == TouchPhase::End && drag.root_id == root.id {
+                return self.finish_selection_drag(drag, false);
+            }
+            let moved = drag.moved;
+            self.selection = Some(drag);
+            return Ok(moved);
+        }
         let Some(owner) = drag.owner.upgrade() else {
             drag.unblock()?;
             return Ok(false);
@@ -970,7 +1126,7 @@ impl Touches {
                     if drag.desktop && drag.blocked.is_empty() {
                         drag.blocked = self.claim_selection(&owner)?;
                     }
-                    owner.selection_set_dragging(true)?;
+                    owner.selection_mark_dragging(true);
                     owner.selection_menu_show(false)?;
                 }
                 if drag.moved && phase == TouchPhase::Move {
@@ -981,20 +1137,7 @@ impl Touches {
         }
         let consumed = !drag.desktop || drag.moved;
         if cancelled || phase == TouchPhase::End || index.is_none() {
-            self.primary = None;
-            drag.unblock()?;
-            if cancelled {
-                owner.selection_clear()?;
-            } else if drag.desktop {
-                if !owner.has_selection() {
-                    owner.selection_clear()?;
-                } else {
-                    owner.selection_set_dragging(false)?;
-                }
-            } else {
-                owner.selection_set_dragging(false)?;
-                owner.selection_menu_show(true)?;
-            }
+            return self.finish_selection_drag(drag, cancelled);
         } else {
             self.selection = Some(drag);
         }
@@ -1054,12 +1197,7 @@ impl Touches {
         changed: Option<u32>,
         count: u32,
     ) -> Result<bool> {
-        if root.platform.get().os.is_desktop()
-            || matches!(
-                input.tool_type,
-                UIInputToolType::Mouse | UIInputToolType::Touchpad
-            )
-        {
+        if root.platform.get().os.is_desktop() || is_mouse_pointer(input) {
             return Ok(false);
         }
         if phase == TouchPhase::Start
@@ -1246,6 +1384,20 @@ impl Touches {
         consumes
     }
 }
+fn pointer_type_for(source: UIInputSourceType, tool: UIInputToolType) -> PointerType {
+    let tool = match tool {
+        UIInputToolType::Mouse => crate::input::intercept::InputTool::Mouse,
+        UIInputToolType::Touchpad => crate::input::intercept::InputTool::Touchpad,
+        UIInputToolType::Pen => crate::input::intercept::InputTool::Pen,
+        _ => crate::input::intercept::InputTool::Other,
+    };
+    crate::input::intercept::resolve_pointer_type(source == UIInputSourceType::Mouse, tool)
+}
+
+fn is_mouse_pointer(input: &ArkUIInputEvent) -> bool {
+    pointer_type_for(input.source_type, input.tool_type) == PointerType::Mouse
+}
+
 fn find(root: &Rc<Node>, id: nsh_core::NodeId) -> Option<Rc<Node>> {
     if root.id == id {
         return Some(root.clone());

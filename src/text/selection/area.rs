@@ -196,6 +196,9 @@ impl Area {
             reported_dragging: false,
         }
     }
+    pub(crate) fn mark_dragging(&mut self, dragging: bool) {
+        self.dragging = dragging;
+    }
     pub(crate) fn set_dragging(&mut self, owner: &Node, dragging: bool) -> Result<()> {
         if self.dragging == dragging {
             return Ok(());
