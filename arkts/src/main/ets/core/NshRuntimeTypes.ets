@@ -411,3 +411,13 @@ export interface TrayDriver {
   enqueueRemove(): void;
   removeSync(): void;
 }
+
+let desktopMenuOpenCount = 0;
+
+export function isDesktopMenuOpen(): boolean {
+  return desktopMenuOpenCount > 0;
+}
+
+export function adjustDesktopMenuOpen(delta: number): void {
+  desktopMenuOpenCount = Math.max(0, desktopMenuOpenCount + delta);
+}

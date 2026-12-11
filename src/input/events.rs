@@ -415,6 +415,10 @@ impl Interaction {
                             }
                         }
                     });
+                owner
+                    .native
+                    .borrow()
+                    .set_bool_attribute(A::FocusOnTouch, false)?;
             } else {
                 owner.native.borrow_mut().off_event(E::OnClick)?;
             }
@@ -1548,7 +1552,7 @@ impl Interaction {
         self.tracked.set(tracked);
         owner
             .control
-            .set_states(owner.id, self.states.get() & tracked);
+            .set_states(owner.id, self.states.get() & (tracked | state::FOCUSED));
         self.events(owner, self.events.get())
     }
     pub(crate) fn hovered(&self) -> bool {
@@ -1558,10 +1562,11 @@ impl Interaction {
         let old = self.states.get();
         let next = if enabled { old | bit } else { old & !bit };
         self.states.set(next);
-        if old != next && self.tracked.get() & bit != 0 {
-            owner
-                .control
-                .set_states(owner.id, next & self.tracked.get());
+        // Core always needs `FOCUSED` (even when not in `TrackStates`) so
+        // `focus-within:`, `focus-visible:` and projected focus stay in sync.
+        let reported = self.tracked.get() | state::FOCUSED;
+        if old != next && reported & bit != 0 {
+            owner.control.set_states(owner.id, next & reported);
         }
         if bit == state::PRESSED {
             self.apply_opacity(owner)?;
@@ -1779,6 +1784,149 @@ fn hit_is_window_control(root: &Rc<Node>, x: f32, y: f32) -> Result<bool> {
         };
         cur = parent;
     }
+}
+
+#[cfg(feature = "dev")]
+pub(crate) fn test_hover(
+    root: &Rc<Node>,
+    fallback_leaf: Option<(Rc<Node>, f32, f32)>,
+    all_nodes: impl Iterator<Item = Rc<Node>>,
+    (x, y): (f32, f32),
+    (wx, wy): (f32, f32),
+    desktop: bool,
+) -> Result<()> {
+    root.touches
+        .borrow_mut()
+        .record_pointer_for(root.key_window_id(), (wx, wy));
+    let mut hit_chain = Vec::new();
+    let initial = crate::input::touch::hit(root, (x, y), &nsh_core::Matrix::IDENTITY)?
+        .filter(|n| n.id != root.id || fallback_leaf.is_none())
+        .or_else(|| fallback_leaf.as_ref().map(|(n, _, _)| n.clone()));
+    if let Some(mut cur) = initial {
+        loop {
+            let stop = cur.id == root.id || cur.kind == nsh_core::ViewKind::Modal;
+            hit_chain.push(cur.clone());
+            if stop {
+                break;
+            }
+            let Some(parent) = cur.parent_node.borrow().upgrade() else {
+                break;
+            };
+            cur = parent;
+        }
+    }
+    let local_for = |node: &Node| -> (f32, f32) {
+        if let Some((leaf, lx, ly)) = &fallback_leaf
+            && node.id == leaf.id
+        {
+            return (*lx, *ly);
+        }
+        if node.id == root.id {
+            (x, y)
+        } else {
+            node.input_in_root(root)
+                .ok()
+                .flatten()
+                .and_then(|matrix| crate::render::geometry::local_point(&matrix.0, (x, y)))
+                .unwrap_or((x, y))
+        }
+    };
+    for node in all_nodes {
+        if node.interaction.effective_hovered.get() && !hit_chain.iter().any(|h| h.id == node.id) {
+            let (lx, ly) = local_for(&node);
+            node.interaction.set_hovered(&node, false, lx, ly)?;
+        }
+    }
+    for node in hit_chain.iter().rev() {
+        let (lx, ly) = local_for(node);
+        node.interaction.set_hovered(node, true, lx, ly)?;
+        if node.interaction.mask().contains(EventKind::MouseMove) {
+            node.emit(EventKind::MouseMove, node.mouse_payload(lx, ly, None));
+        }
+    }
+    if desktop {
+        update_desktop_pointer_cursor(root, x, y)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "dev")]
+pub(crate) fn test_right_click(
+    root: &Rc<Node>,
+    fallback_leaf: Option<(Rc<Node>, f32, f32)>,
+    x: f32,
+    y: f32,
+    wx: f32,
+    wy: f32,
+    desktop: bool,
+) -> Result<()> {
+    use nsh_core::input::{ContextMenuHop, ContextMenuTarget, context_menu_target};
+
+    root.touches
+        .borrow_mut()
+        .record_pointer_for(root.key_window_id(), (wx, wy));
+    let hit_node = crate::input::touch::hit(root, (x, y), &nsh_core::Matrix::IDENTITY)?
+        .filter(|n| n.id != root.id || fallback_leaf.is_none());
+    if hit_node.is_some() {
+        return dispatch_context_menu(root, x, y, wx, wy, desktop);
+    }
+    let Some((mut cur, leaf_lx, leaf_ly)) = fallback_leaf else {
+        return Ok(());
+    };
+    let leaf_id = cur.id;
+    let mut views = Vec::new();
+    loop {
+        let stop = cur.id == root.id || cur.kind == nsh_core::ViewKind::Modal;
+        views.push(cur.clone());
+        if stop {
+            break;
+        }
+        let Some(parent) = cur.parent_node.borrow().upgrade() else {
+            break;
+        };
+        cur = parent;
+    }
+    let hops: Vec<ContextMenuHop> = views
+        .iter()
+        .map(|node| ContextMenuHop {
+            listens: node.interaction.mask().contains(EventKind::ContextMenu),
+            field: node.kind == nsh_core::ViewKind::Input,
+            selectable_text: node.selectable(),
+            selectable_view: node.interaction.selectable_view(),
+            press_outside: node.interaction.mask().contains(EventKind::PressOutside),
+        })
+        .collect();
+    match context_menu_target(&hops) {
+        Some(ContextMenuTarget::Listener(index) | ContextMenuTarget::Dismiss(index)) => {
+            let node = &views[index];
+            let (lx, ly) = if node.id == leaf_id {
+                (leaf_lx, leaf_ly)
+            } else {
+                node.input_in_root(root)
+                    .ok()
+                    .flatten()
+                    .and_then(|matrix| crate::render::geometry::local_point(&matrix.0, (x, y)))
+                    .unwrap_or((x, y))
+            };
+            node.emit(EventKind::ContextMenu, node.context_menu_payload(lx, ly));
+        }
+        Some(ContextMenuTarget::EditMenu(index)) => {
+            let target = crate::text::selection::area::Area::root(&views[index]);
+            if desktop {
+                if let Some(route) = root.dispatcher.upgrade() {
+                    route.send(crate::app::runtime::Message::DesktopSelectionMenu {
+                        target: target.id,
+                        x: wx,
+                        y: wy,
+                    });
+                }
+            } else if target.has_selection() {
+                target.selection_menu_show(true)?;
+            }
+        }
+        Some(ContextMenuTarget::Field(_)) | None => {}
+    }
+    Ok(())
 }
 
 fn dispatch_context_menu(

@@ -14,6 +14,7 @@ import {
   EditorReceipt,
   EditorSettings,
   EditorsDriver,
+  isDesktopMenuOpen,
   MenuActionPayload,
   NshRuntimeContext,
   WebDownloadPayload,
@@ -704,6 +705,10 @@ class EditorEntry {
   private pointerSuppressSelect: boolean = false;
   private pointerDownX: number = 0;
   private pointerDownY: number = 0;
+  private pressActive: boolean = false;
+  private pressMoved: boolean = false;
+  private pressDownX: number = 0;
+  private pressDownY: number = 0;
   private lastClickTime: number = 0;
   private lastClickX: number = 0;
   private lastClickY: number = 0;
@@ -992,10 +997,19 @@ class EditorEntry {
     return true;
   }
   handleMouse(event: MouseEvent): void {
-    if (event.button !== MouseButton.Left || this.isSink()) {
+    if (this.isSink()) {
       return;
     }
     if (event.action === MouseAction.Press) {
+      if (event.button !== MouseButton.Left) {
+        return;
+      }
+      if (this.settings.accessibility?.disabled !== true) {
+        this.pressActive = true;
+        this.pressMoved = false;
+        this.pressDownX = event.x;
+        this.pressDownY = event.y;
+      }
       const now = Date.now();
       const dx = event.x - this.lastClickX;
       const dy = event.y - this.lastClickY;
@@ -1016,6 +1030,13 @@ class EditorEntry {
         this.pointerDownY = event.y;
       }
     } else if (event.action === MouseAction.Move) {
+      if (this.pressActive && !this.pressMoved) {
+        const dx = event.x - this.pressDownX;
+        const dy = event.y - this.pressDownY;
+        if (dx * dx + dy * dy > 64) {
+          this.pressMoved = true;
+        }
+      }
       if (this.pointerActive && !this.pointerMoved) {
         const dx = event.x - this.pointerDownX;
         const dy = event.y - this.pointerDownY;
@@ -1026,6 +1047,12 @@ class EditorEntry {
         }
       }
     } else if (event.action === MouseAction.Release) {
+      if (event.button !== MouseButton.Left) {
+        return;
+      }
+      const shouldPress = this.pressActive && !this.pressMoved;
+      this.pressActive = false;
+      this.pressMoved = false;
       if (this.pointerActive) {
         this.pointerActive = false;
         const shouldSelect =
@@ -1042,6 +1069,18 @@ class EditorEntry {
           this.pendingSelectAllGen = 0;
         }
       }
+      const maxW = this.settings.width;
+      const maxH = this.editorHeight();
+      if (
+        shouldPress &&
+        this.settings.accessibility?.disabled !== true &&
+        event.x >= 0 &&
+        event.y >= 0 &&
+        (maxW <= 0 || event.x <= maxW) &&
+        (maxH <= 0 || event.y <= maxH)
+      ) {
+        this.emit("press", "", 0, 0, 0, 0, event.x, event.y);
+      }
     }
   }
   handleTouch(event: TouchEvent): void {
@@ -1052,6 +1091,12 @@ class EditorEntry {
     const touch = event.touches.length > 0 ? event.touches[0] : undefined;
     if (event.type === TouchType.Down) {
       if (touch && event.touches.length === 1) {
+        if (this.settings.accessibility?.disabled !== true) {
+          this.pressActive = true;
+          this.pressMoved = false;
+          this.pressDownX = touch.x;
+          this.pressDownY = touch.y;
+        }
         const now = Date.now();
         const dx = touch.x - this.lastClickX;
         const dy = touch.y - this.lastClickY;
@@ -1067,8 +1112,18 @@ class EditorEntry {
           this.pointerDownX = touch.x;
           this.pointerDownY = touch.y;
         }
+      } else {
+        this.pressActive = false;
+        this.pressMoved = false;
       }
     } else if (event.type === TouchType.Move) {
+      if (this.pressActive && !this.pressMoved && touch) {
+        const dx = touch.x - this.pressDownX;
+        const dy = touch.y - this.pressDownY;
+        if (dx * dx + dy * dy > 64) {
+          this.pressMoved = true;
+        }
+      }
       if (this.pointerActive && !this.pointerMoved && touch) {
         const dx = touch.x - this.pointerDownX;
         const dy = touch.y - this.pointerDownY;
@@ -1079,6 +1134,9 @@ class EditorEntry {
         }
       }
     } else if (event.type === TouchType.Up) {
+      const shouldPress = this.pressActive && !this.pressMoved;
+      this.pressActive = false;
+      this.pressMoved = false;
       if (this.pointerActive) {
         this.pointerActive = false;
         const shouldSelect =
@@ -1095,7 +1153,22 @@ class EditorEntry {
           this.pendingSelectAllGen = 0;
         }
       }
+      const maxW = this.settings.width;
+      const maxH = this.editorHeight();
+      if (
+        shouldPress &&
+        touch &&
+        this.settings.accessibility?.disabled !== true &&
+        touch.x >= 0 &&
+        touch.y >= 0 &&
+        (maxW <= 0 || touch.x <= maxW) &&
+        (maxH <= 0 || touch.y <= maxH)
+      ) {
+        this.emit("press", "", 0, 0, 0, 0, touch.x, touch.y);
+      }
     } else if (event.type === TouchType.Cancel) {
+      this.pressActive = false;
+      this.pressMoved = false;
       this.pointerActive = false;
       this.pointerFocusing = false;
       this.pointerMoved = false;
@@ -1801,9 +1874,11 @@ class EditorEntry {
     ) {
       return;
     }
-    if (kind === "blur" && this.menuInteracting) {
-      this.clearMenuInteraction();
-      this.requestEditorFocus();
+    if (kind === "blur" && (this.menuInteracting || isDesktopMenuOpen())) {
+      if (this.menuInteracting) {
+        this.clearMenuInteraction();
+        this.requestEditorFocus();
+      }
       return;
     }
     if (kind === "focus") {

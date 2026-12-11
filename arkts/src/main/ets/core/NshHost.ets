@@ -682,6 +682,19 @@ class HostSession {
     this.syncWindowMetrics();
   };
 
+  private readonly onNotificationPress = (): void => {
+    if (this.closed || !this.isDesktop || !this.desktop) {
+      return;
+    }
+    if (this.desktop.isMainWindowParked()) {
+      try {
+        this.mod.nshDesktopEvent(this.sessionId, "reopen", "{}");
+      } catch {}
+    } else {
+      this.desktop.revealMainWindow();
+    }
+  };
+
   private readonly onSecondInstance = (rawArgs?: string[]): void => {
     if (this.closed || !this.isDesktop) {
       return;
@@ -871,6 +884,7 @@ class HostSession {
         );
         try {
           abilityContext.eventHub.on("nsh.secondInstance", this.onSecondInstance);
+          abilityContext.eventHub.on("nsh.notificationPress", this.onNotificationPress);
         } catch {}
       }
       this.bindWindowListeners();
@@ -1021,6 +1035,7 @@ class HostSession {
     if (this.isDesktop) {
       try {
         this.abilityContext.eventHub.off("nsh.secondInstance", this.onSecondInstance);
+        this.abilityContext.eventHub.off("nsh.notificationPress", this.onNotificationPress);
       } catch {}
     }
     this.desktop?.close();

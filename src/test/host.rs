@@ -7,11 +7,13 @@ use super::{
 use anyhow::{Context, bail};
 use nsh_dev::{
     AppInfo, ClientEvent, DevServer,
-    protocol::{StepOutcome, TestStep},
+    protocol::{
+        AccessibilityNode, PickTarget, SpanStyle, StepOutcome, TestStep, ViewLayout, ViewStyle,
+    },
 };
 use nsh_testing::{
     Host, HostOptions, StartHost,
-    agent::{Agent, Native, RemoteScene},
+    agent::{Activity, Agent, Native, Pick, RemoteScene, Scene},
 };
 use std::{
     collections::BTreeMap,
@@ -123,17 +125,32 @@ impl Hosts {
                 Err(_) => std::thread::sleep(Duration::from_millis(50)),
             }
         }
+        if self.device.is_desktop()
+            && let Some(size) = options.size
+        {
+            let current = native.viewport();
+            if (current.width.0 - size.width.0).abs() > 2.0
+                || (current.height.0 - size.height.0).abs() > 2.0
+            {
+                native
+                    .resize(size.width, size.height)
+                    .map_err(anyhow::Error::msg)?;
+            }
+        }
         let asked = server.clone();
         let cancelled = self.device.cancelled.clone();
-        let scene = Arc::new(
-            RemoteScene::new(move |step| {
-                if cancelled.load(Ordering::Acquire) {
-                    return Err("test run interrupted".into());
-                }
-                asked.step(step, ASK)
-            })
-            .with_manual_clock(options.environment.clock.is_some()),
-        );
+        let remote = RemoteScene::new(move |step| {
+            if cancelled.load(Ordering::Acquire) {
+                return Err("test run interrupted".into());
+            }
+            asked.step(step, ASK)
+        })
+        .with_manual_clock(options.environment.clock.is_some());
+        let scene = Arc::new(HarmonyScene {
+            inner: remote,
+            server: server.clone(),
+            cancelled: self.device.cancelled.clone(),
+        });
         Ok(DeviceHost {
             agent: Agent::new(scene, Box::new(native.clone())),
             native,
@@ -186,6 +203,13 @@ impl Hosts {
         if root {
             server.publish_root();
         } else {
+            let window = if self.device.is_desktop()
+                && let Some(size) = options.size
+            {
+                Some(apply_test_window_size(built.window.as_deref(), size))
+            } else {
+                built.window.clone()
+            };
             server.publish(
                 Vec::new(),
                 built.source.clone(),
@@ -194,7 +218,7 @@ impl Hosts {
                     capabilities: built.capabilities.clone(),
                     id: built.id.clone(),
                     url_schemes: built.url_schemes.clone(),
-                    window: built.window.clone(),
+                    window,
                     application: built.application.clone(),
                 },
                 None,
@@ -335,6 +359,185 @@ impl Drop for Running {
     }
 }
 
+struct HarmonyScene {
+    inner: RemoteScene,
+    server: Arc<DevServer>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl HarmonyScene {
+    fn ext<T: serde::de::DeserializeOwned>(&self, spec: &str) -> Result<T, String> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err("test run interrupted".into());
+        }
+        let value = self.server.step(
+            TestStep::Press {
+                selector: format!("__nsh_test__:scene:{spec}"),
+            },
+            ASK,
+        )?;
+        serde_json::from_value(value).map_err(|e| format!("the host answered oddly: {e}"))
+    }
+}
+
+impl Scene for HarmonyScene {
+    fn activity(&self) -> Result<Activity, String> {
+        self.inner.activity()
+    }
+    fn take_errors(&self) -> Result<Vec<String>, String> {
+        self.inner.take_errors()
+    }
+    fn input_value_text(&self, selector: &str) -> Result<Option<String>, String> {
+        self.inner.input_value_text(selector)
+    }
+    fn pick(&self, selector: &str, target: PickTarget) -> Result<Pick, String> {
+        self.inner.pick(selector, target)
+    }
+    fn scroll_ancestors(
+        &self,
+        id: nsh_core::NodeId,
+    ) -> Result<Vec<(nsh_core::NodeId, bool)>, String> {
+        self.inner.scroll_ancestors(id)
+    }
+    fn drag_takers(&self, id: nsh_core::NodeId) -> Result<Vec<nsh_core::NodeId>, String> {
+        self.inner.drag_takers(id)
+    }
+    fn long_press_delay(&self, id: nsh_core::NodeId) -> Result<Option<f32>, String> {
+        self.inner.long_press_delay(id)
+    }
+    fn horizontal(&self, id: nsh_core::NodeId) -> Result<bool, String> {
+        self.inner.horizontal(id)
+    }
+    fn texts(&self) -> Result<Vec<String>, String> {
+        self.inner.texts()
+    }
+    fn count(&self, selector: &str) -> Result<usize, String> {
+        self.inner.count(selector)
+    }
+    fn matches(&self, selector: &str) -> Result<bool, String> {
+        self.inner.matches(selector)
+    }
+    fn enabled(&self, selector: &str) -> Result<bool, String> {
+        self.inner.enabled(selector)
+    }
+    fn span_style(&self, selector: &str) -> Result<SpanStyle, String> {
+        self.inner.span_style(selector)
+    }
+    fn view_style(&self, selector: &str) -> Result<Option<ViewStyle>, String> {
+        self.inner.view_style(selector)
+    }
+    fn layout(&self, selector: &str) -> Result<Option<ViewLayout>, String> {
+        self.inner.layout(selector)
+    }
+    fn accessibility(&self, selector: Option<&str>) -> Result<Option<AccessibilityNode>, String> {
+        self.inner.accessibility(selector)
+    }
+    fn input_id(&self, selector: &str) -> Result<Option<nsh_core::NodeId>, String> {
+        self.inner.input_id(selector)
+    }
+    fn dialogs(&self) -> Result<Vec<nsh_core::AlertDialogRequest>, String> {
+        self.inner.dialogs()
+    }
+    fn pending_dialog(&self) -> Result<Option<nsh_core::AlertDialogRequest>, String> {
+        self.inner.pending_dialog()
+    }
+    fn answered(&self) -> Result<(), String> {
+        self.inner.answered()
+    }
+    fn menu(&self) -> Result<Option<Vec<nsh_core::desktop::MenuItem>>, String> {
+        self.inner.menu()
+    }
+    fn menu_closed(&self) -> Result<(), String> {
+        self.inner.menu_closed()
+    }
+    fn clipboard(&self) -> Result<Option<String>, String> {
+        self.inner.clipboard()
+    }
+    fn storage(&self) -> Result<BTreeMap<String, String>, String> {
+        self.inner.storage()
+    }
+    fn set_viewport(
+        &self,
+        size: nsh_core::geometry::Size<nsh_core::geometry::Points>,
+    ) -> Result<(), String> {
+        self.inner.set_viewport(size)
+    }
+    fn span(&self, id: nsh_core::NodeId) -> Result<Option<(nsh_core::NodeId, u32, u32)>, String> {
+        self.inner.span(id)
+    }
+    fn canvas_node(
+        &self,
+        selector: &str,
+    ) -> Result<
+        Option<(
+            nsh_core::NodeId,
+            nsh_core::geometry::Point<nsh_core::geometry::Points>,
+        )>,
+        String,
+    > {
+        self.inner.canvas_node(selector)
+    }
+    fn match_inside(
+        &self,
+        selector: &str,
+        id: nsh_core::NodeId,
+    ) -> Result<Option<nsh_core::NodeId>, String> {
+        self.inner.match_inside(selector, id)
+    }
+    fn move_clock(&self, change: nsh_dev::protocol::ClockChange) -> Result<(), String> {
+        self.inner.move_clock(change)
+    }
+    fn manual_clock(&self) -> bool {
+        self.inner.manual_clock()
+    }
+    fn clock_held(&self) -> bool {
+        self.inner.manual_clock() && self.ext::<bool>("clock_held").unwrap_or(false)
+    }
+    fn send_host_event(&self, name: &str, data: serde_json::Value) -> Result<(), String> {
+        self.inner.send_host_event(name, data)
+    }
+    fn opened_urls(&self) -> Result<Vec<String>, String> {
+        self.inner.opened_urls()
+    }
+    fn window_ids(&self) -> Result<Vec<String>, String> {
+        self.ext("window_ids")
+    }
+    fn window_root(&self, id: &str) -> Result<Option<nsh_core::NodeId>, String> {
+        self.ext(&format!("window_root:{id}"))
+    }
+    fn set_window_size(
+        &self,
+        root: nsh_core::NodeId,
+        size: nsh_core::geometry::Size<nsh_core::geometry::Points>,
+    ) -> Result<(), String> {
+        self.ext::<serde_json::Value>(&format!(
+            "set_window_size:{root},{},{}",
+            size.width.0, size.height.0
+        ))
+        .map(drop)
+    }
+    fn window_size(
+        &self,
+        root: nsh_core::NodeId,
+    ) -> Option<nsh_core::geometry::Size<nsh_core::geometry::Points>> {
+        self.ext::<Option<[f32; 2]>>(&format!("window_size:{root}"))
+            .ok()
+            .flatten()
+            .map(|[w, h]| {
+                nsh_core::geometry::Size::new(
+                    nsh_core::geometry::Points(w),
+                    nsh_core::geometry::Points(h),
+                )
+            })
+    }
+    fn window_of(&self, id: nsh_core::NodeId) -> Result<nsh_core::NodeId, String> {
+        self.ext(&format!("window_of:{id}"))
+    }
+    fn beyond_root(&self, id: nsh_core::NodeId) -> Result<bool, String> {
+        self.ext(&format!("beyond_root:{id}"))
+    }
+}
+
 struct DeviceHost {
     agent: Agent,
     native: HdcNative,
@@ -354,7 +557,22 @@ impl Host for DeviceHost {
             self.closed.store(result.is_ok(), Ordering::Release);
             return result;
         }
+        let is_wait_for = matches!(step, TestStep::WaitFor { .. });
+        let is_press = matches!(step, TestStep::Press { .. });
+        if is_press {
+            self.native.begin_press_step();
+        }
+        let step_start = Instant::now();
         let result = self.agent.take(step);
+        if is_press {
+            self.native.finish_press_step();
+        }
+        if is_wait_for {
+            let elapsed = step_start.elapsed();
+            if elapsed < Duration::from_secs(1) {
+                self.native.did_settle(elapsed);
+            }
+        }
         if let Some(error) = self.native.take_error() {
             self.capture();
             return Err(error);
@@ -385,5 +603,50 @@ impl Drop for DeviceHost {
         if !self.closed.load(Ordering::Acquire) {
             let _ = self.server.step(TestStep::Quit, Duration::from_secs(12));
         }
+    }
+}
+
+fn apply_test_window_size(
+    existing: Option<&str>,
+    size: nsh_core::geometry::Size<nsh_core::geometry::Points>,
+) -> String {
+    let mut map = existing
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    map.insert(
+        "defaultSize".into(),
+        serde_json::json!({
+            "width": size.width.0,
+            "height": size.height.0,
+        }),
+    );
+    map.entry("defaultPosition".to_owned())
+        .or_insert_with(|| serde_json::Value::String("center".into()));
+    serde_json::Value::Object(map).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::geometry::{Points, Size};
+
+    #[test]
+    fn test_window_size_merges_into_existing_window_json() {
+        let merged = apply_test_window_size(
+            Some(r#"{"title":"Gallery","titleBar":{"style":"hidden","height":44}}"#),
+            Size::new(Points(1100.0), Points(760.0)),
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(parsed["title"], "Gallery");
+        assert_eq!(parsed["titleBar"]["style"], "hidden");
+        assert_eq!(parsed["defaultSize"]["width"], 1100.0);
+        assert_eq!(parsed["defaultSize"]["height"], 760.0);
+        assert_eq!(parsed["defaultPosition"], "center");
+
+        let bare = apply_test_window_size(None, Size::new(Points(844.0), Points(390.0)));
+        let parsed: serde_json::Value = serde_json::from_str(&bare).unwrap();
+        assert_eq!(parsed["defaultSize"]["width"], 844.0);
+        assert_eq!(parsed["defaultSize"]["height"], 390.0);
     }
 }

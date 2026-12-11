@@ -421,6 +421,7 @@ impl Screen {
         for child in owner.children.borrow().iter().filter_map(Weak::upgrade) {
             if child.kind == ViewKind::HeaderItem {
                 child.restore_style()?;
+                child.update_layout_bounds()?;
             } else {
                 child.set_frame(child.raw_frame.get())?;
             }
@@ -888,10 +889,13 @@ impl Screen {
     }
     pub(crate) fn item_position(&self, child: &Node) -> Option<(f32, f32)> {
         let owner = self.owner.upgrade()?;
-        if owner.platform.get().os.is_desktop() {
-            return None;
-        }
         let c = self.config.borrow();
+        if owner.platform.get().os.is_desktop() {
+            return (c.header_view == Some(child.id)).then(|| {
+                let frame = child.frame.get();
+                (frame.x, frame.y)
+            });
+        }
         if !c.header_visible {
             return None;
         }

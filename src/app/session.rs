@@ -264,6 +264,8 @@ pub(crate) struct Services {
     overlays: Mutex<Vec<(u64, Weak<Dispatcher>)>>,
     next_overlay: AtomicU64,
     keyboard: Mutex<Option<crate::input::keyboard::KeyboardWindow>>,
+    #[cfg(feature = "dev")]
+    test_modifiers: Mutex<nsh_core::keymap::Modifiers>,
     window_id: AtomicU32,
     window_size: Mutex<(i32, i32)>,
     window_avoid: Mutex<Option<WindowAreas>>,
@@ -546,6 +548,60 @@ impl Services {
                 .is_some_and(|keyboard| keyboard.event(event, route, owner))
     }
 
+    #[cfg(feature = "dev")]
+    pub(crate) fn test_hold_modifiers(&self, mods: nsh_core::keymap::Modifiers, down: bool) {
+        let mut held = self.test_modifiers.lock().unwrap();
+        if mods.ctrl {
+            held.ctrl = down;
+        }
+        if mods.alt {
+            held.alt = down;
+        }
+        if mods.shift {
+            held.shift = down;
+        }
+        if mods.cmd {
+            held.cmd = down;
+        }
+    }
+
+    #[cfg(feature = "dev")]
+    pub(crate) fn test_clear_modifiers(&self) {
+        *self.test_modifiers.lock().unwrap() = Default::default();
+    }
+
+    #[cfg(feature = "dev")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn test_key_stroke(
+        &self,
+        key_code: i32,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        cmd: bool,
+        from_editor: bool,
+        route: &Dispatcher,
+        owner: &std::rc::Rc<crate::render::node::Node>,
+    ) -> bool {
+        let held = *self.test_modifiers.lock().unwrap();
+        self.keyboard
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|keyboard| {
+                keyboard.test_key_stroke(
+                    key_code,
+                    ctrl || held.ctrl,
+                    alt || held.alt,
+                    shift || held.shift,
+                    cmd || held.cmd,
+                    from_editor,
+                    route,
+                    owner,
+                )
+            })
+    }
+
     pub(crate) fn editor_key_event(
         &self,
         event: &crate::interop::sdk::EditorKeyEvent,
@@ -562,11 +618,25 @@ impl Services {
     }
 
     pub(crate) fn modifiers(&self) -> nsh_core::keymap::Modifiers {
-        self.keyboard
+        let mods = self
+            .keyboard
             .lock()
             .unwrap()
             .as_ref()
-            .map_or_else(Default::default, |keyboard| keyboard.modifiers())
+            .map_or_else(Default::default, |keyboard| keyboard.modifiers());
+        #[cfg(feature = "dev")]
+        {
+            let held = *self.test_modifiers.lock().unwrap();
+            nsh_core::keymap::Modifiers {
+                ctrl: mods.ctrl || held.ctrl,
+                alt: mods.alt || held.alt,
+                shift: mods.shift || held.shift,
+                cmd: mods.cmd || held.cmd,
+                ..mods
+            }
+        }
+        #[cfg(not(feature = "dev"))]
+        mods
     }
 
     pub(crate) fn apply_selected_status(&self) {
@@ -1020,6 +1090,8 @@ impl Services {
             overlays: Mutex::default(),
             next_overlay: AtomicU64::new(1),
             keyboard: Mutex::default(),
+            #[cfg(feature = "dev")]
+            test_modifiers: Mutex::default(),
             window_id: AtomicU32::new(platform_window_id as u32),
             window_size: Mutex::new((0, 0)),
             window_avoid: Mutex::default(),
@@ -1224,6 +1296,8 @@ impl Services {
                 let _ = ohos_multi_modal_input_binding::set_pointer_visible(true);
             }
             self.keyboard.lock().unwrap().take();
+            #[cfg(feature = "dev")]
+            self.test_clear_modifiers();
             self.open_urls.lock().unwrap().clear();
             self.picks.lock().unwrap().clear();
             crate::services::speech::on_session_closed(self.id);

@@ -107,7 +107,7 @@ fn advance_clicks(
     let time_ms = event_time_ns as f64 / 1_000_000.0;
     let clicks = match slot.as_ref() {
         Some(last)
-            if time_ms >= last.time_ms
+            if event_time_ns >= last.event_time_ns
                 && time_ms - last.time_ms <= max_interval_ms
                 && (window.0 - last.window.0).hypot(window.1 - last.window.1) <= max_distance =>
         {
@@ -216,7 +216,24 @@ impl Touches {
         );
     }
     pub(crate) fn clicks(&self) -> u32 {
-        self.last_tap.as_ref().map_or(1, |tap| tap.clicks)
+        match (self.last_tap.as_ref(), self.last_mouse_press.as_ref()) {
+            (Some(tap), Some(mouse)) if mouse.event_time_ns >= tap.event_time_ns => mouse.clicks,
+            (Some(tap), _) => tap.clicks,
+            (None, Some(mouse)) => mouse.clicks,
+            (None, None) => 1,
+        }
+    }
+    #[cfg(feature = "dev")]
+    pub(crate) fn test_adjust_click_time(&mut self, delta_ms: f64) {
+        if !(delta_ms.is_finite() && delta_ms > 0.0) {
+            return;
+        }
+        if let Some(last) = self.last_tap.as_mut() {
+            last.time_ms += delta_ms;
+        }
+        if let Some(last) = self.last_mouse_press.as_mut() {
+            last.time_ms += delta_ms;
+        }
     }
     pub(crate) fn cancel(&mut self, root: &Node) -> Result<()> {
         self.primary = None;
@@ -1528,12 +1545,7 @@ pub(crate) fn pointer_rects(root: &Rc<Node>) -> Result<Vec<crate::services::desk
                 None => return Ok(()),
             }
         }
-        let is_window_root = node.id == root.id
-            || node
-                .modal
-                .borrow()
-                .as_ref()
-                .is_some_and(|m| m.is_main_window_host());
+        let is_window_root = node.id == root.id || node.is_main_surface_modal();
         if !is_window_root
             && pointer != PointerEvents::BoxNone
             && let Some(mapped) = mapped_rect(world, slopped)
@@ -1580,12 +1592,7 @@ pub(crate) fn pointer_rects(root: &Rc<Node>) -> Result<Vec<crate::services::desk
             .iter()
             .filter_map(Weak::upgrade)
             .filter(|child| {
-                child.kind != nsh_core::ViewKind::Modal
-                    || child
-                        .modal
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|modal| modal.is_main_window_host())
+                child.kind != nsh_core::ViewKind::Modal || child.is_main_surface_modal()
             })
         {
             let matrix = child.input_in_plane(&plane)?.mul(world);
@@ -1668,12 +1675,7 @@ pub(crate) fn hit(
                 .rev()
                 .filter_map(Weak::upgrade)
                 .filter(|child| {
-                    child.kind != nsh_core::ViewKind::Modal
-                        || child
-                            .modal
-                            .borrow()
-                            .as_ref()
-                            .is_some_and(|modal| modal.is_main_window_host())
+                    child.kind != nsh_core::ViewKind::Modal || child.is_main_surface_modal()
                 })
             {
                 if child.input_priority() == priority {

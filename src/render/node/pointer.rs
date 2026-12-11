@@ -8,6 +8,26 @@ use super::{Node, Result, callback};
 use crate::text::typography::NativeText;
 
 impl Node {
+    /// Whether this `Modal` node belongs to the main window's inline surface
+    /// hierarchy: either the hosted main `<Window>` itself (`is_main_window_host`),
+    /// or a transparent unopened `<Window>` portal container wrapping it (never
+    /// a separate OS sub-window or a presented dialog/overlay modal).
+    pub(crate) fn is_main_surface_modal(&self) -> bool {
+        let Some(modal) = self.modal.borrow().as_ref().cloned() else {
+            return false;
+        };
+        if modal.is_main_window_host() {
+            return true;
+        }
+        if modal.is_desktop_window() || modal.is_visible() {
+            return false;
+        }
+        self.children
+            .borrow()
+            .iter()
+            .filter_map(std::rc::Weak::upgrade)
+            .any(|child| child.is_main_surface_modal())
+    }
     pub(crate) fn input_priority(&self) -> bool {
         self.sticky_z.get().is_some() || self.pinned.get() != (0.0, 0.0)
     }

@@ -34,6 +34,58 @@ impl Mounter {
     }
 
     pub(crate) fn test_key(&self, kind: &str) -> Result<(), String> {
+        if let Some(raw_codes) = kind.strip_prefix("codes:") {
+            let codes: Vec<u32> = raw_codes
+                .split(',')
+                .filter_map(|part| part.trim().parse::<u32>().ok())
+                .collect();
+            if codes.is_empty() {
+                return Err("empty hardware key sequence".into());
+            }
+            let ctrl = codes.contains(&2072);
+            let shift = codes.contains(&2047);
+            let alt = codes.contains(&2045);
+            let cmd = codes.contains(&2076);
+            let primary = codes
+                .iter()
+                .copied()
+                .rfind(|c| !matches!(c, 2072 | 2047 | 2045 | 2076))
+                .unwrap_or(codes[codes.len() - 1]);
+            let focused_input = self.focused_input();
+            let (surface, from_editor) = if let Some((_, input_id)) = &focused_input
+                && let Ok(input_node) = self.node(*input_id)
+            {
+                (input_node.key_surface_root(), true)
+            } else if let Some(sub_id) = self.focused_desktop_modal().and_then(|m| m.node_id())
+                && let Ok(sub_node) = self.node(sub_id)
+            {
+                (sub_node.clone(), false)
+            } else {
+                (self.test_window_hit_root(nsh_core::ROOT_ID)?, false)
+            };
+            let consumed = if let Some(route) = self.dispatcher.upgrade() {
+                surface.host.test_key_stroke(
+                    primary as i32,
+                    ctrl,
+                    alt,
+                    shift,
+                    cmd,
+                    from_editor,
+                    &route,
+                    &surface,
+                )
+            } else {
+                false
+            };
+            if !consumed
+                && from_editor
+                && let Some((input, _)) = focused_input
+            {
+                input.test_key_unconsumed(primary, ctrl, alt, shift, cmd);
+            }
+            self.flush_arkui().map_err(|e| e.to_string())?;
+            return Ok(());
+        }
         if let Some((input, _)) = self.focused_input() {
             input.test_key(kind);
             self.flush_arkui().map_err(|e| e.to_string())?;
@@ -87,6 +139,51 @@ impl Mounter {
                 self.test_press_window_close(window_id)?;
                 Ok(Value::Null)
             }
+            TestStep::Hover { selector } => {
+                let coords: Vec<f32> = selector
+                    .split(',')
+                    .filter_map(|p| p.trim().parse::<f32>().ok())
+                    .collect();
+                let [window_raw, x, y] = coords.as_slice() else {
+                    return Err("invalid hover coordinates".into());
+                };
+                self.test_hover_at(*window_raw as u32, *x, *y)?;
+                Ok(Value::Null)
+            }
+            TestStep::RightClick { selector } => {
+                let coords: Vec<f32> = selector
+                    .split(',')
+                    .filter_map(|p| p.trim().parse::<f32>().ok())
+                    .collect();
+                let [window_raw, x, y] = coords.as_slice() else {
+                    return Err("invalid right-click coordinates".into());
+                };
+                self.test_right_click_at(*window_raw as u32, *x, *y)?;
+                Ok(Value::Null)
+            }
+            TestStep::HoldKeys { keys, down } => {
+                let mods = crate::services::desktop::parse_hold_modifiers(&keys)?;
+                self.host.test_hold_modifiers(mods, down);
+                Ok(Value::Null)
+            }
+            TestStep::SetViewport { width, height } => {
+                if !self.platform.get().os.is_desktop() {
+                    return Err(
+                        "ERR_NSH_TEST_UNSUPPORTED: a HarmonyOS test fills the device screen".into(),
+                    );
+                }
+                if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+                    return Err(format!("invalid viewport size: {width}x{height}"));
+                }
+                let req = crate::services::desktop::wire_request(
+                    &nsh_core::desktop::WindowRequest::SetContentSize {
+                        width: Some(nsh_core::Points(width)),
+                        height: Some(nsh_core::Points(height)),
+                    },
+                );
+                self.host.desktop_command(&req).map_err(|e| e.to_string())?;
+                Ok(Value::Null)
+            }
             TestStep::DropFiles { selector, uris } => {
                 let coords: Vec<f32> = selector
                     .split(',')
@@ -111,6 +208,27 @@ impl Mounter {
         }
         if spec == "opening" {
             return Ok(json!(self.test_opening()));
+        }
+        if spec == "changing" {
+            return Ok(json!([self.test_animating(), self.test_opening()]));
+        }
+        if let Some(rest) = spec.strip_prefix("did_settle:") {
+            let ms: f64 = rest
+                .parse()
+                .map_err(|_| format!("invalid settle duration {rest:?}"))?;
+            self.touches.borrow_mut().test_adjust_click_time(ms);
+            return Ok(Value::Null);
+        }
+        if let Some(rest) = spec.strip_prefix("press_bezel:") {
+            let coords: Vec<f32> = rest
+                .split(',')
+                .filter_map(|p| p.trim().parse::<f32>().ok())
+                .collect();
+            let [window_raw, x, y] = coords.as_slice() else {
+                return Err("invalid bezel press coordinates".into());
+            };
+            self.test_press_at(*window_raw as u32, *x, *y)?;
+            return Ok(Value::Null);
         }
         if let Some(rest) = spec.strip_prefix("window_geom:") {
             let window: u32 = rest
@@ -162,12 +280,13 @@ impl Mounter {
     }
 
     fn test_mobile_menu_open(&self) -> bool {
-        self.nodes.values().any(|node| {
-            node.component
-                .borrow()
-                .as_ref()
-                .is_some_and(|comp| comp.test_menu_open())
-        })
+        self.desktop.system_popup_open
+            || self.nodes.values().any(|node| {
+                node.component
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|comp| comp.test_menu_open())
+            })
     }
 
     fn test_choose_menu_item(&mut self, path: &[String]) -> Result<(), String> {
@@ -181,13 +300,17 @@ impl Mounter {
                 return result;
             }
         }
-        if self.desktop.popup_open {
+        if self.desktop.popup_open || self.desktop.system_popup_open {
             let (id, role) = crate::services::desktop::find_wire_menu_item_by_path(
                 &self.desktop.popup_items,
                 path,
             )?;
             self.desktop.popup_open = false;
+            self.desktop.system_popup_open = false;
             self.desktop.popup_items.clear();
+            self.desktop.popup_closing_until.set(Some(
+                std::time::Instant::now() + std::time::Duration::from_millis(240),
+            ));
             let _ = self
                 .host
                 .desktop_command(&crate::services::desktop::WireCommand::ClosePopupMenu);
@@ -209,15 +332,24 @@ impl Mounter {
                 return Ok(());
             }
         }
-        if self.desktop.popup_open {
+        if self.desktop.popup_open || self.desktop.system_popup_open {
+            let was_app_popup = self.desktop.popup_open;
             self.desktop.popup_open = false;
+            self.desktop.system_popup_open = false;
+            self.desktop.selection_menu_target = None;
+            self.desktop.edit_menu_target = None;
             self.desktop.popup_items.clear();
+            self.desktop.popup_closing_until.set(Some(
+                std::time::Instant::now() + std::time::Duration::from_millis(240),
+            ));
             let _ = self
                 .host
                 .desktop_command(&crate::services::desktop::WireCommand::ClosePopupMenu);
-            let (kind, payload) = crate::services::desktop::menu_closed_payload();
-            self.control
-                .dispatch_event(nsh_core::ROOT_ID, kind, payload);
+            if was_app_popup {
+                let (kind, payload) = crate::services::desktop::menu_closed_payload();
+                self.control
+                    .dispatch_event(nsh_core::ROOT_ID, kind, payload);
+            }
             return Ok(());
         }
         Err("no context menu is open".into())
@@ -285,6 +417,40 @@ impl Mounter {
             }
         }
         [start, end]
+    }
+
+    fn test_animating(&self) -> bool {
+        self.animator.test_animating()
+            || self.keyboard_pan_animating()
+            || self.dialogs.animating()
+            || self.shaders.animating()
+            || self.leaving_nodes.get() > 0
+            || self
+                .desktop
+                .popup_closing_until
+                .get()
+                .is_some_and(|until| std::time::Instant::now() < until)
+            || self.nodes.values().any(|node| {
+                node.scroll
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|scroll| scroll.test_animating())
+                    || node
+                        .screen
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|screen| screen.test_animating())
+                    || node
+                        .modal
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|modal| modal.test_animating())
+                    || node
+                        .component
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|comp| comp.test_menu_animating())
+            })
     }
 
     fn test_opening(&self) -> bool {
@@ -369,6 +535,157 @@ impl Mounter {
         Ok(modal.test_sub_window_screen_geometry())
     }
 
+    fn test_window_hit_root(
+        &self,
+        window: u32,
+    ) -> Result<std::rc::Rc<crate::render::node::Node>, String> {
+        if window != nsh_core::ROOT_ID && self.desktop.hosted_main_window != Some(window) {
+            return self.node(window).cloned().map_err(|e| e.to_string());
+        }
+        if let Some(hosted_id) = self.desktop.hosted_main_window
+            && let Ok(hosted) = self.node(hosted_id)
+            && !hosted.children.borrow().is_empty()
+        {
+            return Ok(hosted.clone());
+        }
+        self.node(nsh_core::ROOT_ID)
+            .cloned()
+            .map_err(|e| e.to_string())
+    }
+
+    fn test_deepest_node_at(
+        &self,
+        window: u32,
+        x: f32,
+        y: f32,
+        predicate: impl Fn(&crate::render::node::Node) -> bool,
+    ) -> Option<(std::rc::Rc<crate::render::node::Node>, [f32; 4])> {
+        let target_key_win = if self.desktop.hosted_main_window == Some(window) {
+            nsh_core::ROOT_ID
+        } else {
+            window
+        };
+        let mut best: Option<(usize, std::rc::Rc<crate::render::node::Node>, [f32; 4])> = None;
+        for node in self.nodes.values() {
+            if node.pending_delete.get()
+                || node.id == nsh_core::ROOT_ID
+                || node.kind == nsh_core::ViewKind::Modal
+                || !node.visible_in_tree()
+                || node.key_window_id() != target_key_win
+                || !predicate(node)
+            {
+                continue;
+            }
+            let Some(bounds @ [bx, by, bw, bh]) = self.test_bounds_in_window(window, node.id)
+            else {
+                continue;
+            };
+            if x >= bx - 0.5 && x <= bx + bw + 0.5 && y >= by - 0.5 && y <= by + bh + 0.5 {
+                let mut depth = 0usize;
+                let mut cur = node.parent_node.borrow().upgrade();
+                while let Some(p) = cur {
+                    depth += 1;
+                    cur = p.parent_node.borrow().upgrade();
+                }
+                if best.as_ref().is_none_or(|(d, _, _)| depth >= *d) {
+                    best = Some((depth, node.clone(), bounds));
+                }
+            }
+        }
+        best.map(|(_, node, bounds)| (node, bounds))
+    }
+
+    fn test_hover_at(&self, window: u32, x: f32, y: f32) -> Result<(), String> {
+        let root = self.test_window_hit_root(window)?;
+        let desktop = self.platform.get().os.is_desktop();
+        let is_main =
+            window == nsh_core::ROOT_ID || self.desktop.hosted_main_window == Some(window);
+        let wy = if is_main {
+            y + self.desktop.menu_bar_inset.get()
+        } else {
+            y
+        };
+        let fallback = self
+            .test_deepest_node_at(window, x, y, |_| true)
+            .map(|(n, [bx, by, ..])| (n, x - bx, y - by));
+        let all_nodes: Vec<_> = self.nodes.values().cloned().collect();
+        crate::input::events::test_hover(
+            &root,
+            fallback,
+            all_nodes.into_iter(),
+            (x, y),
+            (x, wy),
+            desktop,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn test_press_at(&self, window: u32, x: f32, y: f32) -> Result<(), String> {
+        let root = self.test_window_hit_root(window)?;
+        root.control
+            .set_input_modality(nsh_core::platform::InputModality::Pointer);
+        let is_main =
+            window == nsh_core::ROOT_ID || self.desktop.hosted_main_window == Some(window);
+        let wy = if is_main {
+            y + self.desktop.menu_bar_inset.get()
+        } else {
+            y
+        };
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64);
+        {
+            let mut touches = self.touches.borrow_mut();
+            touches.record_pointer_for(root.key_window_id(), (x, wy));
+            let _ = touches.record_mouse_press(now_ns, (x, wy));
+        }
+        if let Some((node, [bx, by, ..])) = self.test_deepest_node_at(window, x, y, |node| {
+            node.interaction.mask().contains(nsh_core::EventKind::Press)
+                || node
+                    .interaction
+                    .mask()
+                    .contains(nsh_core::EventKind::PressDown)
+                || node.text_listens(nsh_core::EventKind::Press)
+                || node.input.borrow().is_some()
+        }) {
+            let lx = x - bx;
+            let ly = y - by;
+            if let Some(input) = node.input.borrow().as_ref() {
+                let _ = input.focus(true);
+            }
+            if node
+                .interaction
+                .mask()
+                .contains(nsh_core::EventKind::PressDown)
+            {
+                node.press(nsh_core::EventKind::PressDown, lx, ly);
+            }
+            if node.interaction.mask().contains(nsh_core::EventKind::Press)
+                || node.text_listens(nsh_core::EventKind::Press)
+            {
+                node.press(nsh_core::EventKind::Press, lx, ly);
+            }
+        }
+        self.flush_arkui().map_err(|e| e.to_string())
+    }
+
+    fn test_right_click_at(&self, window: u32, x: f32, y: f32) -> Result<(), String> {
+        let root = self.test_window_hit_root(window)?;
+        let desktop = self.platform.get().os.is_desktop();
+        let is_main =
+            window == nsh_core::ROOT_ID || self.desktop.hosted_main_window == Some(window);
+        let wy = if is_main {
+            y + self.desktop.menu_bar_inset.get()
+        } else {
+            y
+        };
+        let fallback = self
+            .test_deepest_node_at(window, x, y, |_| true)
+            .map(|(n, [bx, by, ..])| (n, x - bx, y - by));
+        crate::input::events::test_right_click(&root, fallback, x, y, x, wy, desktop)
+            .map_err(|e| e.to_string())
+    }
+
     fn test_drop_files(
         &self,
         window: u32,
@@ -376,28 +693,20 @@ impl Mounter {
         y: f32,
         uris: Vec<String>,
     ) -> Result<(), String> {
-        let root_id = if window == nsh_core::ROOT_ID {
-            self.desktop.hosted_main_window.unwrap_or(nsh_core::ROOT_ID)
-        } else {
-            window
-        };
-        let root = self
-            .node(root_id)
-            .or_else(|_| self.node(nsh_core::ROOT_ID))
-            .map_err(|e| e.to_string())?;
-        let Some(target) = find_file_drop_target(root, root, x, y) else {
+        let root = self.test_window_hit_root(window)?;
+        let target = find_file_drop_target(&root, &root, x, y).or_else(|| {
+            self.test_deepest_node_at(window, x, y, |node| {
+                node.interaction
+                    .mask()
+                    .contains(nsh_core::EventKind::FileDrop)
+            })
+            .map(|(n, _)| n)
+        });
+        let Some(target) = target else {
             return Err("no view there listens to `onFileDrop`".into());
         };
+        let (file_uris, links) = nsh_core::platform::split_dropped_urls(uris)?;
         let page_position = nsh_core::Point::new(nsh_core::Points(x), nsh_core::Points(y));
-        let mut links = Vec::new();
-        let mut file_uris = Vec::new();
-        for uri in uris {
-            if let Some(link) = nsh_core::platform::web_link(&uri) {
-                links.push(link);
-            } else {
-                file_uris.push(uri);
-            }
-        }
         let payload = if links.is_empty() {
             nsh_core::EventPayload::FileDropAt {
                 uris: file_uris,
@@ -434,13 +743,20 @@ impl Mounter {
         {
             self.desktop.main_window_activated.set(true);
         }
+        let scale = self.scale.get();
+        if let Ok(root_origin) = root.mounted().borrow().layout_position_in_screen() {
+            return Some([
+                root_origin.x as f32,
+                root_origin.y as f32,
+                frame.width * scale,
+                frame.height * scale,
+            ]);
+        }
         let origin = self
             .mount
             .parent
             .upgrade()
-            .and_then(|parent| parent.borrow().layout_position_in_screen().ok())
-            .or_else(|| root.mounted().borrow().layout_position_in_screen().ok())?;
-        let scale = self.scale.get();
+            .and_then(|parent| parent.borrow().layout_position_in_screen().ok())?;
         let inset = self.desktop.menu_bar_inset.get();
         Some([
             origin.x as f32,
@@ -495,33 +811,7 @@ impl Mounter {
                     node.input.borrow().as_ref().map(|input| input.test_text())
                 })))
             }
-            SceneQuery::Animating => Ok(json!(
-                self.animator.test_animating()
-                    || self.keyboard_pan_animating()
-                    || self.dialogs.animating()
-                    || self.shaders.animating()
-                    || self.leaving_nodes.get() > 0
-                    || self.nodes.values().any(|node| node
-                        .scroll
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|scroll| scroll.test_animating())
-                        || node
-                            .screen
-                            .borrow()
-                            .as_ref()
-                            .is_some_and(|screen| screen.test_animating())
-                        || node
-                            .modal
-                            .borrow()
-                            .as_ref()
-                            .is_some_and(|modal| modal.test_animating())
-                        || node
-                            .component
-                            .borrow()
-                            .as_ref()
-                            .is_some_and(|comp| comp.test_menu_animating()))
-            )),
+            SceneQuery::Animating => Ok(json!(self.test_animating())),
             SceneQuery::DialogPoint { button } => {
                 Ok(json!(self.dialogs.test_point(button.as_deref())?))
             }
@@ -567,6 +857,14 @@ impl Mounter {
             matrix = matrix.mul(&plane_transform);
         }
         if plane.id != target_root.id && plane.kind == nsh_core::ViewKind::Modal {
+            if plane
+                .modal
+                .borrow()
+                .as_ref()
+                .is_some_and(|m| m.is_desktop_window())
+            {
+                return None;
+            }
             let position = plane.mounted().borrow().layout_position_in_screen().ok()?;
             let origin = target_root
                 .mounted()

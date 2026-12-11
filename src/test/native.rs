@@ -18,6 +18,19 @@ use std::{
 };
 
 const ASK: Duration = Duration::from_secs(10);
+const GEOMETRY_CACHE_TTL: Duration = Duration::from_millis(250);
+/// HarmonyOS 2in1 SceneBoard intercepts OS pointer clicks within the outer ~5-6 vp
+/// resize bezel of floating windows before ArkUI ever receives them.
+const DESKTOP_RESIZE_BEZEL_VP: f32 = 6.0;
+
+#[derive(Default)]
+struct ClickClock {
+    last_press_at: Option<Instant>,
+    pending_overhead_ms: f64,
+    last_uinput_ms: f64,
+    press_step_start: Option<Instant>,
+    step_settled_ms: f64,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Geometry {
@@ -67,9 +80,12 @@ pub(super) struct HdcNative {
     device: Arc<Device>,
     server: Arc<DevServer>,
     geometry: Arc<Mutex<Geometry>>,
+    geometry_at: Arc<Mutex<Option<Instant>>>,
     target_window: Arc<Mutex<NodeId>>,
     is_desktop: Arc<Mutex<Option<bool>>>,
     held_touch: Arc<Mutex<Option<(i32, i32)>>>,
+    click_clock: Arc<Mutex<ClickClock>>,
+    recent_opening: Arc<Mutex<Option<(Instant, bool)>>>,
     error: Arc<Mutex<Option<String>>>,
     unanswered: Arc<Mutex<Option<String>>>,
 }
@@ -80,12 +96,27 @@ impl HdcNative {
             device,
             server,
             geometry: Arc::default(),
+            geometry_at: Arc::default(),
             target_window: Arc::new(Mutex::new(nsh_core::ROOT_ID)),
             is_desktop: Arc::default(),
             held_touch: Arc::default(),
+            click_clock: Arc::default(),
+            recent_opening: Arc::default(),
             error: Arc::default(),
             unanswered: Arc::default(),
         }
+    }
+
+    pub(super) fn begin_press_step(&self) {
+        let mut clock = self.click_clock.lock().unwrap_or_else(|e| e.into_inner());
+        clock.press_step_start = Some(Instant::now());
+        clock.step_settled_ms = 0.0;
+    }
+
+    pub(super) fn finish_press_step(&self) {
+        let mut clock = self.click_clock.lock().unwrap_or_else(|e| e.into_inner());
+        clock.press_step_start = None;
+        clock.step_settled_ms = 0.0;
     }
 
     pub(super) fn refresh(&self) -> Result<(), String> {
@@ -94,6 +125,8 @@ impl HdcNative {
             match self.read_geometry() {
                 Ok(geometry) => {
                     *self.geometry.lock().unwrap_or_else(|e| e.into_inner()) = geometry;
+                    *self.geometry_at.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(Instant::now());
                     return Ok(());
                 }
                 Err(error)
@@ -110,6 +143,13 @@ impl HdcNative {
         }
     }
 
+    fn read_main_geometry(&self) -> Result<Geometry, String> {
+        let geom: Option<([f32; 4], [f32; 2])> =
+            self.ext_query(&format!("window_geom:{}", nsh_core::ROOT_ID))?;
+        let (pixels, logical) = geom.ok_or("test surface is not laid out on screen")?;
+        Geometry::from_surface(pixels, logical)
+    }
+
     fn read_geometry(&self) -> Result<Geometry, String> {
         let target = *self.target_window.lock().unwrap_or_else(|e| e.into_inner());
         if target != nsh_core::ROOT_ID {
@@ -118,10 +158,7 @@ impl HdcNative {
             let (pixels, logical) = geom.ok_or("target test window is not laid out on screen")?;
             return Geometry::from_surface(pixels, logical);
         }
-        let logical: [f32; 2] = self.query(SceneQuery::Viewport)?;
-        let pixels: Option<[f32; 4]> = self.query(SceneQuery::Bounds { id: u32::MAX })?;
-        let pixels = pixels.ok_or("test surface is not laid out on screen")?;
-        Geometry::from_surface(pixels, logical)
+        self.read_main_geometry()
     }
 
     fn ext_query<T: DeserializeOwned>(&self, spec: &str) -> Result<T, String> {
@@ -203,11 +240,31 @@ impl HdcNative {
     }
 
     fn geometry(&self) -> Geometry {
+        if let Some(at) = *self.geometry_at.lock().unwrap_or_else(|e| e.into_inner())
+            && at.elapsed() < GEOMETRY_CACHE_TTL
+        {
+            return *self.geometry.lock().unwrap_or_else(|e| e.into_inner());
+        }
         if let Ok(geometry) = self.read_geometry() {
             *self.geometry.lock().unwrap_or_else(|e| e.into_inner()) = geometry;
+            *self.geometry_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             return geometry;
         }
         *self.geometry.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn invalidate_geometry(&self) {
+        *self.geometry_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn record_rpc_overhead(&self, elapsed: Duration) {
+        let mut clock = self.click_clock.lock().unwrap_or_else(|e| e.into_inner());
+        if clock
+            .last_press_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+        {
+            clock.pending_overhead_ms += elapsed.as_secs_f64() * 1000.0;
+        }
     }
 
     fn shell(&self, args: &[&str]) -> Result<(), String> {
@@ -218,8 +275,73 @@ impl HdcNative {
     }
 
     fn press_at(&self, at: Point<Points>) -> Result<(), String> {
-        let (x, y) = self.geometry().point(at);
-        self.shell(&["uinput", "-T", "-c", &x.to_string(), &y.to_string()])
+        let geom_start = Instant::now();
+        let geometry = self.geometry();
+        let geom_ms = geom_start.elapsed().as_secs_f64() * 1000.0;
+        let desktop = self.mouse();
+        let in_bezel = desktop
+            && (at.x.0 < DESKTOP_RESIZE_BEZEL_VP
+                || at.x.0 > geometry.logical[0] - DESKTOP_RESIZE_BEZEL_VP
+                || at.y.0 > geometry.logical[1] - DESKTOP_RESIZE_BEZEL_VP);
+        let adjust_ms = {
+            let mut clock = self.click_clock.lock().unwrap_or_else(|e| e.into_inner());
+            let pre_press_ms = clock
+                .press_step_start
+                .take()
+                .map(|started| {
+                    (started.elapsed().as_secs_f64() * 1000.0 - clock.step_settled_ms).max(0.0)
+                })
+                .unwrap_or(0.0);
+            clock.step_settled_ms = 0.0;
+            if clock
+                .last_press_at
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+            {
+                let uinput_lead = if in_bezel {
+                    0.0
+                } else {
+                    (clock.last_uinput_ms * 0.75).min(200.0)
+                };
+                let total = clock.pending_overhead_ms + pre_press_ms + geom_ms + uinput_lead;
+                clock.pending_overhead_ms = 0.0;
+                total
+            } else {
+                clock.pending_overhead_ms = 0.0;
+                0.0
+            }
+        };
+        if adjust_ms > 0.0 {
+            let _ = self.ext_query::<serde_json::Value>(&format!("did_settle:{adjust_ms:.3}"));
+        }
+        let inject_start = Instant::now();
+        let result = if in_bezel {
+            let target = *self.target_window.lock().unwrap_or_else(|e| e.into_inner());
+            self.ext_query::<serde_json::Value>(&format!(
+                "press_bezel:{target},{},{}",
+                at.x.0, at.y.0
+            ))
+            .map(drop)
+        } else if desktop {
+            let (x, y) = geometry.point(at);
+            let (xs, ys) = (x.to_string(), y.to_string());
+            self.shell(&[
+                "uinput", "-M", "-m", &xs, &ys, &xs, &ys, "10", "--trace", "-c", "0",
+            ])
+        } else {
+            let (x, y) = geometry.point(at);
+            self.shell(&["uinput", "-T", "-c", &x.to_string(), &y.to_string()])
+        };
+        if result.is_ok() {
+            let mut clock = self.click_clock.lock().unwrap_or_else(|e| e.into_inner());
+            clock.last_press_at = Some(Instant::now());
+            clock.pending_overhead_ms = 0.0;
+            clock.last_uinput_ms = if in_bezel {
+                0.0
+            } else {
+                inject_start.elapsed().as_secs_f64() * 1000.0
+            };
+        }
+        result
     }
 
     fn bounds_query(&self, query: SceneQuery) -> Result<Option<Bounds<Points>>, String> {
@@ -231,36 +353,26 @@ impl HdcNative {
             )
         }))
     }
-
-    fn keys(&self, codes: &[u32]) -> Result<(), String> {
-        let mut args = vec!["uinput".to_owned(), "-K".to_owned()];
-        for code in codes {
-            args.push("-d".into());
-            args.push(code.to_string());
-        }
-        for code in codes.iter().rev() {
-            args.push("-u".into());
-            args.push(code.to_string());
-        }
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        self.shell(&refs)
-    }
 }
 
 impl Native for HdcNative {
     fn bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+        let started = Instant::now();
         let target = *self.target_window.lock().unwrap_or_else(|e| e.into_inner());
-        if target != nsh_core::ROOT_ID {
+        let out = if target != nsh_core::ROOT_ID {
             let b: Option<[f32; 4]> =
                 self.track(self.ext_query(&format!("bounds_in:{target}:{id}")));
-            return b.map(|[x, y, w, h]| {
+            b.map(|[x, y, w, h]| {
                 Bounds::new(
                     Point::new(Points(x), Points(y)),
                     Size::new(Points(w), Points(h)),
                 )
-            });
-        }
-        self.track(self.bounds_query(SceneQuery::Bounds { id }))
+            })
+        } else {
+            self.track(self.bounds_query(SceneQuery::Bounds { id }))
+        };
+        self.record_rpc_overhead(started.elapsed());
+        out
     }
     fn scroll_room(&self, id: NodeId, horizontal: bool) -> Option<(Points, Points)> {
         let flag = if horizontal { 1 } else { 0 };
@@ -281,9 +393,11 @@ impl Native for HdcNative {
             let parsed = Geometry::from_surface(pixels, logical)?;
             *self.target_window.lock().unwrap_or_else(|e| e.into_inner()) = window;
             *self.geometry.lock().unwrap_or_else(|e| e.into_inner()) = parsed;
+            *self.geometry_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             return Ok(());
         }
         *self.target_window.lock().unwrap_or_else(|e| e.into_inner()) = nsh_core::ROOT_ID;
+        self.invalidate_geometry();
         let _ = self.geometry();
         Ok(())
     }
@@ -330,20 +444,18 @@ impl Native for HdcNative {
         desktop
     }
     fn hover(&self, at: Point<Points>) -> Result<(), String> {
-        let (x, y) = self.geometry().point(at);
-        self.shell(&["uinput", "-M", "-m", &x.to_string(), &y.to_string()])
+        let target = *self.target_window.lock().unwrap_or_else(|e| e.into_inner());
+        self.step(TestStep::Hover {
+            selector: format!("{target},{},{}", at.x.0, at.y.0),
+        })
+        .map(drop)
     }
     fn right_click(&self, at: Point<Points>) -> Result<(), String> {
-        let (x, y) = self.geometry().point(at);
-        self.shell(&[
-            "uinput",
-            "-M",
-            "-m",
-            &x.to_string(),
-            &y.to_string(),
-            "-c",
-            "1",
-        ])
+        let target = *self.target_window.lock().unwrap_or_else(|e| e.into_inner());
+        self.step(TestStep::RightClick {
+            selector: format!("{target},{},{}", at.x.0, at.y.0),
+        })
+        .map(drop)
     }
     fn system_control(&self, name: SystemName<'_>) -> Option<Bounds<Points>> {
         let spec = match name {
@@ -398,16 +510,12 @@ impl Native for HdcNative {
         };
         let (sx, sy) = clamp_pt(from);
         let (ex, ey) = clamp_pt(to);
-        // Use mouse button 0 + `--trace` so the pointer stays pressed across
-        // invocations until `drop_at` releases button 0 (`uinput -T -m` always lifts).
+        let (sxs, sys) = (sx.to_string(), sy.to_string());
+        // Use mouse button 0 + `--trace` (absolute screen coordinates; 2-arg `-m`
+        // is a relative delta) so the pointer stays pressed across invocations
+        // until `drop_at` releases button 0 (`uinput -T -m` always lifts).
         self.shell(&[
-            "uinput",
-            "-M",
-            "-m",
-            &sx.to_string(),
-            &sy.to_string(),
-            "-d",
-            "0",
+            "uinput", "-M", "-m", &sxs, &sys, &sxs, &sys, "10", "--trace", "-d", "0",
         ])?;
         *self.held_touch.lock().unwrap_or_else(|e| e.into_inner()) = Some((sx, sy));
         std::thread::sleep(options.hold.unwrap_or(nsh_testing::agent::LANDING));
@@ -465,10 +573,21 @@ impl Native for HdcNative {
         .map(drop)
     }
     fn opening(&self) -> bool {
+        if let Some((at, opening)) = *self
+            .recent_opening
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            && at.elapsed() < Duration::from_millis(5)
+        {
+            return opening;
+        }
         self.ext_query::<bool>("opening").unwrap_or(false)
     }
     fn text_bounds(&self, id: NodeId, start: u32, end: u32) -> Option<Bounds<Points>> {
-        self.track(self.bounds_query(SceneQuery::TextBounds { id, start, end }))
+        let started = Instant::now();
+        let out = self.track(self.bounds_query(SceneQuery::TextBounds { id, start, end }));
+        self.record_rpc_overhead(started.elapsed());
+        out
     }
     fn viewport(&self) -> Size<Points> {
         let [w, h] = self.geometry().logical;
@@ -503,28 +622,50 @@ impl Native for HdcNative {
     }
     fn scroll(&self, at: Point<Points>, delta: Point<Points>) {
         let geometry = self.geometry();
-        let end = Point::new(
-            Points((at.x.0 - delta.x.0).clamp(8.0, (geometry.logical[0] - 8.0).max(8.0))),
-            Points((at.y.0 - delta.y.0).clamp(8.0, (geometry.logical[1] - 8.0).max(8.0))),
-        );
-        let (x, y) = geometry.point(at);
-        let (end_x, end_y) = geometry.point(end);
-        let result = self.shell(&[
-            "uinput",
-            "-T",
-            "-m",
-            &x.to_string(),
-            &y.to_string(),
-            &end_x.to_string(),
-            &end_y.to_string(),
-            "-k",
-            "120",
-            "300",
-        ]);
-        if result.is_err() {
-            self.device.release_touch(end_x, end_y);
+        let margin = if self.mouse() { 16.0 } else { 8.0 };
+        let max_x = (geometry.logical[0] - margin).max(margin);
+        let max_y = (geometry.logical[1] - margin).max(margin);
+        let mut rem_x = delta.x.0;
+        let mut rem_y = delta.y.0;
+        const MAX_STROKES: usize = 16;
+        for stroke in 0..MAX_STROKES {
+            if rem_x.abs() < 1.0 && rem_y.abs() < 1.0 {
+                break;
+            }
+            let end = Point::new(
+                Points((at.x.0 - rem_x).clamp(margin, max_x)),
+                Points((at.y.0 - rem_y).clamp(margin, max_y)),
+            );
+            let moved_x = at.x.0 - end.x.0;
+            let moved_y = at.y.0 - end.y.0;
+            if moved_x.abs() < 1.0 && moved_y.abs() < 1.0 {
+                break;
+            }
+            rem_x -= moved_x;
+            rem_y -= moved_y;
+            let (x, y) = geometry.point(at);
+            let (end_x, end_y) = geometry.point(end);
+            let multi = stroke > 0 || rem_x.abs() >= 1.0 || rem_y.abs() >= 1.0;
+            let keep = if multi { "60" } else { "120" };
+            let smooth = if multi { "180" } else { "300" };
+            let result = self.shell(&[
+                "uinput",
+                "-T",
+                "-m",
+                &x.to_string(),
+                &y.to_string(),
+                &end_x.to_string(),
+                &end_y.to_string(),
+                "-k",
+                keep,
+                smooth,
+            ]);
+            if result.is_err() {
+                self.device.release_touch(end_x, end_y);
+                self.track(result);
+                return;
+            }
         }
-        self.track(result);
     }
     fn drag(
         &self,
@@ -591,7 +732,23 @@ impl Native for HdcNative {
     }
     fn press_keys(&self, keys: &str) -> Result<(), String> {
         let codes = key_codes(keys)?;
-        self.keys(&codes)
+        let encoded = codes
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        self.step(TestStep::PressKey {
+            keys: format!("codes:{encoded}"),
+        })
+        .map(drop)
+    }
+    fn hold_keys(&self, keys: &str, down: bool) -> Result<(), String> {
+        validate_hold_modifiers(keys)?;
+        self.step(TestStep::HoldKeys {
+            keys: keys.to_owned(),
+            down,
+        })
+        .map(drop)
     }
     fn focused(&self) -> Option<NodeId> {
         let text: Option<String> = self.track(self.query(SceneQuery::InputText { id: u32::MAX }));
@@ -640,14 +797,106 @@ impl Native for HdcNative {
         let [x, y] = dialog_button_point(&tree, button.unwrap())?;
         self.shell(&["uitest", "uiInput", "click", &x.to_string(), &y.to_string()])
     }
+    fn did_settle(&self, elapsed: Duration) {
+        let mut clock = self.click_clock.lock().unwrap_or_else(|e| e.into_inner());
+        let ms = elapsed.as_secs_f64() * 1000.0;
+        if clock.press_step_start.is_some() && ms > 0.0 {
+            clock.step_settled_ms += ms;
+        }
+        if clock
+            .last_press_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+            && ms > 0.0
+        {
+            clock.pending_overhead_ms += ms;
+        }
+    }
     fn animating(&self) -> bool {
-        self.track(self.query(SceneQuery::Animating))
+        match self.ext_query::<[bool; 2]>("changing") {
+            Ok([animating, opening]) => {
+                *self
+                    .recent_opening
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), opening));
+                animating
+            }
+            Err(error) => {
+                *self
+                    .recent_opening
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                self.track(Err(error))
+            }
+        }
     }
     fn screenshot(&self) -> Result<Vec<u8>, String> {
+        self.invalidate_geometry();
         self.crop_screen(self.geometry())
     }
-    fn resize(&self, _: Points, _: Points) -> Result<(), String> {
-        Err("ERR_NSH_TEST_UNSUPPORTED: a HarmonyOS test fills the device screen".into())
+    fn resize(&self, width: Points, height: Points) -> Result<(), String> {
+        if !self.mouse() {
+            return Err(
+                "ERR_NSH_TEST_UNSUPPORTED: a HarmonyOS test fills the device screen".into(),
+            );
+        }
+        if !(width.0.is_finite() && height.0.is_finite() && width.0 > 0.0 && height.0 > 0.0) {
+            return Err(format!("invalid viewport size: {}x{}", width.0, height.0));
+        }
+        let before = self.read_main_geometry().ok().map(|g| g.logical);
+        self.step(TestStep::SetViewport {
+            width: width.0,
+            height: height.0,
+        })?;
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(1500);
+        let unchanged_deadline = started + Duration::from_millis(500);
+        let mut last_changed: Option<[f32; 2]> = None;
+        let mut stable_ticks: u8 = 0;
+        let mut latest: Option<Geometry> = None;
+        loop {
+            if let Ok(geom) = self.read_main_geometry() {
+                latest = Some(geom);
+                let [w, h] = geom.logical;
+                if (w - width.0).abs() <= 2.0 && (h - height.0).abs() <= 2.0 {
+                    break;
+                }
+                let changed =
+                    before.is_some_and(|[bw, bh]| (w - bw).abs() > 1.0 || (h - bh).abs() > 1.0);
+                if changed {
+                    if last_changed
+                        .is_some_and(|[lw, lh]| (w - lw).abs() <= 0.5 && (h - lh).abs() <= 0.5)
+                    {
+                        stable_ticks = stable_ticks.saturating_add(1);
+                        if stable_ticks >= 2 {
+                            break;
+                        }
+                    } else {
+                        last_changed = Some([w, h]);
+                        stable_ticks = 0;
+                    }
+                } else if Instant::now() >= unchanged_deadline {
+                    break;
+                }
+            }
+            if Instant::now() >= deadline
+                || self
+                    .device
+                    .cancelled
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        if let Some(geom) = latest
+            && *self.target_window.lock().unwrap_or_else(|e| e.into_inner()) == nsh_core::ROOT_ID
+        {
+            *self.geometry.lock().unwrap_or_else(|e| e.into_inner()) = geom;
+            *self.geometry_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        } else {
+            self.invalidate_geometry();
+        }
+        Ok(())
     }
     fn set_dark(&self, dark: bool) -> Result<(), String> {
         self.step(TestStep::SetColorScheme { dark }).map(drop)
@@ -709,6 +958,27 @@ fn decode_window_state_json(
     Ok(Some(state))
 }
 
+fn validate_hold_modifiers(keys: &str) -> Result<(), String> {
+    let mut any = false;
+    for part in keys.split('+') {
+        match part.trim().to_ascii_lowercase().as_str() {
+            "mod" | "ctrl" | "control" | "alt" | "option" | "shift" | "meta" | "cmd"
+            | "command" | "super" => {
+                any = true;
+            }
+            other => {
+                return Err(format!(
+                    "`{other}` is no modifier key: mod, shift, alt, ctrl or meta"
+                ));
+            }
+        }
+    }
+    if !any {
+        return Err("`` is no modifier key: mod, shift, alt, ctrl or meta".into());
+    }
+    Ok(())
+}
+
 fn key_codes(keys: &str) -> Result<Vec<u32>, String> {
     let mut result = Vec::new();
     for part in keys.to_ascii_lowercase().split('+') {
@@ -729,6 +999,7 @@ fn key_codes(keys: &str) -> Result<Vec<u32>, String> {
             "right" | "arrowright" => 2015,
             "pageup" => 2068,
             "pagedown" => 2069,
+            "menu" | "contextmenu" => 2067,
             "home" => 2081,
             "end" => 2082,
             "comma" | "," => 2043,
@@ -802,6 +1073,7 @@ mod tests {
         assert_eq!(key_codes("Enter").unwrap(), [2054]);
         assert_eq!(key_codes("pageup").unwrap(), [2068]);
         assert_eq!(key_codes("pagedown").unwrap(), [2069]);
+        assert_eq!(key_codes("menu").unwrap(), [2067]);
         assert_eq!(key_codes("0").unwrap(), [2000]);
         assert_eq!(key_codes("9").unwrap(), [2009]);
         assert_eq!(key_codes("f1").unwrap(), [2090]);
@@ -809,6 +1081,11 @@ mod tests {
         assert_eq!(key_codes(".").unwrap(), [2044]);
         assert_eq!(key_codes("-").unwrap(), [2057]);
         assert!(key_codes("unknown").is_err());
+        assert!(validate_hold_modifiers("shift").is_ok());
+        assert!(validate_hold_modifiers("mod+shift+alt+meta").is_ok());
+        let err = validate_hold_modifiers("shift+k").unwrap_err();
+        assert!(err.contains("`k` is no modifier key"), "err={err}");
+        assert!(validate_hold_modifiers("").is_err());
     }
 }
 

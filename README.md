@@ -96,8 +96,11 @@ time. With multiple devices, `--device` is required. NSH's model resolves select
 and assertions; UITest supplies the surface's screen rectangle and screenshots.
 Touches account for pixel density and the surface's screen offset. Input command
 errors and timeouts fail the test; interrupts stop the host and remove that
-session's reverse forward. Desktop window sizing and mouse operations are not
-supported. An unqualified `nsh test` still runs headless; this command runs
+session's reverse forward. On `2in1`/PC desktop devices, the test agent also
+supports multi-window targeting and screenshots, window resizing (`setViewport`),
+mouse hover/right-click, drag-and-drop, hardware shortcuts, and held modifier
+keys; phone/tablet tests fill the device screen and reject `setViewport`. An
+unqualified `nsh test` still runs headless; this command runs
 TypeScript tests, while Rust unit tests remain `cargo test` on the computer.
 
 ## Using nshm & HarmonyOS package metadata

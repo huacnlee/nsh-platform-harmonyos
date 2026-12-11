@@ -126,6 +126,48 @@ impl Input {
             };
         self.command(command, 0, 0);
     }
+    /// Delivers a hardware key stroke that was not consumed by keymaps or shortcuts
+    /// to this focused native input during `nsh test`.
+    #[cfg(feature = "dev")]
+    pub(crate) fn test_key_unconsumed(
+        &self,
+        key_code: u32,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        cmd: bool,
+    ) {
+        if self.closed.get() {
+            return;
+        }
+        if ctrl && !alt && !cmd {
+            match (key_code, shift) {
+                (2017, false) => self.command("select-all", 0, 0),
+                (2019, false) => self.command("copy", 0, 0),
+                (2040, false) => self.command("cut", 0, 0),
+                (2042, false) => self.command("undo", 0, 0),
+                (2042, true) => self.command("redo", 0, 0),
+                _ => {}
+            }
+            return;
+        }
+        if ctrl || alt || cmd {
+            return;
+        }
+        match key_code {
+            2054 | 2117 => {
+                let newline = (shift && self.config.borrow().multiline)
+                    || self.config.borrow().submit() == SubmitBehavior::Newline;
+                self.command(if newline { "return-newline" } else { "return" }, 0, 0);
+            }
+            2055 => self.command("backspace", 0, 0),
+            code => {
+                if let Some(ch) = printable_key_char(code, shift) {
+                    self.test_type(&ch.to_string());
+                }
+            }
+        }
+    }
     #[cfg(feature = "dev")]
     pub(crate) fn test_paste(&self, content: nsh_core::PasteEvent) -> Result<()> {
         if let Some(owner) = self.owner.upgrade().filter(|_| !self.closed.get()) {
@@ -408,6 +450,19 @@ impl Input {
                 }
                 owner.clear_text_selection()?;
                 owner.emit(EventKind::Focus, EventPayload::None);
+            }
+            "press" => {
+                owner
+                    .control
+                    .set_input_modality(nsh_core::platform::InputModality::Pointer);
+                if owner.interaction.mask().contains(EventKind::Press) {
+                    let content = self.content.get();
+                    owner.press(
+                        EventKind::Press,
+                        content.x + event.x as f32,
+                        content.y + event.y as f32,
+                    );
+                }
             }
             "blur" => {
                 let had_composing = if let Some(route) = owner.dispatcher.upgrade() {
@@ -1076,4 +1131,38 @@ fn editor_font_family(family: Option<nsh_core::FontFamily>) -> Option<String> {
     let family = family?.name();
     let list = crate::text::fonts::families(&family);
     (!list.is_empty()).then(|| list.join(","))
+}
+
+#[cfg(feature = "dev")]
+fn printable_key_char(code: u32, shift: bool) -> Option<char> {
+    let (plain, shifted) = match code {
+        2000 => ('0', ')'),
+        2001 => ('1', '!'),
+        2002 => ('2', '@'),
+        2003 => ('3', '#'),
+        2004 => ('4', '$'),
+        2005 => ('5', '%'),
+        2006 => ('6', '^'),
+        2007 => ('7', '&'),
+        2008 => ('8', '*'),
+        2009 => ('9', '('),
+        2017..=2042 => {
+            let base = (b'a' + (code - 2017) as u8) as char;
+            (base, base.to_ascii_uppercase())
+        }
+        2043 => (',', '<'),
+        2044 => ('.', '>'),
+        2050 => (' ', ' '),
+        2056 => ('`', '~'),
+        2057 => ('-', '_'),
+        2058 => ('=', '+'),
+        2059 => ('[', '{'),
+        2060 => (']', '}'),
+        2061 => ('\\', '|'),
+        2062 => (';', ':'),
+        2063 => ('\'', '"'),
+        2064 => ('/', '?'),
+        _ => return None,
+    };
+    Some(if shift { shifted } else { plain })
 }

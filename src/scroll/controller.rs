@@ -175,11 +175,15 @@ impl Scroller {
         wrapper
             .borrow()
             .set_i32_attribute(A::StackAlignContent, 0)?;
+        wrapper
+            .borrow()
+            .set_bool_attribute(A::FocusOnTouch, false)?;
         wrapper.borrow_mut().add_child(native.clone())?;
         native
             .borrow()
             .set_length_metric_unit(LengthMetricUnit::Vp)?;
         native.borrow().set_i32_attribute(A::Alignment, 0)?;
+        native.borrow().set_bool_attribute(A::FocusOnTouch, false)?;
         content
             .borrow()
             .set_length_metric_unit(LengthMetricUnit::Vp)?;
@@ -1850,6 +1854,7 @@ impl Scroller {
                     .borrow()
                     .set_length_metric_unit(LengthMetricUnit::Vp)?;
                 cross.borrow().set_i32_attribute(A::Alignment, 0)?;
+                cross.borrow().set_bool_attribute(A::FocusOnTouch, false)?;
                 let size = self.viewport_size.get();
                 cross.borrow().width(size.width)?;
                 cross.borrow().height(size.height)?;

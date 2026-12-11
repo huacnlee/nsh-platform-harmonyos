@@ -52,7 +52,7 @@ impl Node {
                 ViewKind::Scroll | ViewKind::Image | ViewKind::Stack | ViewKind::Input
             )
             || self.modal.borrow().as_ref().is_some_and(|modal| {
-                if modal.is_main_window_host() || modal.is_sub_window_modal() {
+                if self.is_main_surface_modal() || modal.is_sub_window_modal() {
                     false
                 } else if modal.is_desktop_window() {
                     !modal.desktop_transparent()
@@ -65,9 +65,6 @@ impl Node {
         if self.kind != ViewKind::HeaderItem {
             return true;
         }
-        if self.platform.get().os.is_desktop() {
-            return false;
-        }
         let Some(parent) = self.parent_node.borrow().upgrade() else {
             return false;
         };
@@ -75,6 +72,9 @@ impl Node {
             return false;
         };
         let c = screen.config.borrow();
+        if self.platform.get().os.is_desktop() {
+            return c.header_view == Some(self.id);
+        }
         c.header_visible
             && (c.left == Some(self.id)
                 || c.right == Some(self.id)
@@ -560,7 +560,7 @@ impl Node {
                     .as_ref()
                     .is_none_or(|screen| screen.config.borrow().content_background)))
             || self.modal.borrow().as_ref().is_some_and(|modal| {
-                if modal.is_main_window_host() || modal.is_sub_window_modal() {
+                if self.is_main_surface_modal() || modal.is_sub_window_modal() {
                     false
                 } else if modal.is_desktop_window() {
                     !modal.desktop_transparent()

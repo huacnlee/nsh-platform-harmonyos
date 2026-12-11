@@ -726,6 +726,12 @@ impl Modal {
             .as_ref()
             .is_some_and(|w| w.attrs.closable != Some(false))
     }
+    pub(crate) fn desktop_close_on_escape(&self) -> bool {
+        self.desktop
+            .borrow()
+            .as_ref()
+            .is_some_and(|w| w.attrs.close_on_escape == Some(true))
+    }
     pub(crate) fn desktop_minimizable(&self) -> bool {
         self.desktop
             .borrow()

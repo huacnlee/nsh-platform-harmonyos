@@ -170,7 +170,7 @@ mod ohos {
                 black[offset + 3] = a;
             }
             return Some(WireTrayIcon {
-                format: "rgba",
+                format: "rgba".into(),
                 width: Some(TRAY_SIDE),
                 height: Some(TRAY_SIDE),
                 white_base64: Some(base64::engine::general_purpose::STANDARD.encode(white)),
@@ -180,7 +180,7 @@ mod ohos {
         }
 
         Some(WireTrayIcon {
-            format: "encoded",
+            format: "encoded".into(),
             width: None,
             height: None,
             white_base64: None,
@@ -203,10 +203,16 @@ mod ohos {
         pub(crate) quit_requests: super::core::QuitRequests,
         pub(crate) popup_generation: u32,
         pub(crate) popup_open: bool,
+        pub(crate) system_popup_open: bool,
         #[cfg(feature = "dev")]
         pub(crate) popup_items: Vec<super::core::WireMenuItem>,
+        #[cfg(feature = "dev")]
+        pub(crate) popup_closing_until: std::cell::Cell<Option<std::time::Instant>>,
         pub(crate) close_on_press: bool,
         pub(crate) selection_menu_target: Option<nsh_core::NodeId>,
+        pub(crate) edit_menu_target: Option<nsh_core::NodeId>,
+        pub(crate) saved_key_focus: std::rc::Weak<crate::render::node::Node>,
+        pub(crate) saved_input: Option<nsh_core::NodeId>,
         pub(crate) hosted_main_window: Option<nsh_core::NodeId>,
         pub(crate) pending_park_main: bool,
         pub(crate) main_window_parked: bool,
@@ -230,10 +236,16 @@ mod ohos {
                 quit_requests: super::core::QuitRequests::default(),
                 popup_generation: 0,
                 popup_open: false,
+                system_popup_open: false,
                 #[cfg(feature = "dev")]
                 popup_items: Vec::new(),
+                #[cfg(feature = "dev")]
+                popup_closing_until: std::cell::Cell::new(None),
                 close_on_press: true,
                 selection_menu_target: None,
+                edit_menu_target: None,
+                saved_key_focus: std::rc::Weak::new(),
+                saved_input: None,
                 hosted_main_window: None,
                 pending_park_main: false,
                 main_window_parked: false,
@@ -259,12 +271,16 @@ mod ohos {
         pub(crate) fn next_popup_generation(&mut self) -> u32 {
             let generation = self.advance_popup_generation();
             self.popup_open = true;
+            self.system_popup_open = false;
+            self.selection_menu_target = None;
+            self.edit_menu_target = None;
             generation
         }
 
-        pub(crate) fn next_selection_popup_generation(&mut self) -> u32 {
+        pub(crate) fn next_system_popup_generation(&mut self) -> u32 {
             let generation = self.advance_popup_generation();
             self.popup_open = false;
+            self.system_popup_open = true;
             generation
         }
 
