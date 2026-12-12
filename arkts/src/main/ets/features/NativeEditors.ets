@@ -1834,6 +1834,7 @@ class EditorEntry {
   }
   private blurForced = false;
   private focusRefreshed = false;
+  private blurHeld = false;
   blurFromOther(nextUi: UIContext): void {
     if (!this.focused || this.closed) {
       return;
@@ -1894,14 +1895,19 @@ class EditorEntry {
     if (kind === "blur" && !this.blurForced && isDesktopMenuOpen()) {
       // ArkUI blurs the field while a desktop menu holds focus. Hold the blur
       // until every menu closes, then send it unless the field got focus back.
+      this.focusRefreshed = false;
+      if (this.blurHeld) {
+        return;
+      }
+      this.blurHeld = true;
       const gen = this.focusGen;
       onDesktopMenusClosed(() => {
+        this.blurHeld = false;
         if (!this.closed && this.focused && this.focusGen === gen && !this.focusRefreshed) {
           this.forceBlur();
         }
         this.focusRefreshed = false;
       });
-      this.focusRefreshed = false;
       return;
     }
     if (kind === "focus") {
