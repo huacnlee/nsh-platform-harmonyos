@@ -1791,6 +1791,16 @@ fn parse_ohpm_dep(
     }
 }
 
+/// The crate's own directory, or the original one when `dir` is a crate the
+/// runner rewrote for another NSH minor (it writes `nsh-source-dir` there).
+fn original_source_dir(dir: &Path) -> PathBuf {
+    std::fs::read_to_string(dir.join("nsh-source-dir"))
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| dir.to_path_buf())
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -2390,14 +2400,4 @@ mod tests {
             );
         }
     }
-}
-
-/// The crate's own directory, or the original one when `dir` is a crate the
-/// runner rewrote for another NSH minor (it writes `nsh-source-dir` there).
-fn original_source_dir(dir: &Path) -> PathBuf {
-    std::fs::read_to_string(dir.join("nsh-source-dir"))
-        .ok()
-        .map(|s| PathBuf::from(s.trim()))
-        .filter(|p| p.is_dir())
-        .unwrap_or_else(|| dir.to_path_buf())
 }
