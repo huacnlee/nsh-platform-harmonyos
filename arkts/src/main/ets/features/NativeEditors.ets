@@ -15,6 +15,7 @@ import {
   EditorSettings,
   EditorsDriver,
   isDesktopMenuOpen,
+  onDesktopMenusClosed,
   MenuActionPayload,
   NshRuntimeContext,
   WebDownloadPayload,
@@ -1831,6 +1832,8 @@ class EditorEntry {
       this.menuInteracting = false;
     }, 60);
   }
+  private blurForced = false;
+  private focusRefreshed = false;
   blurFromOther(nextUi: UIContext): void {
     if (!this.focused || this.closed) {
       return;
@@ -1849,7 +1852,16 @@ class EditorEntry {
         }
       } catch {}
     }
-    this.emit("blur");
+    this.forceBlur();
+  }
+  /** A blur NSH or another editor asked for: never held back by an open menu. */
+  private forceBlur(): void {
+    this.blurForced = true;
+    try {
+      this.emit("blur");
+    } finally {
+      this.blurForced = false;
+    }
   }
   emit(
     kind: string,
@@ -1874,14 +1886,26 @@ class EditorEntry {
     ) {
       return;
     }
-    if (kind === "blur" && (this.menuInteracting || isDesktopMenuOpen())) {
-      if (this.menuInteracting) {
-        this.clearMenuInteraction();
-        this.requestEditorFocus();
-      }
+    if (kind === "blur" && !this.blurForced && this.menuInteracting) {
+      this.clearMenuInteraction();
+      this.requestEditorFocus();
+      return;
+    }
+    if (kind === "blur" && !this.blurForced && isDesktopMenuOpen()) {
+      // ArkUI blurs the field while a desktop menu holds focus. Hold the blur
+      // until every menu closes, then send it unless the field got focus back.
+      const gen = this.focusGen;
+      onDesktopMenusClosed(() => {
+        if (!this.closed && this.focused && this.focusGen === gen && !this.focusRefreshed) {
+          this.forceBlur();
+        }
+        this.focusRefreshed = false;
+      });
+      this.focusRefreshed = false;
       return;
     }
     if (kind === "focus") {
+      this.focusRefreshed = true;
       this.clearMenuInteraction();
       const previous = activeEditorsByContext.get(this.context);
       if (previous && previous !== this) {
@@ -2028,7 +2052,7 @@ class EditorEntry {
         }
       } catch {}
       if (this.focused) {
-        this.emit("blur");
+        this.forceBlur();
       }
     } else if (command.kind === "scroll") {
       if (this.settings.multiline && !this.settings.secure) {
@@ -2114,7 +2138,7 @@ class EditorEntry {
           }
         } catch {}
         if (this.focused) {
-          this.emit("blur");
+          this.forceBlur();
         }
       }
     } else if (command.kind === "cursor") {

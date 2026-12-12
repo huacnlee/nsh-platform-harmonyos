@@ -800,10 +800,19 @@ fn format_retargeted_dep(
         let (url_part, rev) = source.split_once('#').unwrap_or((source, ""));
         let (url, query) = url_part.split_once('?').unwrap_or((url_part, ""));
         fields.push(format!("git = {}", toml_string(url)));
-        if let Some(branch) = query.strip_prefix("branch=") {
+        let param = |key: &str| {
+            query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
+        };
+        if let Some(branch) = param("branch") {
             fields.push(format!("branch = {}", toml_string(branch)));
-        } else if let Some(tag) = query.strip_prefix("tag=") {
+        } else if let Some(tag) = param("tag") {
             fields.push(format!("tag = {}", toml_string(tag)));
+        } else if let Some(rev) = param("rev") {
+            // A declared `rev = "..."` dependency: cargo metadata reports it
+            // in the query, without a `#sha` fragment.
+            fields.push(format!("rev = {}", toml_string(rev)));
         } else if !rev.is_empty() {
             fields.push(format!("rev = {}", toml_string(rev)));
         }
@@ -2258,5 +2267,30 @@ nsh-core = "0.9"
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod retarget_dep_tests {
+    use super::format_retargeted_dep;
+    use serde_json::json;
+
+    #[test]
+    fn declared_git_rev_keeps_its_pin() {
+        let dep = json!({
+            "name": "foo",
+            "source": "git+https://github.com/acme/foo?rev=abc123",
+        });
+        let line = format_retargeted_dep(&dep, "0.9", None);
+        assert!(
+            line.contains("git = \"https://github.com/acme/foo\""),
+            "{line}"
+        );
+        assert!(line.contains("rev = \"abc123\""), "{line}");
+        let dep = json!({
+            "name": "foo",
+            "source": "git+https://github.com/acme/foo?branch=dev",
+        });
+        assert!(format_retargeted_dep(&dep, "0.9", None).contains("branch = \"dev\""));
     }
 }

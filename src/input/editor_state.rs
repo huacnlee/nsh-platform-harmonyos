@@ -319,13 +319,19 @@ pub(crate) fn file_uri_to_local_path(uri: &str) -> Option<std::path::PathBuf> {
 /// Populates `paste.files` and `paste.too_large` from pre-read ArkTS FileKit descriptors
 /// (`pasted_files_json`) or by reading local `file://` URIs in `paste.uris`, honoring
 /// `paste_max_size` (`#4638`).
+///
+/// Platform limits: a single file is capped at 48 MB even when `paste_max_size`
+/// is `None`, and one paste reads at most 64 MB in total; files past either cap
+/// are reported in `too_large` instead of being read.
 pub(crate) fn populate_pasted_files(
     paste: &mut nsh_core::PasteEvent,
     pasted_files_json: Option<&str>,
     paste_max_size: Option<u64>,
 ) {
     const MAX_PASTED_FILE_BYTES: u64 = 48 * 1024 * 1024;
+    const MAX_PASTED_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
     let limit = paste_max_size.map_or(MAX_PASTED_FILE_BYTES, |m| m.min(MAX_PASTED_FILE_BYTES));
+    let mut budget = MAX_PASTED_TOTAL_BYTES;
 
     if let Some(raw) = pasted_files_json.filter(|s| !s.is_empty())
         && let Ok(items) = serde_json::from_str::<Vec<WirePastedFile>>(raw)
@@ -336,7 +342,7 @@ pub(crate) fn populate_pasted_files(
             } else {
                 item.mime
             };
-            if item.too_large || item.size > limit {
+            if item.too_large || item.size > limit || item.size > budget {
                 paste
                     .too_large
                     .push(nsh_core::PastedFile::too_large(item.name, mime, item.size));
@@ -346,13 +352,14 @@ pub(crate) fn populate_pasted_files(
                 && let Ok(bytes) =
                     base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64.trim())
             {
-                if bytes.len() as u64 > limit {
+                if bytes.len() as u64 > limit || bytes.len() as u64 > budget {
                     paste.too_large.push(nsh_core::PastedFile::too_large(
                         item.name,
                         mime,
                         bytes.len() as u64,
                     ));
                 } else {
+                    budget -= bytes.len() as u64;
                     paste
                         .files
                         .push(nsh_core::PastedFile::new(item.name, mime, bytes));
@@ -379,20 +386,21 @@ pub(crate) fn populate_pasted_files(
             .to_owned();
         let mime = infer_paste_mime(&name).to_owned();
         let len = meta.len();
-        if len > limit {
+        if len > limit || len > budget {
             paste
                 .too_large
                 .push(nsh_core::PastedFile::too_large(name, mime, len));
             continue;
         }
         if let Ok(bytes) = std::fs::read(&path) {
-            if bytes.len() as u64 > limit {
+            if bytes.len() as u64 > limit || bytes.len() as u64 > budget {
                 paste.too_large.push(nsh_core::PastedFile::too_large(
                     name,
                     mime,
                     bytes.len() as u64,
                 ));
             } else {
+                budget -= bytes.len() as u64;
                 paste
                     .files
                     .push(nsh_core::PastedFile::new(name, mime, bytes));

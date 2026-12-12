@@ -418,6 +418,24 @@ export function isDesktopMenuOpen(): boolean {
   return desktopMenuOpenCount > 0;
 }
 
+let desktopMenusClosedWaiters: Array<() => void> = [];
+
 export function adjustDesktopMenuOpen(delta: number): void {
   desktopMenuOpenCount = Math.max(0, desktopMenuOpenCount + delta);
+  if (desktopMenuOpenCount === 0 && desktopMenusClosedWaiters.length > 0) {
+    const waiters = desktopMenusClosedWaiters;
+    desktopMenusClosedWaiters = [];
+    for (const waiter of waiters) {
+      waiter();
+    }
+  }
+}
+
+/** Runs `waiter` once no desktop menu is open (immediately if none is). */
+export function onDesktopMenusClosed(waiter: () => void): void {
+  if (desktopMenuOpenCount === 0) {
+    waiter();
+  } else {
+    desktopMenusClosedWaiters.push(waiter);
+  }
 }

@@ -78,36 +78,40 @@ function inferPasteMimeType(name: string): string {
   }
 }
 
-function readPastedFileUri(
+/** Total bytes read across all files of one paste; the rest report `tooLarge`. */
+const MAX_PASTED_TOTAL_BYTES = 64 * 1024 * 1024;
+
+async function readPastedFileUri(
   uri: string,
   limit: number,
   index: number,
-): PastedFileDescriptor | undefined {
+  budget: number,
+): Promise<PastedFileDescriptor | undefined> {
   let handle: fs.File | undefined = undefined;
   try {
-    handle = fs.openSync(uri, fs.OpenMode.READ_ONLY);
+    handle = await fs.open(uri, fs.OpenMode.READ_ONLY);
     const rawTail = (uri.split(/[?#]/)[0].split("/").pop() ?? `file_${index}`).trim();
     let name = rawTail.length > 0 ? rawTail : `file_${index}`;
     try {
       name = decodeURIComponent(name);
     } catch {}
     const mime = inferPasteMimeType(name);
-    const stat = fs.statSync(handle.fd);
+    const stat = await fs.stat(handle.fd);
     const size = Math.max(0, stat.size);
-    if (size > limit) {
+    if (size > limit || size > budget) {
       return { name, mime, size, tooLarge: true };
     }
     const buf = new ArrayBuffer(size);
-    const readLen = size > 0 ? fs.readSync(handle.fd, buf) : 0;
+    const readLen = size > 0 ? await fs.read(handle.fd, buf) : 0;
     const bytes = new Uint8Array(buf, 0, Math.max(0, Math.min(size, readLen)));
-    const data = new util.Base64Helper().encodeToStringSync(bytes);
+    const data = await new util.Base64Helper().encodeToString(bytes);
     return { name, mime, size: bytes.byteLength, data };
   } catch {
     return undefined;
   } finally {
     if (handle !== undefined) {
       try {
-        fs.closeSync(handle);
+        await fs.close(handle);
       } catch {}
     }
   }
@@ -147,14 +151,18 @@ export async function extractPasteData(
   let html: string | undefined;
   const uris: string[] = [];
   const pastedFileItems: PastedFileDescriptor[] = [];
+  let budget = MAX_PASTED_TOTAL_BYTES;
   try {
     const count = data.getRecordCount();
     for (let i = 0; i < count; i++) {
       const record = data.getRecord(i);
       if (record.uri && record.uri.startsWith("file:")) {
         uris.push(record.uri);
-        const item = readPastedFileUri(record.uri, limit, i);
+        const item = await readPastedFileUri(record.uri, limit, i, budget);
         if (item !== undefined) {
+          if (item.data !== undefined) {
+            budget = Math.max(0, budget - item.size);
+          }
           pastedFileItems.push(item);
         }
         // Keep file records as files rather than coercing them into pasted field text (#4638).
