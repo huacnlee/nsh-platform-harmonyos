@@ -17,6 +17,7 @@ use std::{
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
 
 pub(super) struct Device {
     hdc: PathBuf,
@@ -143,7 +144,9 @@ impl Device {
     }
 
     pub(super) fn install(&self, hap: &Path) -> anyhow::Result<()> {
-        let output = self.run([OsStr::new("install"), OsStr::new("-r"), hap.as_os_str()])?;
+        let mut command = self.command();
+        command.args([OsStr::new("install"), OsStr::new("-r"), hap.as_os_str()]);
+        let output = Commands::output(command, INSTALL_TIMEOUT, Some(&self.cancelled))?;
         if !output.contains("install bundle successfully") {
             bail!("hdc did not install the test host: {}", output.trim());
         }

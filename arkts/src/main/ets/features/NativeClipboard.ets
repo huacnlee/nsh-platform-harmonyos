@@ -1,3 +1,4 @@
+import { fileIo as fs } from "@kit.CoreFileKit";
 import pasteboard from "@ohos.pasteboard";
 import image from "@ohos.multimedia.image";
 import util from "@ohos.util";
@@ -6,6 +7,115 @@ import { UIContext } from "@ohos.arkui.UIContext";
 import { ClipboardDriver, ClipboardReply, ExtractedPasteData } from "../core/NshRuntimeTypes";
 
 export { ClipboardReply, ExtractedPasteData };
+
+interface PastedFileDescriptor {
+  name: string;
+  mime: string;
+  size: number;
+  tooLarge?: boolean;
+  data?: string;
+}
+
+function inferPasteMimeType(name: string): string {
+  const dot = name.lastIndexOf(".");
+  const ext = dot >= 0 ? name.slice(dot + 1).toLowerCase() : "";
+  switch (ext) {
+    case "txt":
+    case "log":
+      return "text/plain";
+    case "csv":
+      return "text/csv";
+    case "tsv":
+      return "text/tab-separated-values";
+    case "md":
+    case "markdown":
+      return "text/markdown";
+    case "html":
+    case "htm":
+      return "text/html";
+    case "css":
+      return "text/css";
+    case "js":
+    case "mjs":
+      return "text/javascript";
+    case "json":
+      return "application/json";
+    case "xml":
+      return "application/xml";
+    case "pdf":
+      return "application/pdf";
+    case "png":
+      return "image/png";
+    case "jpg":
+    case "jpeg":
+      return "image/jpeg";
+    case "webp":
+      return "image/webp";
+    case "gif":
+      return "image/gif";
+    case "bmp":
+      return "image/bmp";
+    case "svg":
+      return "image/svg+xml";
+    case "ico":
+      return "image/x-icon";
+    case "mp3":
+      return "audio/mpeg";
+    case "wav":
+      return "audio/wav";
+    case "ogg":
+      return "audio/ogg";
+    case "m4a":
+      return "audio/mp4";
+    case "mp4":
+      return "video/mp4";
+    case "webm":
+      return "video/webm";
+    case "zip":
+      return "application/zip";
+    default:
+      return "application/octet-stream";
+  }
+}
+
+/** Total bytes read across all files of one paste; the rest report `tooLarge`. */
+const MAX_PASTED_TOTAL_BYTES = 64 * 1024 * 1024;
+
+async function readPastedFileUri(
+  uri: string,
+  limit: number,
+  index: number,
+  budget: number,
+): Promise<PastedFileDescriptor | undefined> {
+  let handle: fs.File | undefined = undefined;
+  try {
+    handle = await fs.open(uri, fs.OpenMode.READ_ONLY);
+    const rawTail = (uri.split(/[?#]/)[0].split("/").pop() ?? `file_${index}`).trim();
+    let name = rawTail.length > 0 ? rawTail : `file_${index}`;
+    try {
+      name = decodeURIComponent(name);
+    } catch {}
+    const mime = inferPasteMimeType(name);
+    const stat = await fs.stat(handle.fd);
+    const size = Math.max(0, stat.size);
+    if (size > limit || size > budget) {
+      return { name, mime, size, tooLarge: true };
+    }
+    const buf = new ArrayBuffer(size);
+    const readLen = size > 0 ? await fs.read(handle.fd, buf) : 0;
+    const bytes = new Uint8Array(buf, 0, Math.max(0, Math.min(size, readLen)));
+    const data = await new util.Base64Helper().encodeToString(bytes);
+    return { name, mime, size: bytes.byteLength, data };
+  } catch {
+    return undefined;
+  } finally {
+    if (handle !== undefined) {
+      try {
+        await fs.close(handle);
+      } catch {}
+    }
+  }
+}
 
 class PasteCancelledError extends Error {
   constructor() {
@@ -33,22 +143,31 @@ export async function extractPasteData(
   data: pasteboard.PasteData,
   maxBytes?: number,
 ): Promise<ExtractedPasteData> {
+  const limit =
+    maxBytes !== undefined && maxBytes >= 0
+      ? Math.min(maxBytes, 48 * 1024 * 1024)
+      : 48 * 1024 * 1024;
   let text = "";
-  try {
-    text = data.getPrimaryText() ?? "";
-  } catch {}
   let html: string | undefined;
-  try {
-    const primaryHtml = data.getPrimaryHtml();
-    if (primaryHtml && primaryHtml.length > 0) {
-      html = primaryHtml;
-    }
-  } catch {}
   const uris: string[] = [];
+  const pastedFileItems: PastedFileDescriptor[] = [];
+  let budget = MAX_PASTED_TOTAL_BYTES;
   try {
     const count = data.getRecordCount();
     for (let i = 0; i < count; i++) {
       const record = data.getRecord(i);
+      if (record.uri && record.uri.startsWith("file:")) {
+        uris.push(record.uri);
+        const item = await readPastedFileUri(record.uri, limit, i, budget);
+        if (item !== undefined) {
+          if (item.data !== undefined) {
+            budget = Math.max(0, budget - item.size);
+          }
+          pastedFileItems.push(item);
+        }
+        // Keep file records as files rather than coercing them into pasted field text (#4638).
+        continue;
+      }
       if (text.length === 0) {
         if (record.plainText && record.plainText.length > 0) {
           text = record.plainText;
@@ -69,18 +188,25 @@ export async function extractPasteData(
           html = await readRecordMimeText(record, pasteboard.MIMETYPE_TEXT_HTML);
         }
       }
-      if (record.uri && record.uri.startsWith("file:")) {
-        uris.push(record.uri);
-      }
     }
   } catch {}
+  if (uris.length === 0 && text.length === 0) {
+    try {
+      text = data.getPrimaryText() ?? "";
+    } catch {}
+  }
+  if (uris.length === 0 && !html) {
+    try {
+      const primaryHtml = data.getPrimaryHtml();
+      if (primaryHtml && primaryHtml.length > 0) {
+        html = primaryHtml;
+      }
+    } catch {}
+  }
   const files = uris.length > 0 ? uris.join("\n") : undefined;
+  const pastedFiles = pastedFileItems.length > 0 ? JSON.stringify(pastedFileItems) : undefined;
   let imgUri: string | undefined;
   let tooLarge: number | undefined;
-  const limit =
-    maxBytes !== undefined && maxBytes >= 0
-      ? Math.min(maxBytes, 48 * 1024 * 1024)
-      : 48 * 1024 * 1024;
   try {
     const pixels = data.getPrimaryPixelMap();
     if (pixels) {
@@ -100,7 +226,7 @@ export async function extractPasteData(
       }
     }
   } catch {}
-  return { text, html, files, image: imgUri, tooLarge };
+  return { text, html, files, pastedFiles, image: imgUri, tooLarge };
 }
 class PasteRequest {
   constructor(read: () => void) {
@@ -238,11 +364,13 @@ export class NativeClipboard implements ClipboardDriver {
               rich.text.length > 0 ||
               rich.html !== undefined ||
               rich.files !== undefined ||
+              rich.pastedFiles !== undefined ||
               rich.image !== undefined ||
               rich.tooLarge !== undefined,
             text: rich.text,
             html: rich.html,
             files: rich.files,
+            pastedFiles: rich.pastedFiles,
             uri: rich.image,
             tooLarge: rich.tooLarge,
           };

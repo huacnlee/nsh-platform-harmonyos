@@ -231,7 +231,7 @@ impl Mounter {
         Ok(())
     }
 
-    fn focused_input_id(&self) -> Option<NodeId> {
+    pub(super) fn focused_input_id(&self) -> Option<NodeId> {
         let id = self
             .dispatcher
             .upgrade()

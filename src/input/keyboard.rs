@@ -223,6 +223,60 @@ impl KeyboardWindow {
         )
     }
 
+    #[cfg(feature = "dev")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn test_key_stroke(
+        &self,
+        key_code: i32,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        cmd: bool,
+        from_editor: bool,
+        route: &crate::app::runtime::Dispatcher,
+        owner: &std::rc::Rc<crate::render::node::Node>,
+    ) -> bool {
+        let code = N::try_from_raw(key_code).unwrap_or(N::Unknown);
+        let modifiers = Modifiers {
+            ctrl,
+            alt,
+            shift,
+            cmd,
+            ..Modifiers::default()
+        };
+        let down = self.dispatch(
+            KeyInput {
+                action: 1,
+                code,
+                unicode: 0,
+                caps_lock: None,
+                key_text: "",
+                pressed_keys: None,
+                explicit_modifiers: Some(modifiers),
+                timestamp: 0,
+                from_editor,
+            },
+            route,
+            owner,
+        );
+        let _ = self.dispatch(
+            KeyInput {
+                action: 2,
+                code,
+                unicode: 0,
+                caps_lock: None,
+                key_text: "",
+                pressed_keys: None,
+                explicit_modifiers: Some(Modifiers::default()),
+                timestamp: 1_000_000,
+                from_editor,
+            },
+            route,
+            owner,
+        );
+        down
+    }
+
     pub(crate) fn editor_event(
         &self,
         event: &crate::interop::sdk::EditorKeyEvent,
@@ -411,6 +465,7 @@ impl KeyboardWindow {
             }
             details.repeat = repeat;
             details.default_prevented = default_prevented;
+            details.timestamp = input.timestamp as f64 / 1_000_000.0;
             details
         };
 
@@ -604,7 +659,8 @@ impl KeyboardWindow {
                 }
             }
 
-            // 3. Return/Space press on a focused control (once keymap & captureKeys passed).
+            // 3. Return/Space press on a focused control, or Shift+F10 / Menu key
+            // for its context menu (once keymap & captureKeys passed).
             if !consumed
                 && !repeat
                 && let Some(control) = &focused_control
@@ -616,6 +672,20 @@ impl KeyboardWindow {
                     nsh_core::EventKind::Press,
                     nsh_core::EventPayload::None,
                 );
+                consumed = true;
+            }
+            if !consumed
+                && !repeat
+                && !native_owned
+                && !covered
+                && let Some(focused) = &focus
+                && nsh_core::input::opens_context_menu(
+                    code == N::Menu,
+                    stroke.map(|s| s.key),
+                    modifiers,
+                )
+                && dispatch_keyboard_context_menu(focused, window, modifiers)
+            {
                 consumed = true;
             }
 
@@ -837,11 +907,8 @@ fn advance_tab_focus(
                 .filter(|child| {
                     child.visible_in_tree()
                         && !child.accessibility_state.spec.borrow().state.disabled
-                        && child
-                            .modal
-                            .borrow()
-                            .as_ref()
-                            .is_none_or(|modal| modal.is_main_window_host())
+                        && (child.kind != nsh_core::ViewKind::Modal
+                            || child.is_main_surface_modal())
                 })
                 .collect()
         },
@@ -950,12 +1017,7 @@ fn keyboard_parent(
             .node_by_id(id)
             .filter(|parent| parent.id != node.id && parent.key_window_id() == window);
     }
-    if node
-        .modal
-        .borrow()
-        .as_ref()
-        .is_some_and(|modal| !modal.is_main_window_host())
-    {
+    if node.kind == nsh_core::ViewKind::Modal && !node.is_main_surface_modal() {
         return None;
     }
     node.parent_node
@@ -989,6 +1051,57 @@ fn back(route: &crate::app::runtime::Dispatcher) -> bool {
     }
 }
 
+fn dispatch_keyboard_context_menu(
+    focused: &std::rc::Rc<crate::render::node::Node>,
+    window: NodeId,
+    modifiers: Modifiers,
+) -> bool {
+    let mut views = Vec::new();
+    walk_keyboard_ancestors(
+        focused.clone(),
+        |node| keyboard_parent(node, window),
+        |node| {
+            views.push(node.clone());
+            false
+        },
+    );
+    let target = if let Some((root, inner)) = views.split_last()
+        && root
+            .interaction
+            .mask()
+            .contains(nsh_core::EventKind::PressOutside)
+        && !inner.iter().any(|node| {
+            node.interaction
+                .mask()
+                .contains(nsh_core::EventKind::PressOutside)
+        }) {
+        Some(root)
+    } else {
+        views.iter().find(|node| {
+            node.interaction
+                .mask()
+                .contains(nsh_core::EventKind::ContextMenu)
+        })
+    };
+    let Some(target) = target else {
+        return false;
+    };
+    let frame = target.frame.get();
+    let size = nsh_core::geometry::Size::new(
+        nsh_core::geometry::Points(frame.width.max(0.0)),
+        nsh_core::geometry::Points(frame.height.max(0.0)),
+    );
+    let anchor = nsh_core::input::context_menu_anchor(size, target.platform.get().rtl);
+    let (position, page_position) = target.pointer_positions(anchor.x.0, anchor.y.0);
+    let event = nsh_core::ContextMenuEvent::new(position, page_position, modifiers, None);
+    target.control.dispatch_event(
+        target.id,
+        nsh_core::EventKind::ContextMenu,
+        nsh_core::EventPayload::ContextMenu(event),
+    );
+    true
+}
+
 fn text_capture_container(
     target: &std::rc::Rc<crate::render::node::Node>,
     window: NodeId,
@@ -1013,13 +1126,7 @@ fn first_enabled_input(
         if !node.visible_in_tree() || node.accessibility_state.spec.borrow().state.disabled {
             return None;
         }
-        if !is_root
-            && node
-                .modal
-                .borrow()
-                .as_ref()
-                .is_some_and(|modal| !modal.is_main_window_host())
-        {
+        if !is_root && node.kind == nsh_core::ViewKind::Modal && !node.is_main_surface_modal() {
             return None;
         }
         if node.kind == nsh_core::ViewKind::Input
@@ -1273,6 +1380,7 @@ fn logical_key(
         N::PageUp => "PageUp",
         N::PageDown => "PageDown",
         N::Insert => "Insert",
+        N::Menu => "ContextMenu",
         _ => "",
     };
     if !named.is_empty() {
@@ -1422,6 +1530,7 @@ fn physical_code(code: N) -> &'static str {
         N::MoveEnd => "End",
         N::PageUp => "PageUp",
         N::PageDown => "PageDown",
+        N::Menu => "ContextMenu",
         N::Comma => "Comma",
         N::Period => "Period",
         N::Grave => "Backquote",

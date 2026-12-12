@@ -415,6 +415,10 @@ impl Interaction {
                             }
                         }
                     });
+                owner
+                    .native
+                    .borrow()
+                    .set_bool_attribute(A::FocusOnTouch, false)?;
             } else {
                 owner.native.borrow_mut().off_event(E::OnClick)?;
             }
@@ -577,11 +581,14 @@ impl Interaction {
                             match input.mouse_action() {
                                 UIMouseEventAction::Move => {
                                     if is_root {
-                                        let left_pressed = pressed_mouse_button(&input)
-                                            == Some(nsh_core::MouseButton::Left);
+                                        let left_pressed = left_mouse_pressed(&input);
                                         if !left_pressed {
                                             owner.touches.borrow_mut().end_window_resize();
                                             owner.touches.borrow_mut().clear_pending_window_drag();
+                                            owner
+                                                .touches
+                                                .borrow_mut()
+                                                .selection_mouse_release(&owner)?;
                                         } else {
                                             if owner
                                                 .touches
@@ -597,6 +604,10 @@ impl Interaction {
                                             {
                                                 return Ok(());
                                             }
+                                            owner
+                                                .touches
+                                                .borrow_mut()
+                                                .selection_mouse_move(&owner, (x, y))?;
                                         }
                                         if desktop {
                                             update_desktop_pointer_cursor(&owner, x, y)?;
@@ -615,6 +626,12 @@ impl Interaction {
                                         let was_resizing = owner.touches.borrow().window_resizing();
                                         owner.touches.borrow_mut().end_window_resize();
                                         owner.touches.borrow_mut().clear_pending_window_drag();
+                                        if input.mouse_button() == UIMouseEventButton::Left {
+                                            owner
+                                                .touches
+                                                .borrow_mut()
+                                                .selection_mouse_release(&owner)?;
+                                        }
                                         if was_resizing && desktop {
                                             update_desktop_pointer_cursor(&owner, x, y)?;
                                         }
@@ -631,12 +648,18 @@ impl Interaction {
                                         capture_mouse_up_targets(&owner, x, y)?;
                                     }
                                     match input.mouse_button() {
-                                        UIMouseEventButton::Left if is_root && desktop => {
+                                        UIMouseEventButton::Left if is_root => {
                                             let clicks = owner
                                                 .touches
                                                 .borrow_mut()
                                                 .record_mouse_press(input.event_time(), (wx, wy));
-                                            if !handle_window_resize_press(&owner, x, y, (dx, dy))?
+                                            if desktop
+                                                && !handle_window_resize_press(
+                                                    &owner,
+                                                    x,
+                                                    y,
+                                                    (dx, dy),
+                                                )?
                                             {
                                                 handle_window_drag_press(
                                                     &owner,
@@ -646,6 +669,16 @@ impl Interaction {
                                                     clicks,
                                                 )?;
                                                 blur_desktop_focus_on_empty_press(&owner, x, y)?;
+                                            }
+                                            if !owner.touches.borrow().window_resizing()
+                                                && !owner.touches.borrow().has_pending_window_drag()
+                                            {
+                                                owner.touches.borrow_mut().selection_mouse_press(
+                                                    &owner,
+                                                    (x, y),
+                                                    clicks,
+                                                    input.event_time(),
+                                                )?;
                                             }
                                         }
                                         UIMouseEventButton::Right if is_root => {
@@ -712,8 +745,17 @@ impl Interaction {
                         {
                             let _ = drag.set_suggested_drop_operation(DropOperation::Copy);
                             if owner.interaction.mask().contains(EventKind::FileDragEnter) {
-                                let uris = extract_drag_file_uris(&drag);
-                                owner.emit(EventKind::FileDragEnter, EventPayload::FileDrop(uris));
+                                let (uris, links) = extract_drag_items(&drag);
+                                let payload = if links.is_empty() {
+                                    EventPayload::FileDrop(uris)
+                                } else {
+                                    EventPayload::FileContents(Box::new(
+                                        nsh_core::FileContents::new(Vec::new(), Vec::new(), None)
+                                            .with_uris(uris)
+                                            .with_links(links),
+                                    ))
+                                };
+                                owner.emit(EventKind::FileDragEnter, payload);
                             }
                         }
                         Ok(())
@@ -736,8 +778,8 @@ impl Interaction {
                         if let Some(owner) = weak_drop.upgrade()
                             && let Some(drag) = event.drag_event()
                         {
-                            let uris = extract_drag_file_uris(&drag);
-                            if !uris.is_empty() {
+                            let (uris, links) = extract_drag_items(&drag);
+                            if !uris.is_empty() || !links.is_empty() {
                                 let _ = drag.set_drag_result(DragResult::Successful);
                                 if owner.interaction.mask().contains(EventKind::FileDrop) {
                                     let scale = owner.effective_scale();
@@ -758,13 +800,23 @@ impl Interaction {
                                                 / scale,
                                         ),
                                     );
-                                    owner.emit(
-                                        EventKind::FileDrop,
+                                    let payload = if links.is_empty() {
                                         EventPayload::FileDropAt {
                                             uris,
                                             page_position,
-                                        },
-                                    );
+                                        }
+                                    } else {
+                                        EventPayload::FileContents(Box::new(
+                                            nsh_core::FileContents::new(
+                                                Vec::new(),
+                                                Vec::new(),
+                                                Some(page_position),
+                                            )
+                                            .with_uris(uris)
+                                            .with_links(links),
+                                        ))
+                                    };
+                                    owner.emit(EventKind::FileDrop, payload);
                                 }
                             }
                         }
@@ -974,6 +1026,12 @@ impl Interaction {
             }
             if let Some(scroll) = owner.scroll.borrow().as_ref() {
                 scroll
+                    .native
+                    .borrow()
+                    .set_i32_attribute(A::HitTestBehavior, internal_i32)?;
+            }
+            if let Some(component) = owner.component.borrow().as_ref() {
+                component
                     .native
                     .borrow()
                     .set_i32_attribute(A::HitTestBehavior, internal_i32)?;
@@ -1494,7 +1552,7 @@ impl Interaction {
         self.tracked.set(tracked);
         owner
             .control
-            .set_states(owner.id, self.states.get() & tracked);
+            .set_states(owner.id, self.states.get() & (tracked | state::FOCUSED));
         self.events(owner, self.events.get())
     }
     pub(crate) fn hovered(&self) -> bool {
@@ -1504,10 +1562,11 @@ impl Interaction {
         let old = self.states.get();
         let next = if enabled { old | bit } else { old & !bit };
         self.states.set(next);
-        if old != next && self.tracked.get() & bit != 0 {
-            owner
-                .control
-                .set_states(owner.id, next & self.tracked.get());
+        // Core always needs `FOCUSED` (even when not in `TrackStates`) so
+        // `focus-within:`, `focus-visible:` and projected focus stay in sync.
+        let reported = self.tracked.get() | state::FOCUSED;
+        if old != next && reported & bit != 0 {
+            owner.control.set_states(owner.id, next & reported);
         }
         if bit == state::PRESSED {
             self.apply_opacity(owner)?;
@@ -1555,6 +1614,16 @@ fn pressed_mouse_button(input: &ArkUIInputEvent) -> Option<nsh_core::MouseButton
             .iter()
             .find_map(|&code| UIMouseEventButton::try_from_raw(code as u32).and_then(mouse_button)),
         Err(_) => mouse_button(input.mouse_button()),
+    }
+}
+
+fn left_mouse_pressed(input: &ArkUIInputEvent) -> bool {
+    let mut raw = [0_i32; 8];
+    match input.mouse_pressed_buttons(&mut raw) {
+        Ok(count) => raw[..count.min(raw.len())].iter().any(|&code| {
+            UIMouseEventButton::try_from_raw(code as u32) == Some(UIMouseEventButton::Left)
+        }),
+        Err(_) => input.mouse_button() == UIMouseEventButton::Left,
     }
 }
 
@@ -1717,6 +1786,149 @@ fn hit_is_window_control(root: &Rc<Node>, x: f32, y: f32) -> Result<bool> {
     }
 }
 
+#[cfg(feature = "dev")]
+pub(crate) fn test_hover(
+    root: &Rc<Node>,
+    fallback_leaf: Option<(Rc<Node>, f32, f32)>,
+    all_nodes: impl Iterator<Item = Rc<Node>>,
+    (x, y): (f32, f32),
+    (wx, wy): (f32, f32),
+    desktop: bool,
+) -> Result<()> {
+    root.touches
+        .borrow_mut()
+        .record_pointer_for(root.key_window_id(), (wx, wy));
+    let mut hit_chain = Vec::new();
+    let initial = crate::input::touch::hit(root, (x, y), &nsh_core::Matrix::IDENTITY)?
+        .filter(|n| n.id != root.id || fallback_leaf.is_none())
+        .or_else(|| fallback_leaf.as_ref().map(|(n, _, _)| n.clone()));
+    if let Some(mut cur) = initial {
+        loop {
+            let stop = cur.id == root.id || cur.kind == nsh_core::ViewKind::Modal;
+            hit_chain.push(cur.clone());
+            if stop {
+                break;
+            }
+            let Some(parent) = cur.parent_node.borrow().upgrade() else {
+                break;
+            };
+            cur = parent;
+        }
+    }
+    let local_for = |node: &Node| -> (f32, f32) {
+        if let Some((leaf, lx, ly)) = &fallback_leaf
+            && node.id == leaf.id
+        {
+            return (*lx, *ly);
+        }
+        if node.id == root.id {
+            (x, y)
+        } else {
+            node.input_in_root(root)
+                .ok()
+                .flatten()
+                .and_then(|matrix| crate::render::geometry::local_point(&matrix.0, (x, y)))
+                .unwrap_or((x, y))
+        }
+    };
+    for node in all_nodes {
+        if node.interaction.effective_hovered.get() && !hit_chain.iter().any(|h| h.id == node.id) {
+            let (lx, ly) = local_for(&node);
+            node.interaction.set_hovered(&node, false, lx, ly)?;
+        }
+    }
+    for node in hit_chain.iter().rev() {
+        let (lx, ly) = local_for(node);
+        node.interaction.set_hovered(node, true, lx, ly)?;
+        if node.interaction.mask().contains(EventKind::MouseMove) {
+            node.emit(EventKind::MouseMove, node.mouse_payload(lx, ly, None));
+        }
+    }
+    if desktop {
+        update_desktop_pointer_cursor(root, x, y)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "dev")]
+pub(crate) fn test_right_click(
+    root: &Rc<Node>,
+    fallback_leaf: Option<(Rc<Node>, f32, f32)>,
+    x: f32,
+    y: f32,
+    wx: f32,
+    wy: f32,
+    desktop: bool,
+) -> Result<()> {
+    use nsh_core::input::{ContextMenuHop, ContextMenuTarget, context_menu_target};
+
+    root.touches
+        .borrow_mut()
+        .record_pointer_for(root.key_window_id(), (wx, wy));
+    let hit_node = crate::input::touch::hit(root, (x, y), &nsh_core::Matrix::IDENTITY)?
+        .filter(|n| n.id != root.id || fallback_leaf.is_none());
+    if hit_node.is_some() {
+        return dispatch_context_menu(root, x, y, wx, wy, desktop);
+    }
+    let Some((mut cur, leaf_lx, leaf_ly)) = fallback_leaf else {
+        return Ok(());
+    };
+    let leaf_id = cur.id;
+    let mut views = Vec::new();
+    loop {
+        let stop = cur.id == root.id || cur.kind == nsh_core::ViewKind::Modal;
+        views.push(cur.clone());
+        if stop {
+            break;
+        }
+        let Some(parent) = cur.parent_node.borrow().upgrade() else {
+            break;
+        };
+        cur = parent;
+    }
+    let hops: Vec<ContextMenuHop> = views
+        .iter()
+        .map(|node| ContextMenuHop {
+            listens: node.interaction.mask().contains(EventKind::ContextMenu),
+            field: node.kind == nsh_core::ViewKind::Input,
+            selectable_text: node.selectable(),
+            selectable_view: node.interaction.selectable_view(),
+            press_outside: node.interaction.mask().contains(EventKind::PressOutside),
+        })
+        .collect();
+    match context_menu_target(&hops) {
+        Some(ContextMenuTarget::Listener(index) | ContextMenuTarget::Dismiss(index)) => {
+            let node = &views[index];
+            let (lx, ly) = if node.id == leaf_id {
+                (leaf_lx, leaf_ly)
+            } else {
+                node.input_in_root(root)
+                    .ok()
+                    .flatten()
+                    .and_then(|matrix| crate::render::geometry::local_point(&matrix.0, (x, y)))
+                    .unwrap_or((x, y))
+            };
+            node.emit(EventKind::ContextMenu, node.context_menu_payload(lx, ly));
+        }
+        Some(ContextMenuTarget::EditMenu(index)) => {
+            let target = crate::text::selection::area::Area::root(&views[index]);
+            if desktop {
+                if let Some(route) = root.dispatcher.upgrade() {
+                    route.send(crate::app::runtime::Message::DesktopSelectionMenu {
+                        target: target.id,
+                        x: wx,
+                        y: wy,
+                    });
+                }
+            } else if target.has_selection() {
+                target.selection_menu_show(true)?;
+            }
+        }
+        Some(ContextMenuTarget::Field(_)) | None => {}
+    }
+    Ok(())
+}
+
 fn dispatch_context_menu(
     root: &Rc<Node>,
     x: f32,
@@ -1749,18 +1961,27 @@ fn dispatch_context_menu(
             field: node.kind == nsh_core::ViewKind::Input,
             selectable_text: node.selectable(),
             selectable_view: node.interaction.selectable_view(),
+            press_outside: node.interaction.mask().contains(EventKind::PressOutside),
         })
         .collect();
+    let local_for = |node: &Node| -> Result<(f32, f32)> {
+        if node.id == root.id {
+            return Ok((x, y));
+        }
+        Ok(node
+            .input_in_root(root)?
+            .and_then(|matrix| crate::render::geometry::local_point(&matrix.0, (x, y)))
+            .unwrap_or((x, y)))
+    };
     match context_menu_target(&hops) {
         Some(ContextMenuTarget::Listener(index)) => {
             let node = &views[index];
-            let (lx, ly) = if node.id == root.id {
-                (x, y)
-            } else {
-                node.input_in_root(root)?
-                    .and_then(|matrix| crate::render::geometry::local_point(&matrix.0, (x, y)))
-                    .unwrap_or((x, y))
-            };
+            let (lx, ly) = local_for(node)?;
+            node.emit(EventKind::ContextMenu, node.context_menu_payload(lx, ly));
+        }
+        Some(ContextMenuTarget::Dismiss(index)) => {
+            let node = &views[index];
+            let (lx, ly) = local_for(node)?;
             node.emit(EventKind::ContextMenu, node.context_menu_payload(lx, ly));
         }
         Some(ContextMenuTarget::EditMenu(index)) => {
@@ -2305,24 +2526,38 @@ fn handle_window_drag_press(
     Ok(())
 }
 
-fn extract_drag_file_uris(drag: &ohos_arkui_binding::api::drag::DragEvent<'_>) -> Vec<String> {
+fn extract_drag_items(
+    drag: &ohos_arkui_binding::api::drag::DragEvent<'_>,
+) -> (Vec<String>, Vec<String>) {
     let Ok(mut data) = ohos_udmf_binding::UdmfData::try_new() else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     if drag.get_udmf_data(&mut data).is_err() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let Ok(records) = data.records() else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let mut uris = Vec::new();
+    let mut links = Vec::new();
     for record in records {
         if let Ok(uds) = record.file_uri()
             && let Ok(uri) = uds.file_uri()
             && !uri.is_empty()
         {
-            uris.push(uri);
+            if let Some(link) = nsh_core::platform::web_link(&uri) {
+                links.push(link);
+            } else {
+                uris.push(uri);
+            }
+            continue;
+        }
+        if let Ok(uds) = record.plain_text()
+            && let Ok(text) = uds.get_content()
+            && let Some(link) = nsh_core::platform::web_link(text.trim())
+        {
+            links.push(link);
         }
     }
-    uris
+    (uris, links)
 }

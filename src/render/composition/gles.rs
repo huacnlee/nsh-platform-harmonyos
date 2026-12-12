@@ -14,7 +14,7 @@ use nsh_core::{
 };
 
 use super::{
-    geometry::{Coverage, target_size},
+    geometry::{Coverage, normalized_render_scale, target_size},
     readback::{RgbaFrame, TextureContext, Window},
 };
 
@@ -112,6 +112,11 @@ impl Target {
             if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
                 return Err("incomplete shader framebuffer".into());
             }
+            // Unbind the newly created FBO so subsequent draws always perform an
+            // explicit 0 -> FBO bind transition (avoiding a driver bug where drawing
+            // into a freshly created FBO left bound across an old Target drop
+            // produces blank output).
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             Ok(target)
         }
     }
@@ -244,8 +249,16 @@ impl Target {
         Ok(())
     }
     pub(super) fn present(&self, window: &mut Window) -> Result<bool> {
+        self.present_scaled(window, (self.width, self.height))
+    }
+    pub(super) fn present_scaled(&self, window: &mut Window, dst_size: (u32, u32)) -> Result<bool> {
         let result = (|| -> Result<()> {
-            let _current = window.enter(self.width, self.height)?;
+            let _current = window.enter(dst_size.0, dst_size.1)?;
+            let filter = if (self.width, self.height) == dst_size {
+                glow::NEAREST
+            } else {
+                glow::LINEAR
+            };
             // SAFETY: this native window and the source target use the same EGL context.
             unsafe {
                 let gl = &self.gpu.gl;
@@ -259,10 +272,10 @@ impl Target {
                     0,
                     0,
                     0,
-                    self.width as i32,
-                    self.height as i32,
+                    dst_size.0 as i32,
+                    dst_size.1 as i32,
                     glow::COLOR_BUFFER_BIT,
-                    glow::NEAREST,
+                    filter,
                 );
             }
             window.present().map_err(Error::Native)
@@ -720,6 +733,7 @@ struct Effect {
     backdrop: Option<Target>,
     input: Option<Target>,
     output: Option<Target>,
+    reported_first_frame: u64,
 }
 
 pub(super) struct Effects {
@@ -732,6 +746,9 @@ pub(super) struct Effects {
     pub(super) before_screen: Option<Target>,
     pub(super) capture_before: Option<NodeId>,
     time: Duration,
+    ready_frames: Vec<(NodeId, u64)>,
+    refused_frames: Vec<(NodeId, u64)>,
+    reported_refusals: rustc_hash::FxHashMap<NodeId, u64>,
 }
 impl Effects {
     pub(super) fn new(gpu: &TextureContext) -> Self {
@@ -745,6 +762,25 @@ impl Effects {
             before_screen: None,
             capture_before: None,
             time: Duration::ZERO,
+            ready_frames: Vec::new(),
+            refused_frames: Vec::new(),
+            reported_refusals: rustc_hash::FxHashMap::default(),
+        }
+    }
+    pub(super) fn take_ready_frames(&mut self) -> Vec<(NodeId, u64)> {
+        std::mem::take(&mut self.ready_frames)
+    }
+    pub(super) fn take_refused_frames(&mut self) -> Vec<(NodeId, u64)> {
+        std::mem::take(&mut self.refused_frames)
+    }
+    fn note_refusal(&mut self, id: NodeId, layer: &ShaderLayer, error: &Error) {
+        if matches!(error, Error::Shader(_) | Error::Driver(_))
+            && layer.role == ShaderRole::Fill
+            && layer.source_revision != 0
+            && self.reported_refusals.get(&id).copied() != Some(layer.source_revision)
+        {
+            self.reported_refusals.insert(id, layer.source_revision);
+            self.refused_frames.push((id, layer.source_revision));
         }
     }
     /// Only the surface's display pump advances shader time. Input textures
@@ -765,6 +801,7 @@ impl Effects {
                 i += 1;
             } else {
                 let removed = self.views.remove(i);
+                self.reported_refusals.remove(&removed.id);
                 if let Some(output) = removed.output {
                     self.recycled_output = Some(output);
                 }
@@ -776,11 +813,24 @@ impl Effects {
         for (index, (id, layer)) in layers.iter().enumerate() {
             if let Some(at) = self.views.iter().position(|view| view.id == *id) {
                 self.views.swap(index, at);
-                let view = &mut self.views[index];
-                if view.layer != *layer {
-                    let same = view.layer.shader == layer.shader && view.layer.slots == layer.slots;
+                let revision_changed =
+                    self.views[index].layer.source_revision != layer.source_revision;
+                let layer_changed = self.views[index].layer != *layer;
+                if layer_changed || revision_changed {
+                    let same = self.views[index].layer.shader == layer.shader
+                        && self.views[index].layer.slots == layer.slots;
                     if !same {
-                        view.program = Program::new(&self.gpu, layer)?;
+                        match Program::new(&self.gpu, layer) {
+                            Ok(program) => self.views[index].program = program,
+                            Err(error) => {
+                                self.note_refusal(*id, layer, &error);
+                                return Err(error);
+                            }
+                        }
+                    }
+                    let view = &mut self.views[index];
+                    if revision_changed {
+                        view.reported_first_frame = 0;
                     }
                     let mut words = layer.uniforms.to_vec();
                     if same {
@@ -819,12 +869,19 @@ impl Effects {
                     view.dirty = true;
                 }
             } else {
+                let program = match Program::new(&self.gpu, layer) {
+                    Ok(program) => program,
+                    Err(error) => {
+                        self.note_refusal(*id, layer, &error);
+                        return Err(error);
+                    }
+                };
                 self.views.insert(
                     index,
                     Effect {
                         id: *id,
                         layer: layer.clone(),
-                        program: Program::new(&self.gpu, layer)?,
+                        program,
                         words: layer.uniforms.to_vec(),
                         progress: layer.progress.0,
                         clock: None,
@@ -841,6 +898,7 @@ impl Effects {
                         backdrop: None,
                         input: None,
                         output: None,
+                        reported_first_frame: 0,
                     },
                 );
             }
@@ -972,7 +1030,8 @@ impl Effects {
                 }
             }
             let layer_coverage = Coverage::shader(coverage.box_size, view.layer.overflow.0);
-            let (width, height, effective_scale) = layer_coverage.pixels(scale);
+            let render_scale = normalized_render_scale(view.layer.render_scale);
+            let (width, height, effective_scale) = layer_coverage.pixels(scale * render_scale);
             let layer_size = (width.max(1), height.max(1));
             let align = view.layer.role != ShaderRole::Fill
                 && (current_coverage != layer_coverage || (picture.1, picture.2) != layer_size);
@@ -1060,6 +1119,7 @@ impl Effects {
                         .recycled_output
                         .take()
                         .filter(|t| (t.width, t.height) == layer_size);
+                    view.output = None;
                     view.output = Some(match reused {
                         Some(target) => target,
                         None => Target::new(&self.gpu, layer_size.0, layer_size.1)?,
@@ -1109,6 +1169,14 @@ impl Effects {
                     to_pic,
                     backdrop.and_then(|_| view.backdrop.as_ref().map(Target::picture)),
                 )?;
+                if matches!(view.layer.role, ShaderRole::Fill | ShaderRole::Effect)
+                    && view.layer.source_revision != 0
+                    && view.reported_first_frame != view.layer.source_revision
+                {
+                    view.reported_first_frame = view.layer.source_revision;
+                    self.ready_frames
+                        .push((view.id, view.layer.source_revision));
+                }
                 changed = true;
             }
             if replaces && let Some(output) = &view.output {
@@ -1134,6 +1202,7 @@ impl Effects {
         self.direct_output =
             shown.is_some() && current_coverage == coverage && (picture.1, picture.2) == size;
         if self.direct_output {
+            self.output = None;
             return Ok(changed);
         }
         if changed || self.output.is_none() {
@@ -1142,6 +1211,7 @@ impl Effects {
                 .as_ref()
                 .is_none_or(|t| (t.width, t.height) != size)
             {
+                self.output = None;
                 self.output = Some(Target::new(&self.gpu, size.0, size.1)?);
             }
             self.output

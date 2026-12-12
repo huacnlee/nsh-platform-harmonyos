@@ -1019,4 +1019,12 @@ mod tests {
         assert_eq!(finish(rate, worker), Some(IDLE));
         assert_eq!(*sink.calls.lock().unwrap(), [IDLE, FULL, CAPPED, IDLE]);
     }
+
+    #[test]
+    fn idle_perf_monitor_ticks_ui_without_raising_native_vsync_vote() {
+        let sched = classify_frame_schedule(true, false, UiDemand::Idle, false, true);
+        assert!(sched.ui_active);
+        assert!(!sched.rate_active);
+        assert_eq!(sched.rate_demand, UiDemand::Idle);
+    }
 }

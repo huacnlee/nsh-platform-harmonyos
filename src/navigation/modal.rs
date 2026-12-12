@@ -84,6 +84,8 @@ struct DesktopWindow {
     platform_window_id: Option<i32>,
     sub_window_opened: bool,
     closed_emitted: bool,
+    #[cfg(feature = "dev")]
+    last_state: Option<WindowState>,
 }
 
 struct SubWindowMount {
@@ -133,6 +135,92 @@ impl Modal {
     #[cfg(feature = "dev")]
     pub(crate) fn test_animating(&self) -> bool {
         self.transition.borrow().is_some()
+    }
+    #[cfg(feature = "dev")]
+    pub(crate) fn test_desktop_opening(&self) -> bool {
+        self.desktop.borrow().as_ref().is_some_and(|w| {
+            !w.closed_emitted
+                && (w.platform_window_id.is_none() || self.sub_window.borrow().is_none())
+        })
+    }
+    #[cfg(feature = "dev")]
+    pub(crate) fn test_desktop_window_state(&self) -> Option<WindowState> {
+        let slot = self.desktop.borrow();
+        let win = slot.as_ref().filter(|w| !w.closed_emitted)?;
+        if let Some(state) = &win.last_state {
+            return Some(*state);
+        }
+        let origin = win.origin.unwrap_or((0.0, 0.0));
+        let bounds = nsh_core::Bounds::new(
+            nsh_core::Point::new(Points(origin.0), Points(origin.1)),
+            nsh_core::Size::new(Points(win.size.width), Points(win.size.height)),
+        );
+        let content_bounds = nsh_core::Bounds::new(
+            nsh_core::Point::new(Points(origin.0), Points(origin.1)),
+            nsh_core::Size::new(
+                Points(win.content_size.width),
+                Points(win.content_size.height),
+            ),
+        );
+        let normal_bounds = nsh_core::Bounds::new(
+            nsh_core::Point::new(
+                Points(win.normal_origin.map_or(origin.0, |p| p.0)),
+                Points(win.normal_origin.map_or(origin.1, |p| p.1)),
+            ),
+            nsh_core::Size::new(
+                Points(win.normal_size.width),
+                Points(win.normal_size.height),
+            ),
+        );
+        let mut state = WindowState::new(
+            bounds,
+            nsh_core::desktop::WindowPlacement::new(win.mode, normal_bounds),
+        );
+        state.content_bounds = content_bounds;
+        state.minimized = win.minimized;
+        state.visible = !win.hidden && !win.minimized;
+        state.focused = win.focused;
+        state.scale_factor = win.scale_factor;
+        Some(state)
+    }
+    #[cfg(feature = "dev")]
+    pub(crate) fn test_press_desktop_close(&self) -> std::result::Result<(), String> {
+        if !self.is_desktop_window() {
+            return Err("window is not open".into());
+        }
+        if !self.desktop_closable() {
+            return Err("window has no close button".into());
+        }
+        self.on_sub_window_close_press(CloseReason::CloseButton)
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(feature = "dev")]
+    pub(crate) fn test_sub_window_screen_geometry(&self) -> Option<([f32; 4], [f32; 2])> {
+        let slot = self.desktop.borrow();
+        let win = slot
+            .as_ref()
+            .filter(|w| !w.closed_emitted && !w.hidden && !w.minimized)?;
+        if win.content_size.width <= 0.0 || win.content_size.height <= 0.0 {
+            return None;
+        }
+        let container = self
+            .sub_window
+            .borrow()
+            .as_ref()?
+            .container
+            .borrow()
+            .layout_position_in_screen()
+            .ok()?;
+        let scale = win.scale_factor.max(1.0);
+        Some((
+            [
+                container.x as f32,
+                container.y as f32,
+                win.content_size.width * scale,
+                win.content_size.height * scale,
+            ],
+            [win.content_size.width, win.content_size.height],
+        ))
     }
     pub(crate) fn new(owner: Weak<Node>) -> Result<Rc<Self>> {
         let modal = Rc::new(Self {
@@ -638,6 +726,12 @@ impl Modal {
             .as_ref()
             .is_some_and(|w| w.attrs.closable != Some(false))
     }
+    pub(crate) fn desktop_close_on_escape(&self) -> bool {
+        self.desktop
+            .borrow()
+            .as_ref()
+            .is_some_and(|w| w.attrs.close_on_escape == Some(true))
+    }
     pub(crate) fn desktop_minimizable(&self) -> bool {
         self.desktop
             .borrow()
@@ -808,6 +902,8 @@ impl Modal {
             platform_window_id: None,
             sub_window_opened: true,
             closed_emitted: false,
+            #[cfg(feature = "dev")]
+            last_state: None,
         });
         if let Some(modal_rc) = owner.modal.borrow().as_ref() {
             let weak = Rc::downgrade(modal_rc);
@@ -1248,6 +1344,10 @@ impl Modal {
             if normal.size.width.0 > 0.0 && normal.size.height.0 > 0.0 {
                 win.normal_size = Size::new(normal.size.width.0, normal.size.height.0);
                 win.normal_origin = Some((normal.origin.x.0, normal.origin.y.0));
+            }
+            #[cfg(feature = "dev")]
+            {
+                win.last_state = Some(state);
             }
             let geom_changed = content_size.width > 0.0
                 && content_size.height > 0.0

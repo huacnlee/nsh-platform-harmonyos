@@ -20,6 +20,28 @@ pub(crate) fn target_size(width: f32, height: f32, scale: f32) -> (u32, u32, f32
     (w, h, scale * ratio as f32)
 }
 
+/// Normalize a shader layer's `renderScale` into `(0, 1]`.
+pub(crate) fn normalized_render_scale(render_scale: f32) -> f32 {
+    if render_scale.is_finite() {
+        render_scale.clamp(f32::MIN_POSITIVE, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Compute fill render-target pixel dimensions matching `Effects::render_size`,
+/// clamped to at least 1×1.
+pub(crate) fn scaled_fill_target(
+    box_size: Size<Points>,
+    overflow: f32,
+    scale: f32,
+    render_scale: f32,
+) -> (u32, u32, f32) {
+    let factor = normalized_render_scale(render_scale);
+    let (w, h, effective) = Coverage::shader(box_size, overflow).pixels(scale * factor);
+    (w.max(1), h.max(1), effective)
+}
+
 /// Logical coverage of a picture, independent of its pixel resolution.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Coverage {
@@ -401,5 +423,28 @@ mod tests {
                 .0,
             [0.0, 0.0, 20.0, 20.0]
         );
+    }
+    #[test]
+    fn scaled_fill_target_matches_render_scale_and_clamps_minimum() {
+        let box_size = Size::new(Points(960.0), Points(480.0));
+        assert_eq!(
+            scaled_fill_target(box_size, 0.0, 1.9, 1.0),
+            (1824, 912, 1.9)
+        );
+        assert_eq!(
+            scaled_fill_target(box_size, 0.0, 1.9, 0.5),
+            (912, 456, 0.95)
+        );
+        assert_eq!(
+            scaled_fill_target(box_size, 0.0, 1.9, 0.25),
+            (456, 228, 0.475)
+        );
+        assert_eq!(
+            scaled_fill_target(box_size, 0.0, 1.9, f32::NAN),
+            (1824, 912, 1.9)
+        );
+        let tiny = Size::new(Points(1.0), Points(1.0));
+        let (w, h, _) = scaled_fill_target(tiny, 0.0, 1.0, 0.01);
+        assert!(w >= 1 && h >= 1);
     }
 }

@@ -6,7 +6,7 @@ mod keyboard;
 mod testing;
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     rc::Rc,
     sync::Arc,
 };
@@ -518,8 +518,12 @@ impl Mounter {
         }
     }
     pub(crate) fn wants_back(&self) -> bool {
+        let desktop_back = self.platform.get().os.is_desktop()
+            && ((self.main_window.borrow().close_on_escape && self.main_window.borrow().closable)
+                || self.focused_input_id().is_some());
         self.fullscreen_video.borrow().strong_count() > 0
             || self.dialogs.visible()
+            || desktop_back
             || self
                 .modals
                 .iter()
@@ -550,20 +554,14 @@ impl Mounter {
     pub(crate) fn dismiss_keyboard(&self) -> Result<()> {
         self.node(nsh_core::ROOT_ID)?.dismiss_keyboard()
     }
-    fn back_fallback(&self) -> Result<()> {
+    fn back_fallback(&mut self) -> Result<()> {
         self.route_back(false)
     }
-    fn route_back(&self, app_listener: bool) -> Result<()> {
+    fn route_back(&mut self, app_listener: bool) -> Result<()> {
         use nsh_core::navigation::{Back, back_target};
         let desktop = self.platform.get().os.is_desktop();
         let modal = if desktop {
-            if let Some(focused_sub) = self
-                .modals
-                .iter()
-                .rev()
-                .filter_map(std::rc::Weak::upgrade)
-                .find(|modal| modal.is_desktop_focused())
-            {
+            if let Some(focused_sub) = self.focused_desktop_modal() {
                 let sub_id = focused_sub.node_id();
                 self.modals
                     .iter()
@@ -614,7 +612,11 @@ impl Mounter {
             }
             Some(Back::Modal(_)) => {
                 if let Some(modal) = modal {
-                    modal.request_close()?;
+                    if desktop && modal.is_desktop_window() && !modal.desktop_close_on_escape() {
+                        self.dismiss_keyboard()?;
+                    } else {
+                        modal.request_close()?;
+                    }
                 }
             }
             Some(Back::App) => self.control.dispatch_event(
@@ -623,7 +625,41 @@ impl Mounter {
                 nsh_core::EventPayload::None,
             ),
             None => {
-                if !desktop {
+                if desktop {
+                    let can_close_main = {
+                        let main = self.main_window.borrow();
+                        main.close_on_escape && main.closable
+                    };
+                    if can_close_main {
+                        use crate::services::desktop::WireCommand;
+                        use nsh_core::desktop::{WindowCloseCause, WindowEvent};
+                        if let Some(hosted_id) = self.desktop.hosted_main_window {
+                            self.close_hosted_main_window(
+                                hosted_id,
+                                Some(WindowCloseCause::Escape),
+                            )?;
+                        } else if !self.desktop.main_window_parked {
+                            self.close_desktop_children(nsh_core::ROOT_ID)?;
+                            self.control.dispatch_event(
+                                nsh_core::ROOT_ID,
+                                nsh_core::EventKind::Window,
+                                nsh_core::EventPayload::Window(Box::new(WindowEvent::Closed {
+                                    cause: WindowCloseCause::Escape,
+                                })),
+                            );
+                            if self.has_open_sub_windows() {
+                                self.desktop.main_window_parked = true;
+                                self.host.desktop_command(&WireCommand::ParkMainWindow {
+                                    has_open_sub_windows: true,
+                                })?;
+                            } else {
+                                self.host.desktop_command(&WireCommand::Quit)?;
+                            }
+                        }
+                    } else if self.focused_input_id().is_some() {
+                        self.dismiss_keyboard()?;
+                    }
+                } else {
                     // BackHandler runs in the engine after the native callback has
                     // returned. If it declines and no NSH root can go back, resume
                     // the host router's default action instead of swallowing it.
@@ -1029,6 +1065,7 @@ impl Mounter {
         self.close_desktop_children(id)?;
         self.set_hosted_main_window(None);
         self.desktop.close_on_press = true;
+        self.main_window.borrow_mut().close_on_escape = false;
         self.desktop.menu_bar_alt_shown = false;
         if let Ok(node) = self.node(id)
             && let Some(modal) = node.modal.borrow().clone()
@@ -1103,14 +1140,44 @@ impl Mounter {
     ) -> Result<()> {
         self.dialogs.finish(id, index, value)
     }
+    fn snapshot_desktop_menu_focus(&mut self) {
+        let focus = self.key_focus.borrow().clone();
+        self.desktop.saved_key_focus = focus;
+        self.desktop.saved_input = self
+            .dispatcher
+            .upgrade()
+            .and_then(|route| route.keyboard.lock().unwrap().input);
+    }
+    fn serialize_desktop_menu(
+        &self,
+        items: &[nsh_core::desktop::MenuItem],
+    ) -> Vec<crate::services::desktop::WireMenuItem> {
+        let assets = self.assets.as_ref();
+        crate::services::desktop::serialize_menu_items_with_icons(
+            items,
+            &self.desktop.labels,
+            &mut |src| crate::services::desktop::build_tray_icon(Some(src), assets),
+        )
+    }
+    fn serialize_desktop_menu_bar(
+        &self,
+        items: &[nsh_core::desktop::MenuItem],
+    ) -> Vec<crate::services::desktop::WireMenuItem> {
+        let assets = self.assets.as_ref();
+        crate::services::desktop::serialize_menu_bar_items_with_icons(
+            items,
+            &self.desktop.labels,
+            &mut |src| crate::services::desktop::build_tray_icon(Some(src), assets),
+        )
+    }
     fn apply_desktop_command(
         &mut self,
         id: NodeId,
         command: nsh_core::desktop::DesktopCommand,
     ) -> Result<()> {
         use crate::services::desktop::{
-            WireCommand, build_tray_icon, global_shortcut_registered_payload, serialize_menu_items,
-            tray_title_text, wire_request,
+            WireCommand, build_tray_icon, global_shortcut_registered_payload, tray_title_text,
+            wire_request,
         };
         use nsh_core::desktop::DesktopCommand;
         if id != nsh_core::ROOT_ID {
@@ -1130,8 +1197,13 @@ impl Mounter {
                         }
                     }
                     DesktopCommand::PopupMenu { items, at } => {
+                        self.snapshot_desktop_menu_focus();
                         let generation = self.desktop.next_popup_generation();
-                        let wire_items = serialize_menu_items(&items, &self.desktop.labels);
+                        let wire_items = self.serialize_desktop_menu(&items);
+                        #[cfg(feature = "dev")]
+                        {
+                            self.desktop.popup_items = wire_items.clone();
+                        }
                         let inset = self.desktop.menu_bar_inset.get();
                         let pos = at
                             .map(|p| (p.x.0, p.y.0 + inset))
@@ -1144,14 +1216,24 @@ impl Mounter {
                             items: wire_items,
                         })?;
                     }
+                    DesktopCommand::ClosePopupMenu => {
+                        #[cfg(feature = "dev")]
+                        self.desktop.popup_items.clear();
+                        self.host.desktop_command(&WireCommand::ClosePopupMenu)?;
+                    }
                     _ => {}
                 }
                 return Ok(());
             }
             match command {
                 DesktopCommand::PopupMenu { items, at } => {
+                    self.snapshot_desktop_menu_focus();
                     let generation = self.desktop.next_popup_generation();
-                    let wire_items = serialize_menu_items(&items, &self.desktop.labels);
+                    let wire_items = self.serialize_desktop_menu(&items);
+                    #[cfg(feature = "dev")]
+                    {
+                        self.desktop.popup_items = wire_items.clone();
+                    }
                     let pos = at
                         .map(|p| (p.x.0, p.y.0))
                         .or_else(|| self.touches.borrow().last_pointer_for(id));
@@ -1162,6 +1244,11 @@ impl Mounter {
                         y: pos.map(|p| p.1),
                         items: wire_items,
                     })?;
+                }
+                DesktopCommand::ClosePopupMenu => {
+                    #[cfg(feature = "dev")]
+                    self.desktop.popup_items.clear();
+                    self.host.desktop_command(&WireCommand::ClosePopupMenu)?;
                 }
                 other => {
                     let Ok(node) = self.node(id) else {
@@ -1307,8 +1394,13 @@ impl Mounter {
                 }
             }
             DesktopCommand::PopupMenu { items, at } => {
+                self.snapshot_desktop_menu_focus();
                 let generation = self.desktop.next_popup_generation();
-                let wire_items = serialize_menu_items(&items, &self.desktop.labels);
+                let wire_items = self.serialize_desktop_menu(&items);
+                #[cfg(feature = "dev")]
+                {
+                    self.desktop.popup_items = wire_items.clone();
+                }
                 let pos = at
                     .map(|p| (p.x.0, p.y.0 + self.desktop.menu_bar_inset.get()))
                     .or_else(|| self.touches.borrow().last_pointer_for(nsh_core::ROOT_ID));
@@ -1320,8 +1412,13 @@ impl Mounter {
                     items: wire_items,
                 })?;
             }
+            DesktopCommand::ClosePopupMenu => {
+                #[cfg(feature = "dev")]
+                self.desktop.popup_items.clear();
+                self.host.desktop_command(&WireCommand::ClosePopupMenu)?;
+            }
             DesktopCommand::SetTray(Some(tray)) => {
-                let items = serialize_menu_items(&tray.menu, &self.desktop.labels);
+                let items = self.serialize_desktop_menu(&tray.menu);
                 let icon = build_tray_icon(tray.icon.as_ref(), self.assets.as_ref());
                 self.host.desktop_command(&WireCommand::SetTray {
                     tooltip: tray.tooltip,
@@ -1467,6 +1564,7 @@ impl Mounter {
                     self.desktop.menu_bar_alt_shown = false;
                     self.sync_menu_bar()?;
                 } else {
+                    self.snapshot_desktop_menu_focus();
                     if self.desktop.menu_bar_mode == MenuBarMode::AutoHide {
                         self.desktop.menu_bar_alt_shown = true;
                     }
@@ -1474,6 +1572,7 @@ impl Mounter {
                 }
             }
             MenuBarKeyAction::OpenInitial(initial) => {
+                self.snapshot_desktop_menu_focus();
                 if self.desktop.menu_bar_mode == MenuBarMode::AutoHide {
                     self.desktop.menu_bar_alt_shown = true;
                 }
@@ -1486,7 +1585,7 @@ impl Mounter {
     fn sync_menu_bar_with_open(&mut self, open: Option<Option<char>>) -> Result<()> {
         use crate::services::desktop::{
             MENU_BAR_HEIGHT, WireCommand, menu_bar_first_index, menu_bar_initial_index,
-            menu_bar_visible, serialize_menu_items,
+            menu_bar_visible,
         };
         use ohos_arkui_binding::types::attribute::ArkUINodeAttributeType as A;
         let os = self.platform.get().os;
@@ -1543,10 +1642,9 @@ impl Mounter {
                 .map(|(_, attachment)| attachment.id())
         };
         let items = if visible {
-            self.desktop
-                .menu
-                .as_deref()
-                .map(|items| serialize_menu_items(items, &self.desktop.labels))
+            let menu = self.desktop.menu.clone();
+            menu.as_deref()
+                .map(|items| self.serialize_desktop_menu_bar(items))
                 .unwrap_or_default()
         } else {
             Vec::new()
@@ -1637,6 +1735,9 @@ impl Mounter {
                     && generation == self.desktop.popup_generation
                 {
                     self.desktop.popup_open = false;
+                    self.desktop.system_popup_open = false;
+                    #[cfg(feature = "dev")]
+                    self.desktop.popup_items.clear();
                 } else if generation == 0
                     && self.desktop.menu_bar_mode == nsh_core::desktop::MenuBarMode::AutoHide
                     && self.desktop.menu_bar_alt_shown
@@ -1646,7 +1747,12 @@ impl Mounter {
                 }
                 self.desktop_menu_action(id, role)?;
             }
+            DesktopEvent::MenuWillOpen => {
+                self.snapshot_desktop_menu_focus();
+            }
             DesktopEvent::MenuBarDismissed => {
+                self.desktop.saved_key_focus = std::rc::Weak::new();
+                self.desktop.saved_input = None;
                 if self.desktop.menu_bar_mode == nsh_core::desktop::MenuBarMode::AutoHide
                     && self.desktop.menu_bar_alt_shown
                 {
@@ -1689,6 +1795,12 @@ impl Mounter {
             DesktopEvent::MenuClose { generation } => {
                 if generation == self.desktop.popup_generation {
                     self.desktop.selection_menu_target = None;
+                    self.desktop.edit_menu_target = None;
+                    self.desktop.system_popup_open = false;
+                    #[cfg(feature = "dev")]
+                    self.desktop.popup_items.clear();
+                    self.desktop.saved_key_focus = std::rc::Weak::new();
+                    self.desktop.saved_input = None;
                     if self.desktop.popup_open {
                         self.desktop.popup_open = false;
                         let (kind, payload) = menu_closed_payload();
@@ -1806,11 +1918,38 @@ impl Mounter {
         Ok(())
     }
     fn focused_desktop_modal(&self) -> Option<Rc<crate::navigation::modal::Modal>> {
-        self.modals
+        if let Some(modal) = self
+            .modals
             .iter()
             .rev()
             .filter_map(std::rc::Weak::upgrade)
             .find(|m| m.is_desktop_focused())
+        {
+            return Some(modal);
+        }
+        // Fallback when an IME panel or popup menu temporarily deactivates the
+        // sub-window while keyboard or `<Input>` focus still belongs to it.
+        let focus_win = self
+            .focused_input_id()
+            .and_then(|id| self.node(id).ok().map(|n| n.key_window_id()))
+            .or_else(|| {
+                self.key_focus
+                    .borrow()
+                    .upgrade()
+                    .filter(|n| n.visible_in_tree())
+                    .map(|n| n.key_window_id())
+            });
+        if let Some(win_id) = focus_win
+            && win_id != nsh_core::ROOT_ID
+            && self.desktop.hosted_main_window != Some(win_id)
+        {
+            return self
+                .node(win_id)
+                .ok()
+                .and_then(|n| n.modal.borrow().clone())
+                .filter(|m| m.is_desktop_visible());
+        }
+        None
     }
     pub(crate) fn desktop_menu_action(
         &mut self,
@@ -1823,6 +1962,7 @@ impl Mounter {
             desktop::{MenuRole, WindowEvent, WindowMode, WindowRequest},
         };
         let selection_target = self.desktop.selection_menu_target.take();
+        let edit_target = self.desktop.edit_menu_target.take();
         if let Some(role) = role {
             match role {
                 MenuRole::Quit => {
@@ -1929,6 +2069,44 @@ impl Mounter {
                 | MenuRole::Paste
                 | MenuRole::Undo
                 | MenuRole::Redo => {
+                    let saved_focus = std::mem::take(&mut self.desktop.saved_key_focus);
+                    let saved_input = self.desktop.saved_input.take();
+                    if let Some(edit_id) = edit_target
+                        && let Ok(node) = self.node(edit_id)
+                    {
+                        match role {
+                            MenuRole::Paste => {
+                                if let Some(input) = node.input.borrow().as_ref() {
+                                    self.host.system.paste_to_input(
+                                        &self.host,
+                                        self.dispatcher.clone(),
+                                        edit_id,
+                                        input.report_paste(),
+                                        input.paste_max_size(),
+                                        input.paste_edit_gen(),
+                                    )?;
+                                }
+                                return Ok(());
+                            }
+                            MenuRole::Cut | MenuRole::Copy | MenuRole::SelectAll => {
+                                let action = match role {
+                                    MenuRole::Cut => "cut",
+                                    MenuRole::Copy => "copy",
+                                    MenuRole::SelectAll => "selectAll",
+                                    _ => unreachable!(),
+                                };
+                                node.emit(
+                                    EventKind::EditAction,
+                                    EventPayload::Map(vec![(
+                                        "action",
+                                        nsh_core::PayloadValue::Str(action.to_owned()),
+                                    )]),
+                                );
+                                return Ok(());
+                            }
+                            _ => {}
+                        }
+                    }
                     if role == MenuRole::SelectAll
                         && let Some(target_id) = selection_target
                         && let Ok(target) = self.node(target_id)
@@ -1940,6 +2118,106 @@ impl Mounter {
                         }
                         target.selection_select_all_target(true)?;
                         return Ok(());
+                    }
+                    let focused_input = self
+                        .dispatcher
+                        .upgrade()
+                        .and_then(|route| route.keyboard.lock().unwrap().input)
+                        .or(saved_input)
+                        .filter(|&input_id| {
+                            self.node(input_id)
+                                .is_ok_and(|n| n.visible_in_tree() && n.input.borrow().is_some())
+                        });
+                    let focus_node = self
+                        .key_focus
+                        .borrow()
+                        .upgrade()
+                        .filter(|n| n.visible_in_tree())
+                        .or_else(|| saved_focus.upgrade().filter(|n| n.visible_in_tree()));
+                    let active_window = self
+                        .focused_desktop_modal()
+                        .and_then(|m| m.node_id())
+                        .or_else(|| focus_node.as_ref().map(|n| n.key_window_id()))
+                        .or_else(|| {
+                            focused_input
+                                .and_then(|id| self.node(id).ok().map(|n| n.key_window_id()))
+                        })
+                        .unwrap_or(nsh_core::ROOT_ID);
+                    // Try the focused view's Keymap bindings for this role's standard
+                    // shortcut first (#4185), so focused canvas/custom views (DataTable,
+                    // Editor, DiffView, Terminal) handle menu-bar Edit commands identically
+                    // to pressing Ctrl+C / Ctrl+X / Ctrl+V / Ctrl+A / Ctrl+Z / Ctrl+Y.
+                    if let Some(primary_stroke) =
+                        crate::services::desktop::menu_role_keystroke(role)
+                        && let Some(route) = self.dispatcher.upgrade()
+                    {
+                        let scope_modal = self
+                            .node(active_window)
+                            .ok()
+                            .and_then(|owner| owner.focus_scope_modal(active_window));
+                        let covered = scope_modal.as_ref().is_some_and(|modal| {
+                            focus_node
+                                .as_ref()
+                                .is_some_and(|node| !node.is_descendant_of(modal.id))
+                        });
+                        let editing = !covered
+                            && (focused_input.is_some()
+                                || focus_node.as_ref().is_some_and(|node| {
+                                    matches!(
+                                        node.kind,
+                                        ViewKind::Input
+                                            | ViewKind::WebView
+                                            | ViewKind::Native
+                                            | ViewKind::Video
+                                    )
+                                }));
+                        let control = !editing
+                            && !covered
+                            && focus_node.as_ref().is_some_and(|node| {
+                                !node.accessibility_state.spec.borrow().state.disabled
+                                    && node.interaction.mask().contains(EventKind::Press)
+                            });
+                        let mut key_focus = nsh_core::keymap::KeyFocus::default();
+                        key_focus.editing = editing;
+                        key_focus.control = control;
+                        key_focus.covered = covered;
+                        let (fired_id, consumed) = {
+                            let snapshot = route.keyboard.lock().unwrap();
+                            let keymap_window = snapshot.keymap_window(active_window);
+                            let mut matched = snapshot.map.find_with(
+                                keymap_window,
+                                primary_stroke,
+                                key_focus,
+                                false,
+                            );
+                            if matched.fired().is_none() && role == MenuRole::Redo {
+                                let alt_redo = nsh_core::keymap::Keystroke {
+                                    modifiers: nsh_core::keymap::Modifiers {
+                                        ctrl: true,
+                                        shift: true,
+                                        ..Default::default()
+                                    },
+                                    key: nsh_core::keymap::Key::Char('z'),
+                                };
+                                matched = snapshot.map.find_with(
+                                    keymap_window,
+                                    alt_redo,
+                                    key_focus,
+                                    false,
+                                );
+                            }
+                            (matched.fired(), matched.consumed())
+                        };
+                        if let Some(cmd_id) = fired_id {
+                            self.control.dispatch_event(
+                                nsh_core::ROOT_ID,
+                                EventKind::KeyCommand,
+                                EventPayload::Value(nsh_core::PayloadValue::Number(cmd_id as f64)),
+                            );
+                        }
+                        if consumed {
+                            return Ok(());
+                        }
                     }
                     if matches!(role, MenuRole::Copy | MenuRole::SelectAll) {
                         let selected = self
@@ -1959,17 +2237,23 @@ impl Mounter {
                             return Ok(());
                         }
                     }
-                    let focused_input = self
-                        .dispatcher
-                        .upgrade()
-                        .and_then(|route| route.keyboard.lock().unwrap().input);
                     if let Some(input_id) = focused_input
                         && let Ok(node) = self.node(input_id)
                         && let Some(input) = node.input.borrow().as_ref()
                     {
                         match role {
                             MenuRole::SelectAll => {
-                                input.select_all()?;
+                                if node.interaction.mask().contains(EventKind::EditAction) {
+                                    node.emit(
+                                        EventKind::EditAction,
+                                        EventPayload::Map(vec![(
+                                            "action",
+                                            nsh_core::PayloadValue::Str("selectAll".to_owned()),
+                                        )]),
+                                    );
+                                } else {
+                                    input.select_all()?;
+                                }
                                 return Ok(());
                             }
                             MenuRole::Paste => {
@@ -2096,7 +2380,7 @@ impl Mounter {
         x: f32,
         y: f32,
     ) -> Result<()> {
-        use crate::services::desktop::{WireCommand, WireMenuItem, serialize_menu_items};
+        use crate::services::desktop::{WireCommand, WireMenuItem};
         use nsh_core::desktop::MenuRole;
         let Ok(target) = self.node(target_id).cloned() else {
             return Ok(());
@@ -2105,6 +2389,7 @@ impl Mounter {
             return Ok(());
         }
         self.desktop.selection_menu_target = Some(target_id);
+        self.desktop.edit_menu_target = None;
         let has_selection = self
             .selected_text
             .borrow()
@@ -2122,6 +2407,7 @@ impl Mounter {
                 shortcut: Some("Ctrl+C".into()),
                 role: Some("copy".into()),
                 destructive: false,
+                icon: None,
                 items: Vec::new(),
             });
         }
@@ -2134,6 +2420,7 @@ impl Mounter {
             shortcut: Some("Ctrl+A".into()),
             role: Some("selectAll".into()),
             destructive: false,
+            icon: None,
             items: Vec::new(),
         });
         let mut custom = target.interaction.selection_menu();
@@ -2151,7 +2438,7 @@ impl Mounter {
             }
         }
         if !custom.is_empty() {
-            let extra = serialize_menu_items(&custom, &self.desktop.labels);
+            let extra = self.serialize_desktop_menu(&custom);
             if !extra.is_empty() {
                 items.push(WireMenuItem {
                     kind: "separator".into(),
@@ -2162,20 +2449,101 @@ impl Mounter {
                     shortcut: None,
                     role: None,
                     destructive: false,
+                    icon: None,
                     items: Vec::new(),
                 });
                 items.extend(extra);
             }
         }
         let window_id = target.key_window_id();
-        let generation = self.desktop.next_selection_popup_generation();
+        let is_main =
+            window_id == nsh_core::ROOT_ID || self.desktop.hosted_main_window == Some(window_id);
+        let generation = self.desktop.next_system_popup_generation();
+        #[cfg(feature = "dev")]
+        {
+            self.desktop.popup_items = items.clone();
+        }
         self.host.desktop_command(&WireCommand::PopupMenu {
-            window_id: (window_id != nsh_core::ROOT_ID).then_some(window_id),
+            window_id: (!is_main).then_some(window_id),
             generation,
             x: Some(x),
             y: Some(y),
             items,
         })?;
+        Ok(())
+    }
+    fn desktop_edit_menu(
+        &mut self,
+        target_id: NodeId,
+        bounds: nsh_core::Bounds<nsh_core::Points>,
+        actions: Vec<nsh_core::EditAction>,
+    ) -> Result<()> {
+        use crate::services::desktop::{WireCommand, WireMenuItem};
+        use nsh_core::{EditAction, desktop::MenuRole};
+        if actions.is_empty() {
+            return self.close_desktop_edit_menu();
+        }
+        let Ok(target) = self.node(target_id).cloned() else {
+            return Ok(());
+        };
+        let mut items = Vec::with_capacity(actions.len());
+        for action in actions {
+            let (role, role_wire, shortcut) = match action {
+                EditAction::Cut => (MenuRole::Cut, "cut", "Ctrl+X"),
+                EditAction::Copy => (MenuRole::Copy, "copy", "Ctrl+C"),
+                EditAction::Paste => (MenuRole::Paste, "paste", "Ctrl+V"),
+                EditAction::SelectAll => (MenuRole::SelectAll, "selectAll", "Ctrl+A"),
+                _ => continue,
+            };
+            items.push(WireMenuItem {
+                kind: "action".into(),
+                id: 0,
+                label: self.desktop.labels.label(role).to_owned(),
+                enabled: true,
+                checked: None,
+                shortcut: Some(shortcut.into()),
+                role: Some(role_wire.into()),
+                destructive: false,
+                icon: None,
+                items: Vec::new(),
+            });
+        }
+        if items.is_empty() {
+            return self.close_desktop_edit_menu();
+        }
+        self.snapshot_desktop_menu_focus();
+        self.desktop.selection_menu_target = None;
+        self.desktop.edit_menu_target = Some(target_id);
+        let window_id = target.key_window_id();
+        let is_main =
+            window_id == nsh_core::ROOT_ID || self.desktop.hosted_main_window == Some(window_id);
+        let inset = if is_main {
+            self.desktop.menu_bar_inset.get()
+        } else {
+            0.0
+        };
+        let generation = self.desktop.next_system_popup_generation();
+        #[cfg(feature = "dev")]
+        {
+            self.desktop.popup_items = items.clone();
+        }
+        self.host.desktop_command(&WireCommand::PopupMenu {
+            window_id: (!is_main).then_some(window_id),
+            generation,
+            x: Some(bounds.origin.x.0),
+            y: Some(bounds.origin.y.0 + inset),
+            items,
+        })?;
+        Ok(())
+    }
+    fn close_desktop_edit_menu(&mut self) -> Result<()> {
+        if self.desktop.edit_menu_target.take().is_some() {
+            self.desktop.system_popup_open = false;
+            #[cfg(feature = "dev")]
+            self.desktop.popup_items.clear();
+            self.host
+                .desktop_command(&crate::services::desktop::WireCommand::ClosePopupMenu)?;
+        }
         Ok(())
     }
     pub(crate) fn key_scroll(
@@ -2434,7 +2802,7 @@ impl Mounter {
         self.unreclaimed_delete_count
             .set(self.removed.len() + self.retired.len());
     }
-    fn delete(&mut self, id: NodeId) -> Result<()> {
+    fn delete(&mut self, id: NodeId, preserved: &HashSet<NodeId>) -> Result<()> {
         if let Some(modal) = self.node(id)?.modal.borrow().as_ref() {
             Self::attribute(modal.close(true));
         }
@@ -2450,9 +2818,9 @@ impl Mounter {
             }
             return Ok(());
         }
-        self.delete_now(id)
+        self.delete_now(id, preserved)
     }
-    fn mark_subtree_dying(&self, id: NodeId) {
+    fn mark_subtree_dying(&self, id: NodeId, preserved: &HashSet<NodeId>) {
         let Ok(node) = self.node(id) else { return };
         node.pending_delete.set(true);
         let children: Vec<NodeId> = node
@@ -2462,18 +2830,23 @@ impl Mounter {
             .filter_map(|w| w.upgrade().map(|c| c.id))
             .collect();
         for child in children {
-            self.mark_subtree_dying(child);
+            if !preserved.contains(&child) {
+                self.mark_subtree_dying(child, preserved);
+            }
         }
     }
-    fn orphan_subtree(&mut self, id: NodeId) -> Result<()> {
-        self.mark_subtree_dying(id);
-        self.orphan_subtree_inner(id)
+    fn orphan_subtree(&mut self, id: NodeId, preserved: &HashSet<NodeId>) -> Result<()> {
+        self.mark_subtree_dying(id, preserved);
+        self.orphan_subtree_inner(id, preserved)
     }
-    fn orphan_subtree_inner(&mut self, id: NodeId) -> Result<()> {
+    fn orphan_subtree_inner(&mut self, id: NodeId, preserved: &HashSet<NodeId>) -> Result<()> {
         self.detach(id)?;
         // Children can be deleted later in the batch (or when QuickJS collects a
         // reference cycle). Sever every native edge and release native attachments
         // across the orphaned subtree before any endpoint is eligible for disposal.
+        // Live children scheduled for re-insertion later in this batch (e.g. a
+        // `sharedBounds` view lifted out of a dying parent for crossfade) are only
+        // detached from this dying parent while keeping their own subtree intact.
         loop {
             let child = self
                 .node(id)?
@@ -2482,7 +2855,11 @@ impl Mounter {
                 .last()
                 .and_then(|n| n.upgrade());
             let Some(child) = child else { break };
-            self.orphan_subtree_inner(child.id)?;
+            if preserved.contains(&child.id) {
+                self.detach(child.id)?;
+            } else {
+                self.orphan_subtree_inner(child.id, preserved)?;
+            }
         }
         // Removed-but-live children retained on this dying parent still belong
         // to their engine slots. Detach their native edges now so this parent
@@ -2526,16 +2903,17 @@ impl Mounter {
             *node.navigation_shader.borrow_mut() = None;
             node.deactivate();
             *node.text_drawing.borrow_mut() = None;
+            node.raster_size_px.set((0, 0));
             *node.raster.borrow_mut() = None;
         }
         Ok(())
     }
-    fn delete_now(&mut self, id: NodeId) -> Result<()> {
-        self.delete_now_inner(id)?;
+    fn delete_now(&mut self, id: NodeId, preserved: &HashSet<NodeId>) -> Result<()> {
+        self.delete_now_inner(id, preserved)?;
         self.sync_pending_deletions();
         Ok(())
     }
-    fn delete_now_inner(&mut self, id: NodeId) -> Result<()> {
+    fn delete_now_inner(&mut self, id: NodeId, preserved: &HashSet<NodeId>) -> Result<()> {
         self.uncreated_scroll_content.remove(&id);
         if self.desktop.hosted_main_window == Some(id) {
             self.close_hosted_main_window(id, None)?;
@@ -2543,7 +2921,7 @@ impl Mounter {
         if !self.nodes.contains_key(&id) {
             return Ok(());
         }
-        self.orphan_subtree(id)?;
+        self.orphan_subtree(id, preserved)?;
         self.nodes_index.borrow_mut().remove(&id);
         if let Some(node) = self.nodes.remove(&id) {
             if node.kind == ViewKind::Stack
@@ -2621,6 +2999,7 @@ impl Mounter {
         let crate::render::transition::BatchPrepass {
             deletions,
             deleted,
+            preserved,
             removals,
             removed,
             mut motion,
@@ -2965,7 +3344,7 @@ impl Mounter {
                             if let Some(modal) = self.node(id)?.modal.borrow().as_ref() {
                                 Self::attribute(modal.close(true));
                             }
-                            self.delete_now(id)?;
+                            self.delete_now(id, &preserved)?;
                         } else {
                             if !self.frozen(id) {
                                 Self::attribute(
@@ -2974,7 +3353,7 @@ impl Mounter {
                                         .map(|_| ()),
                                 );
                             }
-                            self.delete(id)?;
+                            self.delete(id, &preserved)?;
                         }
                     }
                     MountItem::Frame { id, frame } => {
@@ -3402,13 +3781,22 @@ impl Mounter {
                                 input.insert_text(text)?;
                             }
                         }
-                        Command::OpenEditMenu { bounds, actions } => {
+                        Command::CommitComposition => {
                             if let Some(input) = self.node(id)?.input.borrow().as_ref() {
+                                input.commit_composition()?;
+                            }
+                        }
+                        Command::OpenEditMenu { bounds, actions } => {
+                            if self.platform.get().os.is_desktop() {
+                                self.desktop_edit_menu(id, bounds, actions)?;
+                            } else if let Some(input) = self.node(id)?.input.borrow().as_ref() {
                                 input.open_edit_menu(bounds, actions)?;
                             }
                         }
                         Command::CloseEditMenu => {
-                            if let Some(input) = self.node(id)?.input.borrow().as_ref() {
+                            if self.platform.get().os.is_desktop() {
+                                self.close_desktop_edit_menu()?;
+                            } else if let Some(input) = self.node(id)?.input.borrow().as_ref() {
                                 input.close_edit_menu()?;
                             }
                         }
@@ -3542,8 +3930,12 @@ impl Mounter {
                             self.host.haptic(haptic)?;
                         }
                         Command::PerfMonitor(enabled) => {
-                            self.control
-                                .set_perf_monitor(enabled.then(Default::default));
+                            let monitor =
+                                enabled.then(|| Arc::new(nsh_engine::perf::PerfMonitor::new()));
+                            self.control.set_perf_monitor(monitor.clone());
+                            if let Some(route) = self.dispatcher.upgrade() {
+                                route.send(crate::app::runtime::Message::PerfMonitor(monitor));
+                            }
                         }
                         Command::ScrollToIndex { .. }
                         | Command::ScrollToEnd { .. }
@@ -3883,6 +4275,7 @@ impl Mounter {
         let mut pending = std::mem::take(&mut self.pending_delete);
         let mut reconcile_capture = settled_leaving;
         let mut result = Ok(());
+        let no_preserved = HashSet::new();
         if !pending.is_empty() && can_unfreeze {
             let _batch_guard = BatchGuard::new(self.context.clone());
             // Detaching in reverse mount order removes trailing native siblings
@@ -3894,7 +4287,7 @@ impl Mounter {
                 } else {
                     // Even a failed detach may already have removed effects.
                     reconcile_capture = true;
-                    if let Err(error) = self.delete_now_inner(id) {
+                    if let Err(error) = self.delete_now_inner(id, &no_preserved) {
                         pending.push(id);
                         result = Err(error);
                         break;
@@ -3975,6 +4368,7 @@ impl Mounter {
         text: String,
         html: Option<String>,
         files: Option<String>,
+        pasted_files: Option<String>,
         image: Option<String>,
         image_too_large: Option<u64>,
         report_only: bool,
@@ -3987,6 +4381,7 @@ impl Mounter {
                 text,
                 html,
                 files,
+                pasted_files,
                 image,
                 image_too_large,
                 report_only,
@@ -4000,6 +4395,15 @@ impl Mounter {
         self.desktop.hosted_main_window = None;
         self.desktop.pending_park_main = false;
         self.desktop.main_window_parked = false;
+        self.desktop.popup_open = false;
+        self.desktop.system_popup_open = false;
+        self.desktop.selection_menu_target = None;
+        self.desktop.edit_menu_target = None;
+        self.desktop.saved_key_focus = std::rc::Weak::new();
+        self.desktop.saved_input = None;
+        #[cfg(feature = "dev")]
+        self.host.test_clear_modifiers();
+        self.main_window.borrow_mut().close_on_escape = false;
         self.scroll_watchers.clear_nodes();
         self.dialogs.clear();
         self.audio.close();
@@ -4065,9 +4469,10 @@ impl Mounter {
         self.pending_delete.clear();
         self.deferred.clear();
         self.uncreated_scroll_content.clear();
+        let no_preserved = HashSet::new();
         let ids: Vec<_> = self.nodes.keys().rev().copied().collect();
         for id in ids {
-            result = result.and(self.delete_now(id));
+            result = result.and(self.delete_now(id, &no_preserved));
         }
         result = result.and(self.shaders.close());
         result = result.and(self.gpus.close());

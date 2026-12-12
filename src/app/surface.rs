@@ -329,6 +329,9 @@ impl State {
             }
             DevEvent::Disconnected => {
                 log::info!("OHOS dev server disconnected");
+                if let Some(dev) = &self.dev {
+                    *dev.fast_model.lock().unwrap() = None;
+                }
                 if let Some(overlay) = &self.overlay {
                     overlay.connection(true);
                 }
@@ -337,7 +340,9 @@ impl State {
                 let testing =
                     crate::app::testing::Session::new(&self.config()?.host.cache_directory())?;
                 self.errors.testing(Some(&testing.model));
-                self.dev.as_mut().unwrap().testing = Some(testing);
+                let dev = self.dev.as_mut().unwrap();
+                *dev.fast_model.lock().unwrap() = None;
+                dev.testing = Some(testing);
             }
             DevEvent::TestSetup {
                 storage,
@@ -362,6 +367,7 @@ impl State {
                             }
                         }),
                     );
+                    *dev.fast_model.lock().unwrap() = Some(testing.model.clone());
                 }
             }
             DevEvent::Fetch { id, reply } => {
@@ -376,7 +382,9 @@ impl State {
                     let runtime = self.phase.take_runtime();
                     let closed = runtime.as_ref().map(Runtime::test_close).transpose()?;
                     drop(runtime);
-                    self.dev.as_mut().unwrap().testing = None;
+                    let dev = self.dev.as_mut().unwrap();
+                    *dev.fast_model.lock().unwrap() = None;
+                    dev.testing = None;
                     // Joining the engine must never hold the ArkUI thread. Reply
                     // after its filesystem users have retired, before hdc stops us.
                     std::thread::spawn(move || {
@@ -413,7 +421,9 @@ impl State {
                         .testing
                         .as_ref()
                         .ok_or("the surface runs no test session")?;
-                    if let Some(answer) = nsh_testing::agent::answer(&testing.model, &step) {
+                    if let Some(answer) =
+                        crate::app::testing::answer_extended(&testing.model, &step)
+                    {
                         return answer;
                     }
                     match step {
@@ -442,6 +452,13 @@ impl State {
                                 .test_type(&text)?;
                             Ok(serde_json::Value::Null)
                         }
+                        TestStep::Compose { text, .. } => {
+                            self.phase
+                                .runtime()
+                                .ok_or("the test app has not started")?
+                                .test_compose(&text)?;
+                            Ok(serde_json::Value::Null)
+                        }
                         TestStep::PressKey { keys } => {
                             self.phase
                                 .runtime()
@@ -460,7 +477,17 @@ impl State {
                             content.html = html;
                             content.files = files
                                 .into_iter()
-                                .map(|f| nsh_core::PastedFile::new(f.name, f.mime, f.data))
+                                .map(|f| {
+                                    let mime = if f.mime.is_empty()
+                                        || f.mime == "application/octet-stream"
+                                    {
+                                        crate::input::editor_state::infer_paste_mime(&f.name)
+                                            .to_owned()
+                                    } else {
+                                        f.mime
+                                    };
+                                    nsh_core::PastedFile::new(f.name, mime, f.data)
+                                })
                                 .collect();
                             content.uris = uris;
                             self.phase
@@ -485,10 +512,11 @@ impl State {
                                 .map_err(|e| e.to_string())?;
                             Ok(serde_json::Value::Null)
                         }
-                        _ => Err(
-                            "this surface answers scene queries; test input is injected by hdc"
-                                .into(),
-                        ),
+                        other => self
+                            .phase
+                            .runtime()
+                            .ok_or("the test app has not started")?
+                            .test_step(other),
                     }
                 })();
                 let outcome = match result {

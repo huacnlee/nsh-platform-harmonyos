@@ -33,6 +33,8 @@ impl BinaryStore {
     }
 }
 
+const IDLE_CONTEXT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub(super) struct Precompiler {
     tx: mpsc::Sender<Arc<ShaderLayer>>,
     state: Arc<Mutex<State>>,
@@ -52,7 +54,23 @@ impl Precompiler {
             .name("nsh-shader-prep".into())
             .spawn(move || {
                 let mut gpu: Option<TextureContext> = None;
-                while let Ok(layer) = rx.recv() {
+                loop {
+                    let layer = if gpu.is_some() {
+                        match rx.recv_timeout(IDLE_CONTEXT_TIMEOUT) {
+                            Ok(layer) => layer,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                // Release idle offscreen EGL/GPU driver pools when precompile bursts end.
+                                gpu = None;
+                                continue;
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        match rx.recv() {
+                            Ok(layer) => layer,
+                            Err(_) => break,
+                        }
+                    };
                     let hash = layer.shader.hash();
                     if gpu.is_none() {
                         match TextureContext::new() {
@@ -73,6 +91,9 @@ impl Precompiler {
                             Ok(binary) => binary,
                             Err(error) => {
                                 log::warn!("shader precompile: {error}");
+                                // Drop context immediately after a refused/failed shader so
+                                // driver-side pipeline or spill allocations are not retained.
+                                gpu = None;
                                 None
                             }
                         };

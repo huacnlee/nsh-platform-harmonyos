@@ -106,6 +106,9 @@ mod desktop;
 #[path = "../../src/text/family.rs"]
 mod text_family;
 
+#[path = "../../src/text/layout_geometry.rs"]
+mod text_layout_geometry;
+
 #[path = "../../src/render/canvas_render/spec.rs"]
 mod canvas_render;
 

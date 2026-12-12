@@ -169,6 +169,8 @@ pub(crate) struct Area {
     kept: KeptRows,
     reported: String,
     reported_ends: Option<[(u64, u32); 2]>,
+    dragging: bool,
+    reported_dragging: bool,
 }
 impl Area {
     pub(crate) fn root(node: &Rc<Node>) -> Rc<Node> {
@@ -190,7 +192,23 @@ impl Area {
             kept: KeptRows::default(),
             reported: String::new(),
             reported_ends: None,
+            dragging: false,
+            reported_dragging: false,
         }
+    }
+    pub(crate) fn mark_dragging(&mut self, dragging: bool) {
+        self.dragging = dragging;
+    }
+    pub(crate) fn set_dragging(&mut self, owner: &Node, dragging: bool) -> Result<()> {
+        if self.dragging == dragging {
+            return Ok(());
+        }
+        self.dragging = dragging;
+        let Some(root) = self.root.upgrade() else {
+            return Ok(());
+        };
+        let texts = Texts::collect(&root)?;
+        self.apply_after(owner, &root, &texts)
     }
     pub(crate) fn update(
         &mut self,
@@ -275,12 +293,17 @@ impl Area {
                     self.model.ends(texts),
                 )
             };
-            if text != self.reported || ends != self.reported_ends {
+            if text != self.reported
+                || ends != self.reported_ends
+                || self.dragging != self.reported_dragging
+            {
                 self.reported = text.clone();
                 self.reported_ends = ends;
+                self.reported_dragging = self.dragging;
                 let mut fields = vec![
                     ("text", nsh_core::PayloadValue::Str(text)),
                     ("start", nsh_core::PayloadValue::Number(f64::from(start))),
+                    ("dragging", nsh_core::PayloadValue::Bool(self.dragging)),
                 ];
                 if let Some(ends) = ends {
                     fields.extend(end_fields(ends));
@@ -371,7 +394,9 @@ impl Area {
         }
         let had_text = !std::mem::take(&mut self.reported).is_empty();
         let had_ends = self.reported_ends.take().is_some();
-        if (had_text || had_ends)
+        let had_dragging = std::mem::replace(&mut self.reported_dragging, false);
+        self.dragging = false;
+        if (had_text || had_ends || had_dragging)
             && let Some(root) = self.root.upgrade()
             && !root.pending_delete.get()
             && root
@@ -384,6 +409,7 @@ impl Area {
                 nsh_core::EventPayload::Map(vec![
                     ("text", nsh_core::PayloadValue::Str(String::new())),
                     ("start", nsh_core::PayloadValue::Number(0.0)),
+                    ("dragging", nsh_core::PayloadValue::Bool(false)),
                 ]),
             );
         }

@@ -406,9 +406,14 @@ impl ModuleMeta {
                 collected.crate_features.emoji_picker |= enabled.contains(&"emoji-picker");
             }
             if let Some(nsh) = package["metadata"]["nsh"].as_object() {
-                let dir = package["manifest_path"]
+                // A crate the runner retargeted to the current NSH minor lives in a
+                // generated directory; resolve `srcFile`, `file:` deps and `ohos/`
+                // against the original source directory recorded next to it.
+                let source_dir = package["manifest_path"]
                     .as_str()
-                    .and_then(|manifest| Path::new(manifest).parent());
+                    .and_then(|manifest| Path::new(manifest).parent())
+                    .map(original_source_dir);
+                let dir = source_dir.as_deref();
                 if let Some(hm) = nsh.get("harmonyos") {
                     collected.merge_harmonyos(
                         name,
@@ -1784,6 +1789,16 @@ fn parse_ohpm_dep(
     } else {
         Ok(OhpmDep::Version(spec.to_owned()))
     }
+}
+
+/// The crate's own directory, or the original one when `dir` is a crate the
+/// runner rewrote for another NSH minor (it writes `nsh-source-dir` there).
+fn original_source_dir(dir: &Path) -> PathBuf {
+    std::fs::read_to_string(dir.join("nsh-source-dir"))
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| dir.to_path_buf())
 }
 
 #[cfg(test)]

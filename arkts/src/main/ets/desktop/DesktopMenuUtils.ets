@@ -1,3 +1,5 @@
+import { type WireTrayIcon } from "../core/NshRuntimeTypes";
+
 export interface WireMenuItem {
   kind: string;
   id?: number;
@@ -7,6 +9,7 @@ export interface WireMenuItem {
   shortcut?: string;
   role?: string;
   destructive?: boolean;
+  icon?: WireTrayIcon;
   items?: WireMenuItem[];
 }
 

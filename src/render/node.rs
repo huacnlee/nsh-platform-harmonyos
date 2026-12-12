@@ -178,6 +178,7 @@ pub(crate) struct Node {
     pub(crate) content: Cell<Rect>,
     pub(crate) overflow: Cell<Option<Rect>>,
     raster_origin_y: Cell<f32>,
+    pub(crate) raster_size_px: Cell<(i32, i32)>,
     presentation: Cell<(f32, f32)>,
     keyboard_pan: Cell<f32>,
     pinned: Cell<(f32, f32)>,

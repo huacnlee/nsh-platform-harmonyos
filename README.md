@@ -24,7 +24,7 @@ NSH's gallery on OpenHarmony 7.0 (API 26), in an emulator.
 ## Usage
 
 The platform is an [nshm](https://nsh.dev/docs/nshm#platform-nshm) that provides the `harmonyos` target. It follows
-NSH's releases (`0.8`), so use a matching [stable](https://nsh.dev/docs/installation) `nsh` release (`0.8`). In the
+NSH's releases (`0.9`), so use a matching [stable](https://nsh.dev/docs/installation) `nsh` release (`0.9`). In the
 app's directory:
 
 ```sh
@@ -96,8 +96,11 @@ time. With multiple devices, `--device` is required. NSH's model resolves select
 and assertions; UITest supplies the surface's screen rectangle and screenshots.
 Touches account for pixel density and the surface's screen offset. Input command
 errors and timeouts fail the test; interrupts stop the host and remove that
-session's reverse forward. Desktop window sizing and mouse operations are not
-supported. An unqualified `nsh test` still runs headless; this command runs
+session's reverse forward. On `2in1`/PC desktop devices, the test agent also
+supports multi-window targeting and screenshots, window resizing (`setViewport`),
+mouse hover/right-click, drag-and-drop, hardware shortcuts, and held modifier
+keys; phone/tablet tests fill the device screen and reject `setViewport`. An
+unqualified `nsh test` still runs headless; this command runs
 TypeScript tests, while Rust unit tests remain `cargo test` on the computer.
 
 ## Using nshm & HarmonyOS package metadata
@@ -190,13 +193,13 @@ existing HarmonyOS project; [docs/architecture.md](docs/architecture.md) describ
   scroll views and lists with pull to refresh, text inputs, gestures and the responder system, the native animation
   graph, navigation stacks with HarmonyOS's headers, modals and sheets, popups, video, web views, accessibility,
   signed packages, `nsh dev` (feature `dev`), plus desktop multi-window, menus and tray support on `2in1`/PC devices.
-- Checked here: the backend builds for `aarch64-unknown-linux-ohos` against NSH `0.8` with every feature set
+- Checked here: the backend builds for `aarch64-unknown-linux-ohos` against NSH `0.9` with every feature set
   (minimal Rust/JS, `backend`, `dev`, `api-23`, `api-26`), and NSH's gallery (TSX), counter (Rust), and device test
   suites run on OpenHarmony 7.0 (API 26) emulators as well as HarmonyOS phones and `2in1`/PC devices.
 
 ## Following NSH
 
-The platform builds against NSH's released `0.8` crates on crates.io (to test a local NSH checkout, add a
+The platform builds against NSH's released `0.9` crates on crates.io (to test a local NSH checkout, add a
 `[patch.crates-io]` section pointing at it). Mount items, the text engine and events are NSH's protocol and grow
 with each release; a new NSH may add mount items this backend skips until it handles them (`render/mount.rs`).
 

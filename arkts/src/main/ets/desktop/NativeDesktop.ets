@@ -1,6 +1,8 @@
-import { AbilityConstant, common } from "@kit.AbilityKit";
+import { AbilityConstant, ConfigurationConstant, common } from "@kit.AbilityKit";
+import { util } from "@kit.ArkTS";
 import { ColorMetrics, window } from "@kit.ArkUI";
 import { deviceInfo } from "@kit.BasicServicesKit";
+import { image } from "@kit.ImageKit";
 import { BuilderNode, ComponentContent, FrameNode, NodeContent } from "@ohos.arkui.node";
 import { UIContext } from "@ohos.arkui.UIContext";
 import display from "@ohos.display";
@@ -9,6 +11,7 @@ import { NativeMenuCleanup } from "../core/NativeMenus";
 import { createTray, syncEditorImeCursor } from "../core/NshFeatures";
 import { fnv1a64Hex, splitMenuGroups, type WireMenuItem } from "./DesktopMenuUtils";
 import {
+  adjustDesktopMenuOpen,
   type NativeTrayHost,
   type TrayCommand,
   type TrayDriver,
@@ -278,6 +281,24 @@ function menuItemKey(item: WireMenuItem, index: number): string {
   return `${index}:${item.kind}:${item.id ?? 0}:${item.label ?? ""}`;
 }
 
+class SubMenuBuilderModifier implements AttributeModifier<MenuItemAttribute> {
+  private readonly builder?: CustomBuilder;
+
+  constructor(builder?: CustomBuilder) {
+    this.builder = builder;
+  }
+
+  applyNormalAttribute(instance: MenuItemAttribute): void {
+    if (this.builder === undefined || deviceInfo.sdkApiVersion < 26) {
+      return;
+    }
+    const raw: ESObject = instance;
+    if (typeof raw["subMenuBuilder"] === "function") {
+      raw["subMenuBuilder"](this.builder);
+    }
+  }
+}
+
 @Component
 struct DesktopSubmenuView {
   owner?: NativeDesktop;
@@ -293,6 +314,64 @@ struct DesktopSubmenuView {
     });
   }
 
+  @Builder
+  private iconSubmenuRow(item: WireMenuItem, pixelMap: image.PixelMap) {
+    Row({ space: 8 }) {
+      Image(pixelMap)
+        .width(16)
+        .height(16)
+        .objectFit(ImageFit.Contain);
+      Text(item.label ?? "")
+        .fontSize($r("sys.float.Body_M"))
+        .fontColor($r("sys.color.font_primary"))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1);
+      Text("›")
+        .fontSize($r("sys.float.Body_M"))
+        .fontColor($r("sys.color.font_secondary"))
+        .margin({ left: 12 });
+    }
+    .width("100%")
+    .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+    .alignItems(VerticalAlign.Center)
+    .opacity(item.enabled === false ? 0.38 : 1.0);
+  }
+
+  @Builder
+  private iconActionRow(item: WireMenuItem, pixelMap: image.PixelMap) {
+    Row({ space: 8 }) {
+      if (item.checked !== undefined) {
+        Text(item.checked === true ? "✓" : "")
+          .width(14)
+          .textAlign(TextAlign.Center)
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r("sys.color.font_emphasize"));
+      }
+      Image(pixelMap)
+        .width(16)
+        .height(16)
+        .objectFit(ImageFit.Contain);
+      Text(item.label ?? "")
+        .fontSize($r("sys.float.Body_M"))
+        .fontColor(item.destructive ? $r("sys.color.warning") : $r("sys.color.font_primary"))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1);
+      if (item.shortcut !== undefined && item.shortcut.length > 0) {
+        Text(item.shortcut)
+          .fontSize($r("sys.float.Body_S"))
+          .fontColor($r("sys.color.font_secondary"))
+          .margin({ left: 12 });
+      }
+    }
+    .width("100%")
+    .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+    .alignItems(VerticalAlign.Center)
+    .opacity(item.enabled === false ? 0.38 : 1.0);
+  }
+
   build() {
     Menu() {
       ForEach(
@@ -303,15 +382,43 @@ struct DesktopSubmenuView {
               group,
               (item: WireMenuItem, index: number) => {
                 if (item.kind === "submenu") {
-                  MenuItem({
-                    content: item.label ?? "",
-                    builder:
-                      item.enabled !== false && (item.items?.length ?? 0) > 0
-                        ? (): void => {
-                            this.subMenuBuilder(item.items ?? []);
-                          }
-                        : undefined,
-                  }).enabled(item.enabled !== false);
+                  if (
+                    deviceInfo.sdkApiVersion >= 26 &&
+                    item.icon !== undefined &&
+                    this.owner?.resolveMenuItemIcon(item.icon) !== undefined
+                  ) {
+                    MenuItem(
+                      this.iconSubmenuRow(item, this.owner!.resolveMenuItemIcon(item.icon)!),
+                    )
+                      .enabled(item.enabled !== false)
+                      .attributeModifier(
+                        new SubMenuBuilderModifier(
+                          item.enabled !== false && (item.items?.length ?? 0) > 0
+                            ? (): void => {
+                                this.subMenuBuilder(item.items ?? []);
+                              }
+                            : undefined,
+                        ),
+                      );
+                  } else {
+                    MenuItem({
+                      content: item.label ?? "",
+                      builder:
+                        item.enabled !== false && (item.items?.length ?? 0) > 0
+                          ? (): void => {
+                              this.subMenuBuilder(item.items ?? []);
+                            }
+                          : undefined,
+                    }).enabled(item.enabled !== false);
+                  }
+                } else if (item.icon !== undefined && this.owner?.resolveMenuItemIcon(item.icon) !== undefined) {
+                  MenuItem(this.iconActionRow(item, this.owner!.resolveMenuItemIcon(item.icon)!))
+                    .enabled(item.enabled !== false)
+                    .onClick((): void => {
+                      if (item.enabled !== false) {
+                        this.owner?.selectMenuItem(this.generation, item.id ?? 0, item.role);
+                      }
+                    });
                 } else if (item.destructive) {
                   MenuItem({
                     content: item.label ?? "",
@@ -395,6 +502,7 @@ struct DesktopMenuBarTrigger {
     .padding({ left: 10, right: 10 })
     .borderRadius(6)
     .alignItems(VerticalAlign.Center)
+    .focusable(false)
     .enabled(this.item.enabled !== false)
     .backgroundColor(
       (this.hovered || this.state.activeIndex === this.triggerIndex) && this.item.enabled !== false
@@ -819,6 +927,10 @@ class SubWindowHost {
   private maximizable: boolean = true;
   private minimizable: boolean = true;
   private closable: boolean = true;
+  private focusable: boolean = true;
+  private focusableRestoreTimer?: number = undefined;
+  private openedOnce: boolean = false;
+  private pendingFocusOnOpen: boolean = false;
   private closeOnBlur: boolean = false;
   private hadFocus: boolean = false;
   private focused: boolean = false;
@@ -1159,6 +1271,10 @@ class SubWindowHost {
   }
 
   request(cmd: WireCommand): void {
+    if (cmd.action === "focus" && !this.openedOnce) {
+      this.pendingFocusOnOpen = true;
+      return;
+    }
     if (cmd.action === "setBounds") {
       this.pendingBounds = cmd;
       if (this.flushingBounds) {
@@ -1212,6 +1328,7 @@ class SubWindowHost {
   }
 
   close(): void {
+    this.cancelFocusableRestore();
     this.closingByHost = true;
     this.destroyed = true;
     this.pageBridge = undefined;
@@ -1223,6 +1340,41 @@ class SubWindowHost {
       this.unsubscribe(sub);
       try {
         sub.destroyWindow().catch((): void => {});
+      } catch {}
+    }
+  }
+
+  private cancelFocusableRestore(): void {
+    if (this.focusableRestoreTimer !== undefined) {
+      clearTimeout(this.focusableRestoreTimer);
+      this.focusableRestoreTimer = undefined;
+    }
+  }
+
+  private scheduleFocusableRestore(sub: window.Window): void {
+    this.cancelFocusableRestore();
+    // SceneBoard's floating-window container activation finishes asynchronously ~10ms
+    // after `showWindow` resolves; wait until that settles before re-enabling focusability
+    // so non-activating windows (panels, `show()`) don't steal focus during activation.
+    this.focusableRestoreTimer = setTimeout((): void => {
+      this.focusableRestoreTimer = undefined;
+      if (this.destroyed || this.win !== sub || !this.focusable) {
+        return;
+      }
+      try {
+        sub.setWindowFocusable(true).catch((): void => {});
+      } catch {}
+    }, 100);
+  }
+
+  private async ensureFocusableNow(sub: window.Window): Promise<void> {
+    if (this.focusableRestoreTimer === undefined) {
+      return;
+    }
+    this.cancelFocusableRestore();
+    if (this.focusable) {
+      try {
+        await sub.setWindowFocusable(true);
       } catch {}
     }
   }
@@ -1318,6 +1470,7 @@ class SubWindowHost {
     this.maximizable = cmd.maximizable !== false;
     this.minimizable = cmd.minimizable !== false;
     this.closable = cmd.closable !== false;
+    this.focusable = cmd.focusable !== false;
 
     await this.owner.runWithAbilityVisibleForSubWindow(async (): Promise<void> => {
       if (this.destroyed) {
@@ -1468,7 +1621,17 @@ class SubWindowHost {
         return;
       }
 
-      if (deviceInfo.sdkApiVersion >= 20 && cmd.activate === false && !this.isModal) {
+      this.openedOnce = true;
+      const shouldNotActivate =
+        cmd.activate === false && !this.isModal && !this.pendingFocusOnOpen;
+      const restoreFocusable = shouldNotActivate && this.focusable;
+      if (restoreFocusable) {
+        this.cancelFocusableRestore();
+        try {
+          await sub.setWindowFocusable(false);
+        } catch {}
+      }
+      if (deviceInfo.sdkApiVersion >= 20 && shouldNotActivate) {
         try {
           await sub.showWindow({ focusOnShow: false });
         } catch {
@@ -1479,6 +1642,9 @@ class SubWindowHost {
       }
       if (this.destroyed) {
         return;
+      }
+      if (restoreFocusable) {
+        this.scheduleFocusableRestore(sub);
       }
 
       if (this.transparent || this.frameNone || this.backdrop !== "none") {
@@ -1658,6 +1824,8 @@ class SubWindowHost {
     }
 
     if (cmd.focusable !== undefined) {
+      this.cancelFocusableRestore();
+      this.focusable = cmd.focusable;
       try {
         await sub.setWindowFocusable(cmd.focusable);
       } catch {}
@@ -1761,6 +1929,13 @@ class SubWindowHost {
           if (this.destroyed) {
             return;
           }
+          const restoreFocusable = !this.isModal && this.focusable;
+          if (restoreFocusable) {
+            this.cancelFocusableRestore();
+            try {
+              await sub.setWindowFocusable(false);
+            } catch {}
+          }
           if (deviceInfo.sdkApiVersion >= 20) {
             try {
               await sub.showWindow({ focusOnShow: false });
@@ -1774,6 +1949,12 @@ class SubWindowHost {
               await sub.showWindow();
             } catch {}
           }
+          if (this.destroyed) {
+            return;
+          }
+          if (restoreFocusable) {
+            this.scheduleFocusableRestore(sub);
+          }
         });
         if (!this.destroyed) {
           this.refreshWindowProps();
@@ -1786,8 +1967,25 @@ class SubWindowHost {
           if (this.destroyed) {
             return;
           }
+          await this.ensureFocusableNow(sub);
           try {
-            await sub.showWindow();
+            if (sub.getWindowStatus() === window.WindowStatusType.MINIMIZE) {
+              try {
+                await sub.restore();
+              } catch {
+                try {
+                  await sub.recover();
+                } catch {}
+              }
+            }
+          } catch {}
+          if (this.destroyed) {
+            return;
+          }
+          try {
+            if (!sub.isWindowShowing() || !sub.isFocused()) {
+              await sub.showWindow();
+            }
           } catch {}
         });
         if (!this.destroyed) {
@@ -1821,6 +2019,7 @@ class SubWindowHost {
           if (this.destroyed) {
             return;
           }
+          await this.ensureFocusableNow(sub);
           try {
             await sub.showWindow();
           } catch {}
@@ -2144,12 +2343,14 @@ export class NativeDesktop {
   private lastWindowStateJson: string = "";
   private lastTitleBarJson: string = "";
   private readonly popupMenus: NativeMenuCleanup = new NativeMenuCleanup();
+  private readonly menuIconCache: Map<string, image.PixelMap | null> = new Map();
   private popupLease?: PopupMenuLease;
   private popupGeneration: number = 0;
   private readonly menuBarState: MenuBarState = new MenuBarState();
   private menuBarNode?: BuilderNode<[MenuBarContentParams]>;
   private menuBarTargetId?: number;
   private menuBarDropdown?: MenuBarDropdownLease;
+  private menuOpenReported: boolean = false;
   private activeMenuBarIndex: number = -1;
   private switchingMenuBar: boolean = false;
   private readonly attachNativeNodeCb?: (targetId: number, content: FrameNode | null) => boolean;
@@ -2357,6 +2558,80 @@ export class NativeDesktop {
 
   isSystemQuitIntercepted(): boolean {
     return !this.closed && this.systemQuitInterception;
+  }
+
+  isMainWindowParked(): boolean {
+    return !this.closed && this.mainParked;
+  }
+
+  private isDarkTheme(): boolean {
+    if (this.colorMode === ThemeColorMode.DARK) {
+      return true;
+    }
+    if (this.colorMode === ThemeColorMode.LIGHT) {
+      return false;
+    }
+    return (
+      this.abilityContext.config?.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK
+    );
+  }
+
+  resolveMenuItemIcon(icon?: WireTrayIcon): image.PixelMap | undefined {
+    if (this.closed || icon === undefined) {
+      return undefined;
+    }
+    const dark = this.isDarkTheme();
+    const rawBase64 =
+      icon.format === "rgba"
+        ? dark
+          ? icon.whiteBase64
+          : icon.blackBase64
+        : icon.dataBase64;
+    if (rawBase64 === undefined || rawBase64.length === 0) {
+      return undefined;
+    }
+    const cacheKey = `${icon.format}:${icon.width ?? 0}x${icon.height ?? 0}:${rawBase64}`;
+    if (this.menuIconCache.has(cacheKey)) {
+      const cached = this.menuIconCache.get(cacheKey);
+      return cached !== null && cached !== undefined ? cached : undefined;
+    }
+    if (this.menuIconCache.size >= 128) {
+      const oldestKey = this.menuIconCache.keys().next().value as string | undefined;
+      if (oldestKey !== undefined) {
+        const evicted = this.menuIconCache.get(oldestKey);
+        this.menuIconCache.delete(oldestKey);
+        if (evicted !== null && evicted !== undefined) {
+          evicted.release().catch((): void => {});
+        }
+      }
+    }
+    let decoded: image.PixelMap | null = null;
+    try {
+      const bytes = new util.Base64Helper().decodeSync(rawBase64);
+      const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+      if (icon.format === "rgba" && icon.width && icon.height) {
+        decoded = image.createPixelMapSync(buf, {
+          size: { width: icon.width, height: icon.height },
+          srcPixelFormat: image.PixelMapFormat.RGBA_8888,
+          pixelFormat: image.PixelMapFormat.RGBA_8888,
+          alphaType: image.AlphaType.PREMUL,
+        });
+      } else if (icon.format === "encoded") {
+        const source = image.createImageSource(buf);
+        try {
+          decoded = source.createPixelMapSync({
+            desiredSize: { width: 48, height: 48 },
+            desiredPixelFormat: image.PixelMapFormat.RGBA_8888,
+          });
+        } finally {
+          source.release().catch((): void => {});
+        }
+      }
+    } catch {
+      decoded = null;
+    }
+    this.menuIconCache.set(cacheKey, decoded);
+    return decoded !== null ? decoded : undefined;
   }
 
   requestSystemQuit(): Promise<AbilityConstant.PrepareTermination> {
@@ -2795,7 +3070,11 @@ export class NativeDesktop {
     } catch {
       return;
     }
-    this.switchingMenuBar = this.menuBarDropdown !== undefined;
+    const hadNoDropdown = this.menuBarDropdown === undefined;
+    this.switchingMenuBar = !hadNoDropdown;
+    if (hadNoDropdown && !this.closed) {
+      this.emit("menu-will-open", "{}");
+    }
     this.closeMenuBarDropdown(false);
     this.switchingMenuBar = false;
     const menuContent = new ComponentContent<PopupMenuContentParams>(
@@ -2817,6 +3096,7 @@ export class NativeDesktop {
       disappeared: false,
     };
     this.menuBarDropdown = lease;
+    this.syncDesktopMenuOpen();
     this.activeMenuBarIndex = triggerIndex;
     this.menuBarState.activeIndex = triggerIndex;
     const options: MenuOptions = {
@@ -2853,6 +3133,7 @@ export class NativeDesktop {
       return;
     }
     this.menuBarDropdown = undefined;
+    this.syncDesktopMenuOpen();
     this.activeMenuBarIndex = -1;
     this.menuBarState.activeIndex = -1;
     this.retireMenuBarDropdown(lease);
@@ -2864,6 +3145,7 @@ export class NativeDesktop {
   private retireMenuBarDropdown(lease: MenuBarDropdownLease): void {
     if (this.menuBarDropdown === lease) {
       this.menuBarDropdown = undefined;
+      this.syncDesktopMenuOpen();
       this.activeMenuBarIndex = -1;
       this.menuBarState.activeIndex = -1;
     }
@@ -2926,7 +3208,14 @@ export class NativeDesktop {
     this.flushMainWindowActivationWaiters();
     this.removeMenuBar();
     this.closePopupMenuOnly();
+    this.syncDesktopMenuOpen();
     void this.popupMenus.settled();
+    this.menuIconCache.forEach((pixelMap: image.PixelMap | null): void => {
+      if (pixelMap !== null) {
+        pixelMap.release().catch((): void => {});
+      }
+    });
+    this.menuIconCache.clear();
     this.closeAllSubWindows();
     this.tray?.removeSync();
     try {
@@ -4226,12 +4515,14 @@ export class NativeDesktop {
       settled: false,
     };
     this.popupLease = lease;
+    this.syncDesktopMenuOpen();
     try {
       targetUi.getOverlayManager().addComponentContent(anchorContent);
     } catch (error) {
       console.error(`[NSH] desktop popup menu anchor failed: ${String(error)}`);
       if (this.popupLease === lease) {
         this.popupLease = undefined;
+        this.syncDesktopMenuOpen();
       }
       lease.retired = true;
       lease.disappeared = true;
@@ -4285,9 +4576,21 @@ export class NativeDesktop {
     });
   }
 
+  private syncDesktopMenuOpen(): void {
+    const open =
+      !this.closed &&
+      (this.popupLease !== undefined || this.menuBarDropdown !== undefined);
+    if (open === this.menuOpenReported) {
+      return;
+    }
+    this.menuOpenReported = open;
+    adjustDesktopMenuOpen(open ? 1 : -1);
+  }
+
   private onPopupMenuDisappeared(lease: PopupMenuLease): void {
     if (this.popupLease === lease) {
       this.popupLease = undefined;
+      this.syncDesktopMenuOpen();
     }
     const shouldEmitClose = !this.closed && !lease.settled;
     lease.settled = true;
@@ -4303,6 +4606,7 @@ export class NativeDesktop {
       return;
     }
     this.popupLease = undefined;
+    this.syncDesktopMenuOpen();
     lease.settled = true;
     this.retirePopupLease(lease);
   }

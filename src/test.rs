@@ -113,7 +113,7 @@ impl<'a> Runner<'a> {
         } else {
             Platform::Android
         };
-        target.sized = false;
+        target.sized = desktop;
         let run = TestRun {
             ui_sets: sets.clone(),
             compile: nsh_testing::compiler(sets),

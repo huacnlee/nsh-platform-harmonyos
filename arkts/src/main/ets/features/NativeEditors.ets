@@ -14,6 +14,8 @@ import {
   EditorReceipt,
   EditorSettings,
   EditorsDriver,
+  isDesktopMenuOpen,
+  onDesktopMenusClosed,
   MenuActionPayload,
   NshRuntimeContext,
   WebDownloadPayload,
@@ -223,6 +225,7 @@ class EditorEvent implements EditorEventPayload {
   readonly y: number;
   readonly html?: string | null;
   readonly files?: string | null;
+  readonly pastedFiles?: string | null;
   readonly image?: string | null;
   readonly imageTooLarge?: number | null;
   constructor(
@@ -239,6 +242,7 @@ class EditorEvent implements EditorEventPayload {
     files?: string | null,
     image?: string | null,
     imageTooLarge?: number | null,
+    pastedFiles?: string | null,
   ) {
     this.kind = kind;
     this.text = text;
@@ -251,6 +255,7 @@ class EditorEvent implements EditorEventPayload {
     this.y = y;
     this.html = html;
     this.files = files;
+    this.pastedFiles = pastedFiles;
     this.image = image;
     this.imageTooLarge = imageTooLarge;
   }
@@ -335,6 +340,8 @@ class EditorModifier implements AttributeModifier<TextInputAttribute | TextAreaA
     if (s.fontFamily) {
       node.fontFamily(s.fontFamily);
     }
+    node.fontFeature(s.fontFeature ?? "");
+    node.letterSpacing(`${s.letterSpacing ?? 0}vp`);
     if (s.multiline && !s.secure) {
       (node as TextAreaAttribute).type(areaType(s.keyboard));
     } else {
@@ -376,7 +383,7 @@ function editorContent(params: EditorContentParams) {
   if (params.entry.settings.multiline && !params.entry.settings.secure) {
     Scroll(params.entry.scroller) {
       TextArea({
-        text: params.entry.text,
+        text: params.entry.displayText(),
         placeholder: params.entry.settings.placeholder,
         controller: params.entry.area,
       })
@@ -416,7 +423,7 @@ function editorContent(params: EditorContentParams) {
   } else {
     Stack() {
       TextInput({
-        text: params.entry.text,
+        text: params.entry.displayText(),
         placeholder: params.entry.settings.placeholder,
         controller: params.entry.line,
       })
@@ -670,6 +677,7 @@ class EditorEntry {
   private focused: boolean = false;
   private preview: string = "";
   private previewStart: number = 0;
+  private testComposing: boolean = false;
   private revealCaret: boolean = false;
   private caretIndex: number = -1;
   private caretX: number = 0;
@@ -698,6 +706,10 @@ class EditorEntry {
   private pointerSuppressSelect: boolean = false;
   private pointerDownX: number = 0;
   private pointerDownY: number = 0;
+  private pressActive: boolean = false;
+  private pressMoved: boolean = false;
+  private pressDownX: number = 0;
+  private pressDownY: number = 0;
   private lastClickTime: number = 0;
   private lastClickX: number = 0;
   private lastClickY: number = 0;
@@ -825,6 +837,13 @@ class EditorEntry {
       this.text = SINK_PAD;
     }
     this.refresh();
+  }
+  displayText(): string {
+    if (this.testComposing && this.preview.length > 0 && !this.isSink()) {
+      const at = Math.max(0, Math.min(this.text.length, this.previewStart));
+      return this.text.slice(0, at) + this.preview + this.text.slice(at);
+    }
+    return this.text;
   }
   private refresh(): void {
     this.updating = true;
@@ -979,10 +998,19 @@ class EditorEntry {
     return true;
   }
   handleMouse(event: MouseEvent): void {
-    if (event.button !== MouseButton.Left || this.isSink()) {
+    if (this.isSink()) {
       return;
     }
     if (event.action === MouseAction.Press) {
+      if (event.button !== MouseButton.Left) {
+        return;
+      }
+      if (this.settings.accessibility?.disabled !== true) {
+        this.pressActive = true;
+        this.pressMoved = false;
+        this.pressDownX = event.x;
+        this.pressDownY = event.y;
+      }
       const now = Date.now();
       const dx = event.x - this.lastClickX;
       const dy = event.y - this.lastClickY;
@@ -1003,6 +1031,13 @@ class EditorEntry {
         this.pointerDownY = event.y;
       }
     } else if (event.action === MouseAction.Move) {
+      if (this.pressActive && !this.pressMoved) {
+        const dx = event.x - this.pressDownX;
+        const dy = event.y - this.pressDownY;
+        if (dx * dx + dy * dy > 64) {
+          this.pressMoved = true;
+        }
+      }
       if (this.pointerActive && !this.pointerMoved) {
         const dx = event.x - this.pointerDownX;
         const dy = event.y - this.pointerDownY;
@@ -1013,6 +1048,12 @@ class EditorEntry {
         }
       }
     } else if (event.action === MouseAction.Release) {
+      if (event.button !== MouseButton.Left) {
+        return;
+      }
+      const shouldPress = this.pressActive && !this.pressMoved;
+      this.pressActive = false;
+      this.pressMoved = false;
       if (this.pointerActive) {
         this.pointerActive = false;
         const shouldSelect =
@@ -1029,6 +1070,18 @@ class EditorEntry {
           this.pendingSelectAllGen = 0;
         }
       }
+      const maxW = this.settings.width;
+      const maxH = this.editorHeight();
+      if (
+        shouldPress &&
+        this.settings.accessibility?.disabled !== true &&
+        event.x >= 0 &&
+        event.y >= 0 &&
+        (maxW <= 0 || event.x <= maxW) &&
+        (maxH <= 0 || event.y <= maxH)
+      ) {
+        this.emit("press", "", 0, 0, 0, 0, event.x, event.y);
+      }
     }
   }
   handleTouch(event: TouchEvent): void {
@@ -1039,6 +1092,12 @@ class EditorEntry {
     const touch = event.touches.length > 0 ? event.touches[0] : undefined;
     if (event.type === TouchType.Down) {
       if (touch && event.touches.length === 1) {
+        if (this.settings.accessibility?.disabled !== true) {
+          this.pressActive = true;
+          this.pressMoved = false;
+          this.pressDownX = touch.x;
+          this.pressDownY = touch.y;
+        }
         const now = Date.now();
         const dx = touch.x - this.lastClickX;
         const dy = touch.y - this.lastClickY;
@@ -1054,8 +1113,18 @@ class EditorEntry {
           this.pointerDownX = touch.x;
           this.pointerDownY = touch.y;
         }
+      } else {
+        this.pressActive = false;
+        this.pressMoved = false;
       }
     } else if (event.type === TouchType.Move) {
+      if (this.pressActive && !this.pressMoved && touch) {
+        const dx = touch.x - this.pressDownX;
+        const dy = touch.y - this.pressDownY;
+        if (dx * dx + dy * dy > 64) {
+          this.pressMoved = true;
+        }
+      }
       if (this.pointerActive && !this.pointerMoved && touch) {
         const dx = touch.x - this.pointerDownX;
         const dy = touch.y - this.pointerDownY;
@@ -1066,6 +1135,9 @@ class EditorEntry {
         }
       }
     } else if (event.type === TouchType.Up) {
+      const shouldPress = this.pressActive && !this.pressMoved;
+      this.pressActive = false;
+      this.pressMoved = false;
       if (this.pointerActive) {
         this.pointerActive = false;
         const shouldSelect =
@@ -1082,7 +1154,22 @@ class EditorEntry {
           this.pendingSelectAllGen = 0;
         }
       }
+      const maxW = this.settings.width;
+      const maxH = this.editorHeight();
+      if (
+        shouldPress &&
+        touch &&
+        this.settings.accessibility?.disabled !== true &&
+        touch.x >= 0 &&
+        touch.y >= 0 &&
+        (maxW <= 0 || touch.x <= maxW) &&
+        (maxH <= 0 || touch.y <= maxH)
+      ) {
+        this.emit("press", "", 0, 0, 0, 0, touch.x, touch.y);
+      }
     } else if (event.type === TouchType.Cancel) {
+      this.pressActive = false;
+      this.pressMoved = false;
       this.pointerActive = false;
       this.pointerFocusing = false;
       this.pointerMoved = false;
@@ -1174,10 +1261,11 @@ class EditorEntry {
     files?: string | null,
     image?: string | null,
     tooLarge?: number | null,
+    pastedFiles?: string | null,
   ): void {
     this.applyingPaste = true;
     try {
-      this.emit("paste", text, 0, 0, 0, 0, 0, 0, html, files, image, tooLarge);
+      this.emit("paste", text, 0, 0, 0, 0, 0, 0, html, files, image, tooLarge, pastedFiles);
       if (!this.settings.reportPaste && this.canEdit() && text.length > 0) {
         this.insertText(text, true);
       }
@@ -1217,8 +1305,21 @@ class EditorEntry {
           }
           return;
         }
-        const pastedText = rich.text.length > 0 ? rich.text : (fallbackPlain ?? "");
-        this.finishPaste(pastedText, rich.html, rich.files, rich.image, rich.tooLarge);
+        const hasRichNonText =
+          rich.files !== undefined ||
+          rich.pastedFiles !== undefined ||
+          rich.image !== undefined ||
+          rich.tooLarge !== undefined;
+        const pastedText =
+          rich.text.length > 0 ? rich.text : hasRichNonText ? "" : (fallbackPlain ?? "");
+        this.finishPaste(
+          pastedText,
+          rich.html,
+          rich.files,
+          rich.image,
+          rich.tooLarge,
+          rich.pastedFiles,
+        );
       })
       .catch((): void => {});
   }
@@ -1350,6 +1451,9 @@ class EditorEntry {
       return;
     }
     const composed = preview?.value ?? "";
+    if (this.testComposing && composed.length === 0 && text === this.displayText()) {
+      return;
+    }
     const start = Math.max(0, preview?.offset ?? 0);
     const wasComposing = this.preview.length > 0;
     const previewChanged =
@@ -1562,7 +1666,7 @@ class EditorEntry {
       this.contentWidth = width;
       this.contentHeight = height;
       this.emit("size", "", 0, 0, width, height);
-      if (this.preview.length === 0 && oldHeight !== this.editorHeight()) {
+      if ((this.preview.length === 0 || this.testComposing) && oldHeight !== this.editorHeight()) {
         this.refresh();
         return;
       }
@@ -1728,6 +1832,9 @@ class EditorEntry {
       this.menuInteracting = false;
     }, 60);
   }
+  private blurForced = false;
+  private focusRefreshed = false;
+  private blurHeld = false;
   blurFromOther(nextUi: UIContext): void {
     if (!this.focused || this.closed) {
       return;
@@ -1746,7 +1853,16 @@ class EditorEntry {
         }
       } catch {}
     }
-    this.emit("blur");
+    this.forceBlur();
+  }
+  /** A blur NSH or another editor asked for: never held back by an open menu. */
+  private forceBlur(): void {
+    this.blurForced = true;
+    try {
+      this.emit("blur");
+    } finally {
+      this.blurForced = false;
+    }
   }
   emit(
     kind: string,
@@ -1761,6 +1877,7 @@ class EditorEntry {
     files?: string | null,
     image?: string | null,
     imageTooLarge?: number | null,
+    pastedFiles?: string | null,
   ): void {
     if (
       !this.attached ||
@@ -1770,12 +1887,31 @@ class EditorEntry {
     ) {
       return;
     }
-    if (kind === "blur" && this.menuInteracting) {
+    if (kind === "blur" && !this.blurForced && this.menuInteracting) {
       this.clearMenuInteraction();
       this.requestEditorFocus();
       return;
     }
+    if (kind === "blur" && !this.blurForced && isDesktopMenuOpen()) {
+      // ArkUI blurs the field while a desktop menu holds focus. Hold the blur
+      // until every menu closes, then send it unless the field got focus back.
+      this.focusRefreshed = false;
+      if (this.blurHeld) {
+        return;
+      }
+      this.blurHeld = true;
+      const gen = this.focusGen;
+      onDesktopMenusClosed(() => {
+        this.blurHeld = false;
+        if (!this.closed && this.focused && this.focusGen === gen && !this.focusRefreshed) {
+          this.forceBlur();
+        }
+        this.focusRefreshed = false;
+      });
+      return;
+    }
     if (kind === "focus") {
+      this.focusRefreshed = true;
       this.clearMenuInteraction();
       const previous = activeEditorsByContext.get(this.context);
       if (previous && previous !== this) {
@@ -1823,9 +1959,12 @@ class EditorEntry {
       if (this.focused) {
         this.focusGen += 1;
       }
+      const hadPreview = this.preview.length > 0;
+      const wasTestComposing = this.testComposing;
       this.focused = false;
       this.preview = "";
       this.previewStart = 0;
+      this.testComposing = false;
       this.pointerFocusing = false;
       this.pointerActive = false;
       this.pointerMoved = false;
@@ -1837,6 +1976,18 @@ class EditorEntry {
       this.consumedPasteKey = false;
       this.closeEditMenu();
       this.caretIndex = -1;
+      if (hadPreview) {
+        if (!wasTestComposing) {
+          try {
+            if (this.settings.multiline && !this.settings.secure) {
+              this.area.clearPreviewText();
+            } else {
+              this.line.clearPreviewText();
+            }
+          } catch {}
+        }
+        this.refresh();
+      }
       this.scheduleSize();
     }
     const response = this.context.editorEvent(
@@ -1855,6 +2006,7 @@ class EditorEntry {
         files,
         image,
         imageTooLarge,
+        pastedFiles,
       ),
     );
     if (response.accepted) {
@@ -1906,7 +2058,7 @@ class EditorEntry {
         }
       } catch {}
       if (this.focused) {
-        this.emit("blur");
+        this.forceBlur();
       }
     } else if (command.kind === "scroll") {
       if (this.settings.multiline && !this.settings.secure) {
@@ -1950,6 +2102,10 @@ class EditorEntry {
       this.scheduleSize();
     } else if (command.kind === "insert") {
       this.insertText(command.text ?? "", true);
+    } else if (command.kind === "commit-composition") {
+      this.commitComposition(command.start !== 0);
+    } else if (command.kind === "compose") {
+      this.testCompose(command.text ?? "");
     } else if (command.kind === "paste-insert") {
       this.applyingPaste = true;
       try {
@@ -1988,7 +2144,7 @@ class EditorEntry {
           }
         } catch {}
         if (this.focused) {
-          this.emit("blur");
+          this.forceBlur();
         }
       }
     } else if (command.kind === "cursor") {
@@ -2040,14 +2196,95 @@ class EditorEntry {
       throw new Error(`Unsupported editor command '${command.kind}'`);
     }
   }
+  commitComposition(discardComposed = false): void {
+    if (this.closed || this.preview.length === 0) {
+      return;
+    }
+    const composed = this.preview;
+    const start = Math.max(0, Math.min(this.text.length, this.previewStart));
+    const wasTest = this.testComposing;
+    this.preview = "";
+    this.previewStart = 0;
+    this.testComposing = false;
+    if (!wasTest) {
+      try {
+        if (this.settings.multiline && !this.settings.secure) {
+          this.area.clearPreviewText();
+        } else {
+          this.line.clearPreviewText();
+        }
+      } catch {}
+    }
+    if (this.isSink()) {
+      this.emit("composition", "", start, start);
+      if (!discardComposed && composed.length > 0) {
+        this.applySinkDiff(0, composed);
+      }
+      if (this.text.length < SINK_PAD_MIN) {
+        this.text = SINK_PAD;
+      }
+      this.refresh();
+      this.scheduleSize();
+      return;
+    }
+    if (discardComposed) {
+      // Rust already holds a newer controlled value (e.g. Send cleared the input)
+      // that flushes synchronously when we end composition below.
+      this.refresh();
+      this.emit("composition", "", start, start);
+      this.scheduleSize();
+      return;
+    }
+    const next = this.text.slice(0, start) + composed + this.text.slice(start);
+    const caret = start + composed.length;
+    this.pushUndoState(this.text);
+    this.text = next;
+    this.selStart = caret;
+    this.selEnd = caret;
+    this.userContextVersion += 1;
+    this.pendingSelection = undefined;
+    this.refresh();
+    this.applyEditorSelection(caret, caret);
+    this.emit("composition", "", caret, caret);
+    this.emit("change", next);
+    this.scheduleSize();
+  }
+  private testCompose(composed: string): void {
+    if (!this.canEdit() || this.closed) {
+      return;
+    }
+    const wasComposing = this.preview.length > 0;
+    const start = wasComposing
+      ? Math.max(0, Math.min(this.text.length, this.previewStart))
+      : Math.max(0, Math.min(this.text.length, Math.min(this.selStart, this.selEnd)));
+    if (!wasComposing && !this.isSink() && this.selStart !== this.selEnd) {
+      const selStart = Math.max(0, Math.min(this.text.length, Math.min(this.selStart, this.selEnd)));
+      const selEnd = Math.max(selStart, Math.min(this.text.length, Math.max(this.selStart, this.selEnd)));
+      this.text = this.text.slice(0, selStart) + this.text.slice(selEnd);
+      this.selStart = selStart;
+      this.selEnd = selStart;
+    }
+    this.preview = composed;
+    this.previewStart = composed.length > 0 ? start : 0;
+    this.testComposing = composed.length > 0;
+    const end = start + composed.length;
+    if (composed.length > 0) {
+      this.emit("composition", composed, start, end);
+    } else if (wasComposing) {
+      this.emit("composition", "", start, start);
+    }
+    this.refresh();
+    if (!this.isSink()) {
+      this.applyEditorSelection(end, end);
+    }
+    this.scheduleSize();
+  }
   insertText(inserted: string, normalizePaste = false): void {
     if (!this.canEdit() || this.closed) {
       return;
     }
     if (this.preview.length > 0) {
-      this.preview = "";
-      this.previewStart = 0;
-      this.emit("composition", "", this.selStart, this.selStart);
+      this.commitComposition();
     }
     if (this.isSink()) {
       if (inserted.length > 0) {

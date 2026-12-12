@@ -32,6 +32,7 @@ import {
 } from "./NshRuntimeTypes";
 import { Batch, NshPlugin } from "./NshPlugin";
 import { NativeTabBar, TabBarContext } from "./NativeTabBar";
+import { MobileMenuHost, NativeContextMenu, NativeMenuButton } from "./NativeMobileMenus";
 import { createFrameSource, FrameCallbacks, FrameRequest } from "./NativeFrames";
 
 import { NativeAlertOptions, showNativeAlert } from "./NativeAlerts";
@@ -123,6 +124,7 @@ interface NshNativeModule {
     platformWindowId: number,
   ): boolean;
   nshSetLifecycle(sessionId: number, lifecycle: string): void;
+  nshMemoryPressure?(sessionId: number, level: number): void;
   nshUpdateKeyboard(sessionId: number, duration: number): void;
   nshUpdateConfig(
     sessionId: number,
@@ -515,7 +517,9 @@ class HostEnvironmentListener extends EnvironmentCallback {
   onConfigurationUpdated(config: Configuration): void {
     this.owner.onConfigurationUpdated(config);
   }
-  onMemoryLevel(_level: AbilityConstant.MemoryLevel): void {}
+  onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
+    this.owner.onMemoryLevel(level);
+  }
 }
 
 class HostLifecycleListener extends AbilityLifecycleCallback {
@@ -553,6 +557,7 @@ class HostSession {
   private readonly windowStage?: window.WindowStage;
   private readonly mainWindow: window.Window;
   private readonly tabBars: Set<NativeTabBar> = new Set();
+  private readonly mobileMenus: Set<MobileMenuHost> = new Set();
   private colorMode: ThemeColorMode = ThemeColorMode.SYSTEM;
   private systemColorMode: number = -1;
   private lastFontSizeScale: number = 1.0;
@@ -675,6 +680,19 @@ class HostSession {
 
   private readonly onKeyboardHeightChange = (_height: number): void => {
     this.syncWindowMetrics();
+  };
+
+  private readonly onNotificationPress = (): void => {
+    if (this.closed || !this.isDesktop || !this.desktop) {
+      return;
+    }
+    if (this.desktop.isMainWindowParked()) {
+      try {
+        this.mod.nshDesktopEvent(this.sessionId, "reopen", "{}");
+      } catch {}
+    } else {
+      this.desktop.revealMainWindow();
+    }
   };
 
   private readonly onSecondInstance = (rawArgs?: string[]): void => {
@@ -800,8 +818,15 @@ class HostSession {
       (command: HostCommandPayload): void => {
         this.handleHostCommand(command);
       },
-      (context: TabBarContext): object =>
-        new NativeTabBar(uiContext, context, this.tabBars, this.colorMode),
+      (context: TabBarContext): object => {
+        if (context.name === "nsh/menu-button") {
+          return new NativeMenuButton(uiContext, context, this.mobileMenus, this.colorMode);
+        }
+        if (context.name === "nsh/context-menu") {
+          return new NativeContextMenu(uiContext, context, this.mobileMenus, this.colorMode);
+        }
+        return new NativeTabBar(uiContext, context, this.tabBars, this.colorMode);
+      },
       (callbacks: FrameCallbacks): ((request: FrameRequest) => void) =>
         createFrameSource(uiContext, callbacks),
     );
@@ -859,6 +884,7 @@ class HostSession {
         );
         try {
           abilityContext.eventHub.on("nsh.secondInstance", this.onSecondInstance);
+          abilityContext.eventHub.on("nsh.notificationPress", this.onNotificationPress);
         } catch {}
       }
       this.bindWindowListeners();
@@ -944,6 +970,15 @@ class HostSession {
     }
   }
 
+  onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
+    if (this.closed) {
+      return;
+    }
+    try {
+      this.mod.nshMemoryPressure?.(this.sessionId, level);
+    } catch {}
+  }
+
   onConfigurationUpdated(newConfig: Configuration): void {
     if (this.closed) {
       return;
@@ -980,6 +1015,7 @@ class HostSession {
         fontChanged,
       );
       this.tabBars.forEach((bar: NativeTabBar): void => bar.refresh());
+      this.mobileMenus.forEach((menu: MobileMenuHost): void => menu.refresh());
     } catch {}
   }
 
@@ -995,9 +1031,11 @@ class HostSession {
       } catch {}
     }
     this.tabBars.clear();
+    this.mobileMenus.clear();
     if (this.isDesktop) {
       try {
         this.abilityContext.eventHub.off("nsh.secondInstance", this.onSecondInstance);
+        this.abilityContext.eventHub.off("nsh.notificationPress", this.onNotificationPress);
       } catch {}
     }
     this.desktop?.close();
@@ -1336,10 +1374,40 @@ class HostSession {
           style = pointer.PointerStyle.ZOOM_OUT;
           break;
         case "col-resize":
-          style = pointer.PointerStyle.WEST_EAST;
+          style = pointer.PointerStyle.RESIZE_LEFT_RIGHT;
           break;
         case "row-resize":
+          style = pointer.PointerStyle.RESIZE_UP_DOWN;
+          break;
+        case "ew-resize":
+          style = pointer.PointerStyle.WEST_EAST;
+          break;
+        case "ns-resize":
           style = pointer.PointerStyle.NORTH_SOUTH;
+          break;
+        case "n-resize":
+          style = pointer.PointerStyle.NORTH;
+          break;
+        case "e-resize":
+          style = pointer.PointerStyle.EAST;
+          break;
+        case "s-resize":
+          style = pointer.PointerStyle.SOUTH;
+          break;
+        case "w-resize":
+          style = pointer.PointerStyle.WEST;
+          break;
+        case "ne-resize":
+          style = pointer.PointerStyle.NORTH_EAST;
+          break;
+        case "nw-resize":
+          style = pointer.PointerStyle.NORTH_WEST;
+          break;
+        case "se-resize":
+          style = pointer.PointerStyle.SOUTH_EAST;
+          break;
+        case "sw-resize":
+          style = pointer.PointerStyle.SOUTH_WEST;
           break;
         case "nwse-resize":
           style = pointer.PointerStyle.NORTH_WEST_SOUTH_EAST;
@@ -1485,6 +1553,7 @@ class HostSession {
           this.appContext?.setColorMode(appMode);
         } catch {}
         this.tabBars.forEach((bar: NativeTabBar): void => bar.setColorMode(mode));
+        this.mobileMenus.forEach((menu: MobileMenuHost): void => menu.setColorMode(mode));
         this.desktop?.setColorMode(mode);
         this.system.setColorMode(mode);
         this.runtimeContext.setColorMode(mode);

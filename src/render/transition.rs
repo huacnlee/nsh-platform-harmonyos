@@ -22,6 +22,7 @@ use crate::render::geometry::Rect;
 pub(crate) struct BatchPrepass {
     pub(crate) deletions: Vec<NodeId>,
     pub(crate) deleted: HashSet<NodeId>,
+    pub(crate) preserved: HashSet<NodeId>,
     pub(crate) removals: Vec<(NodeId, Option<LayoutAnimation>)>,
     pub(crate) removed: HashSet<NodeId>,
     pub(crate) motion: BatchMotion,
@@ -31,6 +32,7 @@ pub(crate) struct BatchMotion {
     layout: Option<LayoutAnimation>,
     created_any: HashSet<NodeId>,
     created_now: HashSet<NodeId>,
+    seeded_frame: HashSet<NodeId>,
 }
 
 impl BatchMotion {
@@ -45,6 +47,7 @@ impl BatchMotion {
         let mut created_so_far = HashSet::with_capacity(created_any.len());
         let mut deletions = Vec::new();
         let mut deleted = HashSet::new();
+        let mut reinserted = HashSet::new();
         let mut removals = Vec::new();
         let mut removed = HashSet::new();
         for item in items {
@@ -52,6 +55,9 @@ impl BatchMotion {
                 MountItem::LayoutAnimation(animation) => layout = Some(*animation),
                 MountItem::Create { id, .. } => {
                     created_so_far.insert(*id);
+                }
+                MountItem::Insert { child, .. } if !created_any.contains(child) => {
+                    reinserted.insert(*child);
                 }
                 MountItem::Delete { id } => {
                     if !created_so_far.contains(id) && deleted.insert(*id) {
@@ -67,16 +73,22 @@ impl BatchMotion {
                 _ => {}
             }
         }
+        // Existing nodes reparented later in the same batch (e.g. a `sharedBounds`
+        // old view lifted into a surviving ancestor while its old parent is deleted)
+        // must stay alive when that dying ancestor is orphaned before the Insert runs.
+        reinserted.retain(|id| !deleted.contains(id));
         let capacity = created_any.len();
         BatchPrepass {
             deletions,
             deleted,
+            preserved: reinserted,
             removals,
             removed,
             motion: Self {
                 layout: None,
                 created_any,
                 created_now: HashSet::with_capacity(capacity),
+                seeded_frame: HashSet::new(),
             },
         }
     }
@@ -87,6 +99,7 @@ impl BatchMotion {
 
     pub(crate) fn note_created(&mut self, id: NodeId) {
         self.created_now.insert(id);
+        self.seeded_frame.remove(&id);
     }
 
     pub(crate) fn is_created_in_batch(&self, id: NodeId) -> bool {
@@ -101,10 +114,21 @@ impl BatchMotion {
         self.layout.as_ref()
     }
 
-    pub(crate) fn frame_animation(&self, id: NodeId) -> Option<&LayoutAnimation> {
-        self.layout
-            .as_ref()
-            .filter(|_| !self.created_now.contains(&id))
+    pub(crate) fn frame_animation(&mut self, id: NodeId) -> Option<&LayoutAnimation> {
+        if self.created_now.contains(&id) {
+            if self.layout.is_some_and(|a| a.update.is_none()) {
+                // Explicit `LayoutAnimation::default()` reset before a start frame
+                // (`sharedElement` / `sharedBounds` / `follow_transition`): seed
+                // the start frame unanimated and allow a subsequent animated frame
+                // for this node within the same batch.
+                self.seeded_frame.insert(id);
+                return None;
+            }
+            if !self.seeded_frame.contains(&id) {
+                return None;
+            }
+        }
+        self.layout.as_ref()
     }
 
     pub(crate) fn remove_animation(&self, id: NodeId) -> Option<&LayoutAnimation> {
@@ -114,6 +138,7 @@ impl BatchMotion {
     }
 
     pub(crate) fn note_deleted(&mut self, id: NodeId) -> bool {
+        self.seeded_frame.remove(&id);
         self.created_now.remove(&id) || self.created_any.contains(&id)
     }
 }
@@ -591,5 +616,145 @@ mod tests {
         motion.note_created(slot);
         assert!(motion.is_created_in_batch(slot));
         assert!(motion.frame_animation(slot).is_none());
+    }
+
+    #[test]
+    fn shared_element_seed_frame_animates_to_target_in_same_batch() {
+        let spring = LayoutTransition::spring(nsh_core::element::Spring::new(300.0));
+        let shared_anim = LayoutAnimation {
+            update: Some(spring),
+            ..LayoutAnimation::default()
+        };
+        let photo = 42;
+        let start = Rect {
+            x: 16.0,
+            y: 24.0,
+            width: 80.0,
+            height: 80.0,
+        };
+        let target = Rect {
+            x: 0.0,
+            y: 120.0,
+            width: 360.0,
+            height: 240.0,
+        };
+        let items = vec![
+            MountItem::Create {
+                id: photo,
+                kind: ViewKind::View,
+            },
+            MountItem::LayoutAnimation(LayoutAnimation::default()),
+            MountItem::Frame {
+                id: photo,
+                frame: Bounds::from(start),
+            },
+            MountItem::LayoutAnimation(shared_anim),
+            MountItem::Frame {
+                id: photo,
+                frame: Bounds::from(target),
+            },
+            MountItem::LayoutAnimation(LayoutAnimation::default()),
+        ];
+
+        let mut motion = BatchMotion::scan(&items).motion;
+        let mut live = Live::default();
+        let mut frame = Rect::default();
+        let mut animated_moves = 0;
+
+        for item in items {
+            match item {
+                MountItem::Create { id, .. } => motion.note_created(id),
+                MountItem::LayoutAnimation(a) => motion.set_layout(a),
+                MountItem::Frame { id, frame: next } if id == photo => {
+                    let next = Rect::from(next);
+                    let anim = motion.frame_animation(id);
+                    if live.frame(frame, next, anim) {
+                        animated_moves += 1;
+                    } else {
+                        frame = next;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(frame, start);
+        assert_eq!(animated_moves, 1);
+        assert_eq!(live.frame_target(), Some(target));
+    }
+
+    #[test]
+    fn shared_bounds_old_view_moves_while_fading_out() {
+        let fade_transition = LayoutTransition::new(nsh_core::LayoutCurve::EaseOut, 250.0);
+        let fade = LayoutAnimation {
+            update: Some(fade_transition),
+            delete: Some(LayoutTransition {
+                property: nsh_core::LayoutProperty::Opacity,
+                ..fade_transition
+            }),
+            ..LayoutAnimation::default()
+        };
+        let start = Rect {
+            x: 16.0,
+            y: 24.0,
+            width: 120.0,
+            height: 90.0,
+        };
+        let end = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 360.0,
+            height: 260.0,
+        };
+        let mut live = Live::default();
+        assert!(live.frame(start, end, Some(&fade)));
+        live.disappear(fade.delete.unwrap());
+
+        let mut style = Box::default();
+        live.step(0.0, start, &mut style);
+        let mid = live.step(125.0, start, &mut style);
+        assert!(mid.active);
+        assert!(!mid.removed);
+        assert!(mid.opacity > 0.0 && mid.opacity < 1.0);
+        let mid_rect = mid.frame.expect("moving frame during crossfade");
+        assert!(mid_rect.width > start.width && mid_rect.width < end.width);
+
+        let done = live.step(260.0, mid_rect, &mut style);
+        assert!(done.removed);
+    }
+
+    #[test]
+    fn shared_bounds_reparented_child_is_preserved_when_old_parent_is_deleted() {
+        let host = 14;
+        let old_parent = 16;
+        let old_card = 24;
+        let transient_child = 30;
+        let items = vec![
+            MountItem::Remove { id: old_parent },
+            MountItem::Create {
+                id: transient_child,
+                kind: ViewKind::View,
+            },
+            MountItem::Insert {
+                parent: host,
+                child: transient_child,
+                before: None,
+            },
+            MountItem::Delete { id: old_parent },
+            MountItem::Insert {
+                parent: host,
+                child: old_card,
+                before: None,
+            },
+            MountItem::Remove { id: old_card },
+            MountItem::Delete {
+                id: transient_child,
+            },
+        ];
+        let prepass = BatchMotion::scan(&items);
+        assert!(prepass.deleted.contains(&old_parent));
+        assert!(prepass.preserved.contains(&old_card));
+        assert!(!prepass.preserved.contains(&old_parent));
+        assert!(!prepass.preserved.contains(&transient_child));
     }
 }

@@ -17,6 +17,8 @@ export interface EditorSettings {
   fontSize: number;
   fontWeight: number;
   fontFamily?: string | null;
+  fontFeature?: string | null;
+  letterSpacing?: number;
   italic: boolean;
   color: number;
   placeholderColor: number;
@@ -80,6 +82,7 @@ export interface EditorEventPayload {
   readonly y: number;
   readonly html?: string | null;
   readonly files?: string | null;
+  readonly pastedFiles?: string | null;
   readonly image?: string | null;
   readonly imageTooLarge?: number | null;
 }
@@ -190,6 +193,7 @@ export interface SystemReply {
   height?: number;
   tooLarge?: number;
   files?: string;
+  pastedFiles?: string;
   permission?: string;
   shown?: boolean;
   opened?: boolean;
@@ -227,12 +231,14 @@ export interface ClipboardReply extends SystemReply {
   height?: number;
   tooLarge?: number;
   files?: string;
+  pastedFiles?: string;
 }
 
 export interface ExtractedPasteData {
   text: string;
   html?: string;
   files?: string;
+  pastedFiles?: string;
   image?: string;
   tooLarge?: number;
 }
@@ -404,4 +410,32 @@ export interface TrayDriver {
   enqueueSet(cmd: TrayCommand): void;
   enqueueRemove(): void;
   removeSync(): void;
+}
+
+let desktopMenuOpenCount = 0;
+
+export function isDesktopMenuOpen(): boolean {
+  return desktopMenuOpenCount > 0;
+}
+
+let desktopMenusClosedWaiters: Array<() => void> = [];
+
+export function adjustDesktopMenuOpen(delta: number): void {
+  desktopMenuOpenCount = Math.max(0, desktopMenuOpenCount + delta);
+  if (desktopMenuOpenCount === 0 && desktopMenusClosedWaiters.length > 0) {
+    const waiters = desktopMenusClosedWaiters;
+    desktopMenusClosedWaiters = [];
+    for (const waiter of waiters) {
+      waiter();
+    }
+  }
+}
+
+/** Runs `waiter` once no desktop menu is open (immediately if none is). */
+export function onDesktopMenusClosed(waiter: () => void): void {
+  if (desktopMenuOpenCount === 0) {
+    waiter();
+  } else {
+    desktopMenusClosedWaiters.push(waiter);
+  }
 }

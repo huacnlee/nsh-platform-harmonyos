@@ -22,12 +22,18 @@ mod presentation;
 pub(crate) struct Session {
     pub(crate) client: Arc<DevClient>,
     pub(crate) testing: Option<Arc<crate::app::testing::Session>>,
+    pub(crate) fast_model: Arc<Mutex<Option<Arc<nsh_testing::agent::Model>>>>,
     pub(crate) latest: Option<((u64, u64), Bundle)>,
     pub(crate) limits: Option<nsh_engine::Limits>,
     pub(crate) running: Option<(u64, u64)>,
     pub(crate) origin: String,
     token: u64,
     queue: Weak<Queue>,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        *self.fast_model.lock().unwrap() = None;
+    }
 }
 impl Session {
     pub(crate) fn connect(
@@ -67,8 +73,24 @@ impl Session {
             .filter_map(|set| set.specifier().map(str::to_owned))
             .collect();
         info.tests = true;
+        let fast_model: Arc<Mutex<Option<Arc<nsh_testing::agent::Model>>>> = Arc::default();
+        let fast_model_cb = fast_model.clone();
+        let weak_client: Arc<Mutex<Weak<DevClient>>> = Arc::default();
+        let weak_client_cb = weak_client.clone();
         let client = Arc::new(
             DevClient::start(address, info, move |event| {
+                if let nsh_dev::DevEvent::Step { id, ref step } = event
+                    && let Some(model) = fast_model_cb.lock().unwrap().as_ref().cloned()
+                    && let Some(answer) = crate::app::testing::answer_extended(&model, step)
+                    && let Some(client) = weak_client_cb.lock().unwrap().upgrade()
+                {
+                    let outcome = match answer {
+                        Ok(value) => nsh_dev::protocol::StepOutcome::Done { value },
+                        Err(message) => nsh_dev::protocol::StepOutcome::Failed { message },
+                    };
+                    client.step_done(id, outcome);
+                    return;
+                }
                 if let Some(queue) = callback_queue.upgrade() {
                     queue.call(
                         Message::Dev { token, event },
@@ -78,10 +100,12 @@ impl Session {
             })
             .map_err(error)?,
         );
+        *weak_client.lock().unwrap() = Arc::downgrade(&client);
         CLIENTS.lock().unwrap().push(Arc::downgrade(&client));
         Ok(Self {
             client,
             testing: None,
+            fast_model,
             latest: None,
             limits: None,
             running: None,

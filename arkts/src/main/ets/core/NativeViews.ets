@@ -155,26 +155,10 @@ class ViewModifier implements AttributeModifier<StackAttribute> {
       .accessibilitySelected(s.selected);
     node.accessibilityRole(role(s.role));
     node.accessibilityChecked(s.checked === null ? undefined : s.checked);
-    const keyFocusable = s.keyFocusable === true && !s.disabled;
     node
       .enabled(!s.disabled)
       .onClick(s.clickable || s.menu != null ? (): void => {} : undefined)
-      .focusOnTouch(keyFocusable);
-    // Do not call `.focusable(false)` on the wrapper `Stack`: in ArkUI that
-    // disables focus for the entire descendant subtree (including child editors).
-    if (keyFocusable) {
-      node
-        .focusable(true)
-        .focusBox({ strokeWidth: LengthMetrics.vp(0) })
-        .onFocus((): void => {
-          this.entry.focusEvent("focus");
-        })
-        .onBlur((): void => {
-          this.entry.focusEvent("blur");
-        });
-    } else {
-      node.onFocus(undefined).onBlur(undefined);
-    }
+      .focusOnTouch(false);
     if (useApi23) {
       (node as StateAttribute).accessibilityStateDescription(s.value);
     }
@@ -223,6 +207,34 @@ function menuContent(params: MenuParameters) {
 @Builder
 function nativeView(params: ViewParameters) {
   Stack({ alignContent: Alignment.TopStart }) {
+    if (params.settings.keyFocusable === true && !params.settings.disabled) {
+      // ArkUI `Stack` (`FocusType::SCOPE`) cannot hold focus itself without
+      // `onClick` or a focusable leaf; use a 1x1 invisible `Image` leaf
+      // (`FocusType::NODE`) so non-clickable focusable views and parent
+      // focusable containers take programmatic and Tab focus cleanly.
+      Image("")
+        .id(`nsh-focus-${params.settings.targetId}`)
+        .width(1)
+        .height(1)
+        .opacity(0)
+        .hitTestBehavior(HitTestMode.None)
+        .accessibilityLevel("no-hide-descendants")
+        .focusable(true)
+        .focusOnTouch(false)
+        .focusBox({ strokeWidth: LengthMetrics.vp(0) })
+        .onAppear((): void => {
+          params.entry.focusLeafAppeared();
+        })
+        .onDisAppear((): void => {
+          params.entry.focusLeafDisappeared();
+        })
+        .onFocus((): void => {
+          params.entry.focusEvent("focus");
+        })
+        .onBlur((): void => {
+          params.entry.focusEvent("blur");
+        });
+    }
     ContentSlot(params.entry.slot)
   }
   .width(params.settings.width)
@@ -320,7 +332,10 @@ class ViewEntry {
   private retirementFailure?: Error;
   private menuLease?: MenuLease;
   private appearedReady: boolean = false;
+  private focusLeafReady: boolean = false;
+  private currentlyFocused: boolean = false;
   private focusPending: boolean = false;
+  private focusRetryTimer?: number = undefined;
   private lastFocusCommandGen: number = 0;
   constructor(
     settings: Settings,
@@ -472,9 +487,8 @@ class ViewEntry {
   }
   appeared(): void {
     this.appearedReady = true;
-    if (this.focusPending && !this.closed && this.context.isActive()) {
-      this.focusPending = false;
-      this.requestViewFocus();
+    if (this.focusPending && this.focusLeafReady && !this.closed && this.context.isActive()) {
+      this.tryFocusWhenReady(true);
     } else if (!this.closed && this.context.isActive() && this.settings.windowId != null) {
       this.context.viewAction({
         targetId: this.settings.targetId,
@@ -483,9 +497,68 @@ class ViewEntry {
       });
     }
   }
+  focusLeafAppeared(): void {
+    this.focusLeafReady = true;
+    if (this.focusPending && this.appearedReady && !this.closed && this.context.isActive()) {
+      this.tryFocusWhenReady(true);
+    }
+  }
+  focusLeafDisappeared(): void {
+    this.focusLeafReady = false;
+    this.currentlyFocused = false;
+    this.cancelFocusRetry();
+  }
+  private cancelFocusRetry(): void {
+    if (this.focusRetryTimer !== undefined) {
+      clearTimeout(this.focusRetryTimer);
+      this.focusRetryTimer = undefined;
+    }
+  }
+  private tryFocusWhenReady(deferFirst: boolean): void {
+    if (
+      this.closed ||
+      !this.context.isActive() ||
+      !this.appearedReady ||
+      !this.focusLeafReady
+    ) {
+      return;
+    }
+    this.focusPending = false;
+    this.cancelFocusRetry();
+    const attempt = (allowRetry: boolean): void => {
+      if (
+        this.closed ||
+        !this.context.isActive() ||
+        !this.focusLeafReady ||
+        this.settings.focusCommandFocus !== true ||
+        this.currentlyFocused
+      ) {
+        return;
+      }
+      this.requestViewFocus();
+      if (allowRetry && !this.currentlyFocused && !this.closed) {
+        this.focusRetryTimer = setTimeout((): void => {
+          this.focusRetryTimer = undefined;
+          attempt(false);
+        }, 16);
+      }
+    };
+    if (deferFirst) {
+      Promise.resolve().then((): void => attempt(true));
+    } else {
+      attempt(true);
+    }
+  }
   focusEvent(name: string): void {
     if (this.closed || !this.context.isActive() || this.settings.keyFocusable !== true) {
       return;
+    }
+    if (name === "focus") {
+      this.currentlyFocused = true;
+      this.focusPending = false;
+      this.cancelFocusRetry();
+    } else if (name === "blur") {
+      this.currentlyFocused = false;
     }
     this.context.viewAction({
       targetId: this.settings.targetId,
@@ -496,12 +569,15 @@ class ViewEntry {
   private viewId(): string {
     return this.settings.testId ?? `nsh-view-${this.settings.targetId}`;
   }
+  private focusId(): string {
+    return `nsh-focus-${this.settings.targetId}`;
+  }
   private viewUIContext(): UIContext {
     const id = this.viewId();
     return this.context.getUIContextFor ? this.context.getUIContextFor(id) : this.ui;
   }
   private requestViewFocus(): boolean {
-    const id = this.viewId();
+    const id = this.focusId();
     try {
       if (this.context.requestFocus) {
         return this.context.requestFocus(id);
@@ -519,11 +595,14 @@ class ViewEntry {
     }
     this.lastFocusCommandGen = gen;
     if (this.settings.focusCommandFocus === true) {
-      if (!this.appearedReady || !this.requestViewFocus()) {
+      if (!this.appearedReady || !this.focusLeafReady) {
         this.focusPending = true;
+      } else {
+        this.tryFocusWhenReady(false);
       }
     } else {
       this.focusPending = false;
+      this.cancelFocusRetry();
       try {
         this.viewUIContext().getFocusController().clearFocus();
       } catch (_) {}
@@ -648,6 +727,8 @@ class ViewEntry {
       return;
     }
     this.closed = true;
+    this.focusPending = false;
+    this.cancelFocusRetry();
     this.retirementFailure = undefined;
     quarantinedViews.add(this);
     try {

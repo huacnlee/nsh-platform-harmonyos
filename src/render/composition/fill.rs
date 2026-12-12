@@ -37,8 +37,11 @@ struct View {
     window: Option<Window>,
     size: (u32, u32),
     scale: f32,
+    render_scale: f32,
     box_size: nsh_core::Size<nsh_core::Points>,
     overflow: f32,
+    source_revision: u64,
+    reported_refusal: u64,
     shown: bool,
     dirty: bool,
     window_dirty: bool,
@@ -46,6 +49,9 @@ struct View {
     failed: bool,
 }
 impl View {
+    fn effective_scale(&self) -> f32 {
+        self.scale * super::geometry::normalized_render_scale(self.render_scale)
+    }
     /// Only live output work requests a compositor frame.
     fn needs_wake(&self) -> bool {
         !self.failed
@@ -95,24 +101,39 @@ impl View {
         key: Key,
         gpu: &TextureContext,
         precompiler: Option<&super::precompile::Precompiler>,
+        route: Option<&Dispatcher>,
     ) -> Result<bool, gles::Error> {
         if !self.install_pending_layer(key, gpu, precompiler)? {
             return Ok(false);
         }
-        let (width, height, scale) =
+        let (full_w, full_h, _) =
             super::geometry::Coverage::shader(self.box_size, self.overflow).pixels(self.scale);
+        let (render_w, render_h, _) = super::geometry::scaled_fill_target(
+            self.box_size,
+            self.overflow,
+            self.scale,
+            self.render_scale,
+        );
         let needs_redraw = self.dirty || self.window_dirty;
-        let rendered =
-            self.effects
-                .render_fill((width, height), scale, needs_redraw, self.box_size)?;
+        let rendered = self.effects.render_fill(
+            (render_w, render_h),
+            self.scale,
+            needs_redraw,
+            self.box_size,
+        )?;
         if (rendered || self.window_dirty)
             && let Some(output) = self.effects.output()
             && let Some(window) = &mut self.window
-            && !output.present(window)?
+            && !output.present_scaled(window, (full_w.max(1), full_h.max(1)))?
         {
             self.dirty = true;
             self.window_dirty = true;
             return Ok(true);
+        }
+        if let Some(route) = route {
+            for (id, revision) in self.effects.take_ready_frames() {
+                route.send(Message::ShaderFirstFrame(id, revision));
+            }
         }
         self.dirty = false;
         self.window_dirty = false;
@@ -121,10 +142,18 @@ impl View {
     }
     fn handle_render_error(&mut self, key: Key, error: &gles::Error, route: Option<&Dispatcher>) {
         log::warn!("shader fill: {error}");
+        let _ = self.effects.take_refused_frames();
         self.failed = true;
         self.dirty = false;
         self.window_dirty = false;
         if let Some(route) = route {
+            if matches!(error, gles::Error::Shader(_) | gles::Error::Driver(_))
+                && self.source_revision != 0
+                && self.reported_refusal != self.source_revision
+            {
+                self.reported_refusal = self.source_revision;
+                route.send(Message::ShaderPipelineRefused(key.id, self.source_revision));
+            }
             route.send(Message::Error(format!(
                 "shader fill node {}: {error}",
                 key.id
@@ -171,9 +200,10 @@ impl Fills {
                     return;
                 }
                 if let Some(view) = self.views.get(&key) {
+                    let render_scale = super::geometry::normalized_render_scale(layer.render_scale);
                     let (w, h, _) =
                         super::geometry::Coverage::shader(view.box_size, layer.overflow.0)
-                            .pixels(view.scale);
+                            .pixels(view.scale * render_scale);
                     let others = self
                         .views
                         .iter()
@@ -181,7 +211,7 @@ impl Fills {
                         .map(|(_, view)| {
                             let (w, h, _) =
                                 super::geometry::Coverage::shader(view.box_size, view.overflow)
-                                    .pixels(view.scale);
+                                    .pixels(view.effective_scale());
                             u64::from(w) * u64::from(h)
                         })
                         .sum::<u64>();
@@ -204,8 +234,11 @@ impl Fills {
                     window: None,
                     size: (0, 0),
                     scale: 1.0,
+                    render_scale: 1.0,
                     box_size: nsh_core::Size::default(),
                     overflow: 0.0,
+                    source_revision: 0,
+                    reported_refusal: 0,
                     shown: false,
                     dirty: true,
                     window_dirty: false,
@@ -213,6 +246,22 @@ impl Fills {
                     failed: false,
                 });
                 view.overflow = layer.overflow.0.max(0.0);
+                let next_render_scale =
+                    super::geometry::normalized_render_scale(layer.render_scale);
+                if (view.render_scale - next_render_scale).abs() > f32::EPSILON {
+                    view.render_scale = next_render_scale;
+                    if view.box_size.width.0 > 0.0 && view.box_size.height.0 > 0.0 {
+                        let (w, h, _) =
+                            super::geometry::Coverage::shader(view.box_size, view.overflow)
+                                .pixels(view.effective_scale());
+                        view.size = (w, h);
+                    }
+                    view.window_dirty = true;
+                }
+                if view.source_revision != layer.source_revision {
+                    view.source_revision = layer.source_revision;
+                    view.reported_refusal = 0;
+                }
                 view.failed = false;
                 view.warmed = false;
                 view.pending_layer = Some(layer);
@@ -239,9 +288,12 @@ impl Fills {
                     nsh_core::Points(size.width),
                     nsh_core::Points(size.height),
                 );
-                let overflow = self.views.get(&key).map_or(0.0, |view| view.overflow);
-                let (width, height, _) =
-                    super::geometry::Coverage::shader(box_size, overflow).pixels(scale);
+                let (overflow, render_scale) = self
+                    .views
+                    .get(&key)
+                    .map_or((0.0, 1.0), |view| (view.overflow, view.render_scale));
+                let (width, height, _) = super::geometry::Coverage::shader(box_size, overflow)
+                    .pixels(scale * render_scale);
                 let pixels = self
                     .views
                     .iter()
@@ -249,7 +301,7 @@ impl Fills {
                     .map(|(_, view)| {
                         let (w, h, _) =
                             super::geometry::Coverage::shader(view.box_size, view.overflow)
-                                .pixels(view.scale);
+                                .pixels(view.effective_scale());
                         u64::from(w) * u64::from(h)
                     })
                     .sum::<u64>()
@@ -327,7 +379,7 @@ impl Fills {
             if !view.needs_wake() {
                 continue;
             }
-            if let Err(error) = view.render(key, gpu, precompiler) {
+            if let Err(error) = view.render(key, gpu, precompiler, route) {
                 view.handle_render_error(key, &error, route);
             }
         }
@@ -354,7 +406,7 @@ impl Fills {
         else {
             return;
         };
-        match view.render(key, gpu, precompiler) {
+        match view.render(key, gpu, precompiler, route) {
             Ok(true) => {
                 // Mark attempted so an offscreen surface whose consumer is not yet
                 // attached never spins the idle warmup loop; `dirty`/`window_dirty`

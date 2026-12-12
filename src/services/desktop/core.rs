@@ -235,7 +235,95 @@ pub(crate) fn parse_role(name: &str) -> Option<MenuRole> {
     })
 }
 
-/// Serialized menu item crossed to `NativeDesktop.ets` as JSON.
+/// Resolves an enabled leaf action `(id, role)` along `path` in a serialized desktop popup menu.
+#[cfg_attr(not(any(test, feature = "dev")), allow(dead_code))]
+pub(crate) fn find_wire_menu_item_by_path(
+    items: &[WireMenuItem],
+    path: &[String],
+) -> Result<(u32, Option<MenuRole>), String> {
+    if path.is_empty() {
+        return Err("menu item path is empty".into());
+    }
+    let mut level = items;
+    for (idx, target) in path.iter().enumerate() {
+        let found = level
+            .iter()
+            .find(|item| item.kind != "separator" && item.enabled && item.label == *target);
+        let Some(found) = found else {
+            let labels: Vec<&str> = level
+                .iter()
+                .filter(|item| item.kind != "separator" && item.enabled)
+                .map(|item| item.label.as_str())
+                .collect();
+            return Err(format!(
+                "the menu has no item {target:?}; it shows: {}",
+                labels.join(", ")
+            ));
+        };
+        if idx + 1 < path.len() {
+            if found.kind != "submenu" || found.items.is_empty() {
+                return Err(format!("menu item {target:?} is not a submenu"));
+            }
+            level = &found.items;
+        } else {
+            if found.kind == "submenu" {
+                return Err(format!("menu item {target:?} is a submenu"));
+            }
+            let role = found.role.as_deref().and_then(parse_role);
+            return Ok((found.id, role));
+        }
+    }
+    Err("no context menu is open".into())
+}
+
+/// Parses modifier names for `keyboard.down` / `keyboard.up` (`TestStep::HoldKeys`).
+/// On HarmonyOS (`Os::Linux` on 2in1, `Os::Android` on mobile), `mod` maps to `ctrl`.
+#[cfg_attr(not(any(test, feature = "dev")), allow(dead_code))]
+pub(crate) fn parse_hold_modifiers(keys: &str) -> Result<nsh_core::keymap::Modifiers, String> {
+    let mut mods = nsh_core::keymap::Modifiers::default();
+    let mut any = false;
+    for part in keys.split('+') {
+        let name = part.trim().to_ascii_lowercase();
+        match name.as_str() {
+            "mod" | "ctrl" | "control" => mods.ctrl = true,
+            "alt" | "option" => mods.alt = true,
+            "shift" => mods.shift = true,
+            "meta" | "cmd" | "command" | "super" => mods.cmd = true,
+            other => {
+                return Err(format!(
+                    "`{other}` is no modifier key: mod, shift, alt, ctrl or meta"
+                ));
+            }
+        }
+        any = true;
+    }
+    if !any {
+        return Err("`` is no modifier key: mod, shift, alt, ctrl or meta".into());
+    }
+    Ok(mods)
+}
+
+/// Converts an Edit menu role into its standard non-macOS `Keystroke`
+/// (`Ctrl+C`, `Ctrl+X`, `Ctrl+V`, `Ctrl+A`, `Ctrl+Z`, `Ctrl+Y`), matching
+/// `Keystroke::parse("mod+...", Os::Linux)` so menu-bar and popup Edit
+/// commands evaluate focused views' `Keymap` bindings first (#4185).
+pub(crate) fn menu_role_keystroke(role: MenuRole) -> Option<Keystroke> {
+    let shortcut = role.shortcut(false)?;
+    let DesktopKey::Char(c) = shortcut.key else {
+        return None;
+    };
+    Some(Keystroke {
+        modifiers: nsh_core::keymap::Modifiers {
+            ctrl: shortcut.ctrl,
+            alt: shortcut.alt,
+            shift: shortcut.shift,
+            cmd: shortcut.meta,
+            alt_graph: false,
+        },
+        key: KeymapKey::Char(c),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WireMenuItem {
@@ -254,6 +342,8 @@ pub(crate) struct WireMenuItem {
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub destructive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<WireTrayIcon>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<WireMenuItem>,
 }
@@ -269,9 +359,45 @@ fn default_true() -> bool {
 }
 
 /// Expands inline sections, omits macOS-only menu roles, and converts menu items
-/// into the ArkTS wire format.
+/// into the ArkTS wire format without resolving image assets.
+#[cfg(test)]
 pub(crate) fn serialize_menu_items(items: &[MenuItem], labels: &MenuLabels) -> Vec<WireMenuItem> {
-    fn convert(items: &[MenuItem], labels: &MenuLabels) -> Vec<WireMenuItem> {
+    serialize_menu_items_with_icons(items, labels, &mut |_| None)
+}
+
+/// Expands inline sections, omits macOS-only menu roles, and converts menu items
+/// into the ArkTS wire format, resolving `MenuAction.icon` and `MenuItem::Submenu.icon`
+/// via `resolve_icon`.
+pub(crate) fn serialize_menu_items_with_icons(
+    items: &[MenuItem],
+    labels: &MenuLabels,
+    resolve_icon: &mut dyn FnMut(&nsh_core::ImageSource) -> Option<WireTrayIcon>,
+) -> Vec<WireMenuItem> {
+    serialize_menu_items_inner(items, labels, resolve_icon, false)
+}
+
+/// Like [`serialize_menu_items_with_icons`], but omits icons on top-level menu bar
+/// submenus (menu bar headers display their titles alone; nested submenus keep icons).
+pub(crate) fn serialize_menu_bar_items_with_icons(
+    items: &[MenuItem],
+    labels: &MenuLabels,
+    resolve_icon: &mut dyn FnMut(&nsh_core::ImageSource) -> Option<WireTrayIcon>,
+) -> Vec<WireMenuItem> {
+    serialize_menu_items_inner(items, labels, resolve_icon, true)
+}
+
+fn serialize_menu_items_inner(
+    items: &[MenuItem],
+    labels: &MenuLabels,
+    resolve_icon: &mut dyn FnMut(&nsh_core::ImageSource) -> Option<WireTrayIcon>,
+    omit_top_submenu_icons: bool,
+) -> Vec<WireMenuItem> {
+    fn convert(
+        items: &[MenuItem],
+        labels: &MenuLabels,
+        resolve_icon: &mut dyn FnMut(&nsh_core::ImageSource) -> Option<WireTrayIcon>,
+        omit_submenu_icons: bool,
+    ) -> Vec<WireMenuItem> {
         let mut out: Vec<WireMenuItem> = Vec::with_capacity(items.len());
         let mut omitted_after_last = false;
         for item in items {
@@ -288,6 +414,7 @@ pub(crate) fn serialize_menu_items(items: &[MenuItem], labels: &MenuLabels) -> V
                             shortcut: None,
                             role: None,
                             destructive: false,
+                            icon: None,
                             items: Vec::new(),
                         });
                     }
@@ -310,6 +437,7 @@ pub(crate) fn serialize_menu_items(items: &[MenuItem], labels: &MenuLabels) -> V
                         .shortcut
                         .or_else(|| action.role.and_then(|role| role.shortcut(false)))
                         .map(|s| s.label_for(Os::Linux));
+                    let icon = action.icon.as_ref().and_then(&mut *resolve_icon);
                     out.push(WireMenuItem {
                         kind: "action".into(),
                         id: action.id,
@@ -319,6 +447,7 @@ pub(crate) fn serialize_menu_items(items: &[MenuItem], labels: &MenuLabels) -> V
                         shortcut,
                         role: action.role.map(|r| role_name(r).to_owned()),
                         destructive: action.destructive,
+                        icon,
                         items: Vec::new(),
                     });
                 }
@@ -326,9 +455,15 @@ pub(crate) fn serialize_menu_items(items: &[MenuItem], labels: &MenuLabels) -> V
                     label,
                     enabled,
                     items,
+                    icon,
                     ..
                 } => {
                     omitted_after_last = false;
+                    let icon = if omit_submenu_icons {
+                        None
+                    } else {
+                        icon.as_ref().and_then(&mut *resolve_icon)
+                    };
                     out.push(WireMenuItem {
                         kind: "submenu".into(),
                         id: 0,
@@ -338,7 +473,8 @@ pub(crate) fn serialize_menu_items(items: &[MenuItem], labels: &MenuLabels) -> V
                         shortcut: None,
                         role: None,
                         destructive: false,
-                        items: convert(items, labels),
+                        icon,
+                        items: convert(items, labels, resolve_icon, false),
                     });
                 }
             }
@@ -351,7 +487,7 @@ pub(crate) fn serialize_menu_items(items: &[MenuItem], labels: &MenuLabels) -> V
         out
     }
     let expanded = MenuItem::with_inline_expanded(items);
-    convert(&expanded, labels)
+    convert(&expanded, labels, resolve_icon, omit_top_submenu_icons)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -379,20 +515,20 @@ impl From<WireBounds> for Bounds<Points> {
     }
 }
 
-/// Serialized tray icon crossed to `NativeDesktop.ets`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// Serialized tray or menu-action icon crossed to `NativeDesktop.ets`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WireTrayIcon {
-    pub format: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: std::borrow::Cow<'static, str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub white_base64: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub black_base64: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_base64: Option<String>,
 }
 
@@ -879,10 +1015,8 @@ pub(crate) fn wire_main_window_launch(
     options: &MainWindowOptions,
     kept: Option<WindowPlacement>,
 ) -> Option<WireCommand> {
-    // HarmonyOS EntryAbility renders directly in its main window rather than a
-    // hidden host window, so only minimize when the app explicitly requests
-    // `defaultVisible: false`.
-    let visible = (options.default_visible == Some(false)).then_some(false);
+    // `MainWindowOptions::default_visible` was retired in NSH 0.9.
+    let visible = None;
     let title_bar_hidden = options.attributes.frame == Some(WindowFrameStyle::None)
         || options
             .attributes
@@ -1488,6 +1622,7 @@ pub(crate) enum DesktopEvent {
     MenuClose {
         generation: u32,
     },
+    MenuWillOpen,
     MenuBarDismissed,
     GlobalShortcutRegistered {
         id: u32,
@@ -1589,6 +1724,7 @@ pub(crate) fn parse_desktop_event(kind: &str, payload: &str) -> Option<DesktopEv
             .map(|close| DesktopEvent::MenuClose {
                 generation: close.generation,
             }),
+        "menu-will-open" => Some(DesktopEvent::MenuWillOpen),
         "menu-bar-dismiss" => Some(DesktopEvent::MenuBarDismissed),
         "global-shortcut-registered" => {
             serde_json::from_str::<WireGlobalShortcutRegistered>(payload)
@@ -1925,6 +2061,7 @@ pub(crate) struct MainWindowState {
     pub(crate) minimizable: bool,
     pub(crate) maximizable: bool,
     pub(crate) closable: bool,
+    pub(crate) close_on_escape: bool,
     pub(crate) resizable: bool,
     pub(crate) frame_none: bool,
     pub(crate) title_bar_hidden: bool,
@@ -1943,6 +2080,7 @@ impl Default for MainWindowState {
             minimizable: true,
             maximizable: true,
             closable: true,
+            close_on_escape: false,
             resizable: true,
             frame_none: false,
             title_bar_hidden: false,
@@ -1970,6 +2108,9 @@ impl MainWindowState {
         }
         if let Some(closable) = attrs.closable {
             self.closable = closable;
+        }
+        if let Some(close_on_escape) = attrs.close_on_escape {
+            self.close_on_escape = close_on_escape;
         }
         if let Some(resizable) = attrs.resizable {
             self.resizable = resizable;
@@ -2205,6 +2346,7 @@ mod tests {
                 shortcut: None,
                 role: None,
                 destructive: false,
+                icon: None,
                 items: Vec::new(),
             }],
         })
@@ -2680,7 +2822,6 @@ mod tests {
         options.attributes.min_size = None;
 
         options.default_position = Some(WindowPosition::Center);
-        options.default_visible = Some(false);
         let cmd = wire_main_window_launch(&options, None).unwrap();
         let json = serde_json::to_value(cmd).unwrap();
         assert_eq!(json["op"], "applyMainWindowLaunch");
@@ -2688,7 +2829,7 @@ mod tests {
         assert_eq!(json["height"], 500.0);
         assert_eq!(json["contentSized"], true);
         assert_eq!(json["position"], "center");
-        assert_eq!(json["visible"], false);
+        assert!(json.get("visible").is_none());
 
         let mut kept = WindowPlacement::default();
         kept.bounds = Bounds::new(
@@ -3125,5 +3266,189 @@ mod tests {
             parse_desktop_event("system-quit-timeout", r#"{"token":5}"#),
             Some(DesktopEvent::SystemQuitTimeout { token: 5 })
         );
+    }
+
+    #[test]
+    fn find_wire_menu_item_by_path_resolves_nested_actions_and_reports_missing_labels() {
+        let items = vec![
+            WireMenuItem {
+                kind: "item".into(),
+                id: 10,
+                label: "Copy".into(),
+                enabled: true,
+                checked: None,
+                shortcut: None,
+                role: Some("copy".into()),
+                destructive: false,
+                icon: None,
+                items: Vec::new(),
+            },
+            WireMenuItem {
+                kind: "submenu".into(),
+                id: 0,
+                label: "Share".into(),
+                enabled: true,
+                checked: None,
+                shortcut: None,
+                role: None,
+                destructive: false,
+                icon: None,
+                items: vec![WireMenuItem {
+                    kind: "item".into(),
+                    id: 22,
+                    label: "Mail".into(),
+                    enabled: true,
+                    checked: None,
+                    shortcut: None,
+                    role: None,
+                    destructive: false,
+                    icon: None,
+                    items: Vec::new(),
+                }],
+            },
+        ];
+        assert_eq!(
+            find_wire_menu_item_by_path(&items, &["Copy".into()]),
+            Ok((10, Some(MenuRole::Copy)))
+        );
+        assert_eq!(
+            find_wire_menu_item_by_path(&items, &["Share".into(), "Mail".into()]),
+            Ok((22, None))
+        );
+        let err = find_wire_menu_item_by_path(&items, &["Missing".into()]).unwrap_err();
+        assert!(err.contains("Copy, Share"), "err={err}");
+    }
+
+    #[test]
+    fn edit_menu_role_keystrokes_match_linux_keymap_bindings_and_serialize_action_icons() {
+        for (role, keys) in [
+            (MenuRole::Copy, "mod+c"),
+            (MenuRole::Cut, "mod+x"),
+            (MenuRole::Paste, "mod+v"),
+            (MenuRole::SelectAll, "mod+a"),
+            (MenuRole::Undo, "mod+z"),
+            (MenuRole::Redo, "ctrl+y"),
+        ] {
+            let bound = Keystroke::parse(keys, Os::Linux).unwrap();
+            assert_eq!(menu_role_keystroke(role), Some(bound), "{role:?}");
+        }
+        assert_eq!(menu_role_keystroke(MenuRole::About), None);
+        assert_eq!(
+            parse_desktop_event("menu-will-open", "{}"),
+            Some(DesktopEvent::MenuWillOpen)
+        );
+
+        let mut main = MainWindowState::default();
+        assert!(!main.close_on_escape);
+        let mut attrs = WindowAttributes::default();
+        attrs.close_on_escape = Some(true);
+        main.apply_attributes(&attrs);
+        assert!(main.close_on_escape);
+
+        let items = vec![MenuItem::Action(MenuAction {
+            id: 42,
+            label: "Export".into(),
+            shortcut: None,
+            enabled: true,
+            checked: None,
+            role: None,
+            when: When::Always,
+            icon: Some(nsh_core::ImageSource {
+                uri: "asset:/icon.svg".into(),
+                size: None,
+                scales: Default::default(),
+                data: None,
+            }),
+            symbol: None,
+            destructive: false,
+        })];
+        let wire = serialize_menu_items_with_icons(&items, &MenuLabels::default(), &mut |src| {
+            Some(WireTrayIcon {
+                format: "rgba".into(),
+                width: Some(48),
+                height: Some(48),
+                white_base64: Some(src.uri.to_string()),
+                black_base64: Some(src.uri.to_string()),
+                data_base64: None,
+            })
+        });
+        assert_eq!(wire.len(), 1);
+        assert_eq!(
+            wire[0]
+                .icon
+                .as_ref()
+                .and_then(|i| i.white_base64.as_deref()),
+            Some("asset:/icon.svg")
+        );
+
+        let src = |uri: &str| {
+            Some(nsh_core::ImageSource {
+                uri: uri.into(),
+                size: None,
+                scales: Default::default(),
+                data: None,
+            })
+        };
+        let nested = vec![MenuItem::Submenu {
+            label: "File".into(),
+            enabled: true,
+            icon: src("asset:/top.svg"),
+            symbol: None,
+            inline: false,
+            items: vec![MenuItem::Submenu {
+                label: "Share".into(),
+                enabled: true,
+                icon: src("asset:/share.svg"),
+                symbol: None,
+                inline: false,
+                items: Vec::new(),
+            }],
+        }];
+        let resolve = |s: &nsh_core::ImageSource| {
+            Some(WireTrayIcon {
+                format: "rgba".into(),
+                width: Some(48),
+                height: Some(48),
+                white_base64: Some(s.uri.to_string()),
+                black_base64: Some(s.uri.to_string()),
+                data_base64: None,
+            })
+        };
+        let popup_wire =
+            serialize_menu_items_with_icons(&nested, &MenuLabels::default(), &mut |s| resolve(s));
+        assert_eq!(
+            popup_wire[0]
+                .icon
+                .as_ref()
+                .and_then(|i| i.white_base64.as_deref()),
+            Some("asset:/top.svg")
+        );
+        assert_eq!(
+            popup_wire[0].items[0]
+                .icon
+                .as_ref()
+                .and_then(|i| i.white_base64.as_deref()),
+            Some("asset:/share.svg")
+        );
+        let bar_wire =
+            serialize_menu_bar_items_with_icons(&nested, &MenuLabels::default(), &mut |s| {
+                resolve(s)
+            });
+        assert_eq!(bar_wire[0].icon, None);
+        assert_eq!(
+            bar_wire[0].items[0]
+                .icon
+                .as_ref()
+                .and_then(|i| i.white_base64.as_deref()),
+            Some("asset:/share.svg")
+        );
+
+        let held = parse_hold_modifiers("mod+shift+alt+super").unwrap();
+        assert!(held.ctrl && held.shift && held.alt && held.cmd);
+        let single = parse_hold_modifiers(" Shift ").unwrap();
+        assert!(single.shift && !single.ctrl && !single.alt && !single.cmd);
+        let bad = parse_hold_modifiers("shift+a").unwrap_err();
+        assert!(bad.contains("`a` is no modifier key"), "bad={bad}");
+        assert!(parse_hold_modifiers("").is_err());
     }
 }

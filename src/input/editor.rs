@@ -5,8 +5,8 @@ use std::{
 };
 
 use nsh_core::{
-    AutoCapitalize, EventKind, EventPayload, InputConfig, KeyboardType, PayloadValue,
-    ReturnKeyType, SubmitBehavior, TextAlign,
+    EventKind, EventPayload, InputConfig, KeyboardType, PayloadValue, ReturnKeyType,
+    SubmitBehavior, TextAlign,
 };
 use ohos_arkui_binding::{
     api::node_custom_event::NodeCustomEvent, component::attribute::ArkUICommonAttribute,
@@ -55,6 +55,19 @@ impl Input {
             owner.editor_command(EditorCommand {
                 target_id,
                 kind: "type".into(),
+                text: Some(text.to_owned()),
+                ..Default::default()
+            });
+        }
+    }
+    #[cfg(feature = "dev")]
+    pub(crate) fn test_compose(&self, text: &str) {
+        if let Some(owner) = self.owner.upgrade().filter(|_| !self.closed.get())
+            && let Some(target_id) = self.target_id()
+        {
+            owner.editor_command(EditorCommand {
+                target_id,
+                kind: "compose".into(),
                 text: Some(text.to_owned()),
                 ..Default::default()
             });
@@ -112,6 +125,48 @@ impl Input {
                 kind
             };
         self.command(command, 0, 0);
+    }
+    /// Delivers a hardware key stroke that was not consumed by keymaps or shortcuts
+    /// to this focused native input during `nsh test`.
+    #[cfg(feature = "dev")]
+    pub(crate) fn test_key_unconsumed(
+        &self,
+        key_code: u32,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        cmd: bool,
+    ) {
+        if self.closed.get() {
+            return;
+        }
+        if ctrl && !alt && !cmd {
+            match (key_code, shift) {
+                (2017, false) => self.command("select-all", 0, 0),
+                (2019, false) => self.command("copy", 0, 0),
+                (2040, false) => self.command("cut", 0, 0),
+                (2042, false) => self.command("undo", 0, 0),
+                (2042, true) => self.command("redo", 0, 0),
+                _ => {}
+            }
+            return;
+        }
+        if ctrl || alt || cmd {
+            return;
+        }
+        match key_code {
+            2054 | 2117 => {
+                let newline = (shift && self.config.borrow().multiline)
+                    || self.config.borrow().submit() == SubmitBehavior::Newline;
+                self.command(if newline { "return-newline" } else { "return" }, 0, 0);
+            }
+            2055 => self.command("backspace", 0, 0),
+            code => {
+                if let Some(ch) = printable_key_char(code, shift) {
+                    self.test_type(&ch.to_string());
+                }
+            }
+        }
     }
     #[cfg(feature = "dev")]
     pub(crate) fn test_paste(&self, content: nsh_core::PasteEvent) -> Result<()> {
@@ -282,6 +337,7 @@ impl Input {
                     event.text,
                     event.html,
                     event.files,
+                    event.pasted_files,
                     event.image,
                     event
                         .image_too_large
@@ -328,6 +384,18 @@ impl Input {
                 let composing = !event.text.is_empty();
                 if let Some(route) = owner.dispatcher.upgrade() {
                     route.keyboard.lock().unwrap().composing = composing;
+                }
+                if !self.is_ime_cursor_sink() {
+                    let shown = composing.then(|| {
+                        let base = &self.state.borrow().text;
+                        let at = nsh_core::text_edit::utf16_to_byte(base, event.start);
+                        let mut full = String::with_capacity(base.len() + event.text.len());
+                        full.push_str(&base[..at]);
+                        full.push_str(&event.text);
+                        full.push_str(&base[at..]);
+                        full
+                    });
+                    owner.control.input_composing(owner.id, shown);
                 }
                 owner.emit(
                     EventKind::CompositionChange,
@@ -383,6 +451,19 @@ impl Input {
                 owner.clear_text_selection()?;
                 owner.emit(EventKind::Focus, EventPayload::None);
             }
+            "press" => {
+                owner
+                    .control
+                    .set_input_modality(nsh_core::platform::InputModality::Pointer);
+                if owner.interaction.mask().contains(EventKind::Press) {
+                    let content = self.content.get();
+                    owner.press(
+                        EventKind::Press,
+                        content.x + event.x as f32,
+                        content.y + event.y as f32,
+                    );
+                }
+            }
             "blur" => {
                 let had_composing = if let Some(route) = owner.dispatcher.upgrade() {
                     std::mem::replace(&mut route.keyboard.lock().unwrap().composing, false)
@@ -390,6 +471,7 @@ impl Input {
                     false
                 };
                 if had_composing {
+                    owner.control.input_composing(owner.id, None);
                     owner.emit(
                         EventKind::CompositionChange,
                         EventPayload::Map(vec![
@@ -625,6 +707,11 @@ impl Input {
             let win = owner.key_window_id();
             (win != nsh_core::ROOT_ID).then_some(win)
         };
+        let (auto_correct, capitalize) = super::editor_state::resolve_input_typing_flags(&config);
+        let font_feature = super::editor_state::format_font_features(
+            config.style.font_feature_settings,
+            config.style.font_variant,
+        );
         owner.editor_update(EditorSettings {
             below_viewport: false,
             accessibility: Some(EditorAccessibility {
@@ -652,6 +739,8 @@ impl Input {
             font_size: config.style.font_size.0 as f64,
             font_weight: config.style.font_weight as u32,
             font_family: editor_font_family(config.style.font_family),
+            font_feature,
+            letter_spacing: config.style.letter_spacing.0 as f64,
             italic: config.style.italic,
             color: argb(config.style.color),
             placeholder_color: argb(config.placeholder_color.unwrap_or(config.style.color)),
@@ -665,7 +754,7 @@ impl Input {
             }),
             selection_color: argb(selection),
             editable: config.editable,
-            auto_correct: config.auto_correct,
+            auto_correct,
             report_paste: config.paste_behavior == nsh_core::PasteBehavior::Report,
             listens_paste: owner.interaction.mask().contains(EventKind::Paste),
             paste_max_size: config.paste_max_size.map(|m| m as f64),
@@ -679,12 +768,7 @@ impl Input {
                 _ => 0,
             },
             rtl: config.rtl,
-            capitalize: match config.auto_capitalize {
-                AutoCapitalize::None => 0,
-                AutoCapitalize::Words => 1,
-                AutoCapitalize::Sentences => 2,
-                AutoCapitalize::Characters => 3,
-            },
+            capitalize,
             keyboard: keyboard.to_owned(),
             enter_key: enter.to_owned(),
             blur_on_submit: config.submit() == SubmitBehavior::BlurAndSubmit,
@@ -729,6 +813,9 @@ impl Input {
             } else {
                 self.route.borrow_mut().take();
                 let _ = self.state.borrow_mut().composition(false);
+                if let Some(owner) = self.owner.upgrade() {
+                    owner.control.input_composing(owner.id, None);
+                }
                 // SDK lifecycle cleanup retires its borrowed edge before releasing its BuilderNode.
                 // Keep this target until that cleanup or a later replacement batch acknowledges it.
                 if self.state.borrow_mut().focus(false)
@@ -808,6 +895,11 @@ impl Input {
     pub(crate) fn insert_text(&self, text: String) -> Result<()> {
         self.insert_text_kind("insert", text)
     }
+    pub(crate) fn commit_composition(&self) -> Result<()> {
+        let discard_composed = u32::from(self.state.borrow().has_fresh_deferred());
+        self.command("commit-composition", discard_composed, 0);
+        Ok(())
+    }
     fn insert_text_kind(&self, kind: &str, text: String) -> Result<()> {
         if let Some(owner) = self.owner.upgrade().filter(|_| !self.closed.get())
             && let Some(target_id) = self.target_id()
@@ -815,6 +907,7 @@ impl Input {
             if let Some(route) = owner.dispatcher.upgrade() {
                 route.keyboard.lock().unwrap().composing = false;
             }
+            owner.control.input_composing(owner.id, None);
             if self.state.borrow_mut().composition(false) {
                 self.update();
             }
@@ -833,6 +926,7 @@ impl Input {
         text: String,
         html: Option<String>,
         files: Option<String>,
+        pasted_files: Option<String>,
         image: Option<String>,
         image_too_large: Option<u64>,
         _report_only: bool,
@@ -864,6 +958,7 @@ impl Input {
             text.clone(),
             html,
             files,
+            pasted_files,
             image,
             image_too_large,
             paste_max_size,
@@ -965,6 +1060,7 @@ fn build_paste_event(
     text: String,
     html: Option<String>,
     files: Option<String>,
+    pasted_files: Option<String>,
     image: Option<String>,
     image_too_large: Option<u64>,
     paste_max_size: Option<u64>,
@@ -979,6 +1075,7 @@ fn build_paste_event(
             .map(str::to_owned)
             .collect();
     }
+    super::editor_state::populate_pasted_files(&mut paste, pasted_files.as_deref(), paste_max_size);
     if let Some(image) = image {
         let encoded = image
             .strip_prefix("data:image/png;base64,")
@@ -1034,4 +1131,38 @@ fn editor_font_family(family: Option<nsh_core::FontFamily>) -> Option<String> {
     let family = family?.name();
     let list = crate::text::fonts::families(&family);
     (!list.is_empty()).then(|| list.join(","))
+}
+
+#[cfg(feature = "dev")]
+fn printable_key_char(code: u32, shift: bool) -> Option<char> {
+    let (plain, shifted) = match code {
+        2000 => ('0', ')'),
+        2001 => ('1', '!'),
+        2002 => ('2', '@'),
+        2003 => ('3', '#'),
+        2004 => ('4', '$'),
+        2005 => ('5', '%'),
+        2006 => ('6', '^'),
+        2007 => ('7', '&'),
+        2008 => ('8', '*'),
+        2009 => ('9', '('),
+        2017..=2042 => {
+            let base = (b'a' + (code - 2017) as u8) as char;
+            (base, base.to_ascii_uppercase())
+        }
+        2043 => (',', '<'),
+        2044 => ('.', '>'),
+        2050 => (' ', ' '),
+        2056 => ('`', '~'),
+        2057 => ('-', '_'),
+        2058 => ('=', '+'),
+        2059 => ('[', '{'),
+        2060 => (']', '}'),
+        2061 => ('\\', '|'),
+        2062 => (';', ':'),
+        2063 => ('\'', '"'),
+        2064 => ('/', '?'),
+        _ => return None,
+    };
+    Some(if shift { shifted } else { plain })
 }

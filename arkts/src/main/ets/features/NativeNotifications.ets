@@ -43,6 +43,9 @@ export function onNotificationWant(want: Want, context?: common.UIAbilityContext
     } else {
       enqueuePending(pendingByContext, context, name);
     }
+    try {
+      context.eventHub.emit("nsh.notificationPress");
+    } catch {}
     return;
   }
   const ability = want.abilityName ?? "";

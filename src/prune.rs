@@ -666,6 +666,7 @@ impl Plan {
         }
         if imported_has(uses, "nsh", |n| n == "gpuView") {
             features.insert("gpu");
+            features.insert("shader");
         }
 
         // Core JS API -> host capability signals.
@@ -841,7 +842,7 @@ impl Plan {
         if self.full_backend {
             return self.features.len() != before;
         }
-        if crates.shader {
+        if crates.shader || crates.gpu {
             self.features.insert("shader");
         }
         if crates.updater {
@@ -1086,6 +1087,7 @@ fn apply_rust_hints(
     }
     if hints.gpu {
         features.insert("gpu");
+        features.insert("shader");
     }
 }
 
@@ -1138,6 +1140,7 @@ fn apply_direct_keep_features(
             }
             "gpu" => {
                 features.insert("gpu");
+                features.insert("shader");
             }
             "updater" => {
                 features.insert("updater");
@@ -1680,6 +1683,7 @@ mod tests {
         let tsx_plan = Plan::from_native_use_with_keep(&uses, true, &[]);
         assert!(tsx_plan.has_gpu());
         assert!(tsx_plan.backend_features().contains(&"gpu"));
+        assert!(tsx_plan.backend_features().contains(&"shader"));
 
         let mut full_plan = Plan::full();
         assert!(!full_plan.has_gpu());
@@ -1753,6 +1757,10 @@ mod tests {
         let rust_keep_backend = Plan::for_rust_app(Some(&rust_dir), &["backend".into()]);
         assert!(rust_keep_backend.full_backend);
         assert!(rust_keep_backend.has_gpu());
+
+        let bare_keep_gpu = Plan::for_tsx_build(&bare_build, false, &[], &["gpu".into()]);
+        assert!(bare_keep_gpu.has_gpu());
+        assert!(bare_keep_gpu.backend_features().contains(&"shader"));
 
         let _ = fs::remove_dir_all(&root);
     }

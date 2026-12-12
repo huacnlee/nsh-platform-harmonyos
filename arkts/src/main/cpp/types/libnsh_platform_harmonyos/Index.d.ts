@@ -64,6 +64,7 @@ export interface EditorEvent {
   height: number
   html?: string
   files?: string
+  pastedFiles?: string
   image?: string
   imageTooLarge?: number
 }
@@ -107,6 +108,8 @@ export interface EditorSettings {
   fontSize: number
   fontWeight: number
   fontFamily?: string
+  fontFeature?: string
+  letterSpacing: number
   italic: boolean
   color: number
   placeholderColor: number
@@ -406,10 +409,21 @@ export interface SystemEvent {
   height?: number
   tooLarge?: number
   files?: string
+  pastedFiles?: string
   error?: string
   code?: string
   phase?: string
   final?: boolean
+}
+
+/** Rasterized premultiplied RGBA8888 bitmap for an inline SVG tab icon. */
+export interface TabSvgIcon {
+  /** Raster width in physical pixels. */
+  width: number
+  /** Raster height in physical pixels. */
+  height: number
+  /** Premultiplied RGBA8888 pixel bytes (`width * height * 4`). */
+  pixels: Uint8Array
 }
 
 export interface TextureInsets {
@@ -540,6 +554,8 @@ export declare function nshEditorKeyEvent(targetId: number, event: EditorKeyEven
 export declare function nshEditorPlanEdit(targetId: number, current: string, start: number, end: number, inserted: string, normalizePaste: boolean): EditorPlannedEdit
 
 export declare function nshEditorPlanReplace(targetId: number, previous: string, candidate: string): EditorPlannedEdit
+
+export declare function nshMemoryPressure(sessionId: number, level: number): void
 
 export declare function nshOpenUrlResult(sessionId: number, openId: number, opened: boolean): void
 
@@ -799,4 +815,11 @@ export declare class TabBarContext {
   change(index: number): void
   /** Supplies the tab bar's intrinsic height in vp. */
   height(height: number): void
+  /** Reports a named native event from a built-in mobile component (`open`, `select`, `close`). */
+  emit(name: string, data: any): void
+  /**
+  * Rasterizes an inline SVG document into premultiplied RGBA8888 pixels fitted
+  * inside a `max_px` square for the tab bar's 24 vp icon slot.
+  */
+  rasterizeSvg(markup: string, maxPx: number): TabSvgIcon | null
 }

@@ -1499,12 +1499,7 @@ fn stage_app_icon(icon: Option<&AppIcon>) -> anyhow::Result<StagedIcon> {
             if flat.dimensions() == (fw, fh) {
                 image::imageops::overlay(&mut flat, &fg_img, 0, 0);
             } else {
-                let resized = image::imageops::resize(
-                    &fg_img,
-                    flat.width(),
-                    flat.height(),
-                    image::imageops::FilterType::Lanczos3,
-                );
+                let resized = resize_premultiplied(&fg_img, flat.width(), flat.height());
                 image::imageops::overlay(&mut flat, &resized, 0, 0);
             }
             let start_bytes = encode_png(&flat)?;
@@ -1519,6 +1514,37 @@ fn stage_app_icon(icon: Option<&AppIcon>) -> anyhow::Result<StagedIcon> {
             })
         }
     }
+}
+
+fn resize_premultiplied(source: &image::RgbaImage, width: u32, height: u32) -> image::RgbaImage {
+    let mut premultiplied = image::DynamicImage::ImageRgba8(source.clone()).into_rgba32f();
+    for pixel in premultiplied.pixels_mut() {
+        let a = pixel[3];
+        pixel[0] *= a;
+        pixel[1] *= a;
+        pixel[2] *= a;
+    }
+    let resized = image::imageops::resize(
+        &premultiplied,
+        width,
+        height,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let mut out = image::RgbaImage::new(width, height);
+    for (src, dst) in resized.pixels().zip(out.pixels_mut()) {
+        let a = src[3].clamp(0.0, 1.0);
+        let channel = |c: f32| {
+            let v = if a > 0.0 { c / a } else { 0.0 };
+            (v.clamp(0.0, 1.0) * 255.0).round() as u8
+        };
+        *dst = image::Rgba([
+            channel(src[0]),
+            channel(src[1]),
+            channel(src[2]),
+            (a * 255.0).round() as u8,
+        ]);
+    }
+    out
 }
 
 struct StagedLaunchScreen {
@@ -5999,6 +6025,34 @@ mod tests {
         assert!(user_color.is_file());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn premultiplied_icon_resize_keeps_antialiased_white_edges_free_of_dark_fringes() {
+        let mut img = image::RgbaImage::new(256, 256);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            let (dx, dy) = (x as f32 - 127.5, y as f32 - 127.5);
+            let d = (dx * dx + dy * dy).sqrt();
+            let a = (100.0 - d).clamp(0.0, 1.0);
+            *p = image::Rgba([
+                if a > 0.0 { 255 } else { 0 },
+                if a > 0.0 { 255 } else { 0 },
+                if a > 0.0 { 255 } else { 0 },
+                (a * 255.0) as u8,
+            ]);
+        }
+        let out = resize_premultiplied(&img, 32, 32);
+        let mut edges = 0;
+        for p in out.pixels() {
+            if p[3] > 8 && p[3] < 247 {
+                edges += 1;
+                assert!(
+                    p[0] >= 250 && p[1] >= 250 && p[2] >= 250,
+                    "dark edge pixel {p:?}"
+                );
+            }
+        }
+        assert!(edges > 0);
     }
 
     #[test]

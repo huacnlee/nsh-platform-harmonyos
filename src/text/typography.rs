@@ -44,6 +44,36 @@ unsafe extern "C" {
         indents: *const f32,
     );
     fn OH_Drawing_TypographyGetLongestLineWithIndent(typography: *mut c_void) -> f64;
+    fn OH_Drawing_TypographyDidExceedMaxLines(typography: *mut c_void) -> bool;
+}
+
+fn find_end_ellipsis_cut(paragraph: &Typography, source_text: &str) -> Option<(usize, usize)> {
+    let count = paragraph.line_count();
+    if count == 0 {
+        return None;
+    }
+    let last_line = paragraph.line_metrics((count - 1) as i32)?;
+    if last_line.end_index <= last_line.start_index {
+        return None;
+    }
+    let start_byte = super::layout_geometry::utf16_to_byte(source_text, last_line.start_index);
+    let end_byte = super::layout_geometry::utf16_to_byte(source_text, last_line.end_index);
+    if end_byte <= start_byte {
+        return None;
+    }
+    let mut char_ranges = Vec::new();
+    let mut utf16 = last_line.start_index;
+    for ch in source_text[start_byte..end_byte].chars() {
+        let next = utf16 + ch.len_utf16();
+        char_ranges.push((utf16, next));
+        utf16 = next;
+    }
+    for &(c_start, c_end) in char_ranges.iter().rev() {
+        if !paragraph.range_rectangles(c_start, c_end).is_empty() {
+            return Some((last_line.start_index, c_end));
+        }
+    }
+    None
 }
 
 fn apply_paragraph_strut(style: &mut TypographyStyle, text: &AttributedText) {
@@ -139,6 +169,7 @@ pub(crate) struct NativeText {
     layout_width: f64,
     layout_size: (f32, f32),
     pub(crate) origin_y: f32,
+    pub(crate) recording_size_px: (i32, i32),
     pub(crate) drawing: Mutex<Option<TextDrawing>>,
     pub(crate) scale: f32,
     pub(crate) text: Arc<str>,
@@ -409,8 +440,17 @@ fn build_typography(
             },
         ));
         style.set_letter_spacing(span.style.letter_spacing.0 as f64);
-        for tag in span.style.font_variant.tags() {
-            style.add_font_feature(tag, 1);
+        for (tag, value) in span
+            .style
+            .font_feature_settings
+            .effective(span.style.font_variant)
+        {
+            if let Ok(tag) = std::str::from_utf8(&tag) {
+                style.add_font_feature(tag, value as i32);
+            }
+        }
+        if let Some(locale) = text.locale {
+            style.set_locale(locale.as_str());
         }
         if let Some(family) = span.style.font_family {
             let family = family.name();
@@ -833,7 +873,7 @@ impl TextEngine for OhosTextEngine {
         };
         Size::new(
             Points(line_width.ceil() as f32),
-            Points(paragraph.height().ceil() as f32),
+            Points(paragraph.height() as f32),
         )
     }
 
@@ -848,26 +888,104 @@ impl TextEngine for OhosTextEngine {
         };
         let shared = prepared.layout(self, target, false);
         let mut owned = shared.lock().expect("text paragraph");
-        let background_lines = (!prepared.backgrounds.is_empty()).then(|| owned.lines());
-        let paragraph = &mut owned.native;
-        let (mut top, mut bottom) = (0.0f32, size.height);
-        for decoration in &prepared.decorations {
-            if let Some((min, max)) = decoration.vertical_bounds(paragraph, scale) {
-                top = top.min(min);
-                bottom = bottom.max(max);
-            }
-        }
-        let padding_top = (-top * scale).ceil() / scale;
-        let width = (f64::from(size.width.max(0.0)) * f64::from(scale))
-            .ceil()
-            .min(f64::from(i32::MAX)) as i32;
-        let height = (f64::from((bottom + padding_top).max(0.0)) * f64::from(scale))
-            .ceil()
-            .min(f64::from(i32::MAX)) as i32;
-        let lines = background_lines
+        // SAFETY: `owned.native` is a live laid-out `OH_Drawing_Typography`.
+        let exceeded_max_lines =
+            unsafe { OH_Drawing_TypographyDidExceedMaxLines(owned.native.as_ptr().cast()) };
+        let mut trimmed_paint = if exceeded_max_lines
+            && prepared.source.max_lines > 0
+            && prepared.source.ellipsize == nsh_core::EllipsizeMode::Tail
+        {
+            find_end_ellipsis_cut(&owned.native, &prepared.source.text)
+                .and_then(|(line_start, cut)| {
+                    super::layout_geometry::trim_end_ellipsis_source(
+                        &prepared.source,
+                        line_start,
+                        cut,
+                    )
+                })
+                .map(|trimmed| {
+                    let (mut typo, bgs, decos) = build_typography(
+                        &trimmed,
+                        &prepared.alignments,
+                        &prepared.options,
+                        &self.fonts,
+                    );
+                    typo.layout(target);
+                    (typo, bgs, decos)
+                })
+        } else {
+            None
+        };
+        let base_lines = (!prepared.backgrounds.is_empty()).then(|| owned.lines());
+        let lines = base_lines
             .as_ref()
             .map_or_else(OnceLock::new, |lines| OnceLock::from(lines.clone()));
-        let can_select = width > 0
+        let (paint_paragraph, paint_backgrounds, paint_decorations, paint_bg_lines) =
+            if let Some((typo, bgs, decos)) = &mut trimmed_paint {
+                let bg_lines = (!bgs.is_empty()).then(|| {
+                    let text_lines = typo.text_lines();
+                    (0..typo.line_count().min(i32::MAX as usize))
+                        .filter_map(|index| {
+                            let line = typo.line_metrics(index as i32)?;
+                            let trailing = text_lines
+                                .get(index)
+                                .map_or(0.0, |l| l.trailing_space_width().max(0.0));
+                            Some(RawLine {
+                                start: line.start_index as u32,
+                                end: line.end_index as u32,
+                                x: Points(line.x as f32),
+                                y: Points(line.y as f32),
+                                width: Points((line.width + trailing) as f32),
+                                height: Points(line.height as f32),
+                                ascender: Points(line.ascender as f32),
+                                descender: Points(line.descender as f32),
+                                cap_height: Points(line.cap_height as f32),
+                                x_height: Points(line.x_height as f32),
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                });
+                (typo, bgs.as_slice(), decos.as_slice(), bg_lines)
+            } else {
+                (
+                    &mut owned.native,
+                    prepared.backgrounds.as_slice(),
+                    prepared.decorations.as_slice(),
+                    base_lines,
+                )
+            };
+        let (mut deco_top, mut deco_bottom) = (0.0f32, size.height);
+        for decoration in paint_decorations {
+            if let Some((min, max)) = decoration.vertical_bounds(paint_paragraph, scale) {
+                deco_top = deco_top.min(min);
+                deco_bottom = deco_bottom.max(max);
+            }
+        }
+        let max_font_size = prepared
+            .source
+            .spans
+            .iter()
+            .map(|s| s.style.font_size.0)
+            .fold(0.0f32, f32::max);
+        let rec_box = super::layout_geometry::compute_recording_box(
+            size.width,
+            size.height,
+            paint_paragraph.height() as f32,
+            longest_line(paint_paragraph, prepared.options.indent) as f32,
+            max_font_size,
+            deco_top,
+            deco_bottom,
+            prepared.source.max_lines,
+            prepared.source.ellipsize,
+            exceeded_max_lines,
+            scale,
+        );
+        let padding_top = rec_box.padding_top_pt;
+        let width = rec_box.width_px;
+        let height = rec_box.height_px;
+        let can_select = size.width > 0.0
+            && size.height > 0.0
+            && width > 0
             && height > 0
             && prepared
                 .selectable
@@ -883,7 +1001,8 @@ impl TextEngine for OhosTextEngine {
             options: prepared.options,
             layout_width: target,
             layout_size: (size.width, size.height),
-            origin_y: -padding_top,
+            origin_y: rec_box.origin_y_pt,
+            recording_size_px: (width, height),
             drawing: Mutex::new(None),
             scale,
             text: prepared.text.clone(),
@@ -902,13 +1021,13 @@ impl TextEngine for OhosTextEngine {
                 .map(|link| {
                     (
                         *link,
-                        paragraph.range_rectangles(link.start as usize, link.end as usize),
+                        paint_paragraph.range_rectangles(link.start as usize, link.end as usize),
                     )
                 })
                 .collect();
         }
         if prepared.has_attachments {
-            raster.attachments = paragraph
+            raster.attachments = paint_paragraph
                 .placeholder_rectangles()
                 .into_iter()
                 .enumerate()
@@ -925,40 +1044,42 @@ impl TextEngine for OhosTextEngine {
                 .collect();
         }
         if width > 0 && height > 0 {
-            let needs_clip = prepared.no_wrap
-                || longest_line(paragraph, prepared.options.indent) > f64::from(size.width) + 0.5
-                || paragraph.height() > f64::from(bottom) + 0.5;
+            let clip_rect = if rec_box.clip_width_px.is_some() || rec_box.clip_bottom_px.is_some() {
+                Some(ohos_drawing_binding::Rect::new(
+                    0.0,
+                    0.0,
+                    rec_box.clip_width_px.unwrap_or(width) as f32,
+                    rec_box.clip_bottom_px.unwrap_or(height) as f32,
+                ))
+            } else {
+                None
+            };
             // Record span background boxes separately so SrcIn text color
             // transitions never turn background highlights into solid blocks.
-            let recorded_backgrounds = if !prepared.backgrounds.is_empty() {
+            let recorded_backgrounds = if !paint_backgrounds.is_empty() {
                 match ohos_drawing_binding::Recording::new(width, height) {
                     Ok(bg_recording) => {
                         let bg_canvas = bg_recording.canvas();
                         bg_canvas.save();
-                        if needs_clip {
+                        if let Some(clip) = &clip_rect {
                             bg_canvas.clip_rect(
-                                &ohos_drawing_binding::Rect::new(
-                                    0.0,
-                                    0.0,
-                                    width as f32,
-                                    height as f32,
-                                ),
+                                clip,
                                 ohos_drawing_binding::ClipOperation::Intersect,
                                 false,
                             );
                         }
                         bg_canvas.scale(scale, scale);
                         bg_canvas.translate(0.0, padding_top);
-                        for line in background_lines.as_ref().expect("background line geometry") {
+                        for line in paint_bg_lines.as_ref().expect("background line geometry") {
                             let baseline = (line.y + line.ascender).0;
                             let mut raw_pieces = Vec::new();
-                            for &(span_start, span_end, bg) in &prepared.backgrounds {
+                            for &(span_start, span_end, bg) in paint_backgrounds {
                                 let start = span_start.max(line.start) as usize;
                                 let end = span_end.min(line.end) as usize;
                                 if start >= end {
                                     continue;
                                 }
-                                for rect in paragraph.range_rectangles(start, end) {
+                                for rect in paint_paragraph.range_rectangles(start, end) {
                                     let width = rect[2] - rect[0];
                                     if width <= 0.0 {
                                         continue;
@@ -1048,18 +1169,20 @@ impl TextEngine for OhosTextEngine {
             };
             let canvas = recording.canvas();
             canvas.save();
-            if needs_clip {
-                canvas.clip_rect(
-                    &ohos_drawing_binding::Rect::new(0.0, 0.0, width as f32, height as f32),
-                    ohos_drawing_binding::ClipOperation::Intersect,
-                    false,
-                );
+            if let Some(clip) = &clip_rect {
+                canvas.clip_rect(clip, ohos_drawing_binding::ClipOperation::Intersect, false);
             }
             canvas.scale(scale, scale);
             canvas.translate(0.0, padding_top);
-            paragraph.paint(canvas, 0.0, 0.0);
-            for decoration in &prepared.decorations {
-                decoration.draw(canvas, paragraph, scale, size.width);
+            paint_paragraph.paint(canvas, 0.0, 0.0);
+            for decoration in paint_decorations {
+                decoration.draw(
+                    canvas,
+                    paint_paragraph,
+                    scale,
+                    size.width
+                        .max(longest_line(paint_paragraph, prepared.options.indent) as f32),
+                );
             }
             canvas.restore();
             let first_color = prepared.source.spans.first().map(|s| s.style.color);

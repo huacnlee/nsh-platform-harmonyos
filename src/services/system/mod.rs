@@ -376,6 +376,7 @@ impl System {
             let text = value.text.unwrap_or_default();
             let html = value.html.filter(|s| !s.is_empty());
             let files = value.files.filter(|s| !s.is_empty());
+            let pasted_files = value.pasted_files.filter(|s| !s.is_empty());
             let image = value.uri.filter(|s| !s.is_empty());
             let image_too_large = value
                 .too_large
@@ -384,6 +385,7 @@ impl System {
             if !text.is_empty()
                 || html.is_some()
                 || files.is_some()
+                || pasted_files.is_some()
                 || image.is_some()
                 || image_too_large.is_some()
             {
@@ -392,6 +394,7 @@ impl System {
                     text,
                     html,
                     files,
+                    pasted_files,
                     image,
                     image_too_large,
                     report_only,
@@ -505,6 +508,7 @@ pub(crate) struct SystemEvent {
     pub height: Option<f64>,
     pub too_large: Option<f64>,
     pub files: Option<String>,
+    pub pasted_files: Option<String>,
     pub error: Option<String>,
     pub code: Option<String>,
     pub phase: Option<String>,
