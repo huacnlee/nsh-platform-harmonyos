@@ -40,6 +40,46 @@ pub(crate) enum IconBackground {
     Color([u8; 4]),
 }
 
+/// One value for both light and dark appearances, or one for each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Themed<T> {
+    Both(T),
+    Each { light: T, dark: T },
+}
+
+impl<T> Themed<T> {
+    fn light(&self) -> &T {
+        match self {
+            Self::Both(v) => v,
+            Self::Each { light, .. } => light,
+        }
+    }
+
+    fn dark(&self) -> &T {
+        match self {
+            Self::Both(v) => v,
+            Self::Each { dark, .. } => dark,
+        }
+    }
+
+    fn dark_if_separate(&self) -> Option<&T> {
+        match self {
+            Self::Both(_) => None,
+            Self::Each { dark, .. } => Some(dark),
+        }
+    }
+}
+
+/// HarmonyOS launch screen configuration from `nsh.json` `"harmonyos.launchScreen"`,
+/// aligned with `ios.launchScreen` and `android.launchScreen`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct LaunchScreen {
+    /// Window background color (`#RRGGBB`, `#RRGGBBAA`, or `{ light, dark }`).
+    pub(crate) background: Option<Themed<[u8; 4]>>,
+    /// Centered start window PNG (`path.png` or `{ light, dark }`).
+    pub(crate) image: Option<Themed<PathBuf>>,
+}
+
 /// App icon configuration resolved from `nsh.json` `"icon"`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AppIcon {
@@ -65,6 +105,8 @@ pub(crate) struct AppConfig {
     pub(crate) build: u64,
     /// `"icon"`: a single PNG or HarmonyOS `{ foreground, background }` layered icon.
     pub(crate) icon: Option<AppIcon>,
+    /// `"harmonyos.launchScreen"`: custom start window background color and/or icon image.
+    pub(crate) launch_screen: Option<LaunchScreen>,
     /// `"schemes"`: URL schemes that open the app (`myapp://...`).
     pub(crate) schemes: Vec<String>,
     /// `"links"`: verified HTTPS domains and paths that open the app (`https://...`).
@@ -191,6 +233,113 @@ fn parse_hex_rgba(raw: &str) -> Option<[u8; 4]> {
         }
         _ => None,
     }
+}
+
+fn format_harmony_color(rgba: [u8; 4]) -> String {
+    let [r, g, b, a] = rgba;
+    if a == 255 {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    } else {
+        // HarmonyOS color.json uses `#AARRGGBB` for 8-digit hex colors, whereas CSS / nsh.json uses `#RRGGBBAA`.
+        format!("#{a:02x}{r:02x}{g:02x}{b:02x}")
+    }
+}
+
+fn parse_themed_value<T>(
+    value: &Value,
+    field: &str,
+    nsh_json: &Path,
+    mut parse_one: impl FnMut(&str, &str) -> anyhow::Result<T>,
+) -> anyhow::Result<Themed<T>> {
+    if let Some(s) = value.as_str() {
+        return Ok(Themed::Both(parse_one(s, field)?));
+    }
+    let obj = value.as_object().with_context(|| {
+        format!(
+            "{}: `{field}` must be a string or `{{ light, dark }}` object",
+            nsh_json.display()
+        )
+    })?;
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "light" | "dark") {
+            bail!(
+                "{}: `{field}` only accepts `light` and `dark`, got `{key}`",
+                nsh_json.display()
+            );
+        }
+    }
+    let light_raw = obj
+        .get("light")
+        .and_then(Value::as_str)
+        .with_context(|| format!("{}: `{field}.light` must be a string", nsh_json.display()))?;
+    let dark_raw = obj
+        .get("dark")
+        .and_then(Value::as_str)
+        .with_context(|| format!("{}: `{field}.dark` must be a string", nsh_json.display()))?;
+    Ok(Themed::Each {
+        light: parse_one(light_raw, &format!("{field}.light"))?,
+        dark: parse_one(dark_raw, &format!("{field}.dark"))?,
+    })
+}
+
+fn parse_launch_screen(app: &Path, json: &Value) -> anyhow::Result<Option<LaunchScreen>> {
+    let Some(raw) = json
+        .pointer("/harmonyos/launchScreen")
+        .filter(|v| !v.is_null())
+    else {
+        return Ok(None);
+    };
+    let nsh_json = app.join("nsh.json");
+    let obj = raw.as_object().with_context(|| {
+        format!(
+            "{}: `harmonyos.launchScreen` must be an object",
+            nsh_json.display()
+        )
+    })?;
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "background" | "image") {
+            bail!(
+                "{}: unknown key `harmonyos.launchScreen.{key}` (expected `background` or `image`)",
+                nsh_json.display()
+            );
+        }
+    }
+    let background = match obj.get("background").filter(|v| !v.is_null()) {
+        Some(val) => Some(parse_themed_value(
+            val,
+            "harmonyos.launchScreen.background",
+            &nsh_json,
+            |raw_hex, field| {
+                parse_hex_rgba(raw_hex).with_context(|| {
+                    format!(
+                        "{}: `{field}` (`{raw_hex}`) must be `#RRGGBB` or `#RRGGBBAA`",
+                        nsh_json.display()
+                    )
+                })
+            },
+        )?),
+        None => None,
+    };
+    let image = match obj.get("image").filter(|v| !v.is_null()) {
+        Some(val) => Some(parse_themed_value(
+            val,
+            "harmonyos.launchScreen.image",
+            &nsh_json,
+            |raw_path, field| {
+                png_icon_path(app, raw_path).with_context(|| {
+                    format!(
+                        "{}: `{field}` (`{raw_path}`) must be a `.png` file",
+                        nsh_json.display()
+                    )
+                })
+            },
+        )?),
+        None => None,
+    };
+    if background.is_none() && image.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(LaunchScreen { background, image }))
 }
 
 fn parse_app_icon(app: &Path, raw: Option<&Value>) -> anyhow::Result<Option<AppIcon>> {
@@ -320,6 +469,7 @@ impl AppConfig {
             ),
         };
         let icon = parse_app_icon(app, json.get("icon"))?;
+        let launch_screen = parse_launch_screen(app, json)?;
         let harmonyos = HarmonyMeta::from_app_json(app, json)?;
         let name = json["name"]
             .as_str()
@@ -342,6 +492,7 @@ impl AppConfig {
             version,
             build,
             icon,
+            launch_screen,
             schemes,
             links,
             file_types,
@@ -1396,6 +1547,89 @@ fn resize_premultiplied(source: &image::RgbaImage, width: u32, height: u32) -> i
     out
 }
 
+struct StagedLaunchScreen {
+    start_window_icon_ref: &'static str,
+    base_background: String,
+    dark_background: Option<String>,
+    base_icon: Option<Vec<u8>>,
+    dark_icon: Option<Vec<u8>>,
+}
+
+fn read_validated_png(path: &Path, label: &str) -> anyhow::Result<Vec<u8>> {
+    let bytes = fs::read(path).with_context(|| format!("reading {label} {}", path.display()))?;
+    let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+        .with_context(|| format!("decoding {label} {} as PNG", path.display()))?;
+    if img.width() == 0 || img.height() == 0 {
+        bail!("{label} {} has zero dimensions", path.display());
+    }
+    Ok(bytes)
+}
+
+fn stage_launch_screen(
+    screen: Option<&LaunchScreen>,
+    appearance: Option<&str>,
+) -> anyhow::Result<StagedLaunchScreen> {
+    let (light_bg, dark_bg) = match screen.and_then(|s| s.background.as_ref()) {
+        Some(bg) => (
+            format_harmony_color(*bg.light()),
+            format_harmony_color(*bg.dark()),
+        ),
+        None => ("#ffffff".to_owned(), "#000000".to_owned()),
+    };
+    let (base_background, dark_background) = match appearance {
+        Some("dark") => (dark_bg.clone(), Some(dark_bg)),
+        Some("light") => (light_bg, None),
+        _ => (light_bg, Some(dark_bg)),
+    };
+
+    let Some(img) = screen.and_then(|s| s.image.as_ref()) else {
+        return Ok(StagedLaunchScreen {
+            start_window_icon_ref: "$media:app_icon",
+            base_background,
+            dark_background,
+            base_icon: None,
+            dark_icon: None,
+        });
+    };
+
+    let (base_icon, dark_icon) = match appearance {
+        Some("dark") => (
+            Some(read_validated_png(
+                img.dark(),
+                "harmonyos.launchScreen.image",
+            )?),
+            None,
+        ),
+        Some("light") => (
+            Some(read_validated_png(
+                img.light(),
+                "harmonyos.launchScreen.image",
+            )?),
+            None,
+        ),
+        _ => {
+            let light_bytes =
+                read_validated_png(img.light(), "harmonyos.launchScreen.image.light")?;
+            let dark_bytes = match img.dark_if_separate() {
+                Some(dark_path) if dark_path != img.light() => Some(read_validated_png(
+                    dark_path,
+                    "harmonyos.launchScreen.image.dark",
+                )?),
+                _ => None,
+            };
+            (Some(light_bytes), dark_bytes)
+        }
+    };
+
+    Ok(StagedLaunchScreen {
+        start_window_icon_ref: "$media:start_window_icon",
+        base_background,
+        dark_background,
+        base_icon,
+        dark_icon,
+    })
+}
+
 fn build_abilities(
     bundle_id: &str,
     schemes: &[String],
@@ -1403,6 +1637,7 @@ fn build_abilities(
     file_types: &[nsh_core::file_type::FileType],
     harmonyos: &HarmonyMeta,
     app_icon_ref: &str,
+    start_window_icon_ref: &str,
 ) -> anyhow::Result<(String, FileTypeArtifacts)> {
     let (skills, file_artifacts) = ability_skills_value(bundle_id, schemes, links, file_types)?;
     let mut entry = json!({
@@ -1410,7 +1645,7 @@ fn build_abilities(
         "srcEntry": "./ets/entryability/EntryAbility.ets",
         "icon": app_icon_ref,
         "label": "$string:app_name",
-        "startWindowIcon": "$media:app_icon",
+        "startWindowIcon": start_window_icon_ref,
         "startWindowBackground": "$color:start_window_background",
         "exported": true,
         "skills": skills,
@@ -1426,7 +1661,7 @@ fn build_abilities(
         obj.entry("label".to_owned())
             .or_insert_with(|| Value::String("$string:app_name".to_owned()));
         obj.entry("startWindowIcon".to_owned())
-            .or_insert_with(|| Value::String("$media:app_icon".to_owned()));
+            .or_insert_with(|| Value::String(start_window_icon_ref.to_owned()));
         obj.entry("startWindowBackground".to_owned())
             .or_insert_with(|| Value::String("$color:start_window_background".to_owned()));
         abilities.push(Value::Object(obj));
@@ -1801,6 +2036,8 @@ pub(crate) fn write(
     let profile_path = out.join("build-profile.json5");
     let preserved_signing = read_preserved_signing(&profile_path, "default")?;
     let staged_icon = stage_app_icon(config.icon.as_ref())?;
+    let staged_launch =
+        stage_launch_screen(config.launch_screen.as_ref(), config.appearance.as_deref())?;
     let (abilities, file_artifacts) = build_abilities(
         &config.id,
         &config.schemes,
@@ -1808,6 +2045,7 @@ pub(crate) fn write(
         &config.file_types,
         &config.harmonyos,
         staged_icon.app_icon_ref,
+        staged_launch.start_window_icon_ref,
     )?;
     validate_ohpm_dependencies(&config.harmonyos)?;
     validate_platform_providers(&config.harmonyos)?;
@@ -1880,6 +2118,22 @@ pub(crate) fn write(
         fs::remove_file(&stale_entry_strings)
             .with_context(|| format!("removing {}", stale_entry_strings.display()))?;
     }
+    let stale_launch_icon = join_all(
+        out,
+        [
+            "entry",
+            "src",
+            "main",
+            "resources",
+            "base",
+            "media",
+            "start_window_icon.png",
+        ],
+    );
+    if stale_launch_icon.exists() {
+        fs::remove_file(&stale_launch_icon)
+            .with_context(|| format!("removing {}", stale_launch_icon.display()))?;
+    }
     cleanup_stale_ability_sources(
         out,
         &prev_managed.ability_sources,
@@ -1907,11 +2161,7 @@ pub(crate) fn write(
         "bundle.js"
     };
 
-    let start_window_background = if config.appearance.as_deref() == Some("dark") {
-        "#000000"
-    } else {
-        "#ffffff"
-    };
+    let start_window_background = &staged_launch.base_background;
     let web_view_import = if uses_webview {
         ", prepareWebEngine"
     } else {
@@ -1994,7 +2244,7 @@ pub(crate) fn write(
         );
         write_file(&target, content.as_bytes())?;
     }
-    if config.appearance.as_deref() != Some("light") {
+    if let Some(dark_bg) = &staged_launch.dark_background {
         let dark_color = join_all(
             out,
             [
@@ -2007,10 +2257,41 @@ pub(crate) fn write(
                 "color.json",
             ],
         );
-        write_file(
-            &dark_color,
-            b"{\n  \"color\": [\n    {\n      \"name\": \"start_window_background\",\n      \"value\": \"#000000\"\n    }\n  ]\n}\n",
-        )?;
+        let dark_json = format!(
+            "{{\n  \"color\": [\n    {{\n      \"name\": \"start_window_background\",\n      \"value\": \"{}\"\n    }}\n  ]\n}}\n",
+            json_text(dark_bg)
+        );
+        write_file(&dark_color, dark_json.as_bytes())?;
+    }
+    if let Some(base_icon) = &staged_launch.base_icon {
+        let target = join_all(
+            out,
+            [
+                "entry",
+                "src",
+                "main",
+                "resources",
+                "base",
+                "media",
+                "start_window_icon.png",
+            ],
+        );
+        write_file(&target, base_icon)?;
+    }
+    if let Some(dark_icon) = &staged_launch.dark_icon {
+        let target = join_all(
+            out,
+            [
+                "entry",
+                "src",
+                "main",
+                "resources",
+                "dark",
+                "media",
+                "start_window_icon.png",
+            ],
+        );
+        write_file(&target, dark_icon)?;
     }
     if let Some(stage_ets) = ability_stage_source {
         let stage_path = join_all(
@@ -5772,5 +6053,246 @@ mod tests {
             }
         }
         assert!(edges > 0);
+    }
+
+    #[test]
+    fn harmonyos_launch_screen_stages_themed_colors_and_icons_and_prunes_stale() {
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-ohos-launch-screen-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let app_dir = dir.join("app");
+        let assets = app_dir.join("assets");
+        fs::create_dir_all(&assets).unwrap();
+
+        let make_png = |rgba: [u8; 4]| {
+            let img = image::RgbaImage::from_pixel(32, 32, image::Rgba(rgba));
+            encode_png(&img).unwrap()
+        };
+        fs::write(
+            assets.join("launch-light.png"),
+            make_png([229, 62, 56, 255]),
+        )
+        .unwrap();
+        fs::write(
+            assets.join("launch-dark.png"),
+            make_png([250, 88, 106, 255]),
+        )
+        .unwrap();
+
+        let lib = dir.join("libnsh_platform_harmonyos.so");
+        fs::write(&lib, b"fake").unwrap();
+        let build = dir.join("build");
+        fs::create_dir_all(&build).unwrap();
+        fs::write(build.join("bundle.js"), b"").unwrap();
+        let out = dir.join("out");
+        let contents = Contents {
+            library: &lib,
+            build: &build,
+            arch: Arch::Arm64,
+            runtime_os: RuntimeOs::HarmonyOs,
+            compile_api: MIN_API,
+            min_api: ApiLevel::Api20,
+            host_features: HostFeatures::none(),
+            release: false,
+        };
+
+        // 1. Themed light + dark background (including #RRGGBBAA -> #AARRGGBB) and light/dark images.
+        let cfg = AppConfig::from_json(
+            &app_dir,
+            &json!({
+                "name": "Music",
+                "id": "com.example.music",
+                "appearance": "system",
+                "harmonyos": {
+                    "launchScreen": {
+                        "background": {
+                            "light": "#F8F8FA",
+                            "dark": "#141416E6"
+                        },
+                        "image": {
+                            "light": "assets/launch-light.png",
+                            "dark": "assets/launch-dark.png"
+                        }
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        write(&out, &cfg, &contents).unwrap();
+
+        let module_json: Value = json5::from_str(
+            &fs::read_to_string(join_all(&out, ["entry", "src", "main", "module.json5"])).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            module_json["module"]["abilities"][0]["startWindowIcon"],
+            "$media:start_window_icon"
+        );
+        assert_eq!(
+            module_json["module"]["abilities"][0]["startWindowBackground"],
+            "$color:start_window_background"
+        );
+
+        let base_color: Value = serde_json::from_str(
+            &fs::read_to_string(join_all(
+                &out,
+                [
+                    "entry",
+                    "src",
+                    "main",
+                    "resources",
+                    "base",
+                    "element",
+                    "color.json",
+                ],
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(base_color["color"][0]["value"], "#f8f8fa");
+
+        let dark_color: Value = serde_json::from_str(
+            &fs::read_to_string(join_all(
+                &out,
+                [
+                    "entry",
+                    "src",
+                    "main",
+                    "resources",
+                    "dark",
+                    "element",
+                    "color.json",
+                ],
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dark_color["color"][0]["value"], "#e6141416");
+
+        let base_icon_path = join_all(
+            &out,
+            [
+                "entry",
+                "src",
+                "main",
+                "resources",
+                "base",
+                "media",
+                "start_window_icon.png",
+            ],
+        );
+        let dark_icon_path = join_all(
+            &out,
+            [
+                "entry",
+                "src",
+                "main",
+                "resources",
+                "dark",
+                "media",
+                "start_window_icon.png",
+            ],
+        );
+        assert!(base_icon_path.is_file());
+        assert!(dark_icon_path.is_file());
+        assert_eq!(
+            image::open(&base_icon_path)
+                .unwrap()
+                .into_rgba8()
+                .get_pixel(0, 0)
+                .0,
+            [229, 62, 56, 255]
+        );
+        assert_eq!(
+            image::open(&dark_icon_path)
+                .unwrap()
+                .into_rgba8()
+                .get_pixel(0, 0)
+                .0,
+            [250, 88, 106, 255]
+        );
+
+        // 2. Fixed light appearance skips dark resources cleanly.
+        let light_only = AppConfig::from_json(
+            &app_dir,
+            &json!({
+                "name": "Music",
+                "id": "com.example.music",
+                "appearance": "light",
+                "harmonyos": {
+                    "launchScreen": {
+                        "background": "#F8F8FA",
+                        "image": "assets/launch-light.png"
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        write(&out, &light_only, &contents).unwrap();
+        assert!(base_icon_path.is_file());
+        assert!(!dark_icon_path.exists());
+        assert!(
+            !join_all(
+                &out,
+                [
+                    "entry",
+                    "src",
+                    "main",
+                    "resources",
+                    "dark",
+                    "element",
+                    "color.json"
+                ]
+            )
+            .exists()
+        );
+
+        // 3. Removing launchScreen prunes stale start_window_icon.png and reverts to $media:app_icon.
+        let plain = AppConfig::from_json(
+            &app_dir,
+            &json!({
+                "name": "Music",
+                "id": "com.example.music"
+            }),
+        )
+        .unwrap();
+        write(&out, &plain, &contents).unwrap();
+        let plain_mod: Value = json5::from_str(
+            &fs::read_to_string(join_all(&out, ["entry", "src", "main", "module.json5"])).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            plain_mod["module"]["abilities"][0]["startWindowIcon"],
+            "$media:app_icon"
+        );
+        assert!(!base_icon_path.exists());
+
+        // 4. Invalid color or unknown key is rejected cleanly.
+        assert!(
+            AppConfig::from_json(
+                &app_dir,
+                &json!({
+                    "name": "Music",
+                    "id": "com.example.music",
+                    "harmonyos": { "launchScreen": { "background": "white" } }
+                }),
+            )
+            .is_err()
+        );
+        assert!(
+            AppConfig::from_json(
+                &app_dir,
+                &json!({
+                    "name": "Music",
+                    "id": "com.example.music",
+                    "harmonyos": { "launchScreen": { "unknown": true } }
+                }),
+            )
+            .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
