@@ -543,7 +543,7 @@ export declare function nshAttachSubWindow(sessionId: number, windowId: number, 
 
 export declare function nshCloseSession(sessionId: number): void
 
-export declare function nshCreateSession(init: HostInit, platformWindowId: number, resourceManager: object, applyBatch: (batch: Batch) => void, onCommand: (command: HostCommand) => void, tabBar: (context: TabBarContext) => object, frameFactory: (callbacks: { frame(timestamp: number): boolean }) => (request: object) => void): number
+export declare function nshCreateSession(init: HostInit, platformWindowId: number, resourceManager: object, applyBatch: (batch: Batch) => void, onCommand: (command: HostCommand) => void, tabBar: (context: TabBarContext) => object, frameFactory: (callbacks: { frame(timestamp: number): boolean }) => (request: object) => void, queryWindowDisplayId?: (platformWindowId: number) => number | undefined): number
 
 export declare function nshDesktopEvent(sessionId: number, kind: string, payload: string): void
 

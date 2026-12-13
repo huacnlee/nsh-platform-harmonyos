@@ -404,7 +404,7 @@ struct TabBarItemView {
           .colorFilter(colorFilterForArgb(this.currentArgb()));
       } else {
         SymbolGlyph(symbolResource(this.currentSymbol()!))
-          .fontSize(24)
+          .fontSize("24vp")
           .fontColor([this.currentIconColor()]);
       }
     }
@@ -416,7 +416,7 @@ struct TabBarItemView {
       this.itemIcon();
     } else {
       Text(this.item.title)
-        .fontSize(12)
+        .fontSize($r("sys.float.Caption_L"))
         .fontWeight(this.isSelected() ? FontWeight.Medium : FontWeight.Regular)
         .fontColor(this.currentFontColor())
         .maxLines(1)
@@ -443,8 +443,8 @@ struct TabBarItemView {
                   badgeColor: $r("sys.color.warning"),
                 }
               : {
-                  badgeSize: 15,
-                  fontSize: 9,
+                  badgeSize: 16,
+                  fontSize: 10,
                   fontWeight: FontWeight.Medium,
                   color: $r("sys.color.font_on_primary"),
                   badgeColor: $r("sys.color.warning"),
@@ -457,7 +457,7 @@ struct TabBarItemView {
       }
       if (this.hasIcon() || this.item.badge === undefined) {
         Text(this.item.title)
-          .fontSize(this.hasIcon() ? 10 : 12)
+          .fontSize(this.hasIcon() ? $r("sys.float.Caption_M") : $r("sys.float.Caption_L"))
           .fontWeight(this.isSelected() ? FontWeight.Medium : FontWeight.Regular)
           .fontColor(this.currentFontColor())
           .maxLines(1)
@@ -608,38 +608,7 @@ export class NativeTabBar {
     return 72;
   }
   private rasterizeSvg(markup: string): image.PixelMap | undefined {
-    const existing = this.svgCache.get(markup);
-    if (existing !== undefined) {
-      return existing ?? undefined;
-    }
-    if (!this.context.rasterizeSvg) {
-      this.svgCache.set(markup, null);
-      return undefined;
-    }
-    try {
-      const raster = this.context.rasterizeSvg(markup, this.iconPixelSize());
-      if (!raster || raster.width <= 0 || raster.height <= 0 || raster.pixels.byteLength === 0) {
-        this.svgCache.set(markup, null);
-        return undefined;
-      }
-      const buffer = raster.pixels.buffer.slice(
-        raster.pixels.byteOffset,
-        raster.pixels.byteOffset + raster.pixels.byteLength,
-      );
-      const opts: image.InitializationOptions = {
-        size: { width: raster.width, height: raster.height },
-        srcPixelFormat: image.PixelMapFormat.RGBA_8888,
-        pixelFormat: image.PixelMapFormat.RGBA_8888,
-        alphaType: image.AlphaType.PREMUL,
-      };
-      const pixelMap = image.createPixelMapSync(buffer, opts);
-      this.svgCache.set(markup, pixelMap);
-      return pixelMap;
-    } catch (error) {
-      console.warn(`[NSH] tab bar SVG rasterization failed: ${String(error)}`);
-      this.svgCache.set(markup, null);
-      return undefined;
-    }
+    return rasterizeSvgPixelMap(this.context, markup, this.iconPixelSize(), this.svgCache);
   }
   private resolveItems(raw: TabItemWire[], evicted: image.PixelMap[]): TabItem[] {
     const keep: Set<string> = new Set();

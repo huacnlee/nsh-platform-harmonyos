@@ -73,8 +73,14 @@ impl Input {
             });
         }
     }
+    pub(crate) fn is_composing(&self) -> bool {
+        self.state.borrow().is_composing()
+    }
     #[cfg(feature = "dev")]
     pub(crate) fn test_key(&self, kind: &str) {
+        if kind == "return" && self.is_composing() {
+            return;
+        }
         if let Some(owner) = self.owner.upgrade().filter(|_| !self.closed.get())
             && let Some(route) = owner.dispatcher.upgrade()
         {
@@ -144,7 +150,11 @@ impl Input {
             match (key_code, shift) {
                 (2017, false) => self.command("select-all", 0, 0),
                 (2019, false) => self.command("copy", 0, 0),
+                (2038, false) => {
+                    let _ = self.paste_from_clipboard_for_test();
+                }
                 (2040, false) => self.command("cut", 0, 0),
+                (2041, false) => self.command("redo", 0, 0),
                 (2042, false) => self.command("undo", 0, 0),
                 (2042, true) => self.command("redo", 0, 0),
                 _ => {}
@@ -155,7 +165,10 @@ impl Input {
             return;
         }
         match key_code {
-            2054 | 2117 => {
+            2054 | 2119 => {
+                if self.is_composing() {
+                    return;
+                }
                 let newline = (shift && self.config.borrow().multiline)
                     || self.config.borrow().submit() == SubmitBehavior::Newline;
                 self.command(if newline { "return-newline" } else { "return" }, 0, 0);
@@ -202,10 +215,6 @@ impl Input {
         !self.closed.get() && self.config.borrow().editable
     }
 
-    pub(crate) fn paste_max_size(&self) -> Option<u64> {
-        self.config.borrow().paste_max_size
-    }
-
     fn target_id(&self) -> Option<u32> {
         self.target.borrow().as_ref().map(NativeAttachment::id)
     }
@@ -231,7 +240,11 @@ impl Input {
             .target_id()
             .map(|id| EditorRoute::new(id, self.weak.clone()));
     }
-    pub(crate) fn native_event(&self, mut event: EditorEvent) -> Result<u32> {
+    pub(crate) fn native_event(
+        &self,
+        mut event: EditorEvent,
+        pasted_files: editor_state::PastedFilesPayload,
+    ) -> Result<u32> {
         if self.closed.get() {
             return Ok(self.state.borrow().count);
         }
@@ -245,7 +258,7 @@ impl Input {
             };
             event.count = count;
         }
-        self.event(event)?;
+        self.event(event, pasted_files)?;
         Ok(self.state.borrow().count)
     }
     pub(crate) fn native_key_event(&self, event: crate::interop::sdk::EditorKeyEvent) -> bool {
@@ -260,9 +273,6 @@ impl Input {
         };
         let surface = owner.key_surface_root();
         owner.host.editor_key_event(&event, &route, &surface)
-    }
-    pub(crate) fn report_paste(&self) -> bool {
-        self.config.borrow().paste_behavior == nsh_core::PasteBehavior::Report
     }
     pub(crate) fn paste_edit_gen(&self) -> u64 {
         self.state.borrow().edit_gen
@@ -325,7 +335,42 @@ impl Input {
             self.command("cursor", 0, 0);
         }
     }
-    fn event(&self, event: EditorEvent) -> Result<()> {
+    pub(crate) fn paste_from_clipboard(&self) -> Result<()> {
+        let Some(owner) = self.owner.upgrade().filter(|_| !self.closed.get()) else {
+            return Ok(());
+        };
+        let config = self.config.borrow();
+        owner.host.system.paste_to_input(
+            &owner.host,
+            owner.dispatcher.clone(),
+            owner.id,
+            config.paste_behavior == nsh_core::PasteBehavior::Report,
+            config.paste_max_size,
+            self.paste_edit_gen(),
+        )?;
+        Ok(())
+    }
+    #[cfg(feature = "dev")]
+    pub(crate) fn paste_from_clipboard_for_test(&self) -> Result<()> {
+        let Some(owner) = self.owner.upgrade().filter(|_| !self.closed.get()) else {
+            return Ok(());
+        };
+        let config = self.config.borrow();
+        owner.host.system.paste_to_input_for_test(
+            &owner.host,
+            owner.dispatcher.clone(),
+            owner.id,
+            config.paste_behavior == nsh_core::PasteBehavior::Report,
+            config.paste_max_size,
+            self.paste_edit_gen(),
+        )?;
+        Ok(())
+    }
+    fn event(
+        &self,
+        event: EditorEvent,
+        mut pasted_files: editor_state::PastedFilesPayload,
+    ) -> Result<()> {
         let Some(owner) = self.owner.upgrade().filter(|_| !self.closed.get()) else {
             return Ok(());
         };
@@ -337,7 +382,7 @@ impl Input {
                     event.text,
                     event.html,
                     event.files,
-                    event.pasted_files,
+                    pasted_files.take(),
                     event.image,
                     event
                         .image_too_large
@@ -348,15 +393,7 @@ impl Input {
             ),
             "edit-action" => {
                 if event.text == "paste" {
-                    let config = self.config.borrow();
-                    owner.host.system.paste_to_input(
-                        &owner.host,
-                        owner.dispatcher.clone(),
-                        owner.id,
-                        config.paste_behavior == nsh_core::PasteBehavior::Report,
-                        config.paste_max_size,
-                        self.paste_edit_gen(),
-                    )?;
+                    self.paste_from_clipboard()?;
                 } else {
                     owner.emit(
                         EventKind::EditAction,
@@ -926,7 +963,7 @@ impl Input {
         text: String,
         html: Option<String>,
         files: Option<String>,
-        pasted_files: Option<String>,
+        mut pasted_files: editor_state::PastedFilesPayload,
         image: Option<String>,
         image_too_large: Option<u64>,
         _report_only: bool,
@@ -958,7 +995,7 @@ impl Input {
             text.clone(),
             html,
             files,
-            pasted_files,
+            pasted_files.take(),
             image,
             image_too_large,
             paste_max_size,
@@ -1162,6 +1199,19 @@ fn printable_key_char(code: u32, shift: bool) -> Option<char> {
         2062 => (';', ':'),
         2063 => ('\'', '"'),
         2064 => ('/', '?'),
+        2103..=2112 => {
+            let digit = (b'0' + (code - 2103) as u8) as char;
+            (digit, digit)
+        }
+        2113 => ('/', '/'),
+        2114 => ('*', '*'),
+        2115 => ('-', '-'),
+        2116 => ('+', '+'),
+        2117 => ('.', '.'),
+        2118 => (',', ','),
+        2120 => ('=', '='),
+        2121 => ('(', '('),
+        2122 => (')', ')'),
         _ => return None,
     };
     Some(if shift { shifted } else { plain })

@@ -44,7 +44,14 @@ export class NativeSystem {
     this.active.add(key);
     const reply = (event: SystemReply): void => {
       if (!this.closed && this.active.has(key)) {
-        this.reply(key, event);
+        try {
+          this.reply(key, event);
+        } catch (error) {
+          this.clipboard?.closePastedFiles(event.pastedFiles);
+          throw error instanceof Error ? error : new Error(String(error));
+        }
+      } else {
+        this.clipboard?.closePastedFiles(event.pastedFiles);
       }
     };
     try {
@@ -58,6 +65,15 @@ export class NativeSystem {
                 request.maxBytes,
               )
             : { has: false, denied: true },
+        );
+      } else if (request.op === "open-pasted-uris") {
+        reply(
+          this.clipboard
+            ? await this.clipboard.openPastedUris(
+                request.text ?? "{}",
+                () => !this.closed && this.active.has(key),
+              )
+            : { has: false },
         );
       } else if (request.op === "share") {
         reply(

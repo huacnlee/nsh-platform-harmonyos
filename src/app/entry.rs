@@ -111,6 +111,7 @@ pub(crate) fn bind_session(env: &Env, ui_context: &Object<'_>) -> Result<Arc<Ser
 }
 
 #[napi]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn nsh_create_session(
     init: HostInit,
     platform_window_id: i32,
@@ -134,6 +135,8 @@ pub(crate) fn nsh_create_session(
         ts_arg_type = "(callbacks: { frame(timestamp: number): boolean }) => (request: object) => void"
     )]
     frame_factory: crate::app::frame_source::Factory,
+    #[napi(ts_arg_type = "(platformWindowId: number) => number | undefined")]
+    query_window_display_id: Option<Function<'_, i32, Option<f64>>>,
 ) -> Result<u32> {
     if init.sdk_api_version < crate::app::features::MIN_API as i32 {
         return Err(Error::from_reason(format!(
@@ -145,6 +148,9 @@ pub(crate) fn nsh_create_session(
     crate::media::webview::register_custom_scheme();
     let resource_manager = ResourceManager::from_napi_value(resource_manager)?;
     let applier = apply_batch.create_ref()?;
+    let query_window_display_id = query_window_display_id
+        .map(|func| func.create_ref())
+        .transpose()?;
     let command_tsfn = on_command
         .build_threadsafe_function::<HostCommand>()
         .callee_handled::<false>()
@@ -157,6 +163,7 @@ pub(crate) fn nsh_create_session(
         command_tsfn,
         tab_bar.create_ref()?,
         frame_factory,
+        query_window_display_id,
     )
 }
 
@@ -321,10 +328,12 @@ pub(crate) fn on_back_press_intercept(
 pub(crate) fn nsh_service_event(
     session_id: u32,
     key: u32,
-    value: crate::services::system::SystemEvent,
+    mut value: crate::services::system::SystemEvent,
 ) {
+    let pasted_files =
+        crate::input::editor_state::PastedFilesPayload::new(value.pasted_files.take());
     if let Ok(host) = crate::app::session::get(session_id) {
-        host.system.complete(key, value);
+        host.system.complete(key, value, pasted_files);
     }
 }
 
@@ -332,8 +341,10 @@ pub(crate) fn nsh_service_event(
 pub(crate) fn nsh_speech_event(
     session_id: u32,
     key: u32,
-    value: crate::services::system::SystemEvent,
+    mut value: crate::services::system::SystemEvent,
 ) {
+    let _pasted_files =
+        crate::input::editor_state::PastedFilesPayload::new(value.pasted_files.take());
     if crate::app::session::get(session_id).is_ok() {
         crate::services::speech::handle_event(key, value);
     }

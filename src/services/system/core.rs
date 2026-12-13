@@ -5,13 +5,22 @@ use std::collections::BTreeMap;
 
 use nsh_core::{EventKind, EventPayload, PayloadValue};
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PasteTarget {
+    pub(crate) node_id: u32,
+    pub(crate) report_only: bool,
+    #[allow(dead_code)]
+    pub(crate) paste_max_size: Option<u64>,
+    pub(crate) expected_edit_gen: u64,
+}
+
 pub(crate) struct Request<R> {
     pub(crate) route: std::sync::Weak<R>,
     pub(crate) kind: EventKind,
     pub(crate) id: u32,
     pub(crate) stream: bool,
     pub(crate) answer: bool,
-    pub(crate) paste: Option<(u32, bool, Option<u64>, u64)>,
+    pub(crate) paste: Option<PasteTarget>,
 }
 
 impl<R> Clone for Request<R> {

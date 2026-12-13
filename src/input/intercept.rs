@@ -205,6 +205,32 @@ pub(crate) fn desktop_surface_ready_for_input(
     window_state.is_some_and(|state| state.visible && state.focused)
 }
 
+/// Returns whether a desktop pointer press on a descendant chain should keep the
+/// currently focused node focused instead of blurring it.
+///
+/// Outside a focused `<Input>`, pointer presses blur so key navigation transfers
+/// away from the field, except for text selection, `focusable={false}`
+/// controls, or pressing a clickable control while an IME composition is active
+/// (so handlers like "Send" can read or commit the active preview before blur).
+pub(crate) fn desktop_press_preserves_focus(
+    focused_input: bool,
+    focused_composing: bool,
+    starts_selection: bool,
+    selectable_view: bool,
+    focusable_prop: Option<bool>,
+    wrapper_key_focusable: bool,
+    hits_pressable: bool,
+) -> bool {
+    if focused_input {
+        starts_selection
+            || selectable_view
+            || focusable_prop == Some(false)
+            || (focused_composing && hits_pressable && focusable_prop != Some(true))
+    } else {
+        wrapper_key_focusable || hits_pressable
+    }
+}
+
 /// Computes ArkUI `NODE_RESPONSE_REGION` (`[x_vp, y_vp, width_pct, height_pct]`)
 /// from a node's frame, `hitSlop`, and optional `clipPath`.
 ///
@@ -652,6 +678,61 @@ mod tests {
         assert!(!dedup.is_duplicate_bubble(3000, TouchPhase::End, Some(0), 1, 10));
         dedup.clear();
         assert!(!dedup.is_duplicate_bubble(3000, TouchPhase::End, Some(0), 1, 0));
+    }
+
+    #[test]
+    fn desktop_press_preserves_focus_keeps_composing_input_on_button_press() {
+        use super::desktop_press_preserves_focus;
+
+        // Clicking a normal pressable button (`focusable: None`) while composing
+        // preserves the `<Input>` focus & preview so `onPress` can commit it.
+        assert!(desktop_press_preserves_focus(
+            true, true, false, false, None, false, true
+        ));
+        // Clicking empty space while composing still blurs and clears preview.
+        assert!(!desktop_press_preserves_focus(
+            true, true, false, false, None, false, false
+        ));
+        // Explicitly `focusable={true}` controls still blur a composing input.
+        assert!(!desktop_press_preserves_focus(
+            true,
+            true,
+            false,
+            false,
+            Some(true),
+            true,
+            true
+        ));
+        // Non-composing input still blurs on normal pressable items so list keys work.
+        assert!(!desktop_press_preserves_focus(
+            true, false, false, false, None, false, true
+        ));
+        // `focusable: Some(false)` and text selection always preserve input focus.
+        assert!(desktop_press_preserves_focus(
+            true,
+            false,
+            false,
+            false,
+            Some(false),
+            false,
+            true
+        ));
+        assert!(desktop_press_preserves_focus(
+            true, false, true, false, None, false, false
+        ));
+        assert!(desktop_press_preserves_focus(
+            true, false, false, true, None, false, false
+        ));
+        // Non-input focus preservation remains governed by focusable/pressable descendants.
+        assert!(desktop_press_preserves_focus(
+            false, false, false, false, None, true, false
+        ));
+        assert!(desktop_press_preserves_focus(
+            false, false, false, false, None, false, true
+        ));
+        assert!(!desktop_press_preserves_focus(
+            false, false, false, false, None, false, false
+        ));
     }
 
     #[test]

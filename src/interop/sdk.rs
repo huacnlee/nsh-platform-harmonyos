@@ -408,21 +408,44 @@ pub(crate) fn nsh_retire_native_node(target_id: u32) -> Result<()> {
 }
 
 #[napi]
-pub(crate) fn nsh_editor_event(target_id: u32, event: EditorEvent) -> Result<EditorReceipt> {
-    let count = NativeAttachment::dispatch(target_id, || {
+pub(crate) fn nsh_editor_event(target_id: u32, mut event: EditorEvent) -> EditorReceipt {
+    let pasted_files =
+        crate::input::editor_state::PastedFilesPayload::new(event.pasted_files.take());
+    let mut payload = Some((event, pasted_files));
+    let result = NativeAttachment::dispatch(target_id, || {
         let input = EDITORS.with(|routes| routes.borrow().get(&target_id).and_then(Weak::upgrade));
         input
             .map(|input| {
-                input
-                    .native_event(event)
-                    .map_err(|error| Error::from_reason(error.to_string()))
+                let (ev, pf) = payload.take().unwrap();
+                input.native_event(ev, pf)
             })
             .transpose()
-    })??;
-    Ok(EditorReceipt {
-        accepted: count.is_some(),
-        count: count.unwrap_or(0),
-    })
+    });
+    drop(payload);
+    match result {
+        Ok(Ok(Some(count))) => EditorReceipt {
+            accepted: true,
+            count,
+        },
+        Ok(Ok(None)) => EditorReceipt {
+            accepted: false,
+            count: 0,
+        },
+        Ok(Err(error)) => {
+            log::warn!("OHOS editor event failed: {error}");
+            EditorReceipt {
+                accepted: false,
+                count: 0,
+            }
+        }
+        Err(error) => {
+            log::warn!("OHOS editor event dispatch failed: {error}");
+            EditorReceipt {
+                accepted: false,
+                count: 0,
+            }
+        }
+    }
 }
 
 #[napi]

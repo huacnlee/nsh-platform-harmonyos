@@ -37,10 +37,20 @@ const MIME_TEXT_URI: &str = "text/uri";
 
 type Job = Box<dyn FnOnce() + Send>;
 
+#[cfg(feature = "dev")]
+#[derive(Clone)]
+struct DevCopiedText {
+    change_count: u32,
+    text: String,
+    html: Option<String>,
+}
+
 /// Per-session serialized clipboard worker, lazily spawned on first command.
 #[derive(Default)]
 pub(crate) struct Clipboard {
     worker: Mutex<Option<mpsc::Sender<Job>>>,
+    #[cfg(feature = "dev")]
+    dev_last_copied: Arc<Mutex<Option<DevCopiedText>>>,
 }
 
 impl Clipboard {
@@ -80,9 +90,21 @@ impl Clipboard {
         html: Option<String>,
     ) -> napi_ohos::Result<()> {
         let route_fallback = report_route.clone();
+        #[cfg(feature = "dev")]
+        let cached = Arc::clone(&self.dev_last_copied);
         if let Err(error) = self.enqueue(move || {
-            let written = match write_text_sync(&text, html.as_deref()) {
-                Ok(()) => true,
+            let written = match write_text_with_count(&text, html.as_deref()) {
+                Ok(_change_count) => {
+                    #[cfg(feature = "dev")]
+                    {
+                        *cached.lock().unwrap() = Some(DevCopiedText {
+                            change_count: _change_count,
+                            text: strip_nul(&text).into_owned(),
+                            html: html.as_deref().map(|value| strip_nul(value).into_owned()),
+                        });
+                    }
+                    true
+                }
                 Err(e) => {
                     log::warn!("OHOS native clipboard write failed: {e}");
                     false
@@ -128,8 +150,16 @@ impl Clipboard {
     }
 
     pub(crate) fn write_image(&self, uri: String) -> napi_ohos::Result<()> {
-        self.enqueue(move || {
-            if let Err(e) = write_image_sync(&uri) {
+        #[cfg(feature = "dev")]
+        let cached = Arc::clone(&self.dev_last_copied);
+        self.enqueue(move || match write_image_sync(&uri) {
+            Ok(()) => {
+                #[cfg(feature = "dev")]
+                {
+                    *cached.lock().unwrap() = None;
+                }
+            }
+            Err(e) => {
                 log::warn!("OHOS native clipboard image write failed: {e}");
             }
         })
@@ -277,57 +307,154 @@ impl Clipboard {
         expected_edit_gen: u64,
     ) -> napi_ohos::Result<()> {
         self.enqueue(move || {
-            let max_bytes = paste_max_size.map_or(MAX_IMAGE_BYTES, |m| {
-                usize::try_from(m)
-                    .unwrap_or(usize::MAX)
-                    .min(MAX_IMAGE_BYTES)
-            });
+            let fallback_host = Arc::clone(&host);
+            let fallback_route = route.clone();
+            let target = crate::services::system::PasteTarget {
+                node_id,
+                report_only,
+                paste_max_size,
+                expected_edit_gen,
+            };
             read_with_fallback(
                 &host,
                 route,
                 0,
                 "clipboard-paste",
-                Some((node_id, report_only, paste_max_size, expected_edit_gen)),
+                Some(target),
                 |board, _| board.has_data(),
                 move |data, d| {
-                    let uris = extract_file_uris(data);
-                    let text =
-                        extract_plain_text_for_paste(data, !uris.is_empty()).unwrap_or_default();
-                    let html = extract_html(data);
-                    let files = (!uris.is_empty()).then(|| uris.join("\n"));
-                    let (image, image_too_large) = match extract_first_pixelmap(data)
-                        .and_then(|pm| pack_pixelmap_png_limited(&pm, max_bytes).ok())
-                    {
-                        Some(PackedPng::Data { uri, .. }) => (Some(uri), None),
-                        Some(PackedPng::TooLarge(len)) if len > 0 => (None, Some(len as u64)),
-                        _ => (None, None),
-                    };
-                    if !text.is_empty()
-                        || html.is_some()
-                        || files.is_some()
-                        || image.is_some()
-                        || image_too_large.is_some()
-                    {
-                        d.send(Message::InputPaste {
-                            id: node_id,
-                            text,
-                            html,
-                            files,
-                            pasted_files: None,
-                            image,
-                            image_too_large,
-                            report_only,
-                            expected_edit_gen,
-                        });
-                    }
+                    send_input_paste_from_udmf(&fallback_host, fallback_route, data, d, target);
                 },
             );
         })
     }
+
+    #[cfg(feature = "dev")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paste_to_input_for_test(
+        &self,
+        host: Arc<Services>,
+        route: Weak<Dispatcher>,
+        node_id: u32,
+        report_only: bool,
+        paste_max_size: Option<u64>,
+        expected_edit_gen: u64,
+    ) -> napi_ohos::Result<()> {
+        let cached = Arc::clone(&self.dev_last_copied);
+        self.enqueue(move || {
+            let Some(dispatcher) = route.upgrade().filter(|d| d.live.load(Ordering::Acquire))
+            else {
+                return;
+            };
+            let Ok(board) = Pasteboard::try_new() else {
+                return;
+            };
+            let target = crate::services::system::PasteTarget {
+                node_id,
+                report_only,
+                paste_max_size,
+                expected_edit_gen,
+            };
+            if board.has_data()
+                && let Ok(mut data) = board.data()
+                && data.count() > 0
+            {
+                send_input_paste_from_udmf(&host, route, &mut data, &dispatcher, target);
+                return;
+            }
+            let revision = board.change_count();
+            let fallback = cached.lock().unwrap().clone();
+            if let Some(copied) = fallback
+                && copied.change_count == revision
+                && (!copied.text.is_empty() || copied.html.is_some())
+            {
+                dispatcher.send(Message::InputPaste {
+                    id: node_id,
+                    text: copied.text,
+                    html: copied.html,
+                    files: None,
+                    pasted_files: crate::input::editor_state::PastedFilesPayload::new(None),
+                    image: None,
+                    image_too_large: None,
+                    report_only,
+                    expected_edit_gen,
+                });
+            }
+        })
+    }
+}
+
+fn send_input_paste_from_udmf(
+    host: &Arc<Services>,
+    route: Weak<Dispatcher>,
+    data: &mut UdmfData,
+    d: &Dispatcher,
+    target: crate::services::system::PasteTarget,
+) {
+    let max_bytes = target.paste_max_size.map_or(MAX_IMAGE_BYTES, |m| {
+        usize::try_from(m)
+            .unwrap_or(usize::MAX)
+            .min(MAX_IMAGE_BYTES)
+    });
+    let uris = extract_file_uris(data);
+    let text = extract_plain_text_for_paste(data, !uris.is_empty()).unwrap_or_default();
+    let html = extract_html(data);
+    let (image, image_too_large) = match extract_first_pixelmap(data)
+        .and_then(|pm| pack_pixelmap_png_limited(&pm, max_bytes).ok())
+    {
+        Some(PackedPng::Data { uri, .. }) => (Some(uri), None),
+        Some(PackedPng::TooLarge(len)) if len > 0 => (None, Some(len as u64)),
+        _ => (None, None),
+    };
+    if uris
+        .iter()
+        .any(|u| crate::input::editor_state::file_uri_to_local_path(u).is_none())
+    {
+        let snapshot = serde_json::json!({
+            "text": text,
+            "html": html,
+            "uris": uris,
+            "maxBytes": target.paste_max_size,
+            "image": image,
+            "tooLarge": image_too_large,
+        })
+        .to_string();
+        if host
+            .system
+            .submit_open_pasted_uris(host, route, snapshot, target)
+            .is_ok()
+        {
+            return;
+        }
+    }
+    let files = (!uris.is_empty()).then(|| uris.join("\n"));
+    if !text.is_empty()
+        || html.is_some()
+        || files.is_some()
+        || image.is_some()
+        || image_too_large.is_some()
+    {
+        d.send(Message::InputPaste {
+            id: target.node_id,
+            text,
+            html,
+            files,
+            pasted_files: crate::input::editor_state::PastedFilesPayload::new(None),
+            image,
+            image_too_large,
+            report_only: target.report_only,
+            expected_edit_gen: target.expected_edit_gen,
+        });
+    }
 }
 
 /// Synchronously writes plain text (and optional HTML) to the system pasteboard.
+#[cfg_attr(not(feature = "dev"), allow(dead_code))]
 pub(crate) fn write_text_sync(text: &str, html: Option<&str>) -> Result<(), String> {
+    write_text_with_count(text, html).map(|_| ())
+}
+
+fn write_text_with_count(text: &str, html: Option<&str>) -> Result<u32, String> {
     let board = Pasteboard::try_new().map_err(|e| e.to_string())?;
     let clean_text = strip_nul(text);
     let mut data = UdmfData::try_new().map_err(|e| e.to_string())?;
@@ -348,7 +475,8 @@ pub(crate) fn write_text_sync(text: &str, html: Option<&str>) -> Result<(), Stri
         record.add(uds_html.into()).map_err(|e| e.to_string())?;
     }
     data.add_record(&record).map_err(|e| e.to_string())?;
-    board.set_data(&data).map_err(|e| e.to_string())
+    board.set_data(&data).map_err(|e| e.to_string())?;
+    Ok(board.change_count())
 }
 
 fn write_image_sync(uri: &str) -> Result<(), String> {
@@ -388,7 +516,7 @@ fn read_with_fallback(
     route: Weak<Dispatcher>,
     id: u32,
     fallback_op: &str,
-    paste: Option<(u32, bool, Option<u64>, u64)>,
+    paste: Option<crate::services::system::PasteTarget>,
     precheck: impl FnOnce(&Pasteboard, &Dispatcher) -> bool,
     on_data: impl FnOnce(&mut UdmfData, &Dispatcher),
 ) {

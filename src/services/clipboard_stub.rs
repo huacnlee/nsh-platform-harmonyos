@@ -83,6 +83,20 @@ impl Clipboard {
     ) -> napi_ohos::Result<()> {
         Ok(())
     }
+
+    #[cfg(feature = "dev")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paste_to_input_for_test(
+        &self,
+        _host: Arc<Services>,
+        _route: Weak<Dispatcher>,
+        _node_id: u32,
+        _report_only: bool,
+        _paste_max_size: Option<u64>,
+        _expected_edit_gen: u64,
+    ) -> napi_ohos::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(feature = "dev")]

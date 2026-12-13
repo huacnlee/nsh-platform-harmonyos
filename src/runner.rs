@@ -526,177 +526,57 @@ const RETARGET_NSH_CRATES: &[&str] = &[
     "nsh-platform-harmonyos",
 ];
 
+fn target_nsh_version() -> semver::Version {
+    let parsed = semver::Version::parse(env!("CARGO_PKG_VERSION"))
+        .expect("CARGO_PKG_VERSION must be valid semver");
+    semver::Version::new(parsed.major, parsed.minor, parsed.patch)
+}
+
 fn target_nsh_minor() -> String {
-    let mut parts = env!("CARGO_PKG_VERSION").split('.');
-    let major = parts.next().unwrap_or("0");
-    let minor = parts.next().unwrap_or("9");
-    format!("{major}.{minor}")
+    let v = target_nsh_version();
+    format!("{}.{}", v.major, v.minor)
 }
 
 /// Returns true when a Cargo version requirement string `req` does not accept
-/// `target_minor` (for example `"0.8"`, `"^0.7.2"`, `"~0.8.1"` against `"0.9"`),
-/// while accepting open lower bounds (`">=0.7"`, `"*"`) and matching requirements
-/// (`"0.9"`, `"^0.9.0"`).
-fn version_req_needs_retarget(req: &str, target_minor: &str) -> bool {
-    let (Some(target_major), Some(target_min)) = target_minor
-        .split_once('.')
-        .map(|(a, b)| (a.parse::<u64>().ok(), b.parse::<u64>().ok()))
-        .unwrap_or((None, None))
-    else {
-        return false;
-    };
+/// `target_version` (for example `"0.8"`, `"^0.7.2"`, `"~0.8.1"` against `0.9.0`),
+/// while accepting open lower bounds (`">=0.7"`, `"*"`) and matching requirements.
+fn version_req_needs_retarget(req: &str, target_version: &semver::Version) -> bool {
     let req = req.trim();
     if req.is_empty() || req == "*" {
         return false;
     }
-    for part in req.split(',') {
-        let part = part.trim();
-        if part.is_empty() || part == "*" {
-            continue;
-        }
-        let (op, ver) = if let Some(v) = part.strip_prefix(">=") {
-            (">=", v.trim())
-        } else if let Some(v) = part.strip_prefix("<=") {
-            ("<=", v.trim())
-        } else if let Some(v) = part.strip_prefix('>') {
-            (">", v.trim())
-        } else if let Some(v) = part.strip_prefix('<') {
-            ("<", v.trim())
-        } else if let Some(v) = part.strip_prefix('~') {
-            ("~", v.trim())
-        } else if let Some(v) = part.strip_prefix('=') {
-            ("=", v.trim())
-        } else if let Some(v) = part.strip_prefix('^') {
-            ("^", v.trim())
-        } else {
-            ("^", part)
-        };
-        let mut nums = ver.split('.');
-        let Ok(maj) = nums.next().unwrap_or_default().parse::<u64>() else {
-            continue;
-        };
-        let min = nums
-            .next()
-            .and_then(|s| s.split('-').next())
-            .and_then(|s| s.parse::<u64>().ok());
-        let matches = match op {
-            ">=" => (target_major, target_min) >= (maj, min.unwrap_or(0)),
-            ">" => match min {
-                Some(m) => (target_major, target_min) > (maj, m),
-                None => target_major > maj,
-            },
-            "<=" => (target_major, target_min) <= (maj, min.unwrap_or(u64::MAX)),
-            "<" => match min {
-                Some(m) => (target_major, target_min) < (maj, m),
-                None => target_major < maj,
-            },
-            "^" | "~" | "=" => {
-                if maj == 0 {
-                    match min {
-                        Some(m) => target_major == 0 && target_min == m,
-                        None => target_major == 0,
-                    }
-                } else {
-                    target_major == maj && min.is_none_or(|m| target_min >= m)
-                }
-            }
-            _ => true,
-        };
-        if !matches {
-            return true;
-        }
-    }
-    false
+    semver::VersionReq::parse(req).is_ok_and(|parsed| !parsed.matches(target_version))
 }
 
-/// Checks whether a crate's manifest asks for an earlier NSH crate series than
-/// `target_minor`.
-fn manifest_needs_retarget(manifest: &str, target_minor: &str) -> bool {
-    let mut section = String::new();
-    for raw in manifest.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line[1..line.len() - 1].trim().to_owned();
-            continue;
-        }
-        let is_dep_section = section == "dependencies"
-            || section == "build-dependencies"
-            || section.ends_with(".dependencies")
-            || section.ends_with(".build-dependencies");
-        if is_dep_section {
-            let Some((raw_key, rhs)) = line.split_once('=') else {
-                continue;
-            };
-            let key = unquote_toml_key(raw_key);
-            let rhs = rhs.trim();
-            if rhs.starts_with('{') && toml_inline_string(rhs, "path").is_some() {
-                continue;
+/// Checks whether a package's Cargo metadata asks for an NSH crate version that
+/// does not match `target_version` (including workspace-inherited dependencies).
+fn package_needs_retarget(package: &serde_json::Value, target_version: &semver::Version) -> bool {
+    package["dependencies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|dep| {
+            if dep["kind"].as_str() == Some("dev") || dep["path"].as_str().is_some() {
+                return false;
             }
-            let pkg_name = if rhs.starts_with('{') {
-                toml_inline_string(rhs, "package").unwrap_or(key.as_str())
-            } else {
-                key.as_str()
-            };
-            if !RETARGET_NSH_CRATES.contains(&pkg_name) {
-                continue;
-            }
-            if rhs.starts_with('"') || rhs.starts_with('\'') {
-                let req = rhs.trim_matches(['"', '\'']);
-                if version_req_needs_retarget(req, target_minor) {
-                    return true;
-                }
-            } else if rhs.starts_with('{')
-                && let Some(req) = toml_inline_string(rhs, "version")
-                && version_req_needs_retarget(req, target_minor)
-            {
-                return true;
-            }
-        } else if let Some((_, pkg)) = section
-            .rsplit_once(".dependencies.")
-            .or_else(|| section.strip_prefix("dependencies.").map(|p| ("", p)))
-            .or_else(|| section.rsplit_once(".build-dependencies."))
-            .or_else(|| section.strip_prefix("build-dependencies.").map(|p| ("", p)))
-            && RETARGET_NSH_CRATES.contains(&unquote_toml_key(pkg).as_str())
-            && let Some(req) = toml_string_field(line, "version")
-            && version_req_needs_retarget(req, target_minor)
-        {
-            return true;
-        }
-    }
-    false
+            let name = dep["name"].as_str().unwrap_or_default();
+            RETARGET_NSH_CRATES.contains(&name)
+                && dep["req"]
+                    .as_str()
+                    .is_some_and(|req| version_req_needs_retarget(req, target_version))
+        })
 }
 
-fn toml_inline_string<'a>(table: &'a str, key: &str) -> Option<&'a str> {
-    let mut rest = table.trim().strip_prefix('{')?.strip_suffix('}')?;
-    while !rest.is_empty() {
-        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
-        if rest.is_empty() {
-            break;
-        }
-        let (k, after_eq) = rest.split_once('=')?;
-        let val = after_eq.trim_start();
-        let (parsed, next) = if let Some(s) = val.strip_prefix('"') {
-            let end = s.find('"')?;
-            (Some(&s[..end]), &s[end + 1..])
-        } else if let Some(s) = val.strip_prefix('\'') {
-            let end = s.find('\'')?;
-            (Some(&s[..end]), &s[end + 1..])
-        } else if let Some(s) = val.strip_prefix('[') {
-            let end = s.find(']')?;
-            (None, &s[end + 1..])
-        } else {
-            let end = val.find(',').unwrap_or(val.len());
-            (None, &val[end..])
-        };
-        if unquote_toml_key(k) == key {
-            return parsed;
-        }
-        rest = next;
+/// Returns true when a package declares any HarmonyOS platform metadata under
+/// `[package.metadata.nsh.harmonyos]` or `[package.metadata.nsh.features.<name>.harmonyos]`.
+fn package_has_harmonyos_metadata(package: &serde_json::Value) -> bool {
+    let nsh = &package["metadata"]["nsh"];
+    if !nsh["harmonyos"].is_null() {
+        return true;
     }
-    None
+    nsh["features"]
+        .as_object()
+        .is_some_and(|features| features.values().any(|entry| !entry["harmonyos"].is_null()))
 }
 
 fn write_toml_value(out: &mut String, val: &serde_json::Value) {
@@ -790,7 +670,7 @@ fn format_retargeted_dep(
 ) -> String {
     let name = dep["name"].as_str().unwrap_or_default();
     let mut fields = Vec::new();
-    if RETARGET_NSH_CRATES.contains(&name) {
+    if RETARGET_NSH_CRATES.contains(&name) && dep["path"].as_str().is_none() {
         fields.push(format!("version = {}", toml_string(target_minor)));
     } else if let Some(dir) = local_override {
         fields.push(format!("path = {}", toml_string(&dir.to_string_lossy())));
@@ -844,7 +724,9 @@ fn format_retargeted_dep(
 fn write_retargeted_crate(
     retarget_root: &Path,
     dir: &Path,
+    metadata: Option<serde_json::Value>,
     target_minor: &str,
+    target_version: &semver::Version,
     visited: &mut BTreeMap<PathBuf, PathBuf>,
 ) -> anyhow::Result<(String, PathBuf)> {
     let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
@@ -857,7 +739,10 @@ fn write_retargeted_crate(
             .unwrap_or_default();
         return Ok((name, existing.clone()));
     }
-    let package = package_metadata_json(&canonical)?;
+    let package = match metadata {
+        Some(pkg) => pkg,
+        None => package_metadata_json(&canonical)?,
+    };
     let name = package["name"]
         .as_str()
         .context("retargeted package missing name")?
@@ -938,9 +823,20 @@ fn write_retargeted_crate(
             && !RETARGET_NSH_CRATES.contains(&dep_name)
         {
             let dep_dir = Path::new(path);
-            let dep_manifest = fs::read_to_string(dep_dir.join("Cargo.toml")).unwrap_or_default();
-            if manifest_needs_retarget(&dep_manifest, target_minor) {
-                Some(write_retargeted_crate(retarget_root, dep_dir, target_minor, visited)?.1)
+            if let Ok(dep_pkg) = package_metadata_json(dep_dir)
+                && package_needs_retarget(&dep_pkg, target_version)
+            {
+                Some(
+                    write_retargeted_crate(
+                        retarget_root,
+                        dep_dir,
+                        Some(dep_pkg),
+                        target_minor,
+                        target_version,
+                        visited,
+                    )?
+                    .1,
+                )
             } else {
                 None
             }
@@ -981,6 +877,7 @@ fn retarget_tsx_crates(
     workspace: &Path,
     retarget_root: &Path,
 ) -> anyhow::Result<(Vec<LinkedCrate>, Vec<PatchEntry>)> {
+    let target_version = target_nsh_version();
     let target_minor = target_nsh_minor();
     let mut visited = BTreeMap::new();
     let mut retargeted_by_pkg: BTreeMap<String, PathBuf> = BTreeMap::new();
@@ -988,19 +885,27 @@ fn retarget_tsx_crates(
 
     for krate in crates {
         let mut next = krate.clone();
-        if let crate::nshm::CrateSource::Path(dir) = &krate.source {
-            let manifest = fs::read_to_string(dir.join("Cargo.toml")).unwrap_or_default();
-            if manifest_needs_retarget(&manifest, &target_minor) {
-                let has_ohos_metadata = manifest.contains("[package.metadata.nsh.harmonyos]");
-                let ws_copy = workspace.join("app-crates").join(&krate.package);
-                let redirected = if !has_ohos_metadata && ws_copy.join("Cargo.toml").is_file() {
-                    ws_copy
-                } else {
-                    write_retargeted_crate(retarget_root, dir, &target_minor, &mut visited)?.1
-                };
-                retargeted_by_pkg.insert(krate.package.clone(), redirected.clone());
-                next.source = crate::nshm::CrateSource::Path(redirected);
-            }
+        if let crate::nshm::CrateSource::Path(dir) = &krate.source
+            && let Ok(package) = package_metadata_json(dir)
+            && package_needs_retarget(&package, &target_version)
+        {
+            let has_ohos_metadata = package_has_harmonyos_metadata(&package);
+            let ws_copy = workspace.join("app-crates").join(&krate.package);
+            let redirected = if !has_ohos_metadata && ws_copy.join("Cargo.toml").is_file() {
+                ws_copy
+            } else {
+                write_retargeted_crate(
+                    retarget_root,
+                    dir,
+                    Some(package),
+                    &target_minor,
+                    &target_version,
+                    &mut visited,
+                )?
+                .1
+            };
+            retargeted_by_pkg.insert(krate.package.clone(), redirected.clone());
+            next.source = crate::nshm::CrateSource::Path(redirected);
         }
         out_crates.push(next);
     }
@@ -2162,13 +2067,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 
     #[test]
     fn earlier_nsh_requirement_is_detected_and_retargeted_with_metadata_preserved() {
-        assert!(version_req_needs_retarget("0.8", "0.9"));
-        assert!(version_req_needs_retarget("^0.7.2", "0.9"));
-        assert!(version_req_needs_retarget("~0.8.1", "0.9"));
-        assert!(!version_req_needs_retarget("0.9", "0.9"));
-        assert!(!version_req_needs_retarget("^0.9.0", "0.9"));
-        assert!(!version_req_needs_retarget(">=0.7", "0.9"));
-        assert!(!version_req_needs_retarget("*", "0.9"));
+        let v09 = semver::Version::new(0, 9, 0);
+        assert!(version_req_needs_retarget("0.8", &v09));
+        assert!(version_req_needs_retarget("^0.7.2", &v09));
+        assert!(version_req_needs_retarget("~0.8.1", &v09));
+        assert!(!version_req_needs_retarget("0.9", &v09));
+        assert!(!version_req_needs_retarget("^0.9.0", &v09));
+        assert!(!version_req_needs_retarget(">=0.7", &v09));
+        assert!(!version_req_needs_retarget("*", &v09));
+
+        assert!(package_needs_retarget(
+            &serde_json::json!({
+                "dependencies": [{ "name": "nsh-core", "req": "^0.8", "kind": null, "path": null }]
+            }),
+            &v09,
+        ));
+        assert!(!package_needs_retarget(
+            &serde_json::json!({
+                "dependencies": [{ "name": "nsh-core", "req": "^0.8", "kind": null, "path": "/local/nsh-core" }]
+            }),
+            &v09,
+        ));
+        assert!(!package_needs_retarget(
+            &serde_json::json!({
+                "dependencies": [{ "name": "nsh-core", "req": "^0.9", "kind": null, "path": null }]
+            }),
+            &v09,
+        ));
 
         let old_manifest = r#"
 [package]
@@ -2183,40 +2108,6 @@ permissions = [{ name = "ohos.permission.CAMERA" }]
 nsh-core = "0.8"
 serde = "1"
 "#;
-        assert!(manifest_needs_retarget(old_manifest, "0.9"));
-
-        let feature_with_path_manifest = r#"
-[package]
-name = "acme-xpath"
-version = "0.1.0"
-edition = "2024"
-
-[dependencies]
-nsh-core = { version = "0.8", features = ["xpath"] }
-"#;
-        assert!(manifest_needs_retarget(feature_with_path_manifest, "0.9"));
-
-        let path_dep_manifest = r#"
-[package]
-name = "acme-local"
-version = "0.1.0"
-edition = "2024"
-
-[dependencies]
-nsh-core = { path = "../nsh-core" }
-"#;
-        assert!(!manifest_needs_retarget(path_dep_manifest, "0.9"));
-
-        let new_manifest = r#"
-[package]
-name = "acme-icon"
-version = "0.3.0"
-edition = "2024"
-
-[dependencies]
-nsh-core = "0.9"
-"#;
-        assert!(!manifest_needs_retarget(new_manifest, "0.9"));
 
         let root = std::env::temp_dir().join(format!(
             "nsh-harmonyos-retarget-test-{}",
@@ -2292,5 +2183,175 @@ mod retarget_dep_tests {
             "source": "git+https://github.com/acme/foo?branch=dev",
         });
         assert!(format_retargeted_dep(&dep, "0.9", None).contains("branch = \"dev\""));
+    }
+}
+
+#[cfg(test)]
+mod review79 {
+    use super::*;
+    use crate::nshm::CrateSource;
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new(label: &str, details: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "nsh-review-{}-{label}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir(&dir).unwrap();
+            let root = Self(dir);
+            let krate = root.0.join("original");
+            fs::create_dir_all(krate.join("src")).unwrap();
+            fs::write(krate.join("src/lib.rs"), "").unwrap();
+            fs::write(
+                krate.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{details}"
+                ),
+            )
+            .unwrap();
+            root
+        }
+
+        fn workspace_copy(&self) {
+            // The manifest produced by nsh-cli 0.9.0 doesn't carry package.metadata.
+            let dir = self.0.join("generated/app-crates/sample");
+            fs::create_dir_all(dir.join("src")).unwrap();
+            fs::write(dir.join("src/lib.rs"), "").unwrap();
+            fs::write(
+                dir.join("Cargo.toml"),
+                "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nnsh-core = \"0.9\"\n",
+            )
+            .unwrap();
+            fs::write(
+                dir.join("nsh-source-dir"),
+                self.0.join("original").to_string_lossy().as_bytes(),
+            )
+            .unwrap();
+        }
+
+        fn effective_package(&self) -> serde_json::Value {
+            let (out, _) = retarget_tsx_crates(
+                &[LinkedCrate::path("sample".into(), self.0.join("original"))],
+                &[],
+                &self.0.join("generated"),
+                &self.0.join("runner/retargeted"),
+            )
+            .unwrap();
+            let CrateSource::Path(path) = &out[0].source else {
+                panic!("expected a path")
+            };
+            package_metadata_json(path).unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn preserves_git_rev() {
+        let fixture = Fixture::new(
+            "rev",
+            r#"
+[package.metadata.nsh.harmonyos]
+permissions = []
+[dependencies]
+nsh-core = "0.8"
+other = { git = "https://example.invalid/other.git", rev = "abc123" }
+"#,
+        );
+        let pkg = fixture.effective_package();
+        let dep = pkg["dependencies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["name"] == "other")
+            .unwrap();
+        assert_eq!(
+            dep["source"],
+            "git+https://example.invalid/other.git?rev=abc123"
+        );
+    }
+
+    #[test]
+    fn retargets_inherited_dependency() {
+        let fixture = Fixture::new("workspace", "[dependencies]\nnsh-core.workspace = true");
+        fs::write(
+            fixture.0.join("Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"original\"]\nexclude = [\"generated\", \"runner\"]\n[workspace.dependencies]\nnsh-core = \"0.8\"\n",
+        )
+        .unwrap();
+        fixture.workspace_copy();
+        let pkg = fixture.effective_package();
+        assert_eq!(pkg["dependencies"][0]["req"], "^0.9");
+    }
+
+    #[test]
+    fn preserves_nested_metadata() {
+        let fixture = Fixture::new(
+            "nested",
+            r#"
+[package.metadata.nsh.harmonyos.dependencies]
+"@acme/my-kit" = "^1.0.0"
+[dependencies]
+nsh-core = "0.8"
+"#,
+        );
+        fixture.workspace_copy();
+        let pkg = fixture.effective_package();
+        assert_eq!(
+            pkg["metadata"]["nsh"]["harmonyos"]["dependencies"]["@acme/my-kit"],
+            "^1.0.0"
+        );
+    }
+
+    #[test]
+    fn preserves_feature_scoped_harmonyos_metadata() {
+        let fixture = Fixture::new(
+            "feat-meta",
+            r#"
+[features]
+foo = []
+[package.metadata.nsh.features.foo.harmonyos.dependencies]
+"@acme/feat-kit" = "^2.0.0"
+[dependencies]
+nsh-core = "0.8"
+"#,
+        );
+        fixture.workspace_copy();
+        let pkg = fixture.effective_package();
+        assert_eq!(
+            pkg["metadata"]["nsh"]["features"]["foo"]["harmonyos"]["dependencies"]["@acme/feat-kit"],
+            "^2.0.0"
+        );
+    }
+
+    #[test]
+    fn resolves_local_har_from_original_crate() {
+        let fixture = Fixture::new(
+            "har",
+            r#"
+[package.metadata.nsh.harmonyos]
+dependencies = { "@acme/my-kit" = "file:kit.har" }
+[dependencies]
+nsh-core = "0.8"
+"#,
+        );
+        fs::write(fixture.0.join("original/kit.har"), b"fixture").unwrap();
+        let pkg = fixture.effective_package();
+        let metadata = serde_json::json!({
+            "resolve": { "nodes": [{ "id": pkg["id"], "features": [] }] },
+            "packages": [pkg]
+        });
+        let (found, _) = crate::module_meta::ModuleMeta::from_metadata(&metadata).unwrap();
+        assert!(found.meta.dependencies.contains_key("@acme/my-kit"));
     }
 }

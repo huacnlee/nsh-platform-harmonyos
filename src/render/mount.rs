@@ -2077,14 +2077,7 @@ impl Mounter {
                         match role {
                             MenuRole::Paste => {
                                 if let Some(input) = node.input.borrow().as_ref() {
-                                    self.host.system.paste_to_input(
-                                        &self.host,
-                                        self.dispatcher.clone(),
-                                        edit_id,
-                                        input.report_paste(),
-                                        input.paste_max_size(),
-                                        input.paste_edit_gen(),
-                                    )?;
+                                    input.paste_from_clipboard()?;
                                 }
                                 return Ok(());
                             }
@@ -2257,14 +2250,7 @@ impl Mounter {
                                 return Ok(());
                             }
                             MenuRole::Paste => {
-                                self.host.system.paste_to_input(
-                                    &self.host,
-                                    self.dispatcher.clone(),
-                                    input_id,
-                                    input.report_paste(),
-                                    input.paste_max_size(),
-                                    input.paste_edit_gen(),
-                                )?;
+                                input.paste_from_clipboard()?;
                                 return Ok(());
                             }
                             MenuRole::Copy | MenuRole::Cut | MenuRole::Undo | MenuRole::Redo => {
@@ -4368,7 +4354,7 @@ impl Mounter {
         text: String,
         html: Option<String>,
         files: Option<String>,
-        pasted_files: Option<String>,
+        pasted_files: crate::input::editor_state::PastedFilesPayload,
         image: Option<String>,
         image_too_large: Option<u64>,
         report_only: bool,

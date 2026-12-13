@@ -20,6 +20,364 @@ use serde::{Deserialize, Serialize};
 /// application menu bar is shown.
 pub(crate) const MENU_BAR_HEIGHT: f32 = 32.0;
 
+/// Raw physical display metrics reported by OpenHarmony's display manager.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PhysicalDisplay {
+    pub(crate) id: u64,
+    pub(crate) is_primary: bool,
+    pub(crate) px_x: f32,
+    pub(crate) px_y: f32,
+    pub(crate) px_w: f32,
+    pub(crate) px_h: f32,
+    pub(crate) scale: f32,
+}
+
+/// Non-overlapping virtual desktop logical bounds paired with the display's
+/// physical pixel rectangle and density scale factor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LogicalDisplayLayout {
+    pub(crate) id: u64,
+    pub(crate) is_primary: bool,
+    pub(crate) px_x: f32,
+    pub(crate) px_y: f32,
+    pub(crate) px_w: f32,
+    pub(crate) px_h: f32,
+    pub(crate) scale: f32,
+    pub(crate) lx: f32,
+    pub(crate) ly: f32,
+    pub(crate) lw: f32,
+    pub(crate) lh: f32,
+}
+
+fn sanitize_display_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        (scale * 10_000.0).round() / 10_000.0
+    } else {
+        1.0
+    }
+}
+
+fn rect_edge_distance_sq(a: [f32; 4], b: [f32; 4]) -> f64 {
+    let gap = |a0: f32, aw: f32, b0: f32, bw: f32| {
+        f64::from((a0 - (b0 + bw)).max(b0 - (a0 + aw)).max(0.0))
+    };
+    let dx = gap(a[0], a[2], b[0], b[2]);
+    let dy = gap(a[1], a[3], b[1], b[3]);
+    dx * dx + dy * dy
+}
+
+const OVERLAP_EPS: f32 = 1e-3;
+
+fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[2] > OVERLAP_EPS
+        && a[3] > OVERLAP_EPS
+        && b[2] > OVERLAP_EPS
+        && b[3] > OVERLAP_EPS
+        && a[0] + a[2] > b[0] + OVERLAP_EPS
+        && a[0] < b[0] + b[2] - OVERLAP_EPS
+        && a[1] + a[3] > b[1] + OVERLAP_EPS
+        && a[1] < b[1] + b[3] - OVERLAP_EPS
+}
+
+/// Enumerates connected displays using OpenHarmony's fallback chain:
+/// 1. `all()` when `Ok` and non-empty,
+/// 2. else `primary()` as a single-element list,
+/// 3. else `default_id()` -> `u32::try_from` -> `by_id()` as a single-element list,
+/// 4. else empty `Vec`.
+pub(crate) fn enumerate_displays_with_fallback<T, E1, E2, E3, E4>(
+    all: impl FnOnce() -> Result<Vec<T>, E1>,
+    primary: impl FnOnce() -> Result<T, E2>,
+    default_id: impl FnOnce() -> Result<u64, E3>,
+    by_id: impl FnOnce(u32) -> Result<T, E4>,
+) -> Vec<T> {
+    match all() {
+        Ok(list) if !list.is_empty() => list,
+        _ => match primary() {
+            Ok(disp) => vec![disp],
+            Err(_) => match default_id()
+                .ok()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(|id| by_id(id).ok())
+            {
+                Some(disp) => vec![disp],
+                None => Vec::new(),
+            },
+        },
+    }
+}
+
+/// Resolves a hashed `DisplayId` (`DisplayId::from_name("display-<id>")`) back
+/// to its numeric HarmonyOS display ID within `screens`.
+#[cfg_attr(not(any(test, feature = "dev")), allow(dead_code))]
+pub(crate) fn resolve_display_numeric_id<T>(
+    screens: &[T],
+    target: DisplayId,
+    id_of: impl Fn(&T) -> u64,
+) -> Option<u64> {
+    screens.iter().find_map(|info| {
+        let raw_id = id_of(info);
+        let id = DisplayId::from_name(format!("display-{raw_id}").as_bytes());
+        (id == target).then_some(raw_id)
+    })
+}
+
+/// Resolves the numeric HarmonyOS display ID for a desktop test window snapshot.
+///
+/// Prefers the live synchronous query from the native `window.Window`
+/// (`live_query = Some(live_result)`). Only when the live bridge itself is
+/// unavailable (`live_query = None`) falls back to a confirmed `window_state`
+/// `DisplayId` matched against currently enumerated displays. Never substitutes
+/// the system primary display.
+#[cfg_attr(not(any(test, feature = "dev")), allow(dead_code))]
+pub(crate) fn resolve_test_window_display_id(
+    is_desktop: bool,
+    live_query: Option<Option<u64>>,
+    state_display: Option<DisplayId>,
+    resolve_state_display: impl FnOnce(DisplayId) -> Option<u64>,
+) -> Result<Option<u64>, String> {
+    let resolved = match live_query {
+        Some(live) => live,
+        None => state_display.and_then(resolve_state_display),
+    };
+    if is_desktop && resolved.is_none() {
+        return Err("desktop test window display ID is unresolved".into());
+    }
+    Ok(resolved)
+}
+
+/// Selects the primary display ID from `screen_ids`, matching
+/// `getSystemPrimaryDisplaySync` in `NativeDesktop.ets`:
+/// 1. `primary_id` if present in `screen_ids`,
+/// 2. else `default_id` if present in `screen_ids`,
+/// 3. else the first display in `screen_ids`.
+pub(crate) fn select_primary_display_id(
+    screen_ids: &[u64],
+    primary_id: Option<u64>,
+    default_id: Option<u64>,
+) -> Option<u64> {
+    if let Some(pid) = primary_id
+        && screen_ids.contains(&pid)
+    {
+        return Some(pid);
+    }
+    if let Some(did) = default_id
+        && screen_ids.contains(&did)
+    {
+        return Some(did);
+    }
+    screen_ids.first().copied()
+}
+
+/// Computes a deterministic, non-overlapping logical virtual-desktop layout for
+/// mixed-DPI displays, matching `computeLogicalDisplayLayouts` in `NativeDesktop.ets`.
+pub(crate) fn compute_logical_display_layouts(
+    displays: &[PhysicalDisplay],
+) -> Vec<LogicalDisplayLayout> {
+    if displays.is_empty() {
+        return Vec::new();
+    }
+    let make = |d: PhysicalDisplay, is_primary, lx, ly| {
+        let (scale, px_w, px_h) = (
+            sanitize_display_scale(d.scale),
+            d.px_w.max(0.0),
+            d.px_h.max(0.0),
+        );
+        LogicalDisplayLayout {
+            id: d.id,
+            is_primary,
+            px_x: d.px_x,
+            px_y: d.px_y,
+            px_w,
+            px_h,
+            scale,
+            lx,
+            ly,
+            lw: px_w / scale,
+            lh: px_h / scale,
+        }
+    };
+    let primary_idx = displays.iter().position(|d| d.is_primary).unwrap_or(0);
+    let primary = displays[primary_idx];
+    let p_scale = sanitize_display_scale(primary.scale);
+    let mut placed = Vec::with_capacity(displays.len());
+    placed.push(make(
+        primary,
+        true,
+        primary.px_x / p_scale,
+        primary.px_y / p_scale,
+    ));
+
+    let mut remaining: Vec<PhysicalDisplay> = displays
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &d)| (i != primary_idx).then_some(d))
+        .collect();
+
+    while !remaining.is_empty() {
+        let best_idx = remaining
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let key = |d: &PhysicalDisplay| {
+                    let rect = [d.px_x, d.px_y, d.px_w.max(0.0), d.px_h.max(0.0)];
+                    let min_d = placed
+                        .iter()
+                        .map(|p| rect_edge_distance_sq(rect, [p.px_x, p.px_y, p.px_w, p.px_h]))
+                        .fold(f64::INFINITY, f64::min);
+                    let man = (f64::from(d.px_x) - f64::from(primary.px_x)).abs()
+                        + (f64::from(d.px_y) - f64::from(primary.px_y)).abs();
+                    (min_d, man, f64::from(d.px_y), f64::from(d.px_x), d.id)
+                };
+                let (ka, kb) = (key(a), key(b));
+                ka.0.total_cmp(&kb.0)
+                    .then_with(|| ka.1.total_cmp(&kb.1))
+                    .then_with(|| ka.2.total_cmp(&kb.2))
+                    .then_with(|| ka.3.total_cmp(&kb.3))
+                    .then_with(|| ka.4.cmp(&kb.4))
+            })
+            .expect("remaining is non-empty")
+            .0;
+        let item = remaining.remove(best_idx);
+        let (scale_i, px_w_i, px_h_i) = (
+            sanitize_display_scale(item.scale),
+            item.px_w.max(0.0),
+            item.px_h.max(0.0),
+        );
+        let (lw_i, lh_i) = (px_w_i / scale_i, px_h_i / scale_i);
+        let item_rect = [item.px_x, item.px_y, px_w_i, px_h_i];
+        let anchor = *placed
+            .iter()
+            .min_by(|a, b| {
+                rect_edge_distance_sq(item_rect, [a.px_x, a.px_y, a.px_w, a.px_h])
+                    .total_cmp(&rect_edge_distance_sq(
+                        item_rect,
+                        [b.px_x, b.px_y, b.px_w, b.px_h],
+                    ))
+                    .then_with(|| a.id.cmp(&b.id))
+            })
+            .expect("primary display is already placed");
+
+        let axis = |ip, iw, ap, aw, al, alw, li| {
+            if ip >= ap + aw {
+                al + alw + (ip - (ap + aw)) / p_scale
+            } else if ip + iw <= ap {
+                al - li - (ap - (ip + iw)) / p_scale
+            } else {
+                al + (ip - ap) / anchor.scale
+            }
+        };
+        let mut lx_i = axis(
+            item.px_x,
+            px_w_i,
+            anchor.px_x,
+            anchor.px_w,
+            anchor.lx,
+            anchor.lw,
+            lw_i,
+        );
+        let mut ly_i = axis(
+            item.px_y,
+            px_h_i,
+            anchor.px_y,
+            anchor.px_h,
+            anchor.ly,
+            anchor.lh,
+            lh_i,
+        );
+
+        let snap = |cross_overlap: &dyn Fn(&LogicalDisplayLayout) -> bool,
+                    aligned: &dyn Fn(&LogicalDisplayLayout) -> Option<f32>| {
+            placed
+                .iter()
+                .filter(|c| cross_overlap(c))
+                .filter_map(|c| aligned(c).map(|v| (c.id, v)))
+                .min_by_key(|&(id, _)| id)
+                .map(|(_, v)| v)
+        };
+        if let Some(ax) = snap(
+            &|c| item.px_y < c.px_y + c.px_h && item.px_y + px_h_i > c.px_y,
+            &|c| {
+                if (item.px_x - (c.px_x + c.px_w)).abs() <= 1.0 {
+                    Some(c.lx + c.lw)
+                } else if (item.px_x + px_w_i - c.px_x).abs() <= 1.0 {
+                    Some(c.lx - lw_i)
+                } else {
+                    None
+                }
+            },
+        ) {
+            lx_i = ax;
+        }
+        if let Some(ay) = snap(
+            &|c| item.px_x < c.px_x + c.px_w && item.px_x + px_w_i > c.px_x,
+            &|c| {
+                if (item.px_y - (c.px_y + c.px_h)).abs() <= 1.0 {
+                    Some(c.ly + c.lh)
+                } else if (item.px_y + px_h_i - c.px_y).abs() <= 1.0 {
+                    Some(c.ly - lh_i)
+                } else {
+                    None
+                }
+            },
+        ) {
+            ly_i = ay;
+        }
+
+        let overlaps_any = |cx, cy| {
+            placed
+                .iter()
+                .any(|o| rects_overlap([cx, cy, lw_i, lh_i], [o.lx, o.ly, o.lw, o.lh]))
+        };
+        if overlaps_any(lx_i, ly_i) {
+            let (base_lx, base_ly) = (lx_i, ly_i);
+            let mut x_cands = vec![base_lx];
+            let mut y_cands = vec![base_ly];
+            for p in &placed {
+                x_cands.extend([p.lx + p.lw, p.lx - lw_i]);
+                y_cands.extend([p.ly + p.lh, p.ly - lh_i]);
+            }
+            let mut best: Option<(usize, f64, f32, f32)> = None;
+            for &cx in &x_cands {
+                for &cy in &y_cands {
+                    if overlaps_any(cx, cy) {
+                        continue;
+                    }
+                    let v = placed
+                        .iter()
+                        .filter(|p| {
+                            (item.px_x >= p.px_x + p.px_w && cx < p.lx + p.lw - OVERLAP_EPS)
+                                || (item.px_x + px_w_i <= p.px_x && cx + lw_i > p.lx + OVERLAP_EPS)
+                                || (item.px_y >= p.px_y + p.px_h && cy < p.ly + p.lh - OVERLAP_EPS)
+                                || (item.px_y + px_h_i <= p.px_y && cy + lh_i > p.ly + OVERLAP_EPS)
+                        })
+                        .count();
+                    let d = (f64::from(cx) - f64::from(base_lx)).powi(2)
+                        + (f64::from(cy) - f64::from(base_ly)).powi(2);
+                    if best.is_none_or(|(bv, bd, by, bx)| {
+                        v.cmp(&bv)
+                            .then_with(|| d.total_cmp(&bd))
+                            .then_with(|| cy.total_cmp(&by))
+                            .then_with(|| cx.total_cmp(&bx))
+                            .is_lt()
+                    }) {
+                        best = Some((v, d, cy, cx));
+                    }
+                }
+            }
+            if let Some((_, _, by, bx)) = best {
+                lx_i = bx;
+                ly_i = by;
+            }
+        }
+        placed.push(make(item, false, lx_i, ly_i));
+    }
+
+    displays
+        .iter()
+        .filter_map(|d| placed.iter().find(|p| p.id == d.id).copied())
+        .collect()
+}
+
 /// Reserved `MenuSelect.generation` value for system tray right-click menu items,
 /// distinct from menu bar (`0`) and popup menu generations (`1..TRAY_MENU_GENERATION`).
 pub(crate) const TRAY_MENU_GENERATION: u32 = u32::MAX;
@@ -893,7 +1251,11 @@ pub(crate) fn wire_open_sub_window_for(
     } else {
         open.parent.filter(|id| *id != nsh_core::ROOT_ID)
     };
-    let display = open.options.display.map(|id| format!("{:016x}", id.0));
+    let display = if open.placement.is_some() {
+        None
+    } else {
+        open.options.display.map(|id| format!("{:016x}", id.0))
+    };
     WireCommand::OpenSubWindow {
         window_id,
         kind: kind_name(open.options.kind),
@@ -2781,10 +3143,33 @@ mod tests {
         let display_id = DisplayId::from_name(b"display-1");
         let mut open_with_display = open.clone();
         open_with_display.options.display = Some(display_id);
-        let open_disp_json =
-            serde_json::to_value(wire_open_sub_window(43, &open_with_display, (320.0, 440.0)))
-                .unwrap();
+        let open_disp_cmd = wire_open_sub_window_for(43, &open_with_display, (320.0, 440.0), false);
+        assert!(matches!(
+            &open_disp_cmd,
+            WireCommand::OpenSubWindow { display: Some(hex), .. }
+                if *hex == format!("{:016x}", display_id.0)
+        ));
+        let open_disp_json = serde_json::to_value(open_disp_cmd).unwrap();
         assert_eq!(open_disp_json["display"], format!("{:016x}", display_id.0));
+
+        let mut open_with_placement = open_with_display.clone();
+        let mut placement = WindowPlacement::default();
+        placement.bounds = Bounds::new(
+            Point::new(Points(140.0), Points(180.0)),
+            Size::new(Points(320.0), Points(440.0)),
+        );
+        open_with_placement.placement = Some(placement);
+        let open_placed_cmd =
+            wire_open_sub_window_for(44, &open_with_placement, (320.0, 440.0), false);
+        assert!(matches!(
+            &open_placed_cmd,
+            WireCommand::OpenSubWindow { display: None, .. }
+        ));
+        let open_placed_json = serde_json::to_value(open_placed_cmd).unwrap();
+        assert!(open_placed_json.get("display").is_none());
+        assert_eq!(open_placed_json["position"], "at");
+        assert_eq!(open_placed_json["x"], 140.0);
+        assert_eq!(open_placed_json["y"], 180.0);
 
         let center_json = serde_json::to_value(wire_request_for(
             Some(42),
@@ -3450,5 +3835,90 @@ mod tests {
         let bad = parse_hold_modifiers("shift+a").unwrap_err();
         assert!(bad.contains("`a` is no modifier key"), "bad={bad}");
         assert!(parse_hold_modifiers("").is_err());
+    }
+
+    #[test]
+    fn mixed_dpi_and_stacked_display_layouts_and_fallback_resolution() {
+        let pd = |id, is_primary, px_x, px_y, px_w, px_h, scale| PhysicalDisplay {
+            id,
+            is_primary,
+            px_x,
+            px_y,
+            px_w,
+            px_h,
+            scale,
+        };
+        let check = |layouts: &[LogicalDisplayLayout]| {
+            for (i, a) in layouts.iter().enumerate() {
+                for b in &layouts[i + 1..] {
+                    assert!(!rects_overlap(
+                        [a.lx, a.ly, a.lw, a.lh],
+                        [b.lx, b.ly, b.lw, b.lh]
+                    ));
+                }
+            }
+        };
+        let rect = |d: LogicalDisplayLayout| (d.lx, d.ly, d.lw, d.lh);
+
+        let dual = compute_logical_display_layouts(&[
+            pd(0, true, 0.0, 0.0, 1920.0, 1080.0, 1.0),
+            pd(1, false, 1920.0, 0.0, 3840.0, 2160.0, 2.0),
+        ]);
+        check(&dual);
+        assert_eq!(rect(dual[0]), (0.0, 0.0, 1920.0, 1080.0));
+        assert_eq!(rect(dual[1]), (1920.0, 0.0, 1920.0, 1080.0));
+
+        let left = compute_logical_display_layouts(&[
+            pd(10, true, 0.0, 0.0, 1920.0, 1080.0, 1.0),
+            pd(20, false, -3840.0, 0.0, 3840.0, 2160.0, 2.0),
+        ]);
+        check(&left);
+        assert_eq!(rect(left[1]), (-1920.0, 0.0, 1920.0, 1080.0));
+
+        let stacked = compute_logical_display_layouts(&[
+            pd(0, true, 0.0, 0.0, 3840.0, 2160.0, 2.0),
+            pd(1, false, 3840.0, 0.0, 1920.0, 1080.0, 1.0),
+            pd(2, false, 3840.0, 1080.0, 1920.0, 1080.0, 1.0),
+        ]);
+        check(&stacked);
+        assert_eq!((stacked[2].lx, stacked[2].ly), (1920.0, 1080.0));
+
+        assert_eq!(
+            select_primary_display_id(&[4, 1], Some(0), Some(1)),
+            Some(1)
+        );
+        assert_eq!(
+            select_primary_display_id(&[4, 1], Some(4), Some(1)),
+            Some(4)
+        );
+        assert_eq!(
+            select_primary_display_id(&[4, 1], Some(0), Some(9)),
+            Some(4)
+        );
+        assert_eq!(select_primary_display_id(&[], Some(0), Some(1)), None);
+
+        let recovered = enumerate_displays_with_fallback(
+            || Ok::<Vec<u32>, &str>(Vec::new()),
+            || Err::<u32, _>("no primary"),
+            || Ok::<u64, &str>(7),
+            Ok::<u32, &str>,
+        );
+        let d7 = DisplayId::from_name(b"display-7");
+        assert_eq!(
+            resolve_display_numeric_id(&recovered, d7, |&id| u64::from(id)),
+            Some(7)
+        );
+
+        let d0 = DisplayId::from_name(b"display-0");
+        assert_eq!(
+            resolve_test_window_display_id(true, Some(Some(1)), Some(d0), |_| Some(0)),
+            Ok(Some(1))
+        );
+        assert!(resolve_test_window_display_id(true, Some(None), Some(d0), |_| Some(0)).is_err());
+        assert!(resolve_test_window_display_id(true, None, None, |_| Some(0)).is_err());
+        assert_eq!(
+            resolve_test_window_display_id(false, Some(None), None, |_| None),
+            Ok(None)
+        );
     }
 }

@@ -14,54 +14,81 @@ mod ohos {
         desktop::{Display, DisplayId, MenuBarMode, MenuItem, MenuLabels, Shortcut},
     };
     use ohos_display_binding::{
-        DisplayListener, all_displays, default_display_id, display_available_area,
+        DisplayListener, all_displays, default_display_id, display_available_area, display_by_id,
         display_position, on_available_area_change, on_display_add, on_display_change,
         on_display_remove, primary_display,
     };
     use ohos_multi_modal_input_binding::{HotkeyMonitor, HotkeySpec};
     use rustc_hash::FxHashMap;
 
-    use super::core::{DesktopEvent, TRAY_MENU_GENERATION, WireTrayIcon, ohos_hotkey};
+    #[cfg(feature = "dev")]
+    use super::core::resolve_display_numeric_id;
+    use super::core::{
+        DesktopEvent, PhysicalDisplay, TRAY_MENU_GENERATION, WireTrayIcon,
+        compute_logical_display_layouts, enumerate_displays_with_fallback, ohos_hotkey,
+        select_primary_display_id,
+    };
     use crate::app::runtime::{Dispatcher, Message};
+
+    fn enumerate_native_display_infos() -> Vec<ohos_display_binding::DisplayInfo> {
+        enumerate_displays_with_fallback(
+            all_displays,
+            primary_display,
+            default_display_id,
+            display_by_id,
+        )
+    }
 
     /// Queries connected displays natively via `ohos-display-binding` (API 14/20).
     pub(crate) fn read_native_displays() -> Vec<Display> {
-        let screens = match all_displays() {
-            Ok(list) if !list.is_empty() => list,
-            _ => match primary_display() {
-                Ok(primary) => vec![primary],
-                Err(_) => return Vec::new(),
-            },
-        };
-        let primary_id = primary_display()
-            .ok()
-            .map(|d| d.id)
-            .or_else(|| default_display_id().ok().map(|id| id as u32));
-        let has_primary = primary_id.is_some_and(|id| screens.iter().any(|s| s.id == id));
+        let screens = enumerate_native_display_infos();
+        if screens.is_empty() {
+            return Vec::new();
+        }
+        let screen_ids: Vec<u64> = screens.iter().map(|s| u64::from(s.id)).collect();
+        let primary_id = primary_display().ok().map(|d| u64::from(d.id));
+        let default_id = default_display_id().ok();
+        let chosen_primary = select_primary_display_id(&screen_ids, primary_id, default_id);
 
-        screens
-            .into_iter()
-            .enumerate()
-            .map(|(index, info)| {
+        let physicals: Vec<PhysicalDisplay> = screens
+            .iter()
+            .map(|info| {
                 let scale = if info.density_pixels.is_finite() && info.density_pixels > 0.0 {
                     (info.density_pixels * 10_000.0).round() / 10_000.0
                 } else {
                     1.0
                 };
                 let (raw_x, raw_y) = display_position(u64::from(info.id)).unwrap_or((0, 0));
-                let (x, y) = (raw_x as f32 / scale, raw_y as f32 / scale);
+                let id = u64::from(info.id);
+                let is_primary = Some(id) == chosen_primary;
+                PhysicalDisplay {
+                    id,
+                    is_primary,
+                    px_x: raw_x as f32,
+                    px_y: raw_y as f32,
+                    px_w: info.width.max(0) as f32,
+                    px_h: info.height.max(0) as f32,
+                    scale,
+                }
+            })
+            .collect();
+        let layouts = compute_logical_display_layouts(&physicals);
+
+        screens
+            .into_iter()
+            .zip(layouts)
+            .enumerate()
+            .map(|(index, (info, layout))| {
+                let scale = layout.scale;
                 let bounds = Bounds::new(
-                    Point::new(Points(x), Points(y)),
-                    Size::new(
-                        Points(info.width.max(0) as f32 / scale),
-                        Points(info.height.max(0) as f32 / scale),
-                    ),
+                    Point::new(Points(layout.lx), Points(layout.ly)),
+                    Size::new(Points(layout.lw), Points(layout.lh)),
                 );
                 let visible_bounds = match display_available_area(u64::from(info.id)) {
                     Ok(a) if a.width > 0 && a.height > 0 => Bounds::new(
                         Point::new(
-                            Points(x + a.left as f32 / scale),
-                            Points(y + a.top as f32 / scale),
+                            Points(layout.lx + a.left as f32 / scale),
+                            Points(layout.ly + a.top as f32 / scale),
                         ),
                         Size::new(
                             Points(a.width as f32 / scale),
@@ -70,11 +97,7 @@ mod ohos {
                     ),
                     _ => bounds,
                 };
-                let is_primary = if has_primary {
-                    Some(info.id) == primary_id
-                } else {
-                    index == 0
-                };
+                let is_primary = layout.is_primary;
                 let id = DisplayId::from_name(format!("display-{}", info.id).as_bytes());
                 let trimmed = info.name.trim();
                 let label = if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("UNKNOWN") {
@@ -91,6 +114,13 @@ mod ohos {
                 display
             })
             .collect()
+    }
+
+    /// Resolves a `DisplayId` (hashed from `"display-<id>"`) back to its numeric HarmonyOS display ID.
+    #[cfg(feature = "dev")]
+    pub(crate) fn resolve_native_display_id(target: DisplayId) -> Option<u64> {
+        let screens = enumerate_native_display_infos();
+        resolve_display_numeric_id(&screens, target, |info| u64::from(info.id))
     }
 
     /// RAII owner for native display hotplug/metrics listeners.
@@ -327,4 +357,6 @@ mod ohos {
     }
 }
 
+#[cfg(feature = "dev")]
+pub(crate) use ohos::resolve_native_display_id;
 pub(crate) use ohos::{DesktopState, DisplayWatcher, build_tray_icon, read_native_displays};

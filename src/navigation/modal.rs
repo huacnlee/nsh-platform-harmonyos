@@ -222,6 +222,14 @@ impl Modal {
             [win.content_size.width, win.content_size.height],
         ))
     }
+    #[cfg(feature = "dev")]
+    pub(crate) fn platform_window_id(&self) -> Option<i32> {
+        self.desktop
+            .borrow()
+            .as_ref()
+            .and_then(|w| w.platform_window_id)
+            .filter(|&id| id > 0)
+    }
     pub(crate) fn new(owner: Weak<Node>) -> Result<Rc<Self>> {
         let modal = Rc::new(Self {
             owner,

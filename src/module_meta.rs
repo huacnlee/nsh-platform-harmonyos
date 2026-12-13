@@ -405,14 +405,28 @@ impl ModuleMeta {
                 collected.crate_features.math |= enabled.contains(&"math");
                 collected.crate_features.emoji_picker |= enabled.contains(&"emoji-picker");
             }
-            if let Some(nsh) = package["metadata"]["nsh"].as_object() {
-                // A crate the runner retargeted to the current NSH minor lives in a
-                // generated directory; resolve `srcFile`, `file:` deps and `ohos/`
-                // against the original source directory recorded next to it.
-                let source_dir = package["manifest_path"]
-                    .as_str()
-                    .and_then(|manifest| Path::new(manifest).parent())
-                    .map(original_source_dir);
+            // A crate the runner retargeted to the current NSH minor lives in a
+            // generated directory; resolve `srcFile`, `file:` deps and `ohos/`
+            // against the original source directory recorded next to it. In
+            // Rust-root builds, `nsh-cli 0.9.0` omits `[package.metadata]` from
+            // generated manifests, so recover `metadata.nsh` from the original
+            // crate manifest when absent.
+            let manifest_dir = package["manifest_path"]
+                .as_str()
+                .and_then(|manifest| Path::new(manifest).parent());
+            let source_dir = manifest_dir.map(original_source_dir);
+            let recovered_nsh;
+            let nsh = if let Some(nsh) = package["metadata"]["nsh"].as_object() {
+                Some(nsh)
+            } else if let (Some(m_dir), Some(orig_dir)) = (manifest_dir, source_dir.as_deref())
+                && orig_dir != m_dir
+            {
+                recovered_nsh = original_package_nsh_metadata(orig_dir);
+                recovered_nsh.as_ref()
+            } else {
+                None
+            };
+            if let Some(nsh) = nsh {
                 let dir = source_dir.as_deref();
                 if let Some(hm) = nsh.get("harmonyos") {
                     collected.merge_harmonyos(
@@ -1801,6 +1815,45 @@ fn original_source_dir(dir: &Path) -> PathBuf {
         .unwrap_or_else(|| dir.to_path_buf())
 }
 
+/// Loads `[package.metadata.nsh]` from the original crate manifest at
+/// `orig_dir/Cargo.toml` when a retargeted manifest omitted `[package.metadata]`.
+fn original_package_nsh_metadata(orig_dir: &Path) -> Option<Map<String, Value>> {
+    let manifest = orig_dir.join("Cargo.toml");
+    if !manifest.is_file() {
+        return None;
+    }
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let out = Command::new(cargo)
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(&manifest)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let json: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let target = manifest.canonicalize().unwrap_or(manifest);
+    json["packages"]
+        .as_array()?
+        .iter()
+        .find(|pkg| {
+            pkg["manifest_path"].as_str().is_some_and(|p| {
+                Path::new(p)
+                    .canonicalize()
+                    .unwrap_or_else(|_| PathBuf::from(p))
+                    == target
+            })
+        })
+        .and_then(|pkg| pkg["metadata"]["nsh"].as_object())
+        .cloned()
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -2399,5 +2452,73 @@ mod tests {
                 "expected error for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn recovers_omitted_nsh_metadata_from_nsh_source_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "nsh-hm-meta-recover-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let orig = root.join("orig");
+        let generated = root.join("generated");
+        fs::create_dir_all(orig.join("src")).unwrap();
+        fs::create_dir_all(&generated).unwrap();
+        fs::write(orig.join("src/lib.rs"), "").unwrap();
+        let har = orig.join("kit.har");
+        fs::write(&har, "har").unwrap();
+        fs::write(
+            orig.join("Cargo.toml"),
+            r#"[package]
+name = "retargeted-ext"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+extra = []
+disabled = []
+
+[package.metadata.nsh.harmonyos.dependencies]
+"@acme/kit" = "file:kit.har"
+
+[package.metadata.nsh.features.extra.harmonyos]
+querySchemes = ["AcmeExtra"]
+
+[package.metadata.nsh.features.disabled.harmonyos]
+querySchemes = ["ShouldNotMerge"]
+"#,
+        )
+        .unwrap();
+        let gen_manifest = generated.join("Cargo.toml");
+        fs::write(
+            &gen_manifest,
+            "[package]\nname = \"retargeted-ext\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            generated.join("nsh-source-dir"),
+            orig.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+
+        let (meta, warnings) = ModuleMeta::from_metadata(&metadata(&[(
+            "retargeted-ext",
+            gen_manifest.to_str().unwrap(),
+            Value::Null,
+            &["extra"],
+        )]))
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            meta.meta.dependencies.get("@acme/kit"),
+            Some(&OhpmDep::LocalPath(har.canonicalize().unwrap()))
+        );
+        assert_eq!(meta.meta.query_schemes, vec!["acmeextra"]);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

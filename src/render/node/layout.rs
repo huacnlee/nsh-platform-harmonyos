@@ -36,6 +36,10 @@ impl Node {
             callback(|| {
                 if let Some(node) = weak.upgrade() {
                     node.layout(event)?;
+                    node.shaders.invalidate_visibility();
+                    if node.shaders.contains(node.id) || node.gpus.contains(node.id) {
+                        node.animator.request_frame();
+                    }
                     if node.scene_active()
                         || node.input.borrow().is_some()
                         || node.scroll.borrow().is_some()
@@ -210,7 +214,7 @@ impl Node {
             screen.sync_insets()?;
         }
         if size_changed {
-            if self.shaders.contains(self.id) {
+            if self.shaders.contains(self.id) || self.gpus.contains(self.id) {
                 self.animator.request_frame();
             }
             #[cfg(feature = "api-23")]

@@ -9,7 +9,12 @@ import display from "@ohos.display";
 import pointer from "@ohos.multimodalInput.pointer";
 import { NativeMenuCleanup } from "../core/NativeMenus";
 import { createTray, syncEditorImeCursor } from "../core/NshFeatures";
-import { fnv1a64Hex, splitMenuGroups, type WireMenuItem } from "./DesktopMenuUtils";
+import {
+  estimateDesktopMenuWidth,
+  fnv1a64Hex,
+  splitMenuGroups,
+  type WireMenuItem,
+} from "./DesktopMenuUtils";
 import {
   adjustDesktopMenuOpen,
   type NativeTrayHost,
@@ -141,7 +146,7 @@ async function applyWindowTouchableAreas(
   }
   try {
     const props = win.getWindowProperties();
-    const scale = resolveScaleFactor(props.displayId, ui);
+    const scale = resolveScaleFactor(props.displayId, resolveLiveWindowUiContext(win, ui));
     const maxW = Math.max(1, props.windowRect.width);
     const maxH = Math.max(1, props.windowRect.height);
     const nativeRects: window.Rect[] = [];
@@ -299,6 +304,20 @@ class SubMenuBuilderModifier implements AttributeModifier<MenuItemAttribute> {
   }
 }
 
+class DesktopMenuWidthModifier implements AttributeModifier<MenuAttribute> {
+  private readonly fixedWidth?: number;
+
+  constructor(fixedWidth?: number) {
+    this.fixedWidth = fixedWidth;
+  }
+
+  applyNormalAttribute(instance: MenuAttribute): void {
+    if (this.fixedWidth !== undefined) {
+      instance.width(this.fixedWidth);
+    }
+  }
+}
+
 @Component
 struct DesktopSubmenuView {
   owner?: NativeDesktop;
@@ -327,27 +346,38 @@ struct DesktopSubmenuView {
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1);
-      Text("›")
-        .fontSize($r("sys.float.Body_M"))
-        .fontColor($r("sys.color.font_secondary"))
+      SymbolGlyph($r("sys.symbol.chevron_right"))
+        .fontSize("16vp")
+        .fontColor([$r("sys.color.icon_tertiary")])
         .margin({ left: 12 });
     }
     .width("100%")
-    .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+    .constraintSize({ minHeight: 36 })
+    .padding({
+      left: $r("sys.float.padding_level6"),
+      right: $r("sys.float.padding_level6"),
+      top: $r("sys.float.padding_level3"),
+      bottom: $r("sys.float.padding_level3"),
+    })
     .alignItems(VerticalAlign.Center)
-    .opacity(item.enabled === false ? 0.38 : 1.0);
+    .opacity(item.enabled === false ? $r("sys.float.interactive_disable") : 1.0);
   }
 
   @Builder
   private iconActionRow(item: WireMenuItem, pixelMap: image.PixelMap) {
     Row({ space: 8 }) {
       if (item.checked !== undefined) {
-        Text(item.checked === true ? "✓" : "")
-          .width(14)
-          .textAlign(TextAlign.Center)
-          .fontSize(13)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r("sys.color.font_emphasize"));
+        Row() {
+          if (item.checked === true) {
+            SymbolGlyph($r("sys.symbol.checkmark"))
+              .fontSize("16vp")
+              .fontColor([$r("sys.color.icon_primary")]);
+          }
+        }
+        .width(16)
+        .height(16)
+        .justifyContent(FlexAlign.Center)
+        .alignItems(VerticalAlign.Center);
       }
       Image(pixelMap)
         .width(16)
@@ -367,9 +397,31 @@ struct DesktopSubmenuView {
       }
     }
     .width("100%")
-    .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+    .constraintSize({ minHeight: 36 })
+    .padding({
+      left: $r("sys.float.padding_level6"),
+      right: $r("sys.float.padding_level6"),
+      top: $r("sys.float.padding_level3"),
+      bottom: $r("sys.float.padding_level3"),
+    })
     .alignItems(VerticalAlign.Center)
-    .opacity(item.enabled === false ? 0.38 : 1.0);
+    .opacity(item.enabled === false ? $r("sys.float.interactive_disable") : 1.0);
+  }
+
+  private customMenuWidth(): number | undefined {
+    for (let i = 0; i < this.items.length; i++) {
+      const item = this.items[i];
+      if (item.kind === "separator" || item.icon === undefined) {
+        continue;
+      }
+      if (item.kind === "submenu" && deviceInfo.sdkApiVersion < 26) {
+        continue;
+      }
+      if (this.owner?.resolveMenuItemIcon(item.icon, this.getUIContext()) !== undefined) {
+        return estimateDesktopMenuWidth(this.items);
+      }
+    }
+    return undefined;
   }
 
   build() {
@@ -385,10 +437,13 @@ struct DesktopSubmenuView {
                   if (
                     deviceInfo.sdkApiVersion >= 26 &&
                     item.icon !== undefined &&
-                    this.owner?.resolveMenuItemIcon(item.icon) !== undefined
+                    this.owner?.resolveMenuItemIcon(item.icon, this.getUIContext()) !== undefined
                   ) {
                     MenuItem(
-                      this.iconSubmenuRow(item, this.owner!.resolveMenuItemIcon(item.icon)!),
+                      this.iconSubmenuRow(
+                        item,
+                        this.owner!.resolveMenuItemIcon(item.icon, this.getUIContext())!,
+                      ),
                     )
                       .enabled(item.enabled !== false)
                       .attributeModifier(
@@ -411,8 +466,16 @@ struct DesktopSubmenuView {
                           : undefined,
                     }).enabled(item.enabled !== false);
                   }
-                } else if (item.icon !== undefined && this.owner?.resolveMenuItemIcon(item.icon) !== undefined) {
-                  MenuItem(this.iconActionRow(item, this.owner!.resolveMenuItemIcon(item.icon)!))
+                } else if (
+                  item.icon !== undefined &&
+                  this.owner?.resolveMenuItemIcon(item.icon, this.getUIContext()) !== undefined
+                ) {
+                  MenuItem(
+                    this.iconActionRow(
+                      item,
+                      this.owner!.resolveMenuItemIcon(item.icon, this.getUIContext())!,
+                    ),
+                  )
                     .enabled(item.enabled !== false)
                     .onClick((): void => {
                       if (item.enabled !== false) {
@@ -450,7 +513,9 @@ struct DesktopSubmenuView {
         },
         (_group: WireMenuItem[], groupIndex: number): string => `g:${groupIndex}`,
       );
-    }.onKeyEvent((event: KeyEvent): void => {
+    }
+      .attributeModifier(new DesktopMenuWidthModifier(this.customMenuWidth()))
+      .onKeyEvent((event: KeyEvent): void => {
       if (this.generation !== 0 || event.type !== KeyType.Down) {
         return;
       }
@@ -654,79 +719,542 @@ function resolveSystemWindowBackground(
   }
 }
 
-function resolveScaleFactor(displayId: number | undefined, fallbackUi: UIContext): number {
-  try {
-    const screen =
-      displayId !== undefined
-        ? display.getDisplayByIdSync(displayId)
-        : display.getDefaultDisplaySync();
-    if (screen.densityPixels > 0) {
-      return Math.round(screen.densityPixels * 10000) / 10000;
-    }
-  } catch {}
+function normalizeExplicitDisplayId(rawId?: number): number | undefined {
+  return rawId !== undefined && Number.isFinite(rawId) && rawId >= 0 ? Math.trunc(rawId) : undefined;
+}
+function readWindowExplicitDisplayId(win: window.Window): number | undefined {
+  try { return normalizeExplicitDisplayId(win.getWindowProperties().displayId); } catch { return undefined; }
+}
+function resolveLiveWindowUiContext(win: window.Window, fallbackUi: UIContext): UIContext {
+  try { return win.getUIContext() ?? fallbackUi; } catch { return fallbackUi; }
+}
+function getSystemPrimaryDisplaySync(screens?: display.Display[]): display.Display | undefined {
+  let primary: display.Display | undefined = undefined;
+  let fallback: display.Display | undefined = undefined;
+  try { primary = display.getPrimaryDisplaySync(); } catch {}
+  try { fallback = display.getDefaultDisplaySync(); } catch {}
+  if (screens === undefined) { return primary ?? fallback; }
+  if (primary !== undefined) {
+    const pid = primary.id;
+    const match = screens.find((s: display.Display): boolean => s.id === pid);
+    if (match !== undefined) { return match; }
+  }
+  if (fallback !== undefined) {
+    const fid = fallback.id;
+    const match = screens.find((s: display.Display): boolean => s.id === fid);
+    if (match !== undefined) { return match; }
+  }
+  return screens.length > 0 ? screens[0] : undefined;
+}
+function tryGetExactDisplay(displayId?: number): display.Display | undefined {
+  const targetId = normalizeExplicitDisplayId(displayId);
+  if (targetId === undefined) { return undefined; }
+  try { return display.getDisplayByIdSync(targetId); } catch { return undefined; }
+}
+
+interface Point2D { x: number; y: number; }
+interface PixelArea { left: number; top: number; width: number; height: number; }
+interface MappedGlobalPoint { screen?: display.Display; scale: number; gx: number; gy: number; }
+interface ResolvedDisplayLookup { layout: LogicalDisplayLayout | undefined; screen: display.Display | undefined; }
+interface InitialSubWindowPlacement { rect: window.Rect; screen: display.Display; }
+interface WindowOriginResolution { x: number; y: number; confirmedGlobal: boolean; }
+interface LogicalDisplayLayout {
+  screen: display.Display;
+  id: number;
+  isPrimary: boolean;
+  pxX: number; pxY: number; pxW: number; pxH: number;
+  scale: number;
+  lx: number; ly: number; lw: number; lh: number;
+}
+
+let cachedLogicalDisplayLayouts: LogicalDisplayLayout[] = [];
+let nextTopologyReqId: number = 0;
+let publishedTopologyReqId: number = 0;
+let inFlightTopologyRefresh: Promise<LogicalDisplayLayout[]> | undefined = undefined;
+
+function findCachedDisplayLayout(displayId?: number): LogicalDisplayLayout | undefined {
+  const targetId = normalizeExplicitDisplayId(displayId);
+  return targetId !== undefined
+    ? cachedLogicalDisplayLayouts.find((d: LogicalDisplayLayout): boolean => d.id === targetId)
+    : undefined;
+}
+function resolveDisplaySync(displayId: number | undefined): ResolvedDisplayLookup {
+  const explicitId = normalizeExplicitDisplayId(displayId);
+  if (explicitId === undefined) { return { layout: undefined, screen: undefined }; }
+  const cached = findCachedDisplayLayout(explicitId);
+  return cached !== undefined
+    ? { layout: cached, screen: cached.screen }
+    : { layout: undefined, screen: tryGetExactDisplay(explicitId) };
+}
+function resolveWindowScaleFactor(
+  exactScreen: display.Display | undefined,
+  cachedLayout: LogicalDisplayLayout | undefined,
+  fallbackUi: UIContext,
+): number {
+  if (exactScreen !== undefined && exactScreen.densityPixels > 0) {
+    return Math.round(exactScreen.densityPixels * 10000) / 10000;
+  }
+  if (cachedLayout !== undefined && cachedLayout.scale > 0) { return cachedLayout.scale; }
   try {
     const vp = fallbackUi.vp2px(1);
-    if (vp > 0) {
-      return Math.round(vp * 10000) / 10000;
-    }
+    if (vp > 0) { return Math.round(vp * 10000) / 10000; }
   } catch {}
   return 1.0;
 }
-
-interface PixelArea {
-  left: number;
-  top: number;
-  width: number;
-  height: number;
+function resolveScaleFactor(displayId: number | undefined, fallbackUi: UIContext): number {
+  const resolved = resolveDisplaySync(displayId);
+  return resolveWindowScaleFactor(resolved.screen, resolved.layout, fallbackUi);
 }
+function displayIdHex(idName: string): string { return fnv1a64Hex(idName); }
 
-function displayIdHex(idName: string): string {
-  return fnv1a64Hex(idName);
-}
-
-async function resolveTargetDisplay(
-  displayHex?: string,
-  fallbackDisplayId?: number,
-): Promise<display.Display> {
-  if (displayHex && displayHex.length > 0) {
-    const wanted = displayHex.toLowerCase();
-    try {
-      const screens = await display.getAllDisplays();
-      for (let i = 0; i < screens.length; i++) {
-        if (displayIdHex(`display-${screens[i].id}`) === wanted) {
-          return screens[i];
-        }
+function refreshLogicalDisplayLayouts(): Promise<LogicalDisplayLayout[]> {
+  const reqId = ++nextTopologyReqId;
+  let work: Promise<LogicalDisplayLayout[]> | undefined = undefined;
+  const run = async (): Promise<LogicalDisplayLayout[]> => {
+    let screens: display.Display[] = [];
+    try { screens = await display.getAllDisplays(); } catch { return cachedLogicalDisplayLayouts; }
+    if (screens.length > 0 && reqId >= publishedTopologyReqId) {
+      publishedTopologyReqId = reqId;
+      const primary = getSystemPrimaryDisplaySync(screens);
+      cachedLogicalDisplayLayouts = computeLogicalDisplayLayouts(screens, primary?.id);
+      for (let i = 0; i < activeDesktopHosts.length; i++) {
+        activeDesktopHosts[i].onDisplayLayoutsUpdated();
       }
-    } catch {}
-  }
-  if (fallbackDisplayId !== undefined) {
-    try {
-      return display.getDisplayByIdSync(fallbackDisplayId);
-    } catch {}
-  }
-  return display.getDefaultDisplaySync();
+    }
+    return cachedLogicalDisplayLayouts;
+  };
+  work = run().finally((): void => {
+    if (inFlightTopologyRefresh === work) { inFlightTopologyRefresh = undefined; }
+  });
+  inFlightTopologyRefresh = work;
+  return work;
 }
-
+async function ensureDisplayLayouts(): Promise<LogicalDisplayLayout[]> {
+  if (inFlightTopologyRefresh !== undefined) { await inFlightTopologyRefresh; }
+  return cachedLogicalDisplayLayouts.length > 0
+    ? cachedLogicalDisplayLayouts
+    : await refreshLogicalDisplayLayouts();
+}
+async function resolveTargetDisplay(displayHex?: string, fallbackDisplayId?: number): Promise<display.Display> {
+  if (inFlightTopologyRefresh !== undefined) { await inFlightTopologyRefresh; }
+  if (displayHex !== undefined && displayHex.length > 0) {
+    const wanted = displayHex.toLowerCase();
+    const layouts = await refreshLogicalDisplayLayouts();
+    const matched = layouts.find(
+      (d: LogicalDisplayLayout): boolean => displayIdHex(`display-${d.id}`) === wanted,
+    );
+    if (matched !== undefined) { return matched.screen; }
+    throw new Error(`target display ${displayHex} is unavailable`);
+  }
+  const targetId = normalizeExplicitDisplayId(fallbackDisplayId);
+  if (targetId !== undefined) {
+    const screen = findCachedDisplayLayout(targetId)?.screen ?? tryGetExactDisplay(targetId);
+    if (screen !== undefined) { return screen; }
+  }
+  if (cachedLogicalDisplayLayouts.length > 0) {
+    const primary = cachedLogicalDisplayLayouts.find((d: LogicalDisplayLayout): boolean => d.isPrimary);
+    return (primary ?? cachedLogicalDisplayLayouts[0]).screen;
+  }
+  const primary = getSystemPrimaryDisplaySync();
+  if (primary !== undefined) { return primary; }
+  const refreshed = await refreshLogicalDisplayLayouts();
+  if (refreshed.length > 0) { return refreshed[0].screen; }
+  throw new Error("no display available");
+}
 async function displayAvailableRectPx(screen: display.Display): Promise<PixelArea> {
   const originX = screen.x ?? 0;
   const originY = screen.y ?? 0;
   try {
     const area = await screen.getAvailableArea();
     if (area.width > 0 && area.height > 0) {
-      return {
-        left: originX + area.left,
-        top: originY + area.top,
-        width: area.width,
-        height: area.height,
-      };
+      return { left: originX + area.left, top: originY + area.top, width: area.width, height: area.height };
     }
   } catch {}
+  return { left: originX, top: originY, width: screen.width, height: screen.height };
+}
+function clampPointInArea(left: number, top: number, w: number, h: number, area: PixelArea): Point2D {
+  if (area.width <= 0 || area.height <= 0) { return { x: left, y: top }; }
   return {
-    left: originX,
-    top: originY,
-    width: screen.width,
-    height: screen.height,
+    x: Math.max(area.left, Math.min(area.left + Math.max(0, area.width - w), left)),
+    y: Math.max(area.top, Math.min(area.top + Math.max(0, area.height - h), top)),
   };
+}
+function centerPointInArea(w: number, h: number, area: PixelArea): Point2D {
+  return clampPointInArea(
+    area.left + Math.round((area.width - w) / 2),
+    area.top + Math.round((area.height - h) / 2),
+    w, h, area,
+  );
+}
+
+const DISPLAY_OVERLAP_EPS: number = 1e-3;
+const DISPLAY_BOUNDARY_EPS_PT: number = 1e-2;
+interface CandidateLayoutScore { violations: number; distSq: number; cy: number; cx: number; }
+
+function sanitizeDisplayScale(density: number | undefined): number {
+  return density !== undefined && Number.isFinite(density) && density > 0
+    ? Math.round(density * 10000) / 10000
+    : 1.0;
+}
+function rectEdgeDistanceSq(
+  ax: number, ay: number, aw: number, ah: number,
+  bx: number, by: number, bw: number, bh: number,
+): number {
+  const dx = ax >= bx + bw ? ax - (bx + bw) : ax + aw <= bx ? bx - (ax + aw) : 0;
+  const dy = ay >= by + bh ? ay - (by + bh) : ay + ah <= by ? by - (ay + ah) : 0;
+  return dx * dx + dy * dy;
+}
+function pointToRectDistanceSq(
+  px: number, py: number, rx: number, ry: number, rw: number, rh: number,
+): number {
+  const dx = px < rx ? rx - px : px > rx + rw ? px - (rx + rw) : 0;
+  const dy = py < ry ? ry - py : py > ry + rh ? py - (ry + rh) : 0;
+  return dx * dx + dy * dy;
+}
+function rectsOverlap(
+  ax: number, ay: number, aw: number, ah: number,
+  bx: number, by: number, bw: number, bh: number,
+): boolean {
+  return (
+    aw > DISPLAY_OVERLAP_EPS && ah > DISPLAY_OVERLAP_EPS &&
+    bw > DISPLAY_OVERLAP_EPS && bh > DISPLAY_OVERLAP_EPS &&
+    ax + aw > bx + DISPLAY_OVERLAP_EPS && ax < bx + bw - DISPLAY_OVERLAP_EPS &&
+    ay + ah > by + DISPLAY_OVERLAP_EPS && ay < by + bh - DISPLAY_OVERLAP_EPS
+  );
+}
+function nearestLayout(
+  layouts: LogicalDisplayLayout[],
+  distFn: (d: LogicalDisplayLayout) => number,
+): LogicalDisplayLayout | undefined {
+  if (layouts.length === 0) { return undefined; }
+  let best = layouts[0];
+  let bestDist = distFn(best);
+  for (let i = 1; i < layouts.length; i++) {
+    const d = layouts[i];
+    const dist = distFn(d);
+    if (dist < bestDist || (dist === bestDist && d.id < best.id)) {
+      bestDist = dist;
+      best = d;
+    }
+  }
+  return best;
+}
+
+function computeLogicalDisplayLayouts(
+  screens: display.Display[],
+  primaryId?: number,
+): LogicalDisplayLayout[] {
+  if (screens.length === 0) { return []; }
+  const resolvedPrimaryId = primaryId ?? getSystemPrimaryDisplaySync(screens)?.id;
+  let primaryIdx = screens.findIndex((s: display.Display): boolean => s.id === resolvedPrimaryId);
+  if (primaryIdx < 0) { primaryIdx = 0; }
+  const primary = screens[primaryIdx];
+  const primaryScale = sanitizeDisplayScale(primary.densityPixels);
+  const pX = primary.x ?? 0;
+  const pY = primary.y ?? 0;
+  const pW = Math.max(0, primary.width);
+  const pH = Math.max(0, primary.height);
+
+  const placed: LogicalDisplayLayout[] = [{
+    screen: primary, id: primary.id, isPrimary: true,
+    pxX: pX, pxY: pY, pxW: pW, pxH: pH, scale: primaryScale,
+    lx: pX / primaryScale, ly: pY / primaryScale, lw: pW / primaryScale, lh: pH / primaryScale,
+  }];
+  const remaining = screens.filter((_s: display.Display, idx: number): boolean => idx !== primaryIdx);
+
+  while (remaining.length > 0) {
+    let bestIdx = 0;
+    let bestKey: [number, number, number, number, number] = [
+      Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY,
+      Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY,
+    ];
+    for (let i = 0; i < remaining.length; i++) {
+      const d = remaining[i];
+      const dx = d.x ?? 0;
+      const dy = d.y ?? 0;
+      const dw = Math.max(0, d.width);
+      const dh = Math.max(0, d.height);
+      let minEdge = Number.POSITIVE_INFINITY;
+      for (let j = 0; j < placed.length; j++) {
+        const p = placed[j];
+        minEdge = Math.min(minEdge, rectEdgeDistanceSq(dx, dy, dw, dh, p.pxX, p.pxY, p.pxW, p.pxH));
+      }
+      const key: [number, number, number, number, number] = [
+        minEdge, Math.abs(dx - pX) + Math.abs(dy - pY), dy, dx, d.id,
+      ];
+      for (let k = 0; k < 5; k++) {
+        if (key[k] !== bestKey[k]) {
+          if (key[k] < bestKey[k]) { bestIdx = i; bestKey = key; }
+          break;
+        }
+      }
+    }
+    const item = remaining.splice(bestIdx, 1)[0];
+    const scaleI = sanitizeDisplayScale(item.densityPixels);
+    const pxXI = item.x ?? 0;
+    const pxYI = item.y ?? 0;
+    const pxWI = Math.max(0, item.width);
+    const pxHI = Math.max(0, item.height);
+    const lwI = pxWI / scaleI;
+    const lhI = pxHI / scaleI;
+    const anchor =
+      nearestLayout(placed, (p: LogicalDisplayLayout): number =>
+        rectEdgeDistanceSq(pxXI, pxYI, pxWI, pxHI, p.pxX, p.pxY, p.pxW, p.pxH),
+      ) ?? placed[0];
+
+    let lxI =
+      pxXI >= anchor.pxX + anchor.pxW
+        ? anchor.lx + anchor.lw + (pxXI - (anchor.pxX + anchor.pxW)) / primaryScale
+        : pxXI + pxWI <= anchor.pxX
+          ? anchor.lx - lwI - (anchor.pxX - (pxXI + pxWI)) / primaryScale
+          : anchor.lx + (pxXI - anchor.pxX) / anchor.scale;
+    let lyI =
+      pxYI >= anchor.pxY + anchor.pxH
+        ? anchor.ly + anchor.lh + (pxYI - (anchor.pxY + anchor.pxH)) / primaryScale
+        : pxYI + pxHI <= anchor.pxY
+          ? anchor.ly - lhI - (anchor.pxY - (pxYI + pxHI)) / primaryScale
+          : anchor.ly + (pxYI - anchor.pxY) / anchor.scale;
+
+    let bestXId: number | undefined = undefined;
+    let bestYId: number | undefined = undefined;
+    for (let j = 0; j < placed.length; j++) {
+      const c = placed[j];
+      if (pxYI < c.pxY + c.pxH && pxYI + pxHI > c.pxY) {
+        const cx =
+          Math.abs(pxXI - (c.pxX + c.pxW)) <= 1.0 ? c.lx + c.lw
+            : Math.abs(pxXI + pxWI - c.pxX) <= 1.0 ? c.lx - lwI : undefined;
+        if (cx !== undefined && (bestXId === undefined || c.id < bestXId)) { bestXId = c.id; lxI = cx; }
+      }
+      if (pxXI < c.pxX + c.pxW && pxXI + pxWI > c.pxX) {
+        const cy =
+          Math.abs(pxYI - (c.pxY + c.pxH)) <= 1.0 ? c.ly + c.lh
+            : Math.abs(pxYI + pxHI - c.pxY) <= 1.0 ? c.ly - lhI : undefined;
+        if (cy !== undefined && (bestYId === undefined || c.id < bestYId)) { bestYId = c.id; lyI = cy; }
+      }
+    }
+
+    const overlapsAny = (cx: number, cy: number): boolean =>
+      placed.some((o: LogicalDisplayLayout): boolean => rectsOverlap(cx, cy, lwI, lhI, o.lx, o.ly, o.lw, o.lh));
+    if (overlapsAny(lxI, lyI)) {
+      const baseLx = lxI;
+      const baseLy = lyI;
+      const xCands: number[] = [baseLx];
+      const yCands: number[] = [baseLy];
+      for (let j = 0; j < placed.length; j++) {
+        xCands.push(placed[j].lx + placed[j].lw, placed[j].lx - lwI);
+        yCands.push(placed[j].ly + placed[j].lh, placed[j].ly - lhI);
+      }
+      let best: CandidateLayoutScore | undefined = undefined;
+      for (let xi = 0; xi < xCands.length; xi++) {
+        for (let yi = 0; yi < yCands.length; yi++) {
+          const cx = xCands[xi];
+          const cy = yCands[yi];
+          if (overlapsAny(cx, cy)) { continue; }
+          let violations = 0;
+          for (let j = 0; j < placed.length; j++) {
+            const p = placed[j];
+            if (
+              (pxXI >= p.pxX + p.pxW && cx < p.lx + p.lw - DISPLAY_OVERLAP_EPS) ||
+              (pxXI + pxWI <= p.pxX && cx + lwI > p.lx + DISPLAY_OVERLAP_EPS) ||
+              (pxYI >= p.pxY + p.pxH && cy < p.ly + p.lh - DISPLAY_OVERLAP_EPS) ||
+              (pxYI + pxHI <= p.pxY && cy + lhI > p.ly + DISPLAY_OVERLAP_EPS)
+            ) { violations += 1; }
+          }
+          const distSq = (cx - baseLx) * (cx - baseLx) + (cy - baseLy) * (cy - baseLy);
+          if (
+            best === undefined || violations < best.violations ||
+            (violations === best.violations && (distSq < best.distSq ||
+              (distSq === best.distSq && (cy < best.cy || (cy === best.cy && cx < best.cx)))))
+          ) { best = { violations, distSq, cy, cx }; }
+        }
+      }
+      if (best !== undefined) { lxI = best.cx; lyI = best.cy; }
+    }
+    placed.push({
+      screen: item, id: item.id, isPrimary: false,
+      pxX: pxXI, pxY: pxYI, pxW: pxWI, pxH: pxHI, scale: scaleI,
+      lx: lxI, ly: lyI, lw: lwI, lh: lhI,
+    });
+  }
+
+  const ordered: LogicalDisplayLayout[] = [];
+  for (let i = 0; i < screens.length; i++) {
+    const found = placed.find((p: LogicalDisplayLayout): boolean => p.id === screens[i].id);
+    if (found !== undefined) { ordered.push(found); }
+  }
+  return ordered;
+}
+
+function globalPxToLogicalFromLayouts(
+  layouts: LogicalDisplayLayout[],
+  gx: number, gy: number, displayId: number | undefined, fallbackUi: UIContext,
+): Point2D {
+  const chosen =
+    (displayId !== undefined ? layouts.find((d: LogicalDisplayLayout): boolean => d.id === displayId) : undefined) ??
+    layouts.find((d: LogicalDisplayLayout): boolean => gx >= d.pxX && gx < d.pxX + d.pxW && gy >= d.pxY && gy < d.pxY + d.pxH) ??
+    nearestLayout(layouts, (d: LogicalDisplayLayout): number => pointToRectDistanceSq(gx, gy, d.pxX, d.pxY, d.pxW, d.pxH));
+  if (chosen !== undefined) {
+    return { x: chosen.lx + (gx - chosen.pxX) / chosen.scale, y: chosen.ly + (gy - chosen.pxY) / chosen.scale };
+  }
+  const scale = resolveScaleFactor(displayId, fallbackUi);
+  return { x: gx / scale, y: gy / scale };
+}
+
+function globalPxToLogicalSync(gx: number, gy: number, displayId: number | undefined, fallbackUi: UIContext): Point2D {
+  const layouts = cachedLogicalDisplayLayouts;
+  const hasDisplay =
+    displayId === undefined ? layouts.length > 0 : layouts.some((d: LogicalDisplayLayout): boolean => d.id === displayId);
+  if ((layouts.length === 0 || !hasDisplay) && inFlightTopologyRefresh === undefined) {
+    void refreshLogicalDisplayLayouts();
+  }
+  return globalPxToLogicalFromLayouts(layouts, gx, gy, displayId, fallbackUi);
+}
+
+function logicalToGlobalPxFromLayouts(
+  layouts: LogicalDisplayLayout[],
+  lx: number, ly: number,
+  targetDisplayHex: string | undefined, fallbackDisplayId: number | undefined, fallbackUi: UIContext,
+): MappedGlobalPoint {
+  const inXH = (d: LogicalDisplayLayout): boolean => lx >= d.lx - DISPLAY_BOUNDARY_EPS_PT && lx < d.lx + d.lw - DISPLAY_BOUNDARY_EPS_PT;
+  const inYH = (d: LogicalDisplayLayout): boolean => ly >= d.ly - DISPLAY_BOUNDARY_EPS_PT && ly < d.ly + d.lh - DISPLAY_BOUNDARY_EPS_PT;
+  const inXC = (d: LogicalDisplayLayout): boolean => lx >= d.lx - DISPLAY_BOUNDARY_EPS_PT && lx <= d.lx + d.lw;
+  const inYC = (d: LogicalDisplayLayout): boolean => ly >= d.ly - DISPLAY_BOUNDARY_EPS_PT && ly <= d.ly + d.lh;
+
+  let chosen: LogicalDisplayLayout | undefined = undefined;
+  if (targetDisplayHex && targetDisplayHex.length > 0) {
+    const wanted = targetDisplayHex.toLowerCase();
+    chosen = layouts.find((d: LogicalDisplayLayout): boolean => displayIdHex(`display-${d.id}`) === wanted);
+    if (chosen === undefined) { throw new Error(`target display ${targetDisplayHex} is unavailable`); }
+  }
+  chosen =
+    chosen ??
+    layouts.find((d: LogicalDisplayLayout): boolean => inXH(d) && inYH(d)) ??
+    layouts.find((d: LogicalDisplayLayout): boolean => (inXH(d) && inYC(d)) || (inXC(d) && inYH(d))) ??
+    (fallbackDisplayId !== undefined
+      ? layouts.find((d: LogicalDisplayLayout): boolean => d.id === fallbackDisplayId && inXC(d) && inYC(d))
+      : undefined) ??
+    layouts.find((d: LogicalDisplayLayout): boolean => inXC(d) && inYC(d)) ??
+    nearestLayout(layouts, (d: LogicalDisplayLayout): number => pointToRectDistanceSq(lx, ly, d.lx, d.ly, d.lw, d.lh));
+  if (chosen !== undefined) {
+    const localLx = Math.abs(lx - chosen.lx) <= DISPLAY_BOUNDARY_EPS_PT ? 0 : lx - chosen.lx;
+    const localLy = Math.abs(ly - chosen.ly) <= DISPLAY_BOUNDARY_EPS_PT ? 0 : ly - chosen.ly;
+    return { screen: chosen.screen, scale: chosen.scale, gx: chosen.pxX + localLx * chosen.scale, gy: chosen.pxY + localLy * chosen.scale };
+  }
+  const fallbackScreen = tryGetExactDisplay(fallbackDisplayId) ?? getSystemPrimaryDisplaySync();
+  const scale = resolveScaleFactor(fallbackScreen?.id ?? fallbackDisplayId, fallbackUi);
+  return { screen: fallbackScreen, scale, gx: lx * scale, gy: ly * scale };
+}
+
+function resolveWindowOriginPx(
+  win: window.Window, props: window.WindowProperties, screen?: display.Display, cachedLayout?: LogicalDisplayLayout,
+): WindowOriginResolution {
+  const g = props.globalDisplayRect;
+  if (g !== undefined && Number.isFinite(g.left) && Number.isFinite(g.top) && (g.width > 0 || g.height > 0)) {
+    return { x: g.left, y: g.top, confirmedGlobal: true };
+  }
+  if (deviceInfo.sdkApiVersion >= 20) {
+    try {
+      const pos = win.clientToGlobalDisplay(0, 0);
+      if (Number.isFinite(pos.x) && Number.isFinite(pos.y)) { return { x: pos.x, y: pos.y, confirmedGlobal: true }; }
+    } catch {}
+  }
+  return {
+    x: (screen?.x ?? cachedLayout?.pxX ?? 0) + props.windowRect.left,
+    y: (screen?.y ?? cachedLayout?.pxY ?? 0) + props.windowRect.top,
+    confirmedGlobal: false,
+  };
+}
+
+async function resolveDisplayForGlobalPointPx(gx: number, gy: number, fallbackDisplayId?: number): Promise<display.Display | undefined> {
+  const layouts = await ensureDisplayLayouts();
+  const chosen =
+    layouts.find((l: LogicalDisplayLayout): boolean => gx >= l.pxX && gx < l.pxX + l.pxW && gy >= l.pxY && gy < l.pxY + l.pxH) ??
+    nearestLayout(layouts, (l: LogicalDisplayLayout): number => pointToRectDistanceSq(gx, gy, l.pxX, l.pxY, l.pxW, l.pxH));
+  return chosen?.screen ?? tryGetExactDisplay(fallbackDisplayId) ?? getSystemPrimaryDisplaySync();
+}
+
+async function moveWindowToGlobalPx(
+  win: window.Window, globalX: number, globalY: number, targetScreen?: display.Display,
+): Promise<void> {
+  const gx = Math.round(globalX);
+  const gy = Math.round(globalY);
+  const currentDisplayId = readWindowExplicitDisplayId(win);
+  const screen = targetScreen ?? (await resolveDisplayForGlobalPointPx(gx, gy, currentDisplayId));
+  const sameDisplay =
+    (screen === undefined && currentDisplayId === undefined) ||
+    (screen !== undefined && currentDisplayId !== undefined && screen.id === currentDisplayId);
+  let lastErr: Error | undefined = undefined;
+  if (deviceInfo.sdkApiVersion >= 15 && screen !== undefined) {
+    try {
+      await win.moveWindowToGlobal(gx - (screen.x ?? 0), gy - (screen.y ?? 0), { displayId: screen.id });
+      const afterId = readWindowExplicitDisplayId(win);
+      if (sameDisplay || afterId === undefined || afterId === screen.id) { return; }
+      lastErr = new Error(`cross-display window move did not reach display ${screen.id}`);
+    } catch (err) { lastErr = err instanceof Error ? err : new Error(String(err)); }
+  }
+  if (deviceInfo.sdkApiVersion >= 20) {
+    try {
+      await win.moveWindowToGlobalDisplay(gx, gy);
+      const afterId = readWindowExplicitDisplayId(win);
+      if (sameDisplay || afterId === undefined || (screen !== undefined && afterId === screen.id)) { return; }
+      lastErr = new Error(`cross-display window move did not reach display ${screen?.id ?? -1}`);
+    } catch (err) { lastErr = err instanceof Error ? err : new Error(String(err)); }
+  }
+  if (!sameDisplay) { throw lastErr ?? new Error("cross-display window move is unsupported or failed"); }
+  try {
+    await win.moveWindowTo(gx - (screen?.x ?? 0), gy - (screen?.y ?? 0));
+  } catch (err) {
+    throw err instanceof Error ? err : new Error(String(err));
+  }
+}
+
+interface WindowLogicalBounds {
+  bounds: WireBoundsPayload;
+  contentBounds: WireBoundsPayload;
+  displayName?: string;
+  scale: number;
+}
+
+function readWindowLogicalBounds(win: window.Window, fallbackUi: UIContext): WindowLogicalBounds {
+  const props = win.getWindowProperties();
+  const rect = props.windowRect;
+  const drawable = props.drawableRect;
+  const winUi = resolveLiveWindowUiContext(win, fallbackUi);
+  const explicitDisplayId = normalizeExplicitDisplayId(props.displayId);
+  const lookup = resolveDisplaySync(explicitDisplayId);
+  const scale = resolveWindowScaleFactor(lookup.screen, lookup.layout, winUi);
+  const origin = resolveWindowOriginPx(win, props, lookup.screen, lookup.layout);
+  const logicalOrigin: Point2D =
+    explicitDisplayId !== undefined || origin.confirmedGlobal
+      ? globalPxToLogicalSync(origin.x, origin.y, explicitDisplayId, winUi)
+      : { x: origin.x / scale, y: origin.y / scale };
+  return {
+    bounds: { x: logicalOrigin.x, y: logicalOrigin.y, width: rect.width / scale, height: rect.height / scale },
+    contentBounds: {
+      x: logicalOrigin.x + drawable.left / scale,
+      y: logicalOrigin.y + drawable.top / scale,
+      width: (drawable.width > 0 ? drawable.width : rect.width) / scale,
+      height: (drawable.height > 0 ? drawable.height : rect.height) / scale,
+    },
+    displayName: explicitDisplayId !== undefined ? `display-${explicitDisplayId}` : undefined,
+    scale,
+  };
+}
+
+function resolveParentWindowOrigin(
+  parentWin: window.Window,
+  parentProps: window.WindowProperties,
+  targetScreen: display.Display,
+): WindowOriginResolution {
+  const parentDisplayId = normalizeExplicitDisplayId(parentProps.displayId);
+  const lookup = resolveDisplaySync(parentDisplayId);
+  const parentScreen =
+    parentDisplayId !== undefined
+      ? targetScreen.id === parentDisplayId
+        ? targetScreen
+        : lookup.screen
+      : getSystemPrimaryDisplaySync();
+  return resolveWindowOriginPx(parentWin, parentProps, parentScreen, lookup.layout);
 }
 
 interface WindowChromeState {
@@ -802,43 +1330,61 @@ async function setWindowModeHelper(win: window.Window, mode: string): Promise<vo
 }
 
 async function applyWindowBoundsHelper(
-  win: window.Window,
-  fallbackUi: UIContext,
-  mode: string,
-  x?: number,
-  y?: number,
-  width?: number,
-  height?: number,
+  win: window.Window, fallbackUi: UIContext, mode: string,
+  x?: number, y?: number, width?: number, height?: number, displayHex?: string,
 ): Promise<boolean> {
+  const explicitScreen = displayHex ? await resolveTargetDisplay(displayHex) : undefined;
+  const layouts = await ensureDisplayLayouts();
+  if (mode !== "normal") {
+    try { await win.recover(); } catch {}
+  }
+  const winUi = resolveLiveWindowUiContext(win, fallbackUi);
   const props = win.getWindowProperties();
   const rect = props.windowRect;
-  const scale = resolveScaleFactor(props.displayId, fallbackUi);
-  const moveX = x !== undefined ? Math.round(x * scale) : rect.left;
-  const moveY = y !== undefined ? Math.round(y * scale) : rect.top;
-  const sizeW = width !== undefined ? Math.max(1, Math.round(width * scale)) : rect.width;
-  const sizeH = height !== undefined ? Math.max(1, Math.round(height * scale)) : rect.height;
-  const move =
-    (x !== undefined || y !== undefined) &&
-    (Math.abs(moveX - rect.left) > 1 || Math.abs(moveY - rect.top) > 1);
-  const resize =
-    (width !== undefined || height !== undefined) &&
-    (Math.abs(sizeW - rect.width) > 1 || Math.abs(sizeH - rect.height) > 1);
-  if (mode !== "normal") {
-    try {
-      await win.recover();
-    } catch {}
+  const curDisplayId = normalizeExplicitDisplayId(props.displayId);
+  const curLookup = resolveDisplaySync(curDisplayId);
+  const curScale = resolveWindowScaleFactor(curLookup.screen, curLookup.layout, winUi);
+  const curOrigin = resolveWindowOriginPx(win, props, curLookup.screen, curLookup.layout);
+
+  let targetScreen: display.Display | undefined = explicitScreen ?? curLookup.screen;
+  let targetScale = explicitScreen !== undefined
+    ? resolveWindowScaleFactor(explicitScreen, findCachedDisplayLayout(explicitScreen.id), winUi)
+    : curScale;
+  let moveX = explicitScreen !== undefined && x === undefined && y === undefined ? (explicitScreen.x ?? 0) : curOrigin.x;
+  let moveY = explicitScreen !== undefined && x === undefined && y === undefined ? (explicitScreen.y ?? 0) : curOrigin.y;
+  const hasDisplayHex = displayHex !== undefined && displayHex.length > 0;
+  if (x !== undefined || y !== undefined) {
+    if ((x === undefined || y === undefined) && !hasDisplayHex && curLookup.layout !== undefined) {
+      const curLayout = curLookup.layout;
+      targetScreen = curLookup.screen;
+      targetScale = curLayout.scale;
+      moveX = x !== undefined ? Math.round(curLayout.pxX + (x - curLayout.lx) * curLayout.scale) : curOrigin.x;
+      moveY = y !== undefined ? Math.round(curLayout.pxY + (y - curLayout.ly) * curLayout.scale) : curOrigin.y;
+    } else {
+      const curLogical: Point2D = curDisplayId !== undefined || curOrigin.confirmedGlobal
+        ? globalPxToLogicalFromLayouts(layouts, curOrigin.x, curOrigin.y, curDisplayId, winUi)
+        : { x: curOrigin.x / curScale, y: curOrigin.y / curScale };
+      const mapped = logicalToGlobalPxFromLayouts(layouts, x ?? curLogical.x, y ?? curLogical.y, displayHex, curDisplayId, winUi);
+      targetScreen = explicitScreen ?? mapped.screen ?? curLookup.screen;
+      targetScale = mapped.scale;
+      moveX = x === undefined && !hasDisplayHex ? curOrigin.x : Math.round(mapped.gx);
+      moveY = y === undefined && !hasDisplayHex ? curOrigin.y : Math.round(mapped.gy);
+    }
   }
-  if (move) {
-    try {
-      await win.moveWindowTo(moveX, moveY);
-    } catch {}
+
+  const moveRequested = x !== undefined || y !== undefined || hasDisplayHex;
+  const crossDisplay = moveRequested && targetScreen !== undefined && (curDisplayId === undefined || targetScreen.id !== curDisplayId);
+  const shouldMove = moveRequested && (Math.abs(moveX - curOrigin.x) > 1 || Math.abs(moveY - curOrigin.y) > 1 || crossDisplay);
+  if (shouldMove) {
+    try { await moveWindowToGlobalPx(win, moveX, moveY, targetScreen); } catch { if (crossDisplay) { return false; } }
+    if (crossDisplay && targetScreen !== undefined && readWindowExplicitDisplayId(win) !== targetScreen.id) { return false; }
   }
-  if (resize) {
-    try {
-      await win.resize(sizeW, sizeH);
-    } catch {}
+  const sizeW = width !== undefined ? Math.max(1, Math.round(width * targetScale)) : rect.width;
+  const sizeH = height !== undefined ? Math.max(1, Math.round(height * targetScale)) : rect.height;
+  if ((width !== undefined || height !== undefined) && (Math.abs(sizeW - rect.width) > 1 || Math.abs(sizeH - rect.height) > 1)) {
+    try { await win.resize(sizeW, sizeH); } catch {}
   }
-  return move;
+  return shouldMove;
 }
 
 function applyTitleBarAndFrameHelper(
@@ -911,6 +1457,7 @@ class SubWindowHost {
   readonly windowId: number;
   private readonly owner: NativeDesktop;
   private win?: window.Window;
+  private platformWindowId?: number;
   private ui?: UIContext;
   private pageBridge?: SubWindowPageBridge;
   private queue: Promise<void> = Promise.resolve();
@@ -1071,6 +1618,23 @@ class SubWindowHost {
     return this.destroyed ? undefined : this.win;
   }
 
+  currentPlatformWindowId(): number | undefined {
+    if (this.destroyed) { return undefined; }
+    if (this.platformWindowId !== undefined && this.platformWindowId > 0) { return this.platformWindowId; }
+    try {
+      const id = this.win?.getWindowProperties().id;
+      if (id !== undefined && Number.isFinite(id) && id > 0) {
+        this.platformWindowId = Math.trunc(id);
+        return this.platformWindowId;
+      }
+    } catch {}
+    return undefined;
+  }
+
+  currentDisplayId(): number | undefined {
+    return this.destroyed || !this.win ? undefined : readWindowExplicitDisplayId(this.win);
+  }
+
   uiContext(): UIContext | undefined {
     return this.destroyed ? undefined : this.ui;
   }
@@ -1115,7 +1679,10 @@ class SubWindowHost {
     try {
       const props = sub.getWindowProperties();
       const rect = props.drawableRect.width > 0 ? props.drawableRect : props.windowRect;
-      const scale = resolveScaleFactor(props.displayId, this.ui ?? this.owner.mainUiContext());
+      const scale = resolveScaleFactor(
+        props.displayId,
+        resolveLiveWindowUiContext(sub, this.ui ?? this.owner.mainUiContext()),
+      );
       return rect.width / scale;
     } catch {
       return 0;
@@ -1130,7 +1697,10 @@ class SubWindowHost {
     try {
       const props = sub.getWindowProperties();
       const rect = props.drawableRect.height > 0 ? props.drawableRect : props.windowRect;
-      const scale = resolveScaleFactor(props.displayId, this.ui ?? this.owner.mainUiContext());
+      const scale = resolveScaleFactor(
+        props.displayId,
+        resolveLiveWindowUiContext(sub, this.ui ?? this.owner.mainUiContext()),
+      );
       return rect.height / scale;
     } catch {
       return 0;
@@ -1215,7 +1785,33 @@ class SubWindowHost {
       if (this.destroyed) {
         return;
       }
-      await this.openInternal(cmd);
+      try {
+        await this.openInternal(cmd);
+      } catch (error) {
+        if (!this.destroyed) {
+          this.cancelFocusableRestore();
+          this.destroyed = true;
+          this.pageBridge = undefined;
+          const sub = this.win;
+          this.win = undefined;
+          this.ui = undefined;
+          if (sub !== undefined) {
+            this.unsubscribe(sub);
+            try {
+              sub.destroyWindow().catch((): void => {});
+            } catch {}
+          }
+          this.owner.onSubWindowRemoved(this.windowId);
+          if (!this.closingByHost) {
+            this.owner.emitEvent(
+              "sub-window-destroyed",
+              JSON.stringify({ windowId: this.windowId }),
+            );
+          }
+          this.owner.notifySubWindowLifecycleChanged();
+        }
+        throw error instanceof Error ? error : new Error(String(error));
+      }
     });
   }
 
@@ -1387,7 +1983,7 @@ class SubWindowHost {
       });
   }
 
-  private async computeInitialRect(cmd: WireCommand): Promise<window.Rect> {
+  private async computeInitialRect(cmd: WireCommand): Promise<InitialSubWindowPlacement> {
     const parentWin =
       (cmd.parentWindowId !== undefined ? this.owner.getSubWindowRef(cmd.parentWindowId) : undefined) ??
       this.owner.mainWindowRef();
@@ -1395,61 +1991,75 @@ class SubWindowHost {
     try {
       parentProps = parentWin.getWindowProperties();
     } catch {}
-    const screen = await resolveTargetDisplay(cmd.display, parentProps?.displayId);
-    const scale = resolveScaleFactor(screen.id, this.owner.mainUiContext());
+    const parentDisplayId = normalizeExplicitDisplayId(parentProps?.displayId);
+    const screen = await resolveTargetDisplay(cmd.display, parentDisplayId);
     const area = await displayAvailableRectPx(screen);
-    const screenLeft = area.left;
-    const screenTop = area.top;
-    const screenWidth = area.width;
-    const screenHeight = area.height;
+    const scale = resolveWindowScaleFactor(
+      screen,
+      findCachedDisplayLayout(screen.id),
+      this.owner.mainUiContext(),
+    );
     const widthPx = Math.max(1, Math.round((cmd.width ?? 1) * scale));
     const heightPx = Math.max(1, Math.round((cmd.height ?? 1) * scale));
-    const parentRect = parentProps?.windowRect;
 
-    let leftPx = screenLeft + Math.round((screenWidth - widthPx) / 2);
-    let topPx = screenTop + Math.round((screenHeight - heightPx) / 2);
     const pos = cmd.position ?? "auto";
     if (pos === "at" && cmd.x !== undefined && cmd.y !== undefined) {
       this.userPositioned = true;
+      const layouts = await ensureDisplayLayouts();
+      const mapped = logicalToGlobalPxFromLayouts(
+        layouts,
+        cmd.x,
+        cmd.y,
+        cmd.display,
+        parentDisplayId,
+        this.owner.mainUiContext(),
+      );
+      const atScreen = mapped.screen ?? screen;
+      const atScale = mapped.scale;
       return {
-        left: Math.round(cmd.x * scale),
-        top: Math.round(cmd.y * scale),
-        width: widthPx,
-        height: heightPx,
+        rect: {
+          left: Math.round(mapped.gx),
+          top: Math.round(mapped.gy),
+          width: Math.max(1, Math.round((cmd.width ?? 1) * atScale)),
+          height: Math.max(1, Math.round((cmd.height ?? 1) * atScale)),
+        },
+        screen: atScreen,
       };
-    } else if (pos === "parentCenter" && !cmd.display && parentRect !== undefined) {
-      leftPx = Math.round(parentRect.left + (parentRect.width - widthPx) / 2);
-      topPx = Math.round(parentRect.top + (parentRect.height - heightPx) / 2);
-    } else if (pos === "center" || pos === "parentCenter") {
-      leftPx = screenLeft + Math.round((screenWidth - widthPx) / 2);
-      topPx = screenTop + Math.round((screenHeight - heightPx) / 2);
-    } else if (cmd.kind === "panel" && parentRect !== undefined) {
-      const gap = Math.round(16 * scale);
-      if (parentRect.left + parentRect.width + gap + widthPx <= screenLeft + screenWidth) {
-        leftPx = parentRect.left + parentRect.width + gap;
-      } else if (parentRect.left - gap - widthPx >= screenLeft) {
-        leftPx = parentRect.left - gap - widthPx;
-      } else {
-        leftPx = screenLeft + Math.max(0, screenWidth - widthPx);
-      }
-      topPx = parentRect.top;
-    } else if ((cmd.kind === "popup" || cmd.kind === "overlay") && parentRect !== undefined) {
-      leftPx = Math.round(parentRect.left + (parentRect.width - widthPx) / 2);
-      topPx = Math.round(parentRect.top + (parentRect.height - heightPx) / 2);
-    } else if (!cmd.display && parentRect !== undefined) {
-      const step = Math.round(32 * scale);
-      const offset = ((this.owner.nextCascade() % 6) + 1) * step;
-      leftPx = parentRect.left + offset;
-      topPx = parentRect.top + offset;
     }
 
-    if (screenWidth > 0 && screenHeight > 0) {
-      const maxLeft = screenLeft + Math.max(0, screenWidth - widthPx);
-      const maxTop = screenTop + Math.max(0, screenHeight - heightPx);
-      leftPx = Math.max(screenLeft, Math.min(maxLeft, leftPx));
-      topPx = Math.max(screenTop, Math.min(maxTop, topPx));
+    const parentRect = parentProps?.windowRect;
+    const parentOrigin =
+      parentProps !== undefined
+        ? resolveParentWindowOrigin(parentWin, parentProps, screen)
+        : undefined;
+
+    let leftPx = area.left + Math.round((area.width - widthPx) / 2);
+    let topPx = area.top + Math.round((area.height - heightPx) / 2);
+    if (
+      (pos === "parentCenter" && !cmd.display) ||
+      (pos !== "center" && pos !== "parentCenter" && (cmd.kind === "popup" || cmd.kind === "overlay"))
+    ) {
+      if (parentRect !== undefined && parentOrigin !== undefined) {
+        leftPx = Math.round(parentOrigin.x + (parentRect.width - widthPx) / 2);
+        topPx = Math.round(parentOrigin.y + (parentRect.height - heightPx) / 2);
+      }
+    } else if (pos !== "center" && pos !== "parentCenter" && cmd.kind === "panel" && parentRect !== undefined && parentOrigin !== undefined) {
+      const gap = Math.round(16 * scale);
+      if (parentOrigin.x + parentRect.width + gap + widthPx <= area.left + area.width) {
+        leftPx = parentOrigin.x + parentRect.width + gap;
+      } else if (parentOrigin.x - gap - widthPx >= area.left) {
+        leftPx = parentOrigin.x - gap - widthPx;
+      } else {
+        leftPx = area.left + Math.max(0, area.width - widthPx);
+      }
+      topPx = parentOrigin.y;
+    } else if (pos !== "center" && pos !== "parentCenter" && !cmd.display && parentRect !== undefined && parentOrigin !== undefined) {
+      const offset = ((this.owner.nextCascade() % 6) + 1) * Math.round(32 * scale);
+      leftPx = parentOrigin.x + offset;
+      topPx = parentOrigin.y + offset;
     }
-    return { left: leftPx, top: topPx, width: widthPx, height: heightPx };
+    const clamped = clampPointInArea(leftPx, topPx, widthPx, heightPx, area);
+    return { rect: { left: clamped.x, top: clamped.y, width: widthPx, height: heightPx }, screen };
   }
 
   private async openInternal(cmd: WireCommand): Promise<void> {
@@ -1476,7 +2086,9 @@ class SubWindowHost {
       if (this.destroyed) {
         return;
       }
-      const initialRect = await this.computeInitialRect(cmd);
+      const placement = await this.computeInitialRect(cmd);
+      const initialRect = placement.rect;
+      const targetScreen = placement.screen;
       if (this.destroyed) {
         return;
       }
@@ -1509,9 +2121,6 @@ class SubWindowHost {
           rawOptions["zLevelAboveParentLoosened"] = true;
         }
       }
-      if (deviceInfo.sdkApiVersion >= 18) {
-        options.windowRect = initialRect;
-      }
       if (deviceInfo.sdkApiVersion >= 19) {
         options.maximizeSupported =
           this.maximizable &&
@@ -1524,15 +2133,44 @@ class SubWindowHost {
       }
 
       const subName = `nsh_sub_${this.windowId}_${Date.now()}`;
+      const createOnHost = async (hostWin: window.Window): Promise<window.Window> => {
+        const hostDisplayId = readWindowExplicitDisplayId(hostWin);
+        const sameDisplay = hostDisplayId !== undefined && hostDisplayId === targetScreen.id;
+        if (deviceInfo.sdkApiVersion >= 18) {
+          if (sameDisplay) {
+            options.windowRect = {
+              left: initialRect.left - (targetScreen.x ?? 0),
+              top: initialRect.top - (targetScreen.y ?? 0),
+              width: initialRect.width,
+              height: initialRect.height,
+            };
+          } else {
+            const hostUi = resolveLiveWindowUiContext(hostWin, this.owner.mainUiContext());
+            const hostScale = resolveScaleFactor(hostDisplayId, hostUi);
+            options.windowRect = {
+              left: 0,
+              top: 0,
+              width: Math.max(1, Math.round((cmd.width ?? 1) * hostScale)),
+              height: Math.max(1, Math.round((cmd.height ?? 1) * hostScale)),
+            };
+          }
+        }
+        return await hostWin.createSubWindowWithOptions(subName, options);
+      };
+
       let sub: window.Window;
       if (parentSub !== undefined) {
         try {
-          sub = await parentSub.createSubWindowWithOptions(subName, options);
-        } catch {
-          sub = await this.owner.mainWindowRef().createSubWindowWithOptions(subName, options);
+          sub = await createOnHost(parentSub);
+        } catch (err) {
+          const e = err instanceof Error ? err : new Error(String(err));
+          if (this.destroyed || e.message.indexOf("is unavailable") >= 0) {
+            throw e;
+          }
+          sub = await createOnHost(this.owner.mainWindowRef());
         }
       } else {
-        sub = await this.owner.mainWindowRef().createSubWindowWithOptions(subName, options);
+        sub = await createOnHost(this.owner.mainWindowRef());
       }
       if (this.destroyed) {
         try {
@@ -1540,27 +2178,48 @@ class SubWindowHost {
         } catch {}
         return;
       }
+      const abortIfDestroyed = async (): Promise<boolean> => {
+        if (!this.destroyed) { return false; }
+        this.unsubscribe(sub);
+        this.win = undefined;
+        this.pageBridge = undefined;
+        try { await sub.destroyWindow(); } catch {}
+        return true;
+      };
       this.win = sub;
-      try {
-        this.defaultLimits = sub.getWindowLimits();
-      } catch {}
+      try { this.defaultLimits = sub.getWindowLimits(); } catch {}
       this.subscribe(sub);
 
-      if (cmd.display && deviceInfo.sdkApiVersion >= 15) {
+      const subDisplayId = readWindowExplicitDisplayId(sub);
+      const onTargetDisplay = subDisplayId !== undefined && subDisplayId === targetScreen.id;
+      const explicitCrossDisplay =
+        cmd.display !== undefined && cmd.display.length > 0 && !onTargetDisplay;
+      if (
+        !onTargetDisplay ||
+        (cmd.display !== undefined && cmd.display.length > 0) ||
+        cmd.position === "at" ||
+        deviceInfo.sdkApiVersion < 18
+      ) {
         try {
-          const targetScreen = await resolveTargetDisplay(cmd.display);
-          await sub.moveWindowToGlobal(initialRect.left, initialRect.top, {
-            displayId: targetScreen.id,
-          });
-        } catch {}
-      } else if (deviceInfo.sdkApiVersion < 18) {
-        try {
-          await sub.moveWindowTo(initialRect.left, initialRect.top);
-        } catch {}
-        try {
-          await sub.resize(initialRect.width, initialRect.height);
-        } catch {}
+          await moveWindowToGlobalPx(sub, initialRect.left, initialRect.top, targetScreen);
+        } catch (err) {
+          if (explicitCrossDisplay) {
+            this.unsubscribe(sub);
+            this.win = undefined;
+            try { await sub.destroyWindow(); } catch {}
+            throw err instanceof Error ? err : new Error(String(err));
+          }
+        }
       }
+      if (await abortIfDestroyed()) { return; }
+      const afterMoveDisplayId = readWindowExplicitDisplayId(sub);
+      if (
+        (!onTargetDisplay || deviceInfo.sdkApiVersion < 18) &&
+        (afterMoveDisplayId === undefined || afterMoveDisplayId === targetScreen.id)
+      ) {
+        try { await sub.resize(initialRect.width, initialRect.height); } catch {}
+      }
+      if (await abortIfDestroyed()) { return; }
 
       const content = new NodeContent();
       const bridge = new SubWindowPageBridge(content, this.backdrop, this.owner.activeColorMode());
@@ -1568,15 +2227,7 @@ class SubWindowHost {
       const storage = new LocalStorage();
       storage.setOrCreate(NSH_SUBWINDOW_BRIDGE_KEY, bridge);
       await sub.loadContentByName(NSH_SUBWINDOW_ROUTE, storage);
-      if (this.destroyed) {
-        this.unsubscribe(sub);
-        this.win = undefined;
-        this.pageBridge = undefined;
-        try {
-          await sub.destroyWindow();
-        } catch {}
-        return;
-      }
+      if (await abortIfDestroyed()) { return; }
 
       this.subscribeContentEvents(sub);
 
@@ -1588,6 +2239,9 @@ class SubWindowHost {
       try {
         platformWindowId = sub.getWindowProperties().id;
       } catch {}
+      if (platformWindowId > 0) {
+        this.platformWindowId = platformWindowId;
+      }
 
       if (this.transparent || this.frameNone || this.backdrop !== "none") {
         this.backgroundOverridden = true;
@@ -1671,6 +2325,11 @@ class SubWindowHost {
     try {
       sub.on("windowRectChange", this.onRectChange);
     } catch {}
+    if (deviceInfo.sdkApiVersion >= 20) {
+      try {
+        sub.on("rectChangeInGlobalDisplay", this.onRectChange);
+      } catch {}
+    }
     try {
       sub.on("windowStatusChange", this.onStatusChange);
     } catch {}
@@ -1700,6 +2359,11 @@ class SubWindowHost {
     try {
       sub.off("windowRectChange", this.onRectChange);
     } catch {}
+    if (deviceInfo.sdkApiVersion >= 20) {
+      try {
+        sub.off("rectChangeInGlobalDisplay", this.onRectChange);
+      } catch {}
+    }
     try {
       sub.off("windowStatusChange", this.onStatusChange);
     } catch {}
@@ -1805,7 +2469,7 @@ class SubWindowHost {
     if (cmd.minSize !== undefined || cmd.maxSize !== undefined) {
       const scale = resolveScaleFactor(
         sub.getWindowProperties().displayId,
-        this.ui ?? this.owner.mainUiContext(),
+        resolveLiveWindowUiContext(sub, this.ui ?? this.owner.mainUiContext()),
       );
       const limits = buildWindowLimits(cmd, scale, this.defaultLimits);
       if (limits !== undefined) {
@@ -1871,7 +2535,7 @@ class SubWindowHost {
         this.shadowDisabled = false;
         const scale = resolveScaleFactor(
           sub.getWindowProperties().displayId,
-          this.ui ?? this.owner.mainUiContext(),
+          resolveLiveWindowUiContext(sub, this.ui ?? this.owner.mainUiContext()),
         );
         try {
           sub.setWindowShadowRadius(Math.round(16 * scale));
@@ -2048,13 +2712,13 @@ class SubWindowHost {
         await this.setModeInternal(cmd.mode ?? "normal");
         break;
       case "setBounds":
-        await this.applyBoundsInternal(cmd.x, cmd.y, cmd.width, cmd.height);
+        await this.applyBoundsInternal(cmd.x, cmd.y, cmd.width, cmd.height, cmd.display);
         break;
       case "setContentSize":
         await this.applyContentSizeInternal(cmd.width, cmd.height);
         break;
       case "setPlacement":
-        await this.applyBoundsInternal(cmd.x, cmd.y, cmd.width, cmd.height);
+        await this.applyBoundsInternal(cmd.x, cmd.y, cmd.width, cmd.height, cmd.display);
         if (cmd.mode !== undefined && (cmd.mode !== "normal" || this.mode !== "normal")) {
           await this.setModeInternal(cmd.mode);
         }
@@ -2085,6 +2749,7 @@ class SubWindowHost {
     y?: number,
     width?: number,
     height?: number,
+    displayHex?: string,
   ): Promise<void> {
     const sub = this.win;
     if (!sub || this.destroyed) {
@@ -2099,6 +2764,7 @@ class SubWindowHost {
         y,
         width,
         height,
+        displayHex,
       );
       if (moved) {
         this.userPositioned = true;
@@ -2113,10 +2779,19 @@ class SubWindowHost {
       return;
     }
     try {
+      if (inFlightTopologyRefresh !== undefined) {
+        await inFlightTopologyRefresh;
+      }
+      if (this.destroyed) {
+        return;
+      }
       const props = sub.getWindowProperties();
       const rect = props.windowRect;
       const drawable = props.drawableRect;
-      const scale = resolveScaleFactor(props.displayId, this.ui ?? this.owner.mainUiContext());
+      const scale = resolveScaleFactor(
+        props.displayId,
+        resolveLiveWindowUiContext(sub, this.ui ?? this.owner.mainUiContext()),
+      );
       const chromeW = drawable.width > 0 ? Math.max(0, rect.width - drawable.width) : 0;
       const chromeH = drawable.height > 0 ? Math.max(0, rect.height - drawable.height) : 0;
       const targetW =
@@ -2127,6 +2802,9 @@ class SubWindowHost {
         return;
       }
       await sub.resize(targetW, targetH);
+      if (this.destroyed) {
+        return;
+      }
       if (
         !this.userPositioned &&
         (this.initialPosition === "center" || this.initialPosition === "parentCenter")
@@ -2142,18 +2820,22 @@ class SubWindowHost {
     overrideW?: number,
     overrideH?: number,
     displayHex?: string,
+    propagateErrors: boolean = false,
   ): Promise<void> {
     const sub = this.win;
     if (!sub || this.destroyed) {
       return;
     }
     try {
+      const screen = await resolveTargetDisplay(displayHex, readWindowExplicitDisplayId(sub));
+      const area = await displayAvailableRectPx(screen);
+      if (this.destroyed) {
+        return;
+      }
       const props = sub.getWindowProperties();
       const rect = props.windowRect;
       const w = overrideW ?? rect.width;
       const h = overrideH ?? rect.height;
-      const screen = await resolveTargetDisplay(displayHex, props.displayId);
-      const area = await displayAvailableRectPx(screen);
       let targetX = area.left + Math.round((area.width - w) / 2);
       let targetY = area.top + Math.round((area.height - h) / 2);
       if (onParent && !displayHex) {
@@ -2162,27 +2844,21 @@ class SubWindowHost {
             ? this.owner.getSubWindowRef(this.parentWindowId)
             : undefined) ?? this.owner.mainWindowRef();
         try {
-          const parentRect = parentWin.getWindowProperties().windowRect;
-          targetX = Math.round(parentRect.left + (parentRect.width - w) / 2);
-          targetY = Math.round(parentRect.top + (parentRect.height - h) / 2);
+          const parentProps = parentWin.getWindowProperties();
+          const parentRect = parentProps.windowRect;
+          const parentOrigin = resolveParentWindowOrigin(parentWin, parentProps, screen);
+          targetX = Math.round(parentOrigin.x + (parentRect.width - w) / 2);
+          targetY = Math.round(parentOrigin.y + (parentRect.height - h) / 2);
         } catch {}
       }
-      const minX = area.left;
-      const minY = area.top;
-      const maxX = area.left + Math.max(0, area.width - w);
-      const maxY = area.top + Math.max(0, area.height - h);
-      targetX = Math.max(minX, Math.min(maxX, targetX));
-      targetY = Math.max(minY, Math.min(maxY, targetY));
-      if (displayHex && deviceInfo.sdkApiVersion >= 15) {
-        try {
-          await sub.moveWindowToGlobal(targetX, targetY, { displayId: screen.id });
-          this.syncState();
-          return;
-        } catch {}
+      const clamped = clampPointInArea(targetX, targetY, w, h, area);
+      await moveWindowToGlobalPx(sub, clamped.x, clamped.y, screen);
+      if (!this.destroyed) { this.syncState(); }
+    } catch (err) {
+      if (propagateErrors) {
+        throw err instanceof Error ? err : new Error(String(err));
       }
-      await sub.moveWindowTo(targetX, targetY);
-      this.syncState();
-    } catch {}
+    }
   }
 
   private syncTitleBar(): void {
@@ -2242,49 +2918,30 @@ class SubWindowHost {
     }
   }
 
+  refreshState(): void {
+    this.syncState();
+  }
+
   private syncState(): void {
     const sub = this.win;
     if (!sub || this.destroyed) {
       return;
     }
     try {
-      const props = sub.getWindowProperties();
-      const rect = props.windowRect;
-      const drawable = props.drawableRect;
-      const scale = resolveScaleFactor(props.displayId, this.ui ?? this.owner.mainUiContext());
-      let displayName: string | undefined = undefined;
-      try {
-        const screen =
-          props.displayId !== undefined
-            ? display.getDisplayByIdSync(props.displayId)
-            : display.getDefaultDisplaySync();
-        displayName = `display-${screen.id}`;
-      } catch {}
-      const bounds: WireBoundsPayload = {
-        x: rect.left / scale,
-        y: rect.top / scale,
-        width: rect.width / scale,
-        height: rect.height / scale,
-      };
-      const contentBounds: WireBoundsPayload = {
-        x: (rect.left + drawable.left) / scale,
-        y: (rect.top + drawable.top) / scale,
-        width: (drawable.width > 0 ? drawable.width : rect.width) / scale,
-        height: (drawable.height > 0 ? drawable.height : rect.height) / scale,
-      };
-      if (this.mode === "normal" && !this.minimized && bounds.width > 0 && bounds.height > 0) {
-        this.normalBounds = bounds;
+      const m = readWindowLogicalBounds(sub, this.ui ?? this.owner.mainUiContext());
+      if (this.mode === "normal" && !this.minimized && m.bounds.width > 0 && m.bounds.height > 0) {
+        this.normalBounds = m.bounds;
       }
       const state: WireWindowStatePayload = {
         mode: this.mode,
         minimized: this.minimized && !this.hiddenByApp,
         visible: this.visible && !this.minimized && !this.hiddenByApp,
         focused: this.focused && this.visible && !this.minimized && !this.hiddenByApp,
-        bounds,
-        contentBounds,
-        normalBounds: this.normalBounds ?? bounds,
-        displayName,
-        scaleFactor: scale,
+        bounds: m.bounds,
+        contentBounds: m.contentBounds,
+        normalBounds: this.normalBounds ?? m.bounds,
+        displayName: m.displayName,
+        scaleFactor: m.scale,
       };
       const json = JSON.stringify({ windowId: this.windowId, state });
       if (json !== this.lastStateJson) {
@@ -2351,6 +3008,7 @@ export class NativeDesktop {
   private menuBarTargetId?: number;
   private menuBarDropdown?: MenuBarDropdownLease;
   private menuOpenReported: boolean = false;
+  private retiringMenuCount: number = 0;
   private activeMenuBarIndex: number = -1;
   private switchingMenuBar: boolean = false;
   private readonly attachNativeNodeCb?: (targetId: number, content: FrameNode | null) => boolean;
@@ -2368,6 +3026,20 @@ export class NativeDesktop {
   private traySettled(): Promise<void> {
     return this.tray ? this.tray.settled() : Promise.resolve();
   }
+
+  onDisplayLayoutsUpdated(): void {
+    if (this.closed) {
+      return;
+    }
+    this.syncWindowState();
+    this.subWindows.forEach((sub: SubWindowHost): void => {
+      sub.refreshState();
+    });
+  }
+
+  private readonly onDisplayTopologyChange = (_displayId: number): void => {
+    void refreshLogicalDisplayLayouts();
+  };
 
   private readonly onWindowRectChange = (_data: window.RectChangeOptions): void => {
     this.syncWindowState();
@@ -2552,8 +3224,9 @@ export class NativeDesktop {
       this.defaultLimits = mainWindow.getWindowLimits();
     } catch {}
     this.subscribe();
-    this.syncWindowState();
     activeDesktopHosts.push(this);
+    this.syncWindowState();
+    void refreshLogicalDisplayLayouts();
   }
 
   isSystemQuitIntercepted(): boolean {
@@ -2576,7 +3249,7 @@ export class NativeDesktop {
     );
   }
 
-  resolveMenuItemIcon(icon?: WireTrayIcon): image.PixelMap | undefined {
+  resolveMenuItemIcon(icon?: WireTrayIcon, uiContext?: UIContext): image.PixelMap | undefined {
     if (this.closed || icon === undefined) {
       return undefined;
     }
@@ -2590,7 +3263,20 @@ export class NativeDesktop {
     if (rawBase64 === undefined || rawBase64.length === 0) {
       return undefined;
     }
-    const cacheKey = `${icon.format}:${icon.width ?? 0}x${icon.height ?? 0}:${rawBase64}`;
+    let targetPx = 32;
+    if (icon.format === "encoded") {
+      const activeUi = uiContext ?? this.ui;
+      try {
+        const px = Math.round(activeUi.vp2px(16));
+        if (Number.isFinite(px)) {
+          targetPx = Math.min(128, Math.max(16, px));
+        }
+      } catch {}
+    }
+    const cacheKey =
+      icon.format === "encoded"
+        ? `encoded:${targetPx}:${rawBase64}`
+        : `${icon.format}:${icon.width ?? 0}x${icon.height ?? 0}:${dark ? 1 : 0}:${rawBase64}`;
     if (this.menuIconCache.has(cacheKey)) {
       const cached = this.menuIconCache.get(cacheKey);
       return cached !== null && cached !== undefined ? cached : undefined;
@@ -2620,7 +3306,7 @@ export class NativeDesktop {
         const source = image.createImageSource(buf);
         try {
           decoded = source.createPixelMapSync({
-            desiredSize: { width: 48, height: 48 },
+            desiredSize: { width: targetPx, height: targetPx },
             desiredPixelFormat: image.PixelMapFormat.RGBA_8888,
           });
         } finally {
@@ -2703,6 +3389,21 @@ export class NativeDesktop {
 
   getSubWindowUIContext(windowId: number): UIContext | undefined {
     return this.subWindows.get(windowId)?.uiContext();
+  }
+
+  queryWindowDisplayId(platformWindowId: number): number | undefined {
+    if (this.closed) { return undefined; }
+    if (platformWindowId === 0) { return readWindowExplicitDisplayId(this.mainWindow); }
+    if (platformWindowId > 0) {
+      for (const sub of this.subWindows.values()) {
+        if (sub.currentPlatformWindowId() === platformWindowId) { return sub.currentDisplayId(); }
+      }
+      try {
+        const mainProps = this.mainWindow.getWindowProperties();
+        if (mainProps.id === platformWindowId) { return normalizeExplicitDisplayId(mainProps.displayId); }
+      } catch {}
+    }
+    return undefined;
   }
 
   nextCascade(): number {
@@ -3132,27 +3833,31 @@ export class NativeDesktop {
     if (lease === undefined) {
       return;
     }
+    this.retireMenuBarDropdown(lease);
     this.menuBarDropdown = undefined;
     this.syncDesktopMenuOpen();
     this.activeMenuBarIndex = -1;
     this.menuBarState.activeIndex = -1;
-    this.retireMenuBarDropdown(lease);
     if (notifyDismiss && !this.closed) {
       this.emit("menu-bar-dismiss", "{}");
     }
   }
 
   private retireMenuBarDropdown(lease: MenuBarDropdownLease): void {
+    const shouldRetire = !lease.retired;
+    if (shouldRetire) {
+      lease.retired = true;
+      this.retiringMenuCount += 1;
+    }
     if (this.menuBarDropdown === lease) {
       this.menuBarDropdown = undefined;
       this.syncDesktopMenuOpen();
       this.activeMenuBarIndex = -1;
       this.menuBarState.activeIndex = -1;
     }
-    if (lease.retired) {
+    if (!shouldRetire) {
       return;
     }
-    lease.retired = true;
     this.popupMenus.retire(
       lease,
       lease.opening,
@@ -3167,6 +3872,8 @@ export class NativeDesktop {
         try {
           lease.menuContent.dispose();
         } catch {}
+        this.retiringMenuCount = Math.max(0, this.retiringMenuCount - 1);
+        this.syncDesktopMenuOpen();
       },
     );
   }
@@ -3221,6 +3928,11 @@ export class NativeDesktop {
     try {
       this.mainWindow.off("windowRectChange", this.onWindowRectChange);
     } catch {}
+    if (deviceInfo.sdkApiVersion >= 20) {
+      try {
+        this.mainWindow.off("rectChangeInGlobalDisplay", this.onWindowRectChange);
+      } catch {}
+    }
     try {
       this.mainWindow.off("windowStatusChange", this.onWindowStatusChange);
     } catch {}
@@ -3233,12 +3945,35 @@ export class NativeDesktop {
     try {
       this.mainWindow.off("windowWillClose", this.onWindowWillClose);
     } catch {}
+    try {
+      display.off("add", this.onDisplayTopologyChange);
+    } catch {}
+    try {
+      display.off("remove", this.onDisplayTopologyChange);
+    } catch {}
+    try {
+      display.off("change", this.onDisplayTopologyChange);
+    } catch {}
   }
 
   private subscribe(): void {
     try {
+      display.on("add", this.onDisplayTopologyChange);
+    } catch {}
+    try {
+      display.on("remove", this.onDisplayTopologyChange);
+    } catch {}
+    try {
+      display.on("change", this.onDisplayTopologyChange);
+    } catch {}
+    try {
       this.mainWindow.on("windowRectChange", this.onWindowRectChange);
     } catch {}
+    if (deviceInfo.sdkApiVersion >= 20) {
+      try {
+        this.mainWindow.on("rectChangeInGlobalDisplay", this.onWindowRectChange);
+      } catch {}
+    }
     try {
       this.mainWindow.on("windowStatusChange", this.onWindowStatusChange);
     } catch {}
@@ -3336,8 +4071,8 @@ export class NativeDesktop {
 
     if (cmd.minSize !== undefined || cmd.maxSize !== undefined) {
       const scale = resolveScaleFactor(
-        this.mainWindow.getWindowProperties().displayId,
-        this.ui,
+        readWindowExplicitDisplayId(this.mainWindow),
+        resolveLiveWindowUiContext(this.mainWindow, this.ui),
       );
       const limits = buildWindowLimits(cmd, scale, this.defaultLimits);
       if (limits !== undefined) {
@@ -3899,7 +4634,13 @@ export class NativeDesktop {
           while (!this.closed && this.pendingMainBounds !== undefined) {
             const next = this.pendingMainBounds;
             this.pendingMainBounds = undefined;
-            await this.applyBoundsAsync(next.x, next.y, next.width, next.height);
+            await this.applyBoundsAsync(
+              next.x,
+              next.y,
+              next.width,
+              next.height,
+              next.display,
+            );
           }
         } finally {
           this.flushingMainBounds = false;
@@ -3953,7 +4694,7 @@ export class NativeDesktop {
         break;
       case "setPlacement":
         this.enqueueMain(async (): Promise<void> => {
-          await this.applyBoundsAsync(cmd.x, cmd.y, cmd.width, cmd.height);
+          await this.applyBoundsAsync(cmd.x, cmd.y, cmd.width, cmd.height, cmd.display);
           if (cmd.mode !== undefined && (cmd.mode !== "normal" || this.mode !== "normal")) {
             await this.setModeAsync(cmd.mode);
           }
@@ -4084,6 +4825,7 @@ export class NativeDesktop {
     y?: number,
     width?: number,
     height?: number,
+    displayHex?: string,
   ): Promise<void> {
     try {
       await applyWindowBoundsHelper(
@@ -4094,6 +4836,7 @@ export class NativeDesktop {
         y,
         width,
         height,
+        displayHex,
       );
       this.syncWindowState();
     } catch {}
@@ -4107,10 +4850,24 @@ export class NativeDesktop {
 
   private async applyContentSizeAsync(width?: number, height?: number): Promise<void> {
     try {
+      if (inFlightTopologyRefresh !== undefined) {
+        await inFlightTopologyRefresh;
+      }
+      if (this.closed) {
+        return;
+      }
+      if (this.mode !== "normal") {
+        try {
+          await this.mainWindow.recover();
+        } catch {}
+      }
       const props = this.mainWindow.getWindowProperties();
       const rect = props.windowRect;
       const drawable = props.drawableRect;
-      const scale = resolveScaleFactor(props.displayId, this.ui);
+      const scale = resolveScaleFactor(
+        props.displayId,
+        resolveLiveWindowUiContext(this.mainWindow, this.ui),
+      );
       const chromeW = drawable.width > 0 ? Math.max(0, rect.width - drawable.width) : 0;
       const chromeH =
         (this.titleBarHidden || this.frameNone
@@ -4125,114 +4882,145 @@ export class NativeDesktop {
       if (Math.abs(targetW - rect.width) <= 1 && Math.abs(targetH - rect.height) <= 1) {
         return;
       }
-      if (this.mode !== "normal") {
-        try {
-          await this.mainWindow.recover();
-        } catch {}
-      }
       await this.mainWindow.resize(targetW, targetH);
-      this.syncWindowState();
+      if (!this.closed) {
+        this.syncWindowState();
+      }
     } catch {}
+  }
+
+  private computeMainTargetSizePx(
+    cmd: WireCommand,
+    props: window.WindowProperties,
+    scale: number,
+    curScale: number,
+  ): [number, number] {
+    const rect = props.windowRect;
+    const drawable = props.drawableRect;
+    const ratio = curScale > 0 ? scale / curScale : 1.0;
+    const chromeW =
+      cmd.contentSized && drawable.width > 0
+        ? Math.max(0, Math.round((rect.width - drawable.width) * ratio))
+        : 0;
+    const chromeH =
+      (cmd.contentSized &&
+      !this.titleBarHidden &&
+      !this.frameNone &&
+      cmd.titleBarHidden !== true &&
+      drawable.height > 0
+        ? Math.max(0, Math.round((rect.height - drawable.height) * ratio))
+        : 0) + (cmd.contentSized ? this.menuBarInsetPx(scale) : 0);
+    return [
+      cmd.width !== undefined ? Math.max(1, Math.round(cmd.width * scale) + chromeW) : rect.width,
+      cmd.height !== undefined ? Math.max(1, Math.round(cmd.height * scale) + chromeH) : rect.height,
+    ];
   }
 
   private async applyMainWindowLaunchAsync(cmd: WireCommand): Promise<void> {
+    if (this.closed) { return; }
     try {
+      const isAt = cmd.position === "at" && cmd.x !== undefined && cmd.y !== undefined;
+      const isCenteredOrDisplay =
+        !isAt &&
+        (cmd.position === "center" ||
+          cmd.position === "parentCenter" ||
+          (cmd.display !== undefined && cmd.display.length > 0));
+      const winUi = resolveLiveWindowUiContext(this.mainWindow, this.ui);
+      let effectiveDisplayHex: string | undefined = cmd.display;
+      let targetScreen: display.Display | undefined = undefined;
+      if (isCenteredOrDisplay) {
+        try {
+          targetScreen = await resolveTargetDisplay(effectiveDisplayHex, readWindowExplicitDisplayId(this.mainWindow));
+        } catch (err) {
+          if (effectiveDisplayHex !== undefined && effectiveDisplayHex.length > 0) {
+            effectiveDisplayHex = undefined;
+            targetScreen = await resolveTargetDisplay(undefined, readWindowExplicitDisplayId(this.mainWindow));
+          } else {
+            throw err instanceof Error ? err : new Error(String(err));
+          }
+        }
+      } else if (isAt && effectiveDisplayHex !== undefined && effectiveDisplayHex.length > 0) {
+        try {
+          targetScreen = await resolveTargetDisplay(effectiveDisplayHex);
+        } catch {
+          effectiveDisplayHex = undefined;
+        }
+      }
+      const area = isCenteredOrDisplay && targetScreen !== undefined
+        ? await displayAvailableRectPx(targetScreen)
+        : undefined;
+      const layouts = isCenteredOrDisplay ? cachedLogicalDisplayLayouts : await ensureDisplayLayouts();
+      if (this.closed) { return; }
+
       const props = this.mainWindow.getWindowProperties();
       const rect = props.windowRect;
-      const drawable = props.drawableRect;
-      const screen = await resolveTargetDisplay(cmd.display, props.displayId);
-      const scale = resolveScaleFactor(screen.id, this.ui);
-      const chromeW =
-        cmd.contentSized && drawable.width > 0 ? Math.max(0, rect.width - drawable.width) : 0;
-      const chromeH =
-        (cmd.contentSized &&
-        !this.titleBarHidden &&
-        !this.frameNone &&
-        cmd.titleBarHidden !== true &&
-        drawable.height > 0
-          ? Math.max(0, rect.height - drawable.height)
-          : 0) + (cmd.contentSized ? this.menuBarInsetPx(scale) : 0);
-      const targetW =
-        cmd.width !== undefined ? Math.max(1, Math.round(cmd.width * scale) + chromeW) : rect.width;
-      const targetH =
-        cmd.height !== undefined
-          ? Math.max(1, Math.round(cmd.height * scale) + chromeH)
-          : rect.height;
-      if (
-        (cmd.width !== undefined || cmd.height !== undefined) &&
-        (Math.abs(targetW - rect.width) > 1 || Math.abs(targetH - rect.height) > 1)
-      ) {
+      const curDisplayId = normalizeExplicitDisplayId(props.displayId);
+      const curLookup = resolveDisplaySync(curDisplayId);
+      const curScale = resolveWindowScaleFactor(curLookup.screen, curLookup.layout, winUi);
+
+      let targetScale = curScale;
+      let movePt: Point2D | undefined = undefined;
+      if (isCenteredOrDisplay && targetScreen !== undefined && area !== undefined) {
+        targetScale = resolveWindowScaleFactor(targetScreen, findCachedDisplayLayout(targetScreen.id), winUi);
+      } else if (isAt && cmd.x !== undefined && cmd.y !== undefined) {
+        const mapped = logicalToGlobalPxFromLayouts(layouts, cmd.x, cmd.y, effectiveDisplayHex, curDisplayId, winUi);
+        targetScreen = targetScreen ?? mapped.screen ?? curLookup.screen;
+        targetScale = mapped.scale;
+        movePt = { x: Math.round(mapped.gx), y: Math.round(mapped.gy) };
+      }
+      const sized = this.computeMainTargetSizePx(cmd, props, targetScale, curScale);
+      if (area !== undefined) {
+        movePt = centerPointInArea(sized[0], sized[1], area);
+      }
+
+      let placed = true;
+      if (movePt !== undefined) {
+        const crossDisplay =
+          targetScreen !== undefined && (curDisplayId === undefined || targetScreen.id !== curDisplayId);
         try {
-          await this.mainWindow.resize(targetW, targetH);
-        } catch {}
-      }
-      if (cmd.position === "at" && cmd.x !== undefined && cmd.y !== undefined) {
-        const moveX = Math.round(cmd.x * scale);
-        const moveY = Math.round(cmd.y * scale);
-        if (cmd.display && deviceInfo.sdkApiVersion >= 15) {
-          try {
-            await this.mainWindow.moveWindowToGlobal(moveX, moveY, { displayId: screen.id });
-          } catch {
-            try {
-              await this.mainWindow.moveWindowTo(moveX, moveY);
-            } catch {}
+          await moveWindowToGlobalPx(this.mainWindow, movePt.x, movePt.y, targetScreen);
+          if (crossDisplay && targetScreen !== undefined) {
+            placed = readWindowExplicitDisplayId(this.mainWindow) === targetScreen.id;
           }
-        } else {
-          try {
-            await this.mainWindow.moveWindowTo(moveX, moveY);
-          } catch {}
+        } catch {
+          if (crossDisplay) { placed = false; }
         }
-      } else if (cmd.position === "center" || cmd.position === "parentCenter" || cmd.display) {
-        await this.centerWindow(cmd.display, targetW, targetH);
+        if (this.closed) { return; }
       }
-      if (cmd.mode && cmd.mode !== "normal") {
-        await this.setModeAsync(cmd.mode);
+      if (
+        placed &&
+        (cmd.width !== undefined || cmd.height !== undefined) &&
+        (Math.abs(sized[0] - rect.width) > 1 || Math.abs(sized[1] - rect.height) > 1)
+      ) {
+        try { await this.mainWindow.resize(sized[0], sized[1]); } catch {}
       }
-      if (cmd.visible === false) {
-        await this.hideMainWindowAsync();
-        return;
-      }
-      this.syncWindowState();
     } catch {}
+    if (this.closed) { return; }
+    if (cmd.mode && cmd.mode !== "normal") {
+      try { await this.setModeAsync(cmd.mode); } catch {}
+    }
+    if (cmd.visible === false) {
+      try { await this.hideMainWindowAsync(); } catch {}
+      return;
+    }
+    try { this.syncWindowState(); } catch {}
   }
 
   private async centerWindow(
-    displayHex?: string,
-    overrideW?: number,
-    overrideH?: number,
+    displayHex?: string, overrideW?: number, overrideH?: number, propagateErrors: boolean = false,
   ): Promise<void> {
-    if (this.closed) {
-      return;
-    }
+    if (this.closed) { return; }
     try {
-      const props = this.mainWindow.getWindowProperties();
-      const rect = props.windowRect;
-      const w = overrideW ?? rect.width;
-      const h = overrideH ?? rect.height;
-      const screen = await resolveTargetDisplay(displayHex, props.displayId);
+      const screen = await resolveTargetDisplay(displayHex, readWindowExplicitDisplayId(this.mainWindow));
       const area = await displayAvailableRectPx(screen);
-      const minX = area.left;
-      const minY = area.top;
-      const maxX = area.left + Math.max(0, area.width - w);
-      const maxY = area.top + Math.max(0, area.height - h);
-      const targetX = Math.max(
-        minX,
-        Math.min(maxX, area.left + Math.round((area.width - w) / 2)),
-      );
-      const targetY = Math.max(
-        minY,
-        Math.min(maxY, area.top + Math.round((area.height - h) / 2)),
-      );
-      if (displayHex && deviceInfo.sdkApiVersion >= 15) {
-        try {
-          await this.mainWindow.moveWindowToGlobal(targetX, targetY, { displayId: screen.id });
-          this.syncWindowState();
-          return;
-        } catch {}
-      }
-      await this.mainWindow.moveWindowTo(targetX, targetY);
-      this.syncWindowState();
-    } catch {}
+      if (this.closed) { return; }
+      const rect = this.mainWindow.getWindowProperties().windowRect;
+      const target = centerPointInArea(overrideW ?? rect.width, overrideH ?? rect.height, area);
+      await moveWindowToGlobalPx(this.mainWindow, target.x, target.y, screen);
+      if (!this.closed) { this.syncWindowState(); }
+    } catch (err) {
+      if (propagateErrors) { throw err instanceof Error ? err : new Error(String(err)); }
+    }
   }
 
   private syncTitleBar(): void {
@@ -4288,57 +5076,26 @@ export class NativeDesktop {
       return;
     }
     try {
-      const props = this.mainWindow.getWindowProperties();
-      const rect = props.windowRect;
-      const drawable = props.drawableRect;
-      let scale = 1.0;
-      let displayName: string | undefined = undefined;
-      try {
-        const screen =
-          props.displayId !== undefined
-            ? display.getDisplayByIdSync(props.displayId)
-            : display.getDefaultDisplaySync();
-        if (screen.densityPixels > 0) {
-          scale = Math.round(screen.densityPixels * 10000) / 10000;
-        }
-        displayName = `display-${screen.id}`;
-      } catch {
-        const vp = this.ui.vp2px(1);
-        if (vp > 0) {
-          scale = Math.round(vp * 10000) / 10000;
-        }
-      }
-      const bounds: WireBoundsPayload = {
-        x: rect.left / scale,
-        y: rect.top / scale,
-        width: rect.width / scale,
-        height: rect.height / scale,
-      };
-      const contentBounds: WireBoundsPayload = {
-        x: (rect.left + drawable.left) / scale,
-        y: (rect.top + drawable.top) / scale,
-        width: (drawable.width > 0 ? drawable.width : rect.width) / scale,
-        height: (drawable.height > 0 ? drawable.height : rect.height) / scale,
-      };
+      const m = readWindowLogicalBounds(this.mainWindow, this.ui);
       if (
         this.mode === "normal" &&
         !this.minimized &&
         !this.hiddenByApp &&
-        bounds.width > 0 &&
-        bounds.height > 0
+        m.bounds.width > 0 &&
+        m.bounds.height > 0
       ) {
-        this.normalBounds = bounds;
+        this.normalBounds = m.bounds;
       }
       const payload: WireWindowStatePayload = {
         mode: this.mode,
         minimized: this.minimized && !this.hiddenByApp,
         visible: this.visible && !this.minimized && !this.hiddenByApp,
         focused: this.focused && this.visible && !this.minimized && !this.hiddenByApp,
-        bounds,
-        contentBounds,
-        normalBounds: this.normalBounds ?? bounds,
-        displayName,
-        scaleFactor: scale,
+        bounds: m.bounds,
+        contentBounds: m.contentBounds,
+        normalBounds: this.normalBounds ?? m.bounds,
+        displayName: m.displayName,
+        scaleFactor: m.scale,
       };
       const json = JSON.stringify(payload);
       if (json !== this.lastWindowStateJson) {
@@ -4566,20 +5323,28 @@ export class NativeDesktop {
         this.onPopupMenuDisappeared(lease);
       },
     };
-    lease.opening = lease.ui
-      .getPromptAction()
-      .openMenu(menuContent, { id: anchorUniqueId }, options);
-    lease.opening.catch((error: Error): void => {
+    try {
+      lease.opening = lease.ui
+        .getPromptAction()
+        .openMenu(menuContent, { id: anchorUniqueId }, options);
+      lease.opening.catch((error: Error): void => {
+        lease.disappeared = true;
+        console.error(`[NSH] desktop popup menu failed: ${String(error)}`);
+        this.onPopupMenuDisappeared(lease);
+      });
+    } catch (error) {
       lease.disappeared = true;
       console.error(`[NSH] desktop popup menu failed: ${String(error)}`);
       this.onPopupMenuDisappeared(lease);
-    });
+    }
   }
 
   private syncDesktopMenuOpen(): void {
     const open =
       !this.closed &&
-      (this.popupLease !== undefined || this.menuBarDropdown !== undefined);
+      (this.popupLease !== undefined ||
+        this.menuBarDropdown !== undefined ||
+        this.retiringMenuCount > 0);
     if (open === this.menuOpenReported) {
       return;
     }
@@ -4588,13 +5353,13 @@ export class NativeDesktop {
   }
 
   private onPopupMenuDisappeared(lease: PopupMenuLease): void {
+    const shouldEmitClose = !this.closed && !lease.settled;
+    lease.settled = true;
+    this.retirePopupLease(lease);
     if (this.popupLease === lease) {
       this.popupLease = undefined;
       this.syncDesktopMenuOpen();
     }
-    const shouldEmitClose = !this.closed && !lease.settled;
-    lease.settled = true;
-    this.retirePopupLease(lease);
     if (shouldEmitClose) {
       this.emit("menu-close", JSON.stringify({ generation: lease.generation }));
     }
@@ -4605,10 +5370,10 @@ export class NativeDesktop {
     if (lease === undefined) {
       return;
     }
-    this.popupLease = undefined;
-    this.syncDesktopMenuOpen();
     lease.settled = true;
     this.retirePopupLease(lease);
+    this.popupLease = undefined;
+    this.syncDesktopMenuOpen();
   }
 
   private retirePopupLease(lease: PopupMenuLease): void {
@@ -4629,6 +5394,7 @@ export class NativeDesktop {
       removeAnchor();
       return;
     }
+    this.retiringMenuCount += 1;
     this.popupMenus.retire(
       lease,
       lease.opening,
@@ -4644,6 +5410,8 @@ export class NativeDesktop {
           menuContent.dispose();
         } catch {}
         removeAnchor();
+        this.retiringMenuCount = Math.max(0, this.retiringMenuCount - 1);
+        this.syncDesktopMenuOpen();
       },
     );
   }

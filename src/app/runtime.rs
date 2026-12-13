@@ -121,7 +121,7 @@ pub(crate) enum Message {
         text: String,
         html: Option<String>,
         files: Option<String>,
-        pasted_files: Option<String>,
+        pasted_files: crate::input::editor_state::PastedFilesPayload,
         image: Option<String>,
         image_too_large: Option<u64>,
         report_only: bool,
@@ -191,6 +191,7 @@ pub(crate) enum Message {
     Reclaim(u64),
     CompositeDemand,
     PerfMonitor(Option<Arc<nsh_engine::perf::PerfMonitor>>),
+    PerfLogTick(u64),
     VideoRetired(u64),
     VideoUi(u64, crate::media::video::UiState),
     #[cfg(feature = "webview")]
@@ -453,9 +454,13 @@ struct State {
     visible: bool,
     frame_wanted: bool,
     ui_active: bool,
+    first_frame_recorded: bool,
     perf: Option<Arc<nsh_engine::perf::PerfMonitor>>,
     perf_process: nsh_engine::perf::ProcessSampler,
     perf_last_process: Option<std::time::Instant>,
+    perf_log_cancel: Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
+    perf_log_gen: u64,
+    perf_logger_active: bool,
     retiring_dispatcher: Option<Arc<Dispatcher>>,
     #[cfg(feature = "dev")]
     reload: Option<(u64, std::sync::Weak<crate::app::surface::Queue>)>,
@@ -599,17 +604,21 @@ impl State {
                 image_too_large,
                 report_only,
                 expected_edit_gen,
-            } => self.mounter.as_ref().unwrap().input_paste(
-                id,
-                text,
-                html,
-                files,
-                pasted_files,
-                image,
-                image_too_large,
-                report_only,
-                expected_edit_gen,
-            )?,
+            } => {
+                let mounter = self.mounter.as_ref().unwrap();
+                mounter.input_paste(
+                    id,
+                    text,
+                    html,
+                    files,
+                    pasted_files,
+                    image,
+                    image_too_large,
+                    report_only,
+                    expected_edit_gen,
+                )?;
+                mounter.flush_arkui()?;
+            }
             Message::ReconcileNavigation => {
                 let mounter = self.mounter.as_mut().unwrap();
                 mounter.reconcile_navigation()?;
@@ -803,14 +812,24 @@ impl State {
                 self.schedule_frame()?;
             }
             Message::PerfMonitor(monitor) => {
-                self.perf_process = nsh_engine::perf::ProcessSampler::new();
-                self.perf_last_process = None;
-                if let Some(ref monitor) = monitor {
-                    monitor.set_process(self.perf_process.sample());
-                    self.perf_last_process = Some(std::time::Instant::now());
-                }
-                self.perf = monitor;
+                self.set_perf_monitor(monitor);
                 self.schedule_frame()?;
+            }
+            Message::PerfLogTick(generation) => {
+                if generation == self.perf_log_gen
+                    && self.is_active()
+                    && let Some(monitor) = self.perf.as_ref()
+                {
+                    let now = std::time::Instant::now();
+                    monitor.set_process(self.perf_process.sample());
+                    self.perf_last_process = Some(now);
+                    let snap = monitor.snapshot();
+                    log::info!(
+                        target: nsh_engine::perf::LOG_TARGET,
+                        "{}",
+                        super::perf::format_perf_snapshot(&snap)
+                    );
+                }
             }
             Message::ShadersUnavailable => {
                 if let Some(engine) = &self.engine {
@@ -909,6 +928,7 @@ impl State {
                 if let Err(error) = self.schedule_frame() {
                     self.report(error.to_string());
                 }
+                self.sync_perf_logger();
             }
             dispatcher.wants_back.store(
                 active && self.mounter.as_ref().is_some_and(Mounter::wants_back),
@@ -1014,6 +1034,10 @@ impl State {
         let expected_hz = self.frame_rate.desired_range().expected.max(1);
         let mounter = self.mounter.as_mut().unwrap();
         let sampled = mounter.frame(Some(timestamp));
+        if sampled.is_ok() && !self.first_frame_recorded {
+            self.first_frame_recorded = true;
+            nsh_engine::perf::first_frame();
+        }
         if has_shader {
             if let Some(worker) = mounter.compositor.borrow().as_ref() {
                 worker.frame(timestamp);
@@ -1052,13 +1076,85 @@ impl State {
         self.frame_wanted = true;
         self.schedule_frame()
     }
+    fn set_perf_monitor(&mut self, monitor: Option<Arc<nsh_engine::perf::PerfMonitor>>) {
+        self.perf_process = nsh_engine::perf::ProcessSampler::new();
+        self.perf_last_process = None;
+        if let Some(ref monitor) = monitor {
+            monitor.set_process(self.perf_process.sample());
+            self.perf_last_process = Some(std::time::Instant::now());
+        }
+        self.perf = monitor;
+        self.sync_perf_logger();
+    }
+    fn stop_perf_logger(&mut self) {
+        if !self.perf_logger_active {
+            return;
+        }
+        self.perf_logger_active = false;
+        let (lock, wake) = &*self.perf_log_cancel;
+        let mut generation = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *generation = generation.wrapping_add(1);
+        self.perf_log_gen = *generation;
+        wake.notify_all();
+    }
+    fn sync_perf_logger(&mut self) {
+        let want = self.perf.is_some() && self.is_active();
+        if !want {
+            self.stop_perf_logger();
+            return;
+        }
+        if self.perf_logger_active {
+            return;
+        }
+        let my_gen = {
+            let (lock, wake) = &*self.perf_log_cancel;
+            let mut generation = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *generation = generation.wrapping_add(1);
+            wake.notify_all();
+            *generation
+        };
+        self.perf_log_gen = my_gen;
+        let cancel = Arc::clone(&self.perf_log_cancel);
+        let dispatcher = self.dispatcher.clone();
+        match std::thread::Builder::new()
+            .name("nsh-perf-log".into())
+            .spawn(move || {
+                let (lock, wake) = &*cancel;
+                loop {
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let (guard, _) = wake
+                        .wait_timeout_while(guard, std::time::Duration::from_secs(1), |g| {
+                            *g == my_gen
+                        })
+                        .unwrap_or_else(|e| e.into_inner());
+                    if *guard != my_gen {
+                        break;
+                    }
+                    drop(guard);
+                    let Some(route) = dispatcher
+                        .upgrade()
+                        .filter(|d| d.live.load(std::sync::atomic::Ordering::Acquire))
+                    else {
+                        break;
+                    };
+                    route.send(Message::PerfLogTick(my_gen));
+                }
+            }) {
+            Ok(_) => {
+                self.perf_logger_active = true;
+            }
+            Err(error) => {
+                log::warn!("OHOS perf log ticker failed to spawn: {error}");
+            }
+        }
+    }
     fn schedule_frame(&mut self) -> Result<()> {
         let schedule = super::frame_rate::classify_frame_schedule(
             self.is_active(),
             self.engine_wanted || self.engine_in_flight > 0,
             self.native_demand,
             self.frame_rate.has_high_refresh_demand(),
-            self.frame_wanted || self.perf.is_some(),
+            self.frame_wanted,
         );
         self.frame_rate.set_ui_demand(schedule.rate_demand);
         let rate_driver = self.rate_driver.as_ref().unwrap();
@@ -1098,6 +1194,7 @@ impl State {
         self.ui_active = false;
         self.perf = None;
         self.perf_last_process = None;
+        self.stop_perf_logger();
         self.native_demand = super::frame_rate::UiDemand::Idle;
         self.frame_rate
             .set_ui_demand(crate::app::frame_rate::UiDemand::Idle);
@@ -1645,9 +1742,13 @@ impl Runtime {
             visible,
             frame_wanted: false,
             ui_active: false,
+            first_frame_recorded: false,
             perf: None,
             perf_process: nsh_engine::perf::ProcessSampler::new(),
             perf_last_process: None,
+            perf_log_cancel: Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new())),
+            perf_log_gen: 0,
+            perf_logger_active: false,
             retiring_dispatcher: None,
             environment: Environment::default(),
             #[cfg(feature = "dev")]
@@ -1872,6 +1973,13 @@ impl Runtime {
         }
         state.borrow_mut().mounter = Some(mounter);
         state.borrow_mut().engine = Some(engine);
+        if nsh_engine::perf::enabled_by_env() {
+            let monitor = Arc::new(nsh_engine::perf::PerfMonitor::new());
+            if let Some(engine) = &state.borrow().engine {
+                engine.control().set_perf_monitor(Some(monitor.clone()));
+            }
+            state.borrow_mut().set_perf_monitor(Some(monitor));
+        }
         let runtime = Self {
             state,
             _dispatcher: dispatcher,

@@ -18,7 +18,12 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Tests
+        env:
+          NSH_REQUIRE_NODE_STRIP_TYPES: "1"
         run: cargo test --workspace
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -60,16 +65,42 @@ jobs:
           export BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_ohos="--target=aarch64-linux-ohos --sysroot=$N/sysroot -D__MUSL__"
           cargo clippy -p nsh-platform-harmonyos --target aarch64-unknown-linux-ohos --lib --no-default-features -- -D warnings
           cargo clippy -p nsh-platform-harmonyos --target aarch64-unknown-linux-ohos --lib --features js -- -D warnings
-          for features in "" dev gpu api-23 api-26; do
+          for features in "" dev "dev,clipboard" gpu api-23 api-26; do
             cargo clippy -p nsh-platform-harmonyos --target aarch64-unknown-linux-ohos --lib --features "backend $features" -- -D warnings
           done
+          cargo run --locked -- typedefs
+          git diff --exit-code arkts/src/main/cpp/types/libnsh_platform_harmonyos/Index.d.ts
       - name: The nsh CLI
         run: |
-          curl -fsSL https://nsh.dev/install.sh | sh
+          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION=v0.9.0 sh
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
-      - name: The platform packages a TSX app with nsh
+      - name: The platform packages Rust and TSX apps with nsh
         run: |
           export OHOS_NDK_HOME=~/ohos-sdk/openharmony
           cargo install --path . --locked --force
-          nsh -V
-          nsh package examples/counter-tsx --target harmonyos --no-hap
+          nsh -V | grep -F '0.9.0'
+          sample=$(mktemp -d)
+          trap 'rm -rf "$sample"' EXIT
+          for app in counter counter-tsx; do
+            cp -R "examples/$app" "$sample/$app"
+            rm -rf "$sample/$app/.nsh"
+            nsh package "$sample/$app" --target harmonyos --no-hap
+          done
+          test -f "$sample/counter/.nsh/rust-describe/rust-app/Cargo.toml"
+          grep -F 'rust-describe/rust-app' "$sample/counter/.nsh/harmonyos/runner/Cargo.toml"
+          grep -F 'nsh_rust_app::root' "$sample/counter/.nsh/harmonyos/runner/lib.rs"
+          test -s "$sample/counter/.nsh/out/harmonyos/entry/src/main/resources/rawfile/app.json"
+          tsx_lib="$sample/counter-tsx/.nsh/harmonyos/runner/lib.rs"
+          test -s "$tsx_lib"
+          if grep -Fq 'nsh_rust_app::root' "$tsx_lib"; then
+            echo "Unexpected Rust root in TSX runner" >&2
+            exit 1
+          else
+            status=$?
+            test "$status" -eq 1
+          fi
+          test -f "$sample/counter-tsx/.nsh/harmonyos/build/bundle.js" || test -f "$sample/counter-tsx/.nsh/harmonyos/build/bundle.nshc"
+          tsx_rawfile="$sample/counter-tsx/.nsh/out/harmonyos/entry/src/main/resources/rawfile"
+          test -d "$tsx_rawfile"
+          test -s "$tsx_rawfile/app.json"
+          test -f "$tsx_rawfile/bundle.nshc" || test -f "$tsx_rawfile/bundle.js"

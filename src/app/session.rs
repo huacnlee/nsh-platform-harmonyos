@@ -38,6 +38,8 @@ struct UiSession {
     services: Arc<Services>,
     tab_bar: std::rc::Rc<crate::interop::component::TabFactory>,
     apply_batch: std::rc::Rc<FunctionRef<crate::interop::sdk::Batch, ()>>,
+    #[cfg_attr(not(feature = "dev"), allow(dead_code))]
+    query_window_display_id: Option<std::rc::Rc<FunctionRef<i32, Option<f64>>>>,
     frame_factory: std::rc::Rc<super::frame_source::Factory>,
     surfaces: Vec<crate::app::surface::LifecycleRoute>,
     ui_context: Option<(Env, ObjectRef)>,
@@ -388,6 +390,55 @@ impl Services {
         Ok(())
     }
 
+    #[cfg(feature = "dev")]
+    pub(crate) fn has_live_window_display_query(&self) -> bool {
+        if self.check().is_err() {
+            return true;
+        }
+        UI_SESSIONS.with(|sessions| {
+            let Ok(guard) = sessions.try_borrow() else {
+                return true;
+            };
+            guard
+                .get(&self.id)
+                .is_none_or(|slot| slot.query_window_display_id.is_some())
+        })
+    }
+
+    #[cfg(feature = "dev")]
+    pub(crate) fn query_live_window_display_id(
+        &self,
+        env: &Env,
+        platform_window_id: i32,
+    ) -> Option<Option<u64>> {
+        if self.check().is_err() {
+            return Some(None);
+        }
+        let query = UI_SESSIONS.with(|sessions| {
+            let Ok(guard) = sessions.try_borrow() else {
+                return Err(());
+            };
+            match guard.get(&self.id) {
+                None => Err(()),
+                Some(slot) => Ok(slot.query_window_display_id.clone()),
+            }
+        });
+        let query = match query {
+            Err(()) => return Some(None),
+            Ok(None) => return None,
+            Ok(Some(q)) => q,
+        };
+        let raw = query
+            .borrow_back(env)
+            .and_then(|f| f.call(platform_window_id))
+            .ok()
+            .flatten();
+        Some(
+            raw.filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| v.trunc() as u64),
+        )
+    }
+
     pub(crate) fn register_surface(&self, route: crate::app::surface::LifecycleRoute) {
         UI_SESSIONS.with(|sessions| {
             if let Some(slot) = sessions.borrow_mut().get_mut(&self.id) {
@@ -571,6 +622,23 @@ impl Services {
     }
 
     #[cfg(feature = "dev")]
+    pub(crate) fn effective_test_modifiers(
+        &self,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        cmd: bool,
+    ) -> (bool, bool, bool, bool) {
+        let held = *self.test_modifiers.lock().unwrap();
+        (
+            ctrl || held.ctrl,
+            alt || held.alt,
+            shift || held.shift,
+            cmd || held.cmd,
+        )
+    }
+
+    #[cfg(feature = "dev")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn test_key_stroke(
         &self,
@@ -583,22 +651,13 @@ impl Services {
         route: &Dispatcher,
         owner: &std::rc::Rc<crate::render::node::Node>,
     ) -> bool {
-        let held = *self.test_modifiers.lock().unwrap();
+        let (ctrl, alt, shift, cmd) = self.effective_test_modifiers(ctrl, alt, shift, cmd);
         self.keyboard
             .lock()
             .unwrap()
             .as_ref()
             .is_some_and(|keyboard| {
-                keyboard.test_key_stroke(
-                    key_code,
-                    ctrl || held.ctrl,
-                    alt || held.alt,
-                    shift || held.shift,
-                    cmd || held.cmd,
-                    from_editor,
-                    route,
-                    owner,
-                )
+                keyboard.test_key_stroke(key_code, ctrl, alt, shift, cmd, from_editor, route, owner)
             })
     }
 
@@ -1042,6 +1101,7 @@ impl Services {
             .ok_or_else(|| Error::from_reason("OHOS UI session closed"))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn create(
         init: HostInit,
         platform_window_id: i32,
@@ -1050,6 +1110,7 @@ impl Services {
         command_tsfn: HostCommandCallback,
         tab_bar: crate::interop::component::TabFactory,
         frame_factory: super::frame_source::Factory,
+        query_window_display_id: Option<FunctionRef<i32, Option<f64>>>,
     ) -> Result<u32> {
         if platform_window_id < 0 {
             return Err(Error::from_reason("platformWindowId must be nonnegative"));
@@ -1194,6 +1255,7 @@ impl Services {
                     tab_bar: std::rc::Rc::new(tab_bar),
                     services: services.clone(),
                     apply_batch: std::rc::Rc::new(apply_batch),
+                    query_window_display_id: query_window_display_id.map(std::rc::Rc::new),
                     frame_factory: std::rc::Rc::new(frame_factory),
                     surfaces: Vec::new(),
                     ui_context: None,

@@ -10,7 +10,6 @@ import {
 } from "./NativeTabBar";
 
 const MAX_MENU_DEPTH: number = 8;
-const DISABLED_OPACITY: number = 0.38;
 
 interface MobileMenuProperty {
   name: string;
@@ -67,6 +66,7 @@ interface MobileMenuLease {
   generation: number;
   content: ComponentContent<MobileMenuContentParams>;
   opening: Promise<void>;
+  opened: boolean;
   closed: boolean;
   selected: boolean;
   disappeared: boolean;
@@ -148,7 +148,7 @@ function resolveMenuIconFilter(
     );
   }
   return colorFilterForArgb(
-    resolveSystemThemeColor(ui, colorMode, $r("sys.color.icon_secondary"), 0x99000000, 0x99ffffff),
+    resolveSystemThemeColor(ui, colorMode, $r("sys.color.icon_primary"), 0xe5000000, 0xdbffffff),
   );
 }
 
@@ -174,39 +174,57 @@ struct MobileMenuSubView {
 
   @Builder
   private customActionRow(item: MobileMenuItem, singleSelection: boolean) {
-    Row({ space: 10 }) {
+    Row({ space: 8 }) {
       if (item.svgPixelMap !== undefined) {
         Image(item.svgPixelMap)
-          .width(18)
-          .height(18)
+          .width(24)
+          .height(24)
           .objectFit(ImageFit.Contain)
           .colorFilter(resolveMenuIconFilter(this.ui, this.colorMode, item.destructive));
       }
       Text(item.label)
-        .fontSize(16)
+        .fontSize($r("sys.float.Body_L"))
+        .fontWeight(FontWeight.Medium)
         .fontColor(item.destructive ? $r("sys.color.warning") : $r("sys.color.font_primary"))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1);
       if (singleSelection) {
-        Text(item.checked === true ? "●" : "○")
-          .fontSize(14)
-          .fontColor(
-            item.checked === true ? $r("sys.color.font_emphasize") : $r("sys.color.font_secondary"),
-          );
+        SymbolGlyph(
+          item.checked === true
+            ? $r("sys.symbol.checkmark_circle_fill")
+            : $r("sys.symbol.circle"),
+        )
+          .fontSize("24vp")
+          .fontColor([
+            item.checked === true
+              ? $r("sys.color.comp_background_emphasize")
+              : $r("sys.color.icon_fourth"),
+          ]);
       } else if (item.checked !== undefined) {
-        Text(item.checked === true ? "✓" : "")
-          .width(16)
-          .textAlign(TextAlign.Center)
-          .fontSize(15)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r("sys.color.font_emphasize"));
+        Row() {
+          if (item.checked === true) {
+            SymbolGlyph($r("sys.symbol.checkmark"))
+              .fontSize("24vp")
+              .fontColor([$r("sys.color.icon_primary")]);
+          }
+        }
+        .width(24)
+        .height(24)
+        .justifyContent(FlexAlign.Center)
+        .alignItems(VerticalAlign.Center);
       }
     }
     .width("100%")
-    .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+    .constraintSize({ minHeight: 48 })
+    .padding({
+      left: $r("sys.float.padding_level6"),
+      right: $r("sys.float.padding_level6"),
+      top: $r("sys.float.padding_level4"),
+      bottom: $r("sys.float.padding_level4"),
+    })
     .alignItems(VerticalAlign.Center)
-    .opacity(item.disabled ? DISABLED_OPACITY : 1.0);
+    .opacity(item.disabled ? $r("sys.float.interactive_disable") : 1.0);
   }
 
   build() {
@@ -214,7 +232,7 @@ struct MobileMenuSubView {
       if (this.title !== undefined && this.title.length > 0) {
         MenuItem({ content: this.title })
           .enabled(false)
-          .contentFont({ size: 13, weight: FontWeight.Medium })
+          .contentFont({ size: $r("sys.float.Subtitle_S"), weight: FontWeight.Medium })
           .contentFontColor($r("sys.color.font_secondary"));
       }
       ForEach(
@@ -276,7 +294,7 @@ struct MobileMenuSubView {
         (group: FlattenedMenuGroup, groupIndex: number): string =>
           `mg:${groupIndex}:${group.header ?? ""}:${group.singleSelection ? 1 : 0}`,
       );
-    };
+    }.constraintSize({ minWidth: 180, maxWidth: 320 });
   }
 }
 
@@ -391,12 +409,12 @@ abstract class BaseMobileMenu implements MobileMenuHost {
 
   private iconPixelSize(): number {
     try {
-      const px = Math.round(this.ui.vp2px(18));
-      if (Number.isFinite(px) && px >= 18) {
-        return Math.min(128, px);
+      const px = Math.round(this.ui.vp2px(24));
+      if (Number.isFinite(px) && px >= 24) {
+        return Math.min(192, px);
       }
     } catch {}
-    return 54;
+    return 72;
   }
 
   protected resolveMenuItems(
@@ -497,6 +515,7 @@ abstract class BaseMobileMenu implements MobileMenuHost {
       generation: gen,
       content,
       opening: Promise.resolve(),
+      opened: false,
       closed: false,
       selected: false,
       disappeared: false,
@@ -521,28 +540,40 @@ abstract class BaseMobileMenu implements MobileMenuHost {
           this.lease = undefined;
         }
         this.disposeLeaseContent(lease);
-        if (!wasDisappeared && !this.closed) {
+        if (!wasDisappeared && !this.closed && lease.generation === this.generation) {
           this.onMenuDismissed(selected);
         }
       },
     };
     try {
       lease.opening = this.ui.getPromptAction().openMenu(content, { id: uniqueId }, options);
-      this.onMenuOpened();
-      lease.opening.catch((error: Error): void => {
-        lease.unmounted = true;
-        this.closingLeases.delete(lease);
-        const wasDisappeared = lease.disappeared;
-        lease.disappeared = true;
-        console.warn(`[NSH] mobile menu open failed: ${String(error)}`);
-        if (this.lease === lease) {
-          this.lease = undefined;
-        }
-        this.disposeLeaseContent(lease);
-        if (!wasDisappeared && !this.closed) {
-          this.onMenuDismissed(false);
-        }
-      });
+      lease.opening
+        .then((): void => {
+          if (
+            !this.closed &&
+            !lease.closed &&
+            !lease.disappeared &&
+            this.lease === lease &&
+            lease.generation === this.generation
+          ) {
+            lease.opened = true;
+            this.onMenuOpened();
+          }
+        })
+        .catch((error: Error): void => {
+          lease.unmounted = true;
+          this.closingLeases.delete(lease);
+          const wasDisappeared = lease.disappeared;
+          lease.disappeared = true;
+          console.warn(`[NSH] mobile menu open failed: ${String(error)}`);
+          if (this.lease === lease) {
+            this.lease = undefined;
+          }
+          this.disposeLeaseContent(lease);
+          if (!wasDisappeared && !this.closed && lease.generation === this.generation) {
+            this.onMenuDismissed(false);
+          }
+        });
       return true;
     } catch (error) {
       lease.unmounted = true;
@@ -586,7 +617,7 @@ abstract class BaseMobileMenu implements MobileMenuHost {
       .finally((): void => {
         const wasDisappeared = lease.disappeared;
         lease.disappeared = true;
-        if (!wasDisappeared && !this.closed) {
+        if (!wasDisappeared && !this.closed && lease.generation === this.generation) {
           this.onMenuDismissed(lease.selected);
         }
         if (lease.unmounted) {
@@ -617,18 +648,28 @@ abstract class BaseMobileMenu implements MobileMenuHost {
     return (
       !this.closed &&
       this.lease !== undefined &&
+      this.lease.opened &&
       !this.lease.closed &&
       !this.lease.disappeared
     );
   }
 
   testIsAnimating(): boolean {
-    return !this.closed && this.closingLeases.size > 0;
+    return !this.closed && (
+      this.closingLeases.size > 0 ||
+      (this.lease !== undefined && !this.lease.opened && !this.lease.closed && !this.lease.disappeared)
+    );
   }
 
   testChooseItem(path: string[]): string | null {
     const active = this.lease;
-    if (!this.testIsOpen() || active === undefined) {
+    if (
+      this.closed ||
+      active === undefined ||
+      !active.opened ||
+      active.closed ||
+      active.disappeared
+    ) {
       return "no context menu is open";
     }
     if (path.length === 0) {

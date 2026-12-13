@@ -73,8 +73,9 @@ impl Hosts {
 
     pub(super) fn finish(&self) -> anyhow::Result<()> {
         // A timed-out JS test can leave open() or a native step in flight.
-        // Stop those workers and retire every forward before the CLI exits.
+        // Stop those workers, release any held mouse button, and retire every forward before exit.
         self.device.cancelled.store(true, Ordering::Release);
+        self.device.release_held_mouse();
         self.device.stop(&self.bundle);
         self.device.cleanup_forwards()
     }
@@ -355,6 +356,7 @@ struct Running {
 }
 impl Drop for Running {
     fn drop(&mut self) {
+        self.device.release_held_mouse();
         self.device.stop(&self.bundle);
     }
 }

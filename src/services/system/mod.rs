@@ -23,6 +23,9 @@ use crate::app::{
     session::{HostCommand, Services},
 };
 
+#[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
+pub(crate) use self::core::PasteTarget;
+
 #[derive(Default)]
 pub(crate) struct System {
     next: AtomicU32,
@@ -183,6 +186,27 @@ impl System {
         )
     }
 
+    #[cfg(feature = "dev")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paste_to_input_for_test(
+        &self,
+        host: &std::sync::Arc<Services>,
+        route: Weak<Dispatcher>,
+        node_id: u32,
+        report_only: bool,
+        paste_max_size: Option<u64>,
+        expected_edit_gen: u64,
+    ) -> napi_ohos::Result<()> {
+        self.clipboard.paste_to_input_for_test(
+            host.clone(),
+            route,
+            node_id,
+            report_only,
+            paste_max_size,
+            expected_edit_gen,
+        )
+    }
+
     pub(crate) fn file_request(
         &self,
         host: &Services,
@@ -282,8 +306,12 @@ impl System {
         route: Weak<Dispatcher>,
         id: u32,
         op: &str,
-        paste: Option<(u32, bool, Option<u64>, u64)>,
+        paste: Option<PasteTarget>,
     ) -> napi_ohos::Result<()> {
+        let max_bytes = paste
+            .as_ref()
+            .and_then(|p| p.paste_max_size)
+            .map(|m| m as f64);
         self.submit(
             host,
             Request {
@@ -296,7 +324,35 @@ impl System {
             },
             SystemCommand {
                 op: op.into(),
-                max_bytes: paste.and_then(|(_, _, max, _)| max).map(|m| m as f64),
+                max_bytes,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[cfg(feature = "clipboard")]
+    pub(crate) fn submit_open_pasted_uris(
+        &self,
+        host: &Services,
+        route: Weak<Dispatcher>,
+        payload_json: String,
+        paste: PasteTarget,
+    ) -> napi_ohos::Result<()> {
+        let max_bytes = paste.paste_max_size.map(|m| m as f64);
+        self.submit(
+            host,
+            Request {
+                route,
+                kind: EventKind::Clipboard,
+                id: 0,
+                stream: false,
+                answer: false,
+                paste: Some(paste),
+            },
+            SystemCommand {
+                op: "open-pasted-uris".into(),
+                text: Some(payload_json),
+                max_bytes,
                 ..Default::default()
             },
         )
@@ -318,6 +374,7 @@ impl System {
                 Self::deliver(
                     request,
                     SystemEvent::failure(message, "ERR_NSH_QUOTA_EXCEEDED"),
+                    crate::input::editor_state::PastedFilesPayload::new(None),
                 );
                 return Err(napi_ohos::Error::from_reason(message));
             }
@@ -332,6 +389,7 @@ impl System {
             Self::deliver(
                 request,
                 SystemEvent::failure(&message, "ERR_NSH_QUOTA_EXCEEDED"),
+                crate::input::editor_state::PastedFilesPayload::new(None),
             );
             return Err(napi_ohos::Error::from_reason(message));
         }
@@ -344,13 +402,19 @@ impl System {
             self.complete(
                 key,
                 SystemEvent::failure(&error.to_string(), "ERR_NSH_HOST_ERROR"),
+                crate::input::editor_state::PastedFilesPayload::new(None),
             );
             return Err(error);
         }
         Ok(())
     }
 
-    pub(crate) fn complete(&self, key: u32, value: SystemEvent) {
+    pub(crate) fn complete(
+        &self,
+        key: u32,
+        value: SystemEvent,
+        pasted_files: crate::input::editor_state::PastedFilesPayload,
+    ) {
         let request = {
             let mut requests = self.requests.lock().unwrap();
             let Some(request) = requests.get(&key).cloned() else {
@@ -361,10 +425,14 @@ impl System {
             }
             request
         };
-        Self::deliver(request, value);
+        Self::deliver(request, value, pasted_files);
     }
 
-    fn deliver(request: Request<Dispatcher>, value: SystemEvent) {
+    fn deliver(
+        request: Request<Dispatcher>,
+        value: SystemEvent,
+        pasted_files: crate::input::editor_state::PastedFilesPayload,
+    ) {
         let Some(route) = request
             .route
             .upgrade()
@@ -372,11 +440,16 @@ impl System {
         else {
             return;
         };
-        if let Some((node_id, report_only, _paste_max_size, expected_edit_gen)) = request.paste {
+        if let Some(PasteTarget {
+            node_id,
+            report_only,
+            paste_max_size: _,
+            expected_edit_gen,
+        }) = request.paste
+        {
             let text = value.text.unwrap_or_default();
             let html = value.html.filter(|s| !s.is_empty());
             let files = value.files.filter(|s| !s.is_empty());
-            let pasted_files = value.pasted_files.filter(|s| !s.is_empty());
             let image = value.uri.filter(|s| !s.is_empty());
             let image_too_large = value
                 .too_large
@@ -403,6 +476,7 @@ impl System {
             }
             return;
         }
+        drop(pasted_files);
         let payload = if request.kind == EventKind::FileRequest {
             match value.error {
                 Some(error) => EventPayload::file_failed(request.id, error),

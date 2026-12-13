@@ -244,6 +244,7 @@ impl KeyboardWindow {
             cmd,
             ..Modifiers::default()
         };
+        let up_modifiers = test_key_up_modifiers(code, modifiers);
         let down = self.dispatch(
             KeyInput {
                 action: 1,
@@ -267,13 +268,17 @@ impl KeyboardWindow {
                 caps_lock: None,
                 key_text: "",
                 pressed_keys: None,
-                explicit_modifiers: Some(Modifiers::default()),
+                explicit_modifiers: Some(up_modifiers),
                 timestamp: 1_000_000,
                 from_editor,
             },
             route,
             owner,
         );
+        self.held
+            .lock()
+            .unwrap()
+            .sync_modifiers(N::Unknown, Modifiers::default());
         down
     }
 
@@ -1229,6 +1234,18 @@ pub(crate) fn install(
     Ok(())
 }
 
+#[cfg(any(feature = "dev", test))]
+fn test_key_up_modifiers(code: N, mut modifiers: Modifiers) -> Modifiers {
+    match code {
+        N::ShiftLeft | N::ShiftRight => modifiers.shift = false,
+        N::CtrlLeft | N::CtrlRight => modifiers.ctrl = false,
+        N::AltLeft | N::AltRight => modifiers.alt = false,
+        N::MetaLeft | N::MetaRight => modifiers.cmd = false,
+        _ => {}
+    }
+    modifiers
+}
+
 impl Held {
     fn sync_modifiers(&mut self, code: N, modifiers: Modifiers) {
         let mut sync = |left: N, right: N, active: bool| {
@@ -1845,5 +1862,57 @@ mod tests {
         snapshot.hosted_main_window = Some(7);
         assert_eq!(snapshot.keymap_window(nsh_core::ROOT_ID), 7);
         assert_eq!(snapshot.keymap_window(42), 42);
+    }
+    #[test]
+    fn test_key_stroke_preserves_held_modifiers_on_key_up() {
+        let code = N::try_from_raw(2017).unwrap();
+        assert_eq!(code, N::A);
+        let modifiers = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let up_modifiers = test_key_up_modifiers(code, modifiers);
+        assert!(up_modifiers.shift);
+
+        let mut held = Held::default();
+        // Synthetic KeyDown (action 1) for 'A' while Shift is held.
+        held.sync_modifiers(code, modifiers);
+        assert!(held.modifiers().shift);
+        held.record_down(code, false);
+        // Synthetic KeyUp (action 2) for 'A' preserves Shift before keyboard.up("shift").
+        held.sync_modifiers(code, up_modifiers);
+        assert!(held.modifiers().shift);
+        assert!(!held.release(code));
+        // Synthetic cleanup after the stroke leaves no stuck Shift in Held.
+        held.sync_modifiers(N::Unknown, Modifiers::default());
+        assert!(!held.modifiers().shift);
+
+        // Releasing a modifier key itself clears only its own bit, keeping other held modifiers.
+        let all = Modifiers {
+            ctrl: true,
+            alt: true,
+            shift: true,
+            cmd: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            test_key_up_modifiers(N::ShiftLeft, all),
+            Modifiers {
+                shift: false,
+                ..all
+            }
+        );
+        assert_eq!(
+            test_key_up_modifiers(N::CtrlRight, all),
+            Modifiers { ctrl: false, ..all }
+        );
+        assert_eq!(
+            test_key_up_modifiers(N::AltLeft, all),
+            Modifiers { alt: false, ..all }
+        );
+        assert_eq!(
+            test_key_up_modifiers(N::MetaRight, all),
+            Modifiers { cmd: false, ..all }
+        );
     }
 }

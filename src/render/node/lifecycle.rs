@@ -251,6 +251,7 @@ impl Node {
             || self.scene_ancestor_captured.get()
             || self.navigation_capture.get()
             || self.shaders.contains(self.id)
+            || self.gpus.contains(self.id)
             || self.wrapper.borrow().is_some()
             || self.live.borrow().is_some()
         {
@@ -316,6 +317,7 @@ impl Node {
             && self.modal.borrow().is_none()
             && self.component.borrow().is_none()
             && !self.shaders.contains(self.id)
+            && !self.gpus.contains(self.id)
             && self.shader_layers.borrow().is_empty()
             && self
                 .wrapper
@@ -380,6 +382,7 @@ impl Node {
             if node.scene_active()
                 || node.navigation_capture.get()
                 || node.shaders.contains(node.id)
+                || node.gpus.contains(node.id)
                 || node.effects_plan().requires_texture
             {
                 return false;

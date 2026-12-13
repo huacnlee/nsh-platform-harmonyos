@@ -294,6 +294,7 @@ export interface NshRuntimeContext {
   getUIContext(): UIContext;
   getUIContextFor?(componentId: string): UIContext;
   getWindowUIContext?(windowId: number): UIContext | undefined;
+  queryWindowDisplayId?(platformWindowId: number): number | undefined;
   requestFocus?(componentId: string): boolean;
   colorMode?(): ThemeColorMode;
   attachNativeNode(targetId: number, content: FrameNode | null): boolean;
@@ -341,6 +342,8 @@ export interface ClipboardDriver {
     live: () => boolean,
     maxBytes?: number,
   ): Promise<ClipboardReply>;
+  openPastedUris(payloadJson: string, live: () => boolean): Promise<ClipboardReply>;
+  closePastedFiles(pastedFiles?: string): void;
   cancel(key: number): void;
   close(): void;
 }

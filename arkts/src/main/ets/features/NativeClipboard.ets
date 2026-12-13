@@ -12,100 +12,73 @@ interface PastedFileDescriptor {
   name: string;
   mime: string;
   size: number;
+  fd?: number;
   tooLarge?: boolean;
   data?: string;
 }
 
-function inferPasteMimeType(name: string): string {
-  const dot = name.lastIndexOf(".");
-  const ext = dot >= 0 ? name.slice(dot + 1).toLowerCase() : "";
-  switch (ext) {
-    case "txt":
-    case "log":
-      return "text/plain";
-    case "csv":
-      return "text/csv";
-    case "tsv":
-      return "text/tab-separated-values";
-    case "md":
-    case "markdown":
-      return "text/markdown";
-    case "html":
-    case "htm":
-      return "text/html";
-    case "css":
-      return "text/css";
-    case "js":
-    case "mjs":
-      return "text/javascript";
-    case "json":
-      return "application/json";
-    case "xml":
-      return "application/xml";
-    case "pdf":
-      return "application/pdf";
-    case "png":
-      return "image/png";
-    case "jpg":
-    case "jpeg":
-      return "image/jpeg";
-    case "webp":
-      return "image/webp";
-    case "gif":
-      return "image/gif";
-    case "bmp":
-      return "image/bmp";
-    case "svg":
-      return "image/svg+xml";
-    case "ico":
-      return "image/x-icon";
-    case "mp3":
-      return "audio/mpeg";
-    case "wav":
-      return "audio/wav";
-    case "ogg":
-      return "audio/ogg";
-    case "m4a":
-      return "audio/mp4";
-    case "mp4":
-      return "video/mp4";
-    case "webm":
-      return "video/webm";
-    case "zip":
-      return "application/zip";
-    default:
-      return "application/octet-stream";
-  }
+interface OpenPastedUrisPayload {
+  text?: string;
+  html?: string | null;
+  uris?: string[];
+  maxBytes?: number | null;
+  image?: string | null;
+  tooLarge?: number | null;
 }
 
-/** Total bytes read across all files of one paste; the rest report `tooLarge`. */
-const MAX_PASTED_TOTAL_BYTES = 64 * 1024 * 1024;
+/** PixelMap PNG encoding budget (applies only to rasterized clipboard images). */
+const MAX_IMAGE_BYTES = 48 * 1024 * 1024;
+
+export function closePastedFilesFds(pastedFiles?: string | null): void {
+  if (!pastedFiles) {
+    return;
+  }
+  try {
+    const items = JSON.parse(pastedFiles) as PastedFileDescriptor[];
+    if (!Array.isArray(items)) {
+      return;
+    }
+    const seen = new Set<number>();
+    for (const item of items) {
+      if (
+        item &&
+        typeof item.fd === "number" &&
+        Number.isInteger(item.fd) &&
+        item.fd >= 0 &&
+        !seen.has(item.fd)
+      ) {
+        seen.add(item.fd);
+        try {
+          fs.closeSync(item.fd);
+        } catch {}
+      }
+    }
+  } catch {}
+}
 
 async function readPastedFileUri(
   uri: string,
-  limit: number,
+  maxBytes: number | undefined,
   index: number,
-  budget: number,
 ): Promise<PastedFileDescriptor | undefined> {
   let handle: fs.File | undefined = undefined;
   try {
-    handle = await fs.open(uri, fs.OpenMode.READ_ONLY);
+    handle = await fs.open(uri, fs.OpenMode.READ_ONLY | fs.OpenMode.NONBLOCK);
     const rawTail = (uri.split(/[?#]/)[0].split("/").pop() ?? `file_${index}`).trim();
     let name = rawTail.length > 0 ? rawTail : `file_${index}`;
     try {
       name = decodeURIComponent(name);
     } catch {}
-    const mime = inferPasteMimeType(name);
     const stat = await fs.stat(handle.fd);
-    const size = Math.max(0, stat.size);
-    if (size > limit || size > budget) {
-      return { name, mime, size, tooLarge: true };
+    if (!stat.isFile()) {
+      return undefined;
     }
-    const buf = new ArrayBuffer(size);
-    const readLen = size > 0 ? await fs.read(handle.fd, buf) : 0;
-    const bytes = new Uint8Array(buf, 0, Math.max(0, Math.min(size, readLen)));
-    const data = await new util.Base64Helper().encodeToString(bytes);
-    return { name, mime, size: bytes.byteLength, data };
+    const size = Math.max(0, stat.size);
+    if (maxBytes !== undefined && maxBytes >= 0 && size > maxBytes) {
+      return { name, mime: "", size, tooLarge: true };
+    }
+    const dupFile = fs.dup(handle.fd);
+    return { name, mime: "", size, fd: dupFile.fd };
   } catch {
     return undefined;
   } finally {
@@ -143,26 +116,22 @@ export async function extractPasteData(
   data: pasteboard.PasteData,
   maxBytes?: number,
 ): Promise<ExtractedPasteData> {
-  const limit =
+  const imageLimit =
     maxBytes !== undefined && maxBytes >= 0
-      ? Math.min(maxBytes, 48 * 1024 * 1024)
-      : 48 * 1024 * 1024;
+      ? Math.min(maxBytes, MAX_IMAGE_BYTES)
+      : MAX_IMAGE_BYTES;
   let text = "";
   let html: string | undefined;
   const uris: string[] = [];
   const pastedFileItems: PastedFileDescriptor[] = [];
-  let budget = MAX_PASTED_TOTAL_BYTES;
   try {
     const count = data.getRecordCount();
     for (let i = 0; i < count; i++) {
       const record = data.getRecord(i);
       if (record.uri && record.uri.startsWith("file:")) {
         uris.push(record.uri);
-        const item = await readPastedFileUri(record.uri, limit, i, budget);
+        const item = await readPastedFileUri(record.uri, maxBytes, i);
         if (item !== undefined) {
-          if (item.data !== undefined) {
-            budget = Math.max(0, budget - item.size);
-          }
           pastedFileItems.push(item);
         }
         // Keep file records as files rather than coercing them into pasted field text (#4638).
@@ -214,7 +183,7 @@ export async function extractPasteData(
       try {
         const bytes = await packer.packing(pixels, { format: "image/png", quality: 100 });
         if (bytes.byteLength > 0) {
-          if (bytes.byteLength <= limit) {
+          if (bytes.byteLength <= imageLimit) {
             imgUri = `data:image/png;base64,${new util.Base64Helper().encodeToStringSync(new Uint8Array(bytes))}`;
           } else {
             tooLarge = bytes.byteLength;
@@ -359,6 +328,10 @@ export class NativeClipboard implements ClipboardDriver {
         const data = await this.read();
         if (op === "clipboard-paste") {
           const rich = await extractPasteData(data, maxBytes);
+          if (this.closed || !live()) {
+            closePastedFilesFds(rich.pastedFiles);
+            throw new Error("clipboard request cancelled");
+          }
           reply = {
             has:
               rich.text.length > 0 ||
@@ -396,7 +369,7 @@ export class NativeClipboard implements ClipboardDriver {
             const info = await pixels.getImageInfo();
             const bytes = await packer.packing(pixels, { format: "image/png", quality: 100 });
             reply =
-              bytes.byteLength > 48 * 1024 * 1024
+              bytes.byteLength > MAX_IMAGE_BYTES
                 ? { has: true, tooLarge: bytes.byteLength }
                 : {
                     has: true,
@@ -425,6 +398,80 @@ export class NativeClipboard implements ClipboardDriver {
       throw failure;
     }
     return reply;
+  }
+  async openPastedUris(payloadJson: string, live: () => boolean): Promise<ClipboardReply> {
+    if (this.closed) {
+      throw new Error("clipboard owner is closed");
+    }
+    let payload: OpenPastedUrisPayload = {};
+    try {
+      payload = JSON.parse(payloadJson) as OpenPastedUrisPayload;
+    } catch {}
+    const text = typeof payload.text === "string" ? payload.text : "";
+    const html =
+      typeof payload.html === "string" && payload.html.length > 0 ? payload.html : undefined;
+    const uris: string[] = [];
+    if (Array.isArray(payload.uris)) {
+      for (const u of payload.uris) {
+        if (typeof u === "string" && u.length > 0) {
+          uris.push(u);
+        }
+      }
+    }
+    const maxBytes =
+      typeof payload.maxBytes === "number" &&
+      Number.isFinite(payload.maxBytes) &&
+      payload.maxBytes >= 0
+        ? payload.maxBytes
+        : undefined;
+    const imgUri =
+      typeof payload.image === "string" && payload.image.length > 0 ? payload.image : undefined;
+    const tooLarge =
+      typeof payload.tooLarge === "number" &&
+      Number.isFinite(payload.tooLarge) &&
+      payload.tooLarge > 0
+        ? payload.tooLarge
+        : undefined;
+    const pastedFileItems: PastedFileDescriptor[] = [];
+    for (let i = 0; i < uris.length; i++) {
+      if (this.closed || !live()) {
+        closePastedFilesFds(
+          pastedFileItems.length > 0 ? JSON.stringify(pastedFileItems) : undefined,
+        );
+        throw new Error("clipboard request cancelled");
+      }
+      const uri = uris[i];
+      if (uri.startsWith("file:")) {
+        const item = await readPastedFileUri(uri, maxBytes, i);
+        if (item !== undefined) {
+          pastedFileItems.push(item);
+        }
+      }
+    }
+    const pastedFiles = pastedFileItems.length > 0 ? JSON.stringify(pastedFileItems) : undefined;
+    if (this.closed || !live()) {
+      closePastedFilesFds(pastedFiles);
+      throw new Error("clipboard request cancelled");
+    }
+    const files = uris.length > 0 ? uris.join("\n") : undefined;
+    return {
+      has:
+        text.length > 0 ||
+        html !== undefined ||
+        files !== undefined ||
+        pastedFiles !== undefined ||
+        imgUri !== undefined ||
+        tooLarge !== undefined,
+      text,
+      html,
+      files,
+      pastedFiles,
+      uri: imgUri,
+      tooLarge,
+    };
+  }
+  closePastedFiles(pastedFiles?: string): void {
+    closePastedFilesFds(pastedFiles);
   }
   cancel(key: number): void {
     if (this.reading === key) {

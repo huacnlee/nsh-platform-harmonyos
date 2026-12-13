@@ -37,6 +37,7 @@ struct Geometry {
     pixels: [u32; 4],
     logical: [f32; 2],
     scale: f32,
+    display_id: Option<u64>,
 }
 
 impl Geometry {
@@ -64,7 +65,13 @@ impl Geometry {
             ],
             logical,
             scale,
+            display_id: None,
         })
+    }
+
+    fn with_display(mut self, display_id: Option<u64>) -> Self {
+        self.display_id = display_id;
+        self
     }
 
     fn point(self, point: Point<Points>) -> (i32, i32) {
@@ -75,15 +82,63 @@ impl Geometry {
     }
 }
 
+#[derive(Clone, Copy, Debug, serde::Deserialize)]
+struct WindowSnapshotWire {
+    pixels: [f32; 4],
+    logical: [f32; 2],
+    display_id: Option<u64>,
+    desktop: bool,
+}
+
+fn parse_window_snapshot(
+    snapshot: Option<WindowSnapshotWire>,
+    window: NodeId,
+) -> Result<(Geometry, bool), String> {
+    let snapshot = snapshot.ok_or_else(|| {
+        if window == nsh_core::ROOT_ID {
+            "test surface is not laid out on screen".to_owned()
+        } else {
+            "target test window is not laid out on screen".to_owned()
+        }
+    })?;
+    if snapshot.desktop && snapshot.display_id.is_none() {
+        return Err("desktop test window display ID is unresolved".into());
+    }
+    Ok((
+        Geometry::from_surface(snapshot.pixels, snapshot.logical)?
+            .with_display(snapshot.display_id),
+        snapshot.desktop,
+    ))
+}
+
+fn build_uinput_display_args(
+    desktop: bool,
+    display_id: Option<u64>,
+    tail: &[&str],
+) -> Result<Vec<String>, String> {
+    if desktop && display_id.is_none() {
+        return Err("desktop test window display ID is unresolved".into());
+    }
+    let mut args = Vec::with_capacity(tail.len() + 3);
+    args.push("uinput".to_owned());
+    if desktop && let Some(did) = display_id {
+        args.push("-D".to_owned());
+        args.push(did.to_string());
+    }
+    args.extend(tail.iter().map(|s| (*s).to_owned()));
+    Ok(args)
+}
+
+type HeldDrag = (Option<u64>, i32, i32);
+
 #[derive(Clone)]
 pub(super) struct HdcNative {
     device: Arc<Device>,
     server: Arc<DevServer>,
-    geometry: Arc<Mutex<Geometry>>,
-    geometry_at: Arc<Mutex<Option<Instant>>>,
+    cached_geometry: Arc<Mutex<Option<(NodeId, Geometry, Instant)>>>,
     target_window: Arc<Mutex<NodeId>>,
     is_desktop: Arc<Mutex<Option<bool>>>,
-    held_touch: Arc<Mutex<Option<(i32, i32)>>>,
+    held_drag: Arc<Mutex<Option<HeldDrag>>>,
     click_clock: Arc<Mutex<ClickClock>>,
     recent_opening: Arc<Mutex<Option<(Instant, bool)>>>,
     error: Arc<Mutex<Option<String>>>,
@@ -95,11 +150,10 @@ impl HdcNative {
         Self {
             device,
             server,
-            geometry: Arc::default(),
-            geometry_at: Arc::default(),
+            cached_geometry: Arc::default(),
             target_window: Arc::new(Mutex::new(nsh_core::ROOT_ID)),
             is_desktop: Arc::default(),
-            held_touch: Arc::default(),
+            held_drag: Arc::default(),
             click_clock: Arc::default(),
             recent_opening: Arc::default(),
             error: Arc::default(),
@@ -122,11 +176,14 @@ impl HdcNative {
     pub(super) fn refresh(&self) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            match self.read_geometry() {
+            let target = *self.target_window.lock().unwrap_or_else(|e| e.into_inner());
+            match self.read_window_geometry(target) {
                 Ok(geometry) => {
-                    *self.geometry.lock().unwrap_or_else(|e| e.into_inner()) = geometry;
-                    *self.geometry_at.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(Instant::now());
+                    *self
+                        .cached_geometry
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) =
+                        Some((target, geometry, Instant::now()));
                     return Ok(());
                 }
                 Err(error)
@@ -143,22 +200,23 @@ impl HdcNative {
         }
     }
 
-    fn read_main_geometry(&self) -> Result<Geometry, String> {
-        let geom: Option<([f32; 4], [f32; 2])> =
-            self.ext_query(&format!("window_geom:{}", nsh_core::ROOT_ID))?;
-        let (pixels, logical) = geom.ok_or("test surface is not laid out on screen")?;
-        Geometry::from_surface(pixels, logical)
+    fn read_window_geometry(&self, window: NodeId) -> Result<Geometry, String> {
+        let snapshot: Option<WindowSnapshotWire> =
+            self.ext_query(&format!("window_snapshot:{window}"))?;
+        if let Some(snap) = snapshot {
+            *self.is_desktop.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap.desktop);
+        }
+        let (geom, _desktop) = parse_window_snapshot(snapshot, window)?;
+        Ok(geom)
     }
 
-    fn read_geometry(&self) -> Result<Geometry, String> {
-        let target = *self.target_window.lock().unwrap_or_else(|e| e.into_inner());
-        if target != nsh_core::ROOT_ID {
-            let geom: Option<([f32; 4], [f32; 2])> =
-                self.ext_query(&format!("window_geom:{target}"))?;
-            let (pixels, logical) = geom.ok_or("target test window is not laid out on screen")?;
-            return Geometry::from_surface(pixels, logical);
+    fn is_desktop_mode(&self) -> Result<bool, String> {
+        if let Some(val) = *self.is_desktop.lock().unwrap_or_else(|e| e.into_inner()) {
+            return Ok(val);
         }
-        self.read_main_geometry()
+        let val = self.ext_query("is_desktop")?;
+        *self.is_desktop.lock().unwrap_or_else(|e| e.into_inner()) = Some(val);
+        Ok(val)
     }
 
     fn ext_query<T: DeserializeOwned>(&self, spec: &str) -> Result<T, String> {
@@ -176,10 +234,17 @@ impl HdcNative {
     }
 
     fn crop_screen(&self, geometry: Geometry) -> Result<Vec<u8>, String> {
-        let bytes = self
-            .device
-            .artifact("png", &["uitest", "screenCap"])
-            .map_err(|e| format!("{e:#}"))?;
+        if self.is_desktop_mode()? && geometry.display_id.is_none() {
+            return Err("desktop test window display ID is unresolved".into());
+        }
+        let bytes = if let Some(did) = geometry.display_id {
+            let did_str = did.to_string();
+            self.device
+                .artifact("png", &["uitest", "screenCap", "-d", &did_str])
+        } else {
+            self.device.artifact("png", &["uitest", "screenCap"])
+        }
+        .map_err(|e| format!("{e:#}"))?;
         let image = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
         let [x, y, width, height] = geometry.pixels;
         if width == 0
@@ -239,22 +304,34 @@ impl HdcNative {
         serde_json::from_value(value).map_err(|e| format!("invalid native scene reply: {e}"))
     }
 
-    fn geometry(&self) -> Geometry {
-        if let Some(at) = *self.geometry_at.lock().unwrap_or_else(|e| e.into_inner())
+    fn checked_geometry(&self) -> Result<Geometry, String> {
+        let target = *self.target_window.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(desktop) = *self.is_desktop.lock().unwrap_or_else(|e| e.into_inner())
+            && let Some((cached_win, geom, at)) = *self
+                .cached_geometry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+            && cached_win == target
             && at.elapsed() < GEOMETRY_CACHE_TTL
+            && (!desktop || geom.display_id.is_some())
         {
-            return *self.geometry.lock().unwrap_or_else(|e| e.into_inner());
+            return Ok(geom);
         }
-        if let Ok(geometry) = self.read_geometry() {
-            *self.geometry.lock().unwrap_or_else(|e| e.into_inner()) = geometry;
-            *self.geometry_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-            return geometry;
+        let fresh = self.read_window_geometry(target)?;
+        if *self.target_window.lock().unwrap_or_else(|e| e.into_inner()) == target {
+            *self
+                .cached_geometry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((target, fresh, Instant::now()));
         }
-        *self.geometry.lock().unwrap_or_else(|e| e.into_inner())
+        Ok(fresh)
     }
 
     fn invalidate_geometry(&self) {
-        *self.geometry_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .cached_geometry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn record_rpc_overhead(&self, elapsed: Duration) {
@@ -274,11 +351,29 @@ impl HdcNative {
             .map_err(|e| format!("{e:#}"))
     }
 
+    fn uinput_display(&self, display_id: Option<u64>, tail: &[&str]) -> Result<(), String> {
+        let args = build_uinput_display_args(self.is_desktop_mode()?, display_id, tail)?;
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.shell(&arg_refs)
+    }
+
+    fn recover_failed_drag(&self, err: String, display_id: Option<u64>, x: i32, y: i32) -> String {
+        *self.held_drag.lock().unwrap_or_else(|e| e.into_inner()) = Some((display_id, x, y));
+        self.device.set_held_mouse(display_id, x, y);
+        match self.device.release_mouse_checked(display_id, x, y) {
+            Ok(()) => {
+                *self.held_drag.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                err
+            }
+            Err(release_err) => format!("{err}; emergency mouse release failed: {release_err:#}"),
+        }
+    }
+
     fn press_at(&self, at: Point<Points>) -> Result<(), String> {
         let geom_start = Instant::now();
-        let geometry = self.geometry();
+        let geometry = self.checked_geometry()?;
         let geom_ms = geom_start.elapsed().as_secs_f64() * 1000.0;
-        let desktop = self.mouse();
+        let desktop = self.is_desktop_mode()?;
         let in_bezel = desktop
             && (at.x.0 < DESKTOP_RESIZE_BEZEL_VP
                 || at.x.0 > geometry.logical[0] - DESKTOP_RESIZE_BEZEL_VP
@@ -324,12 +419,16 @@ impl HdcNative {
         } else if desktop {
             let (x, y) = geometry.point(at);
             let (xs, ys) = (x.to_string(), y.to_string());
-            self.shell(&[
-                "uinput", "-M", "-m", &xs, &ys, &xs, &ys, "10", "--trace", "-c", "0",
-            ])
+            self.uinput_display(
+                geometry.display_id,
+                &["-M", "-m", &xs, &ys, &xs, &ys, "10", "--trace", "-c", "0"],
+            )
         } else {
             let (x, y) = geometry.point(at);
-            self.shell(&["uinput", "-T", "-c", &x.to_string(), &y.to_string()])
+            self.uinput_display(
+                geometry.display_id,
+                &["-T", "-c", &x.to_string(), &y.to_string()],
+            )
         };
         if result.is_ok() {
             let mut clock = self.click_clock.lock().unwrap_or_else(|e| e.into_inner());
@@ -386,19 +485,13 @@ impl Native for HdcNative {
         (Points(insets[0]), Points(insets[1]))
     }
     fn target_window(&self, window: NodeId) -> Result<(), String> {
-        if window != nsh_core::ROOT_ID {
-            let geom: Option<([f32; 4], [f32; 2])> =
-                self.ext_query(&format!("window_geom:{window}"))?;
-            let (pixels, logical) = geom.ok_or("target window is not visible on screen")?;
-            let parsed = Geometry::from_surface(pixels, logical)?;
-            *self.target_window.lock().unwrap_or_else(|e| e.into_inner()) = window;
-            *self.geometry.lock().unwrap_or_else(|e| e.into_inner()) = parsed;
-            *self.geometry_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-            return Ok(());
-        }
-        *self.target_window.lock().unwrap_or_else(|e| e.into_inner()) = nsh_core::ROOT_ID;
         self.invalidate_geometry();
-        let _ = self.geometry();
+        let parsed = self.read_window_geometry(window)?;
+        *self.target_window.lock().unwrap_or_else(|e| e.into_inner()) = window;
+        *self
+            .cached_geometry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((window, parsed, Instant::now()));
         Ok(())
     }
     fn window_state(
@@ -422,26 +515,11 @@ impl Native for HdcNative {
         self.step(TestStep::PressWindowClose { id }).map(drop)
     }
     fn window_screenshot(&self, window: NodeId) -> Result<Vec<u8>, String> {
-        if window == nsh_core::ROOT_ID {
-            let logical: [f32; 2] = self.query(SceneQuery::Viewport)?;
-            let pixels: Option<[f32; 4]> = self.query(SceneQuery::Bounds { id: u32::MAX })?;
-            let pixels = pixels.ok_or("main window is not laid out on screen")?;
-            let geom = Geometry::from_surface(pixels, logical)?;
-            return self.crop_screen(geom);
-        }
-        let geom: Option<([f32; 4], [f32; 2])> =
-            self.ext_query(&format!("window_geom:{window}"))?;
-        let (pixels, logical) = geom.ok_or("window is not open on screen")?;
-        self.crop_screen(Geometry::from_surface(pixels, logical)?)
+        let geom = self.read_window_geometry(window)?;
+        self.crop_screen(geom)
     }
     fn mouse(&self) -> bool {
-        let cached = *self.is_desktop.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(desktop) = cached {
-            return desktop;
-        }
-        let desktop = self.ext_query::<bool>("is_desktop").unwrap_or(false);
-        *self.is_desktop.lock().unwrap_or_else(|e| e.into_inner()) = Some(desktop);
-        desktop
+        self.track(self.is_desktop_mode())
     }
     fn hover(&self, at: Point<Points>) -> Result<(), String> {
         let target = *self.target_window.lock().unwrap_or_else(|e| e.into_inner());
@@ -499,7 +577,12 @@ impl Native for HdcNative {
         to: Point<Points>,
         options: nsh_testing::DragOptions,
     ) -> Result<(), String> {
-        let geometry = self.geometry();
+        if !self.is_desktop_mode()? {
+            return Err(
+                "ERR_NSH_TEST_UNSUPPORTED: dragAndHold requires mouse input on HarmonyOS".into(),
+            );
+        }
+        let geometry = self.checked_geometry()?;
         let min_x = geometry.pixels[0] as i32;
         let min_y = geometry.pixels[1] as i32;
         let max_x = (geometry.pixels[0] + geometry.pixels[2]).saturating_sub(1) as i32;
@@ -511,58 +594,75 @@ impl Native for HdcNative {
         let (sx, sy) = clamp_pt(from);
         let (ex, ey) = clamp_pt(to);
         let (sxs, sys) = (sx.to_string(), sy.to_string());
+        // Record held drag state BEFORE running `uinput ... -d 0` so a failure or
+        // timeout mid-command still triggers display-aware emergency release.
+        *self.held_drag.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((geometry.display_id, sx, sy));
+        self.device.set_held_mouse(geometry.display_id, sx, sy);
         // Use mouse button 0 + `--trace` (absolute screen coordinates; 2-arg `-m`
         // is a relative delta) so the pointer stays pressed across invocations
         // until `drop_at` releases button 0 (`uinput -T -m` always lifts).
-        self.shell(&[
-            "uinput", "-M", "-m", &sxs, &sys, &sxs, &sys, "10", "--trace", "-d", "0",
-        ])?;
-        *self.held_touch.lock().unwrap_or_else(|e| e.into_inner()) = Some((sx, sy));
+        if let Err(err) = self.uinput_display(
+            geometry.display_id,
+            &[
+                "-M", "-m", &sxs, &sys, &sxs, &sys, "10", "--trace", "-d", "0",
+            ],
+        ) {
+            return Err(self.recover_failed_drag(err, geometry.display_id, sx, sy));
+        }
         std::thread::sleep(options.hold.unwrap_or(nsh_testing::agent::LANDING));
         if (ex, ey) != (sx, sy) {
-            if let Err(err) = self.shell(&[
-                "uinput",
-                "-M",
-                "-m",
-                &sx.to_string(),
-                &sy.to_string(),
-                &ex.to_string(),
-                &ey.to_string(),
-                "160",
-                "--trace",
-            ]) {
-                let _ = self.shell(&["uinput", "-M", "-u", "0"]);
-                *self.held_touch.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                return Err(err);
+            *self.held_drag.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((geometry.display_id, ex, ey));
+            self.device.set_held_mouse(geometry.display_id, ex, ey);
+            if let Err(err) = self.uinput_display(
+                geometry.display_id,
+                &[
+                    "-M",
+                    "-m",
+                    &sx.to_string(),
+                    &sy.to_string(),
+                    &ex.to_string(),
+                    &ey.to_string(),
+                    "160",
+                    "--trace",
+                ],
+            ) {
+                return Err(self.recover_failed_drag(err, geometry.display_id, ex, ey));
             }
-            *self.held_touch.lock().unwrap_or_else(|e| e.into_inner()) = Some((ex, ey));
         }
         Ok(())
     }
     fn drop_at(&self, at: Point<Points>) -> Result<(), String> {
-        let geometry = self.geometry();
-        let (tx, ty) = geometry.point(at);
-        let held = self
-            .held_touch
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some((hx, hy)) = held
-            && (hx, hy) != (tx, ty)
-        {
-            let _ = self.shell(&[
-                "uinput",
-                "-M",
-                "-m",
-                &hx.to_string(),
-                &hy.to_string(),
-                &tx.to_string(),
-                &ty.to_string(),
-                "32",
-                "--trace",
-            ]);
+        let held = *self.held_drag.lock().unwrap_or_else(|e| e.into_inner());
+        let recover = |err: String| match held {
+            Some((did, hx, hy)) => self.recover_failed_drag(err, did, hx, hy),
+            None => err,
+        };
+        if !self.is_desktop_mode().map_err(recover)? {
+            return Err(recover(
+                "ERR_NSH_TEST_UNSUPPORTED: drop requires mouse input on HarmonyOS".into(),
+            ));
         }
-        self.shell(&["uinput", "-M", "-u", "0"])
+        let geometry = self.checked_geometry().map_err(recover)?;
+        let (end_x, end_y) = geometry.point(at);
+        let end_did = geometry
+            .display_id
+            .or_else(|| held.and_then(|(did, _, _)| did));
+        let (mx, my) = match held {
+            Some((start_did, start_x, start_y)) if start_did == end_did => (start_x, start_y),
+            _ => (end_x, end_y),
+        };
+        let args = mouse_drop_uinput_tail(mx, my, end_x, end_y);
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        match self.uinput_display(end_did, &arg_refs) {
+            Ok(()) => {
+                *self.held_drag.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                self.device.clear_held_mouse();
+                Ok(())
+            }
+            Err(err) => Err(self.recover_failed_drag(err, end_did, end_x, end_y)),
+        }
     }
     fn drop_files(&self, at: Point<Points>, uris: Vec<String>) -> Result<(), String> {
         let target = *self.target_window.lock().unwrap_or_else(|e| e.into_inner());
@@ -585,44 +685,78 @@ impl Native for HdcNative {
     }
     fn text_bounds(&self, id: NodeId, start: u32, end: u32) -> Option<Bounds<Points>> {
         let started = Instant::now();
-        let out = self.track(self.bounds_query(SceneQuery::TextBounds { id, start, end }));
+        let target = *self.target_window.lock().unwrap_or_else(|e| e.into_inner());
+        let out = if target != nsh_core::ROOT_ID {
+            let b: Option<[f32; 4]> =
+                self.track(self.ext_query(&format!("text_bounds_in:{target}:{id}:{start}:{end}")));
+            b.map(|[x, y, w, h]| {
+                Bounds::new(
+                    Point::new(Points(x), Points(y)),
+                    Size::new(Points(w), Points(h)),
+                )
+            })
+        } else {
+            self.track(self.bounds_query(SceneQuery::TextBounds { id, start, end }))
+        };
         self.record_rpc_overhead(started.elapsed());
         out
     }
     fn viewport(&self) -> Size<Points> {
-        let [w, h] = self.geometry().logical;
+        let [w, h] = self.track(self.checked_geometry()).logical;
         Size::new(Points(w), Points(h))
     }
     fn press(&self, at: Point<Points>) {
         self.track(self.press_at(at));
     }
     fn long_press(&self, at: Point<Points>, hold: Duration) {
-        let (x, y) = self.geometry().point(at);
+        let geometry = match self.checked_geometry() {
+            Ok(g) => g,
+            Err(err) => {
+                self.track::<()>(Err(err));
+                return;
+            }
+        };
+        let (x, y) = geometry.point(at);
         let (x_s, y_s) = (x.to_string(), y.to_string());
         let result = if hold.as_millis() > 60_000 {
             Err("long presses over 60 seconds are unsupported".into())
         } else {
-            self.shell(&[
-                "uinput",
-                "-T",
-                "-d",
-                &x_s,
-                &y_s,
-                "-i",
-                &hold.as_millis().max(1).to_string(),
-                "-u",
-                &x_s,
-                &y_s,
-            ])
+            self.uinput_display(
+                geometry.display_id,
+                &[
+                    "-T",
+                    "-d",
+                    &x_s,
+                    &y_s,
+                    "-i",
+                    &hold.as_millis().max(1).to_string(),
+                    "-u",
+                    &x_s,
+                    &y_s,
+                ],
+            )
         };
         if result.is_err() {
-            self.device.release_touch(x, y);
+            self.device.release_touch(geometry.display_id, x, y);
         }
         self.track(result);
     }
     fn scroll(&self, at: Point<Points>, delta: Point<Points>) {
-        let geometry = self.geometry();
-        let margin = if self.mouse() { 16.0 } else { 8.0 };
+        let geometry = match self.checked_geometry() {
+            Ok(g) => g,
+            Err(err) => {
+                self.track::<()>(Err(err));
+                return;
+            }
+        };
+        let desktop = match self.is_desktop_mode() {
+            Ok(d) => d,
+            Err(err) => {
+                self.track::<()>(Err(err));
+                return;
+            }
+        };
+        let margin = if desktop { 16.0 } else { 8.0 };
         let max_x = (geometry.logical[0] - margin).max(margin);
         let max_y = (geometry.logical[1] - margin).max(margin);
         let mut rem_x = delta.x.0;
@@ -648,20 +782,22 @@ impl Native for HdcNative {
             let multi = stroke > 0 || rem_x.abs() >= 1.0 || rem_y.abs() >= 1.0;
             let keep = if multi { "60" } else { "120" };
             let smooth = if multi { "180" } else { "300" };
-            let result = self.shell(&[
-                "uinput",
-                "-T",
-                "-m",
-                &x.to_string(),
-                &y.to_string(),
-                &end_x.to_string(),
-                &end_y.to_string(),
-                "-k",
-                keep,
-                smooth,
-            ]);
+            let result = self.uinput_display(
+                geometry.display_id,
+                &[
+                    "-T",
+                    "-m",
+                    &x.to_string(),
+                    &y.to_string(),
+                    &end_x.to_string(),
+                    &end_y.to_string(),
+                    "-k",
+                    keep,
+                    smooth,
+                ],
+            );
             if result.is_err() {
-                self.device.release_touch(end_x, end_y);
+                self.device.release_touch(geometry.display_id, end_x, end_y);
                 self.track(result);
                 return;
             }
@@ -674,7 +810,7 @@ impl Native for HdcNative {
         options: nsh_testing::DragOptions,
     ) -> Result<(), String> {
         nsh_testing::agent::refuse_custom_drag("drag", options)?;
-        let geometry = self.geometry();
+        let geometry = self.checked_geometry()?;
         let (x, y) = geometry.point(from);
         let (end_x, end_y) = geometry.point(to);
         let min_x = geometry.pixels[0] as i32;
@@ -683,20 +819,45 @@ impl Native for HdcNative {
         let max_y = (geometry.pixels[1] + geometry.pixels[3]).saturating_sub(1) as i32;
         let (x, y) = (x.clamp(min_x, max_x), y.clamp(min_y, max_y));
         let (end_x, end_y) = (end_x.clamp(min_x, max_x), end_y.clamp(min_y, max_y));
-        let result = self.shell(&[
-            "uinput",
-            "-T",
-            "-m",
-            &x.to_string(),
-            &y.to_string(),
-            &end_x.to_string(),
-            &end_y.to_string(),
-            "-k",
-            "80",
-            "240",
-        ]);
+        if self.is_desktop_mode()? {
+            let args = mouse_drag_uinput_tail(x, y, end_x, end_y);
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            self.device
+                .set_held_mouse(geometry.display_id, end_x, end_y);
+            return match self.uinput_display(geometry.display_id, &arg_refs) {
+                Ok(()) => {
+                    self.device.clear_held_mouse();
+                    Ok(())
+                }
+                Err(err) => {
+                    match self
+                        .device
+                        .release_mouse_checked(geometry.display_id, end_x, end_y)
+                    {
+                        Ok(()) => Err(err),
+                        Err(release_err) => Err(format!(
+                            "{err}; emergency mouse release failed: {release_err:#}"
+                        )),
+                    }
+                }
+            };
+        }
+        let result = self.uinput_display(
+            geometry.display_id,
+            &[
+                "-T",
+                "-m",
+                &x.to_string(),
+                &y.to_string(),
+                &end_x.to_string(),
+                &end_y.to_string(),
+                "-k",
+                "80",
+                "240",
+            ],
+        );
         if result.is_err() {
-            self.device.release_touch(end_x, end_y);
+            self.device.release_touch(geometry.display_id, end_x, end_y);
         }
         self.track(result);
         Ok(())
@@ -831,10 +992,11 @@ impl Native for HdcNative {
     }
     fn screenshot(&self) -> Result<Vec<u8>, String> {
         self.invalidate_geometry();
-        self.crop_screen(self.geometry())
+        let geometry = self.checked_geometry()?;
+        self.crop_screen(geometry)
     }
     fn resize(&self, width: Points, height: Points) -> Result<(), String> {
-        if !self.mouse() {
+        if !self.is_desktop_mode()? {
             return Err(
                 "ERR_NSH_TEST_UNSUPPORTED: a HarmonyOS test fills the device screen".into(),
             );
@@ -842,7 +1004,10 @@ impl Native for HdcNative {
         if !(width.0.is_finite() && height.0.is_finite() && width.0 > 0.0 && height.0 > 0.0) {
             return Err(format!("invalid viewport size: {}x{}", width.0, height.0));
         }
-        let before = self.read_main_geometry().ok().map(|g| g.logical);
+        let before = self
+            .read_window_geometry(nsh_core::ROOT_ID)
+            .ok()
+            .map(|g| g.logical);
         self.step(TestStep::SetViewport {
             width: width.0,
             height: height.0,
@@ -854,7 +1019,7 @@ impl Native for HdcNative {
         let mut stable_ticks: u8 = 0;
         let mut latest: Option<Geometry> = None;
         loop {
-            if let Ok(geom) = self.read_main_geometry() {
+            if let Ok(geom) = self.read_window_geometry(nsh_core::ROOT_ID) {
                 latest = Some(geom);
                 let [w, h] = geom.logical;
                 if (w - width.0).abs() <= 2.0 && (h - height.0).abs() <= 2.0 {
@@ -891,8 +1056,11 @@ impl Native for HdcNative {
         if let Some(geom) = latest
             && *self.target_window.lock().unwrap_or_else(|e| e.into_inner()) == nsh_core::ROOT_ID
         {
-            *self.geometry.lock().unwrap_or_else(|e| e.into_inner()) = geom;
-            *self.geometry_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            *self
+                .cached_geometry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
+                Some((nsh_core::ROOT_ID, geom, Instant::now()));
         } else {
             self.invalidate_geometry();
         }
@@ -910,6 +1078,33 @@ impl Native for HdcNative {
     fn quit(&self) {
         self.track(self.step(TestStep::Quit).map(drop));
     }
+}
+
+fn mouse_drag_uinput_tail(sx: i32, sy: i32, end_x: i32, end_y: i32) -> Vec<String> {
+    vec![
+        "-M".to_owned(),
+        "-g".to_owned(),
+        sx.to_string(),
+        sy.to_string(),
+        end_x.to_string(),
+        end_y.to_string(),
+        "240".to_owned(),
+    ]
+}
+
+fn mouse_drop_uinput_tail(mx: i32, my: i32, end_x: i32, end_y: i32) -> Vec<String> {
+    let (mxs, mys, ex, ey) = (
+        mx.to_string(),
+        my.to_string(),
+        end_x.to_string(),
+        end_y.to_string(),
+    );
+    [
+        "-M", "-m", &mxs, &mys, &ex, &ey, "120", "--trace", "-u", "0",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
 fn decode_window_state_json(
@@ -950,6 +1145,10 @@ fn decode_window_state_json(
     state.minimized = value["minimized"].as_bool().unwrap_or(false);
     state.visible = value["visible"].as_bool().unwrap_or(true) && !state.minimized;
     state.focused = value["focused"].as_bool().unwrap_or(false) && state.visible;
+    state.display = value["display"]
+        .as_str()
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        .map(nsh_core::desktop::DisplayId);
     state.scale_factor = value["scaleFactor"]
         .as_f64()
         .map(|v| v as f32)
@@ -1013,14 +1212,25 @@ fn key_codes(keys: &str) -> Result<Vec<u32>, String> {
             "semicolon" | ";" => 2062,
             "quote" | "'" => 2063,
             "slash" | "/" => 2064,
-            "numpaddivide" => 2111,
-            "numpadmultiply" | "*" => 2112,
-            "numpadsubtract" => 2113,
-            "numpadadd" => 2114,
-            "numpaddecimal" => 2115,
-            "numpadcomma" => 2116,
-            "numpadenter" => 2117,
-            "numpadequal" => 2118,
+            "numlock" => 2102,
+            "numpad0" => 2103,
+            "numpad1" => 2104,
+            "numpad2" => 2105,
+            "numpad3" => 2106,
+            "numpad4" => 2107,
+            "numpad5" => 2108,
+            "numpad6" => 2109,
+            "numpad7" => 2110,
+            "numpad8" => 2111,
+            "numpad9" => 2112,
+            "numpaddivide" => 2113,
+            "numpadmultiply" | "*" => 2114,
+            "numpadsubtract" => 2115,
+            "numpadadd" => 2116,
+            "numpaddecimal" => 2117,
+            "numpadcomma" => 2118,
+            "numpadenter" => 2119,
+            "numpadequal" => 2120,
             "f1" => 2090,
             "f2" => 2091,
             "f3" => 2092,
@@ -1086,6 +1296,41 @@ mod tests {
         let err = validate_hold_modifiers("shift+k").unwrap_err();
         assert!(err.contains("`k` is no modifier key"), "err={err}");
         assert!(validate_hold_modifiers("").is_err());
+    }
+    #[test]
+    fn desktop_uinput_and_window_snapshot_require_display_id() {
+        assert_eq!(
+            mouse_drag_uinput_tail(100, 200, 350, 450),
+            ["-M", "-g", "100", "200", "350", "450", "240"]
+        );
+        assert_eq!(
+            mouse_drop_uinput_tail(100, 200, 350, 450),
+            [
+                "-M", "-m", "100", "200", "350", "450", "120", "--trace", "-u", "0"
+            ]
+        );
+        let mk = |display_id, desktop| {
+            Some(WindowSnapshotWire {
+                pixels: [100.0, 50.0, 900.0, 600.0],
+                logical: [600.0, 400.0],
+                display_id,
+                desktop,
+            })
+        };
+        assert!(parse_window_snapshot(mk(None, true), nsh_core::ROOT_ID).is_err());
+        let (mob, is_desk) = parse_window_snapshot(mk(None, false), nsh_core::ROOT_ID).unwrap();
+        assert!(!is_desk && mob.display_id.is_none());
+        let (sub, is_desk) = parse_window_snapshot(mk(Some(2), true), 42).unwrap();
+        assert!(is_desk && sub.display_id == Some(2));
+        assert!(build_uinput_display_args(true, None, &["-M", "-c", "0"]).is_err());
+        assert_eq!(
+            build_uinput_display_args(true, Some(2), &["-M", "-c", "0"]).unwrap(),
+            vec!["uinput", "-D", "2", "-M", "-c", "0"]
+        );
+        assert_eq!(
+            build_uinput_display_args(false, Some(0), &["-T", "-c", "10", "20"]).unwrap(),
+            vec!["uinput", "-T", "-c", "10", "20"]
+        );
     }
 }
 
@@ -1184,4 +1429,32 @@ mod dialog_tests {
         tree["children"] = json!([button("bad")]);
         assert!(dialog_button_point(&tree, "关闭全部").is_err());
     }
+}
+
+#[test]
+fn review79_numpad_codes_match_ohos_sdk() {
+    let digits = [
+        "numlock", "numpad0", "numpad1", "numpad2", "numpad3", "numpad4", "numpad5", "numpad6",
+        "numpad7", "numpad8", "numpad9",
+    ];
+    assert_eq!(
+        digits.map(|k| key_codes(k).unwrap()[0]),
+        [
+            2102, 2103, 2104, 2105, 2106, 2107, 2108, 2109, 2110, 2111, 2112
+        ]
+    );
+    let keys = [
+        "numpaddivide",
+        "numpadmultiply",
+        "numpadsubtract",
+        "numpadadd",
+        "numpaddecimal",
+        "numpadcomma",
+        "numpadenter",
+        "numpadequal",
+    ];
+    assert_eq!(
+        keys.map(|k| key_codes(k).unwrap()[0]),
+        [2113, 2114, 2115, 2116, 2117, 2118, 2119, 2120]
+    );
 }

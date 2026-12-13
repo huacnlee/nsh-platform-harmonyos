@@ -217,6 +217,9 @@ fn png_icon_path(app: &Path, raw: &str) -> Option<PathBuf> {
 
 fn parse_hex_rgba(raw: &str) -> Option<[u8; 4]> {
     let hex = raw.trim().strip_prefix('#')?;
+    if !hex.is_ascii() {
+        return None;
+    }
     match hex.len() {
         6 => {
             let r = u8::from_str_radix(&hex[0..2], 16).ok()?;

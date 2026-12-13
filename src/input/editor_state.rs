@@ -72,6 +72,17 @@ impl State {
     pub(crate) fn is_focused(&self) -> bool {
         self.focused
     }
+
+    pub(crate) fn is_composing(&self) -> bool {
+        self.composing
+    }
+}
+
+/// Returns whether a synthetic Enter / NumpadEnter keystroke (`2054` / `2119`)
+/// must be suppressed because an IME preedit composition is active.
+#[allow(dead_code)]
+pub(crate) fn should_suppress_synthetic_return(key_code: u32, composing: bool) -> bool {
+    composing && matches!(key_code, 2054 | 2119)
 }
 
 /// Result of planning a Unicode-aware insertion or replacement.
@@ -258,6 +269,7 @@ pub(crate) fn resolve_input_typing_flags(config: &nsh_core::InputConfig) -> (boo
 #[derive(serde::Deserialize)]
 struct WirePastedFile {
     name: String,
+    #[serde(default)]
     mime: String,
     #[serde(default)]
     size: u64,
@@ -267,37 +279,73 @@ struct WirePastedFile {
     data: Option<String>,
 }
 
+/// Closes any duplicated file descriptors carried in a `pasted_files_json` payload
+/// when a paste event is dropped, stale, cancelled, or rejected before consumption.
+#[allow(dead_code)]
+pub(crate) fn close_pasted_files_fds(pasted_files_json: Option<&str>) {
+    #[cfg(unix)]
+    {
+        use std::collections::BTreeSet;
+        use std::os::fd::FromRawFd;
+        if let Some(raw) = pasted_files_json.filter(|s| !s.is_empty())
+            && let Ok(serde_json::Value::Array(items)) =
+                serde_json::from_str::<serde_json::Value>(raw)
+        {
+            let mut seen = BTreeSet::new();
+            for item in items {
+                if let Some(raw_fd) = item.get("fd").and_then(serde_json::Value::as_i64)
+                    && (0..=i64::from(i32::MAX)).contains(&raw_fd)
+                {
+                    let fd = raw_fd as i32;
+                    if seen.insert(fd) {
+                        // SAFETY: Each unique fd was duplicated exclusively for Rust by ArkTS
+                        // (`fs.dup`) and has not yet been claimed by `populate_pasted_files`.
+                        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+                        drop(file);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pasted_files_json;
+}
+
+/// RAII wrapper around `pasted_files_json` so queued paste payloads cannot leak
+/// duplicated file descriptors if dropped before delivery.
+#[allow(dead_code)]
+#[derive(Default)]
+pub(crate) struct PastedFilesPayload(Option<String>);
+
+#[allow(dead_code)]
+impl PastedFilesPayload {
+    pub(crate) fn new(json: Option<String>) -> Self {
+        Self(json.filter(|s| !s.is_empty()))
+    }
+
+    pub(crate) fn is_some(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(crate) fn take(&mut self) -> Option<String> {
+        self.0.take()
+    }
+}
+
+impl Drop for PastedFilesPayload {
+    fn drop(&mut self) {
+        if let Some(raw) = self.0.take() {
+            close_pasted_files_fds(Some(&raw));
+        }
+    }
+}
+
 pub(crate) fn infer_paste_mime(name: &str) -> &'static str {
-    let ext = name
-        .rsplit_once('.')
-        .map(|(_, e)| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
-        "txt" | "log" => "text/plain",
-        "csv" => "text/csv",
-        "tsv" => "text/tab-separated-values",
-        "md" | "markdown" => "text/markdown",
-        "html" | "htm" => "text/html",
-        "css" => "text/css",
-        "js" | "mjs" => "text/javascript",
-        "json" => "application/json",
-        "xml" => "application/xml",
-        "pdf" => "application/pdf",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        "bmp" => "image/bmp",
-        "svg" => "image/svg+xml",
-        "ico" => "image/x-icon",
-        "mp3" => "audio/mpeg",
-        "wav" => "audio/wav",
-        "ogg" => "audio/ogg",
-        "m4a" => "audio/mp4",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        "zip" => "application/zip",
-        _ => "application/octet-stream",
+    let mime = nsh_core::platform::file_mime_type(name);
+    if mime.is_empty() {
+        "application/octet-stream"
+    } else {
+        mime
     }
 }
 
@@ -307,42 +355,142 @@ pub(crate) fn file_uri_to_local_path(uri: &str) -> Option<std::path::PathBuf> {
         rest
     } else {
         let idx = rest.find('/')?;
+        let authority = &rest[..idx];
+        if !authority.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
         &rest[idx..]
     };
     let clean = raw_path.split(['?', '#']).next().unwrap_or(raw_path);
     let decoded = percent_encoding::percent_decode_str(clean)
         .decode_utf8()
         .ok()?;
-    (!decoded.is_empty()).then(|| std::path::PathBuf::from(decoded.as_ref()))
+    if !decoded.starts_with('/') {
+        return None;
+    }
+    Some(std::path::PathBuf::from(decoded.as_ref()))
 }
 
-/// Populates `paste.files` and `paste.too_large` from pre-read ArkTS FileKit descriptors
-/// (`pasted_files_json`) or by reading local `file://` URIs in `paste.uris`, honoring
-/// `paste_max_size` (`#4638`).
-///
-/// Platform limits: a single file is capped at 48 MB even when `paste_max_size`
-/// is `None`, and one paste reads at most 64 MB in total; files past either cap
-/// are reported in `too_large` instead of being read.
+fn read_file_within_limit(
+    mut file: std::fs::File,
+    size_hint: u64,
+    paste_max_size: Option<u64>,
+) -> Option<Result<Vec<u8>, u64>> {
+    use std::io::Read;
+
+    if let Some(limit) = paste_max_size
+        && size_hint > limit
+    {
+        return Some(Err(size_hint));
+    }
+    let Ok(cap) = usize::try_from(size_hint) else {
+        return Some(Err(size_hint));
+    };
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(cap).is_err() {
+        return Some(Err(size_hint));
+    }
+    if let Some(limit) = paste_max_size {
+        let read_cap = limit.saturating_add(1);
+        if file.take(read_cap).read_to_end(&mut bytes).is_err() {
+            return None;
+        }
+        if bytes.len() as u64 > limit {
+            return Some(Err(bytes.len() as u64));
+        }
+    } else if file.read_to_end(&mut bytes).is_err() {
+        return None;
+    }
+    Some(Ok(bytes))
+}
+
+fn push_opened_pasted_file(
+    files: &mut Vec<nsh_core::PastedFile>,
+    too_large_out: &mut Vec<nsh_core::PastedFile>,
+    file: std::fs::File,
+    name: String,
+    mime: String,
+    too_large: bool,
+    paste_max_size: Option<u64>,
+) {
+    let Ok(meta) = file.metadata() else {
+        return;
+    };
+    if !meta.file_type().is_file() {
+        return;
+    }
+    let len = meta.len();
+    if too_large {
+        too_large_out.push(nsh_core::PastedFile::too_large(name, mime, len));
+        return;
+    }
+    match read_file_within_limit(file, len, paste_max_size) {
+        Some(Ok(bytes)) => files.push(nsh_core::PastedFile::new(name, mime, bytes)),
+        Some(Err(actual)) => {
+            too_large_out.push(nsh_core::PastedFile::too_large(name, mime, actual))
+        }
+        None => {}
+    }
+}
+
+/// Populates `paste.files` and `paste.too_large` from ArkTS FileKit descriptors
+/// (`pasted_files_json`, preferring dup'd file descriptors over Base64) or by
+/// reading local `file://` URIs in `paste.uris`, honoring `paste_max_size` (`#4638`)
+/// strictly per file (`None` accepts files of any size that fit in memory).
 pub(crate) fn populate_pasted_files(
     paste: &mut nsh_core::PasteEvent,
     pasted_files_json: Option<&str>,
     paste_max_size: Option<u64>,
 ) {
-    const MAX_PASTED_FILE_BYTES: u64 = 48 * 1024 * 1024;
-    const MAX_PASTED_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
-    let limit = paste_max_size.map_or(MAX_PASTED_FILE_BYTES, |m| m.min(MAX_PASTED_FILE_BYTES));
-    let mut budget = MAX_PASTED_TOTAL_BYTES;
-
     if let Some(raw) = pasted_files_json.filter(|s| !s.is_empty())
-        && let Ok(items) = serde_json::from_str::<Vec<WirePastedFile>>(raw)
+        && let Ok(serde_json::Value::Array(raw_items)) =
+            serde_json::from_str::<serde_json::Value>(raw)
     {
-        for item in items {
+        #[cfg(unix)]
+        let mut owned_files = {
+            use std::collections::{BTreeMap, BTreeSet};
+            use std::os::fd::FromRawFd;
+            let mut seen = BTreeSet::new();
+            let mut map = BTreeMap::new();
+            for (idx, val) in raw_items.iter().enumerate() {
+                if let Some(raw_fd) = val.get("fd").and_then(serde_json::Value::as_i64)
+                    && (0..=i64::from(i32::MAX)).contains(&raw_fd)
+                    && seen.insert(raw_fd as i32)
+                {
+                    // SAFETY: Each unique fd was duplicated exclusively for Rust via `fs.dup`.
+                    map.insert(idx, unsafe { std::fs::File::from_raw_fd(raw_fd as i32) });
+                }
+            }
+            map
+        };
+
+        for (idx, raw_val) in raw_items.into_iter().enumerate() {
+            #[cfg(unix)]
+            let owned_file = owned_files.remove(&idx);
+            #[cfg(not(unix))]
+            let _ = idx;
+            let Ok(item) = serde_json::from_value::<WirePastedFile>(raw_val) else {
+                continue;
+            };
             let mime = if item.mime.is_empty() {
                 infer_paste_mime(&item.name).to_owned()
             } else {
                 item.mime
             };
-            if item.too_large || item.size > limit || item.size > budget {
+            #[cfg(unix)]
+            if let Some(file) = owned_file {
+                push_opened_pasted_file(
+                    &mut paste.files,
+                    &mut paste.too_large,
+                    file,
+                    item.name,
+                    mime,
+                    item.too_large,
+                    paste_max_size,
+                );
+                continue;
+            }
+            if item.too_large || paste_max_size.is_some_and(|max| item.size > max) {
                 paste
                     .too_large
                     .push(nsh_core::PastedFile::too_large(item.name, mime, item.size));
@@ -352,14 +500,13 @@ pub(crate) fn populate_pasted_files(
                 && let Ok(bytes) =
                     base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64.trim())
             {
-                if bytes.len() as u64 > limit || bytes.len() as u64 > budget {
+                if paste_max_size.is_some_and(|max| bytes.len() as u64 > max) {
                     paste.too_large.push(nsh_core::PastedFile::too_large(
                         item.name,
                         mime,
                         bytes.len() as u64,
                     ));
                 } else {
-                    budget -= bytes.len() as u64;
                     paste
                         .files
                         .push(nsh_core::PastedFile::new(item.name, mime, bytes));
@@ -373,39 +520,58 @@ pub(crate) fn populate_pasted_files(
         let Some(path) = file_uri_to_local_path(uri) else {
             continue;
         };
-        let Ok(meta) = std::fs::metadata(&path) else {
+        #[cfg(unix)]
+        let Ok(file) = ({
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd",
+                target_os = "dragonfly",
+            ))]
+            const O_NONBLOCK: i32 = 0x0004;
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd",
+                target_os = "dragonfly",
+            )))]
+            const O_NONBLOCK: i32 = 0o4000;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(O_NONBLOCK)
+                .open(&path)
+        }) else {
             continue;
         };
-        if !meta.is_file() {
+        #[cfg(not(unix))]
+        let Ok(file) = std::fs::metadata(&path)
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .ok_or(())
+            .and_then(|_| std::fs::File::open(&path).map_err(|_| ()))
+        else {
             continue;
-        }
+        };
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("file")
             .to_owned();
         let mime = infer_paste_mime(&name).to_owned();
-        let len = meta.len();
-        if len > limit || len > budget {
-            paste
-                .too_large
-                .push(nsh_core::PastedFile::too_large(name, mime, len));
-            continue;
-        }
-        if let Ok(bytes) = std::fs::read(&path) {
-            if bytes.len() as u64 > limit || bytes.len() as u64 > budget {
-                paste.too_large.push(nsh_core::PastedFile::too_large(
-                    name,
-                    mime,
-                    bytes.len() as u64,
-                ));
-            } else {
-                budget -= bytes.len() as u64;
-                paste
-                    .files
-                    .push(nsh_core::PastedFile::new(name, mime, bytes));
-            }
-        }
+        push_opened_pasted_file(
+            &mut paste.files,
+            &mut paste.too_large,
+            file,
+            name,
+            mime,
+            false,
+            paste_max_size,
+        );
     }
 }
 
@@ -642,5 +808,27 @@ mod tests {
         assert_eq!(from_arkts.too_large[0].name, "huge.pdf");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paste_helpers_enforce_local_uri_authority_mime_and_return_suppression() {
+        assert_eq!(infer_paste_mime("photo.png"), "image/png");
+        assert_eq!(
+            infer_paste_mime("unknown.nshbin"),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            file_uri_to_local_path("file:///tmp/a%20b.txt"),
+            Some(std::path::PathBuf::from("/tmp/a b.txt"))
+        );
+        assert_eq!(
+            file_uri_to_local_path("file://LOCALHOST/tmp/a.txt"),
+            Some(std::path::PathBuf::from("/tmp/a.txt"))
+        );
+        assert_eq!(file_uri_to_local_path("file://docs/storage/a.txt"), None);
+        assert!(should_suppress_synthetic_return(2054, true));
+        assert!(should_suppress_synthetic_return(2119, true));
+        assert!(!should_suppress_synthetic_return(2117, true));
+        assert!(!should_suppress_synthetic_return(2119, false));
     }
 }

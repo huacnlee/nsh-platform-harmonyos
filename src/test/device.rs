@@ -27,6 +27,7 @@ pub(super) struct Device {
     pub(super) cancelled: Arc<AtomicBool>,
     artifacts: PathBuf,
     forwards: Mutex<BTreeSet<String>>,
+    held_mouse: Mutex<Option<(Option<u64>, i32, i32)>>,
 }
 
 impl Device {
@@ -79,6 +80,7 @@ impl Device {
             cancelled,
             artifacts,
             forwards: Mutex::default(),
+            held_mouse: Mutex::default(),
         };
         device.shell(&["uitest", "--version"])?;
         device.desktop = device
@@ -136,11 +138,47 @@ impl Device {
         let _ = self.shell_inner(&["aa", "force-stop", bundle], false);
     }
 
-    pub(super) fn release_touch(&self, x: i32, y: i32) {
-        let _ = self.shell_inner(
-            &["uinput", "-T", "-u", &x.to_string(), &y.to_string()],
-            false,
-        );
+    pub(super) fn release_touch(&self, display_id: Option<u64>, x: i32, y: i32) {
+        let (xs, ys) = (x.to_string(), y.to_string());
+        let did_str;
+        let mut args: Vec<&str> = vec!["uinput"];
+        if self.desktop
+            && let Some(did) = display_id
+        {
+            did_str = did.to_string();
+            args.push("-D");
+            args.push(&did_str);
+        }
+        args.extend_from_slice(&["-T", "-u", &xs, &ys]);
+        let _ = self.shell_inner(&args, false);
+    }
+
+    pub(super) fn set_held_mouse(&self, display_id: Option<u64>, x: i32, y: i32) {
+        *self.held_mouse.lock().unwrap_or_else(|e| e.into_inner()) = Some((display_id, x, y));
+    }
+
+    pub(super) fn clear_held_mouse(&self) {
+        *self.held_mouse.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub(super) fn release_mouse_checked(
+        &self,
+        display_id: Option<u64>,
+        x: i32,
+        y: i32,
+    ) -> anyhow::Result<()> {
+        let args = release_mouse_uinput_args(self.desktop.then_some(display_id).flatten(), x, y);
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.shell_inner(&arg_refs, false)?;
+        self.clear_held_mouse();
+        Ok(())
+    }
+
+    pub(super) fn release_held_mouse(&self) {
+        let held = *self.held_mouse.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((display_id, x, y)) = held {
+            let _ = self.release_mouse_checked(display_id, x, y);
+        }
     }
 
     pub(super) fn install(&self, hap: &Path) -> anyhow::Result<()> {
@@ -230,6 +268,34 @@ impl Device {
         Commands::output(fport, COMMAND_TIMEOUT, None)?;
         Ok(())
     }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        self.release_held_mouse();
+    }
+}
+
+fn release_mouse_uinput_args(display_id: Option<u64>, x: i32, y: i32) -> Vec<String> {
+    let (xs, ys) = (x.to_string(), y.to_string());
+    let mut args = vec!["uinput".to_owned()];
+    if let Some(did) = display_id {
+        args.push("-D".to_owned());
+        args.push(did.to_string());
+    }
+    args.extend([
+        "-M".to_owned(),
+        "-m".to_owned(),
+        xs.clone(),
+        ys.clone(),
+        xs,
+        ys,
+        "1".to_owned(),
+        "--trace".to_owned(),
+        "-u".to_owned(),
+        "0".to_owned(),
+    ]);
+    args
 }
 
 pub(super) struct Forward {
@@ -342,7 +408,10 @@ fn quote(value: &str) -> anyhow::Result<String> {
 }
 
 fn is_desktop_devicetype(value: &str) -> bool {
-    value.trim().eq_ignore_ascii_case("2in1")
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "2in1" | "pc" | "desktop"
+    )
 }
 
 fn failed(output: &str) -> bool {
@@ -356,6 +425,8 @@ fn failed(output: &str) -> bool {
         "missing parameter",
         "unknown command",
         "unrecognized option",
+        "uinput: unrecognized option",
+        "uinput: invalid option",
         "connect server failed",
     ];
     lower.lines().any(|line| {
@@ -396,6 +467,9 @@ mod tests {
         assert!(failed("[Fail] target is offline"));
         assert!(failed("error: failed to start ability."));
         assert!(failed("Missing parameter.\nUSAGE:"));
+        assert!(failed(
+            "uinput: unrecognized option: D\nUsage: uinput <option>"
+        ));
         assert!(!failed("install bundle successfully.\n"));
         assert!(!failed("Input text: not found; error: quoted user text\n"));
         assert!(shell_result("output\n__NSH_TEST_EXIT__:127\n").is_err());
@@ -407,6 +481,8 @@ mod tests {
         assert!(is_desktop_devicetype("2in1"));
         assert!(is_desktop_devicetype(" 2in1\r\n"));
         assert!(is_desktop_devicetype("2IN1"));
+        assert!(is_desktop_devicetype("pc"));
+        assert!(is_desktop_devicetype("desktop"));
         assert!(!is_desktop_devicetype("default"));
         assert!(!is_desktop_devicetype("phone"));
         assert!(!is_desktop_devicetype("tablet"));
@@ -430,6 +506,22 @@ mod tests {
                 .unwrap()
                 .len(),
             1 << 20
+        );
+    }
+    #[test]
+    fn release_mouse_args_include_display_flag_when_present() {
+        assert_eq!(
+            release_mouse_uinput_args(Some(2), 150, 240),
+            [
+                "uinput", "-D", "2", "-M", "-m", "150", "240", "150", "240", "1", "--trace", "-u",
+                "0"
+            ]
+        );
+        assert_eq!(
+            release_mouse_uinput_args(None, 10, 20),
+            [
+                "uinput", "-M", "-m", "10", "20", "10", "20", "1", "--trace", "-u", "0"
+            ]
         );
     }
 }

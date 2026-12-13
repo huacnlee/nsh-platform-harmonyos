@@ -234,9 +234,9 @@ function nativeAlert(content: AlertContent) {
               }
               Button(item.title ?? item.value ?? "", { type: ButtonType.Normal })
                 .width("100%")
-                .constraintSize({ minHeight: 46 })
-                .fontSize(15)
-                .fontWeight(FontWeight.Regular)
+                .constraintSize({ minHeight: 48 })
+                .fontSize($r("sys.float.Body_L"))
+                .fontWeight(FontWeight.Medium)
                 .fontColor(
                   isDestructive(item) ? $r("sys.color.warning") : $r("sys.color.font_primary"),
                 )
@@ -253,8 +253,8 @@ function nativeAlert(content: AlertContent) {
           Column() {
             Button(content.cancel.value ?? content.cancel.title ?? "", { type: ButtonType.Normal })
               .width("100%")
-              .constraintSize({ minHeight: 46 })
-              .fontSize(15)
+              .constraintSize({ minHeight: 48 })
+              .fontSize($r("sys.float.Body_L"))
               .fontWeight(FontWeight.Medium)
               .fontColor($r("sys.color.font_emphasize"))
               .backgroundColor(Color.Transparent)
@@ -265,7 +265,7 @@ function nativeAlert(content: AlertContent) {
               })
           }
           .width("100%")
-          .margin({ top: content.actions.length > 0 ? 8 : 0 })
+          .margin({ top: content.actions.length > 0 ? $r("sys.float.padding_level4") : 0 })
           .backgroundColor($r("sys.color.comp_background_list_card"))
           .borderRadius($r("sys.float.corner_radius_level8"))
           .clip(true);

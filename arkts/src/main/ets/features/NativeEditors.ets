@@ -4,7 +4,11 @@ import deviceInfo from "@ohos.deviceInfo";
 import inputMethod from "@ohos.inputMethod";
 import { KeyCode } from "@ohos.multimodalInput.keyCode";
 import pasteboard from "@ohos.pasteboard";
-import { ExtractedPasteData, extractPasteData } from "./NativeClipboard";
+import {
+  closePastedFilesFds,
+  ExtractedPasteData,
+  extractPasteData,
+} from "./NativeClipboard";
 import {
   EditorAccessibility,
   EditorCommand,
@@ -84,12 +88,18 @@ struct EditMenuPasteControl {
       text: PasteDescription.PASTE,
       buttonType: ButtonType.Capsule,
     })
-      .fontSize(14)
+      .fontSize($r("sys.float.Body_M"))
       .fontColor($r("sys.color.font_primary"))
       .iconColor($r("sys.color.font_primary"))
-      .fontWeight(FontWeight.Regular)
+      .fontWeight(FontWeight.Medium)
       .backgroundColor($r("sys.color.comp_background_primary"))
-      .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+      .height(36)
+      .padding({
+        left: $r("sys.float.padding_level6"),
+        right: $r("sys.float.padding_level6"),
+        top: 0,
+        bottom: 0,
+      })
       .onClick((_event: ClickEvent, result: PasteButtonOnClickResult): void => {
         if (result === PasteButtonOnClickResult.SUCCESS) {
           this.onPaste();
@@ -554,7 +564,7 @@ struct EditMenuView {
                 .vertical(true)
                 .height(16)
                 .color($r("sys.color.comp_divider"))
-                .strokeWidth(0.5);
+                .strokeWidth("1px");
             }
             if (action === "paste") {
               EditMenuPasteControl({
@@ -563,23 +573,33 @@ struct EditMenuView {
                 },
               });
             } else {
-              Text(editActionLabel(action))
-                .fontSize(14)
-                .fontColor($r("sys.color.font_primary"))
-                .padding({ left: 12, right: 12, top: 8, bottom: 8 })
-                .focusable(false)
-                .onClick((): void => {
-                  this.entry.chooseEditAction(action);
-                });
+              Row() {
+                Text(editActionLabel(action))
+                  .fontSize($r("sys.float.Body_M"))
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r("sys.color.font_primary"));
+              }
+              .height(36)
+              .padding({
+                left: $r("sys.float.padding_level6"),
+                right: $r("sys.float.padding_level6"),
+              })
+              .alignItems(VerticalAlign.Center)
+              .focusable(false)
+              .onClick((): void => {
+                this.entry.chooseEditAction(action);
+              });
             }
           },
           (action: string): string => action,
         )
       }
+      .height(36)
+      .alignItems(VerticalAlign.Center)
       .backgroundColor($r("sys.color.comp_background_primary"))
       .borderRadius(18)
       .border({
-        width: 0.5,
+        width: "1px",
         color: $r("sys.color.comp_divider"),
       })
       .shadow(ShadowStyle.OUTER_DEFAULT_MD)
@@ -883,14 +903,16 @@ class EditorEntry {
     normalizePaste: boolean,
   ): EditorPlannedEdit {
     if (this.context.editorPlanEdit) {
-      return this.context.editorPlanEdit(
-        this.settings.targetId,
-        this.text,
-        start,
-        end,
-        inserted,
-        normalizePaste,
-      );
+      try {
+        return this.context.editorPlanEdit(
+          this.settings.targetId,
+          this.text,
+          start,
+          end,
+          inserted,
+          normalizePaste,
+        );
+      } catch {}
     }
     const clampedStart = Math.max(0, Math.min(this.text.length, start));
     const clampedEnd = Math.max(clampedStart, Math.min(this.text.length, end));
@@ -919,7 +941,9 @@ class EditorEntry {
   }
   private planReplace(previous: string, candidate: string): EditorPlannedEdit {
     if (this.context.editorPlanReplace) {
-      return this.context.editorPlanReplace(this.settings.targetId, previous, candidate);
+      try {
+        return this.context.editorPlanReplace(this.settings.targetId, previous, candidate);
+      } catch {}
     }
     const maxLen = this.settings.maxLength;
     if (maxLen == null || Array.from(candidate).length <= maxLen) {
@@ -1295,6 +1319,7 @@ class EditorEntry {
           rich = undefined;
         }
         if (!stillValid()) {
+          closePastedFilesFds(rich?.pastedFiles);
           return;
         }
         if (!rich) {
@@ -1451,9 +1476,16 @@ class EditorEntry {
       return;
     }
     const composed = preview?.value ?? "";
-    if (this.testComposing && composed.length === 0 && text === this.displayText()) {
+    const display = this.displayText();
+    if (
+      this.testComposing &&
+      composed.length === 0 &&
+      (text === display ||
+        (digitsOnly(this.settings.keyboard) && text === display.replace(/\D/g, "")))
+    ) {
       return;
     }
+    this.testComposing = false;
     const start = Math.max(0, preview?.offset ?? 0);
     const wasComposing = this.preview.length > 0;
     const previewChanged =
@@ -1476,6 +1508,9 @@ class EditorEntry {
       // its separators dropped is that rewrite, not an edit.
       const shown = this.text.replace(/\D/g, "");
       if (text === shown) {
+        if (wasComposing && composed.length === 0) {
+          this.emit("composition", "", start, start);
+        }
         return;
       }
       // An edit of the digits shown, as an edit of the app's text: the app's
@@ -1654,10 +1689,18 @@ class EditorEntry {
     if (this.closed || !this.context.isActive()) {
       return;
     }
-    const rect =
+    const rect: RectResult | null | undefined =
       this.settings.multiline && !this.settings.secure
         ? this.area.getTextContentRect()
         : this.line.getTextContentRect();
+    if (
+      rect === undefined ||
+      rect === null ||
+      !Number.isFinite(rect.width) ||
+      !Number.isFinite(rect.height)
+    ) {
+      return;
+    }
     const ui = this.editorUIContext();
     const width = ui.px2vp(rect.width);
     const height = ui.px2vp(rect.height);
@@ -1698,11 +1741,21 @@ class EditorEntry {
     if (this.focused) {
       const controller: TextContentControllerBase =
         this.settings.multiline && !this.settings.secure ? this.area : this.line;
-      const caret = controller.getCaretOffset();
-      const lineHeight =
-        height > 0
-          ? height / Math.max(1, controller.getTextContentLineCount())
-          : this.settings.fontSize * 1.2;
+      const caret: CaretOffset | null | undefined = controller.getCaretOffset();
+      if (
+        caret === undefined ||
+        caret === null ||
+        !Number.isFinite(caret.x) ||
+        !Number.isFinite(caret.y)
+      ) {
+        return;
+      }
+      const rawLines: number | null | undefined = controller.getTextContentLineCount();
+      const lines =
+        rawLines !== undefined && rawLines !== null && Number.isFinite(rawLines) && rawLines > 0
+          ? rawLines
+          : 1;
+      const lineHeight = height > 0 ? height / lines : this.settings.fontSize * 1.2;
       let x = ui.px2vp(caret.x);
       let y = ui.px2vp(caret.y);
       if (this.settings.multiline && !this.settings.secure) {
@@ -1799,13 +1852,7 @@ class EditorEntry {
     this.emit("change", next);
     this.selection(clamped, clamped);
     this.refresh();
-    try {
-      if (this.settings.multiline && !this.settings.secure) {
-        this.area.setTextSelection(clamped, clamped);
-      } else {
-        this.line.setTextSelection(clamped, clamped);
-      }
-    } catch {}
+    this.applyEditorSelection(clamped, clamped);
   }
   markMenuInteraction(): void {
     if (this.menuInteractTimer >= 0) {
@@ -1845,15 +1892,35 @@ class EditorEntry {
     // tapping between two inputs on Phone), ArkUI transfers focus directly and
     // calling stopEditing() would prematurely dismiss the mobile soft keyboard.
     if (this.editorUIContext() !== nextUi) {
-      try {
-        if (this.settings.multiline && !this.settings.secure) {
-          this.area.stopEditing();
-        } else {
-          this.line.stopEditing();
-        }
-      } catch {}
+      this.stopEditingAndForceBlur();
+      return;
     }
     this.forceBlur();
+  }
+  private stopEditingAndForceBlur(): void {
+    const ctrl: TextAreaController | TextInputController =
+      this.settings.multiline && !this.settings.secure ? this.area : this.line;
+    const hadPreview = this.preview.length > 0 && !this.testComposing;
+    const prevUpdating = this.updating;
+    this.updating = true;
+    try {
+      if (hadPreview) {
+        try {
+          ctrl.clearPreviewText();
+        } catch {}
+      }
+      try {
+        ctrl.stopEditing();
+      } catch {}
+    } finally {
+      this.updating = prevUpdating;
+    }
+    if (hadPreview) {
+      this.refresh();
+    }
+    if (this.focused) {
+      this.forceBlur();
+    }
   }
   /** A blur NSH or another editor asked for: never held back by an open menu. */
   private forceBlur(): void {
@@ -1885,6 +1952,7 @@ class EditorEntry {
       !this.context.isActive() ||
       (this.updating && kind !== "focus" && kind !== "blur")
     ) {
+      closePastedFilesFds(pastedFiles);
       return;
     }
     if (kind === "blur" && !this.blurForced && this.menuInteracting) {
@@ -2050,16 +2118,7 @@ class EditorEntry {
       }
     } else if (command.kind === "blur") {
       this.focusRequested = false;
-      try {
-        if (this.settings.multiline && !this.settings.secure) {
-          this.area.stopEditing();
-        } else {
-          this.line.stopEditing();
-        }
-      } catch {}
-      if (this.focused) {
-        this.forceBlur();
-      }
+      this.stopEditingAndForceBlur();
     } else if (command.kind === "scroll") {
       if (this.settings.multiline && !this.settings.secure) {
         this.revealCaret = false;
@@ -2136,16 +2195,7 @@ class EditorEntry {
     } else if (command.kind === "return") {
       this.submit();
       if (this.settings.blurOnSubmit) {
-        try {
-          if (this.settings.multiline && !this.settings.secure) {
-            this.area.stopEditing();
-          } else {
-            this.line.stopEditing();
-          }
-        } catch {}
-        if (this.focused) {
-          this.forceBlur();
-        }
+        this.stopEditingAndForceBlur();
       }
     } else if (command.kind === "cursor") {
       if (this.focused && this.isImeCursorSink()) {
@@ -2235,18 +2285,24 @@ class EditorEntry {
       this.scheduleSize();
       return;
     }
-    const next = this.text.slice(0, start) + composed + this.text.slice(start);
-    const caret = start + composed.length;
-    this.pushUndoState(this.text);
-    this.text = next;
+    const planned = this.planEdit(start, start, composed, false);
+    const prev = this.text;
+    const caret = Math.max(0, Math.min(planned.text.length, planned.caret));
+    this.text = planned.text;
     this.selStart = caret;
     this.selEnd = caret;
     this.userContextVersion += 1;
     this.pendingSelection = undefined;
+    if (planned.text !== prev) {
+      this.pushUndoState(prev);
+    }
     this.refresh();
     this.applyEditorSelection(caret, caret);
     this.emit("composition", "", caret, caret);
-    this.emit("change", next);
+    if (planned.text !== prev) {
+      this.emit("change", planned.text);
+    }
+    this.emit("selection", "", caret, caret);
     this.scheduleSize();
   }
   private testCompose(composed: string): void {
@@ -2337,13 +2393,7 @@ class EditorEntry {
     this.emit("change", next);
     this.selection(caret, caret);
     this.refresh();
-    try {
-      if (this.settings.multiline && !this.settings.secure) {
-        this.area.setTextSelection(caret, caret);
-      } else {
-        this.line.setTextSelection(caret, caret);
-      }
-    } catch {}
+    this.applyEditorSelection(caret, caret);
   }
   deleteBackward(): void {
     if (!this.canEdit() || this.closed) {

@@ -420,7 +420,9 @@ fn package(
     }
     let work = join_all(app, [".nsh", "harmonyos"]);
     let build = work.join("build");
+    let rust_root = is_rust_app(app);
     clear_build_dir(&build)?;
+    clear_stale_generated_rust_apps(app)?;
     // NSH bundles a TSX app (and describes its crates into the generated
     // workspace), or writes the workspace with a Rust app's root (`rust-app`).
     let mut nsh_build = Command::new(nsh());
@@ -434,10 +436,17 @@ fn package(
     if !status.success() {
         bail!("nsh build failed");
     }
-    let workspace = join_all(app, [".nsh", "rust"]);
+    let workspace = resolve_generated_workspace(app, rust_root);
     let rust_app = workspace.join("rust-app");
     let tsx;
-    let linked = if is_rust_app(app) && rust_app.join("Cargo.toml").is_file() {
+    let linked = if rust_root {
+        if !rust_app.join("Cargo.toml").is_file() {
+            bail!(
+                "nsh.json declares a Rust root component, but `nsh build` did not generate {} (or legacy {})",
+                join_all(app, [".nsh", "rust-describe", "rust-app", "Cargo.toml"]).display(),
+                join_all(app, [".nsh", "rust", "rust-app", "Cargo.toml"]).display(),
+            );
+        }
         runner::App::Rust(&rust_app)
     } else {
         tsx = nshm::resolve_tsx_crates(app, arch.triple())?;
@@ -533,12 +542,40 @@ fn package(
     })
 }
 
+/// Removes stale generated `rust-app` entry directories before invoking `nsh build`
+/// so switching between Rust root and TSX never reuses stale artifacts.
+fn clear_stale_generated_rust_apps(app: &Path) -> anyhow::Result<()> {
+    clear_build_dir(&join_all(app, [".nsh", "rust-describe", "rust-app"]))?;
+    clear_build_dir(&join_all(app, [".nsh", "rust", "rust-app"]))?;
+    Ok(())
+}
+
+/// Resolves the generated workspace written by `nsh build`, preferring NSH 0.9+'s
+/// `.nsh/rust-describe` and falling back to legacy `.nsh/rust` for older CLIs.
+fn resolve_generated_workspace(app: &Path, rust_root: bool) -> PathBuf {
+    let describe = join_all(app, [".nsh", "rust-describe"]);
+    let legacy = join_all(app, [".nsh", "rust"]);
+    if rust_root {
+        if describe.join("rust-app").join("Cargo.toml").is_file() {
+            describe
+        } else if legacy.join("rust-app").join("Cargo.toml").is_file() {
+            legacy
+        } else {
+            describe
+        }
+    } else if describe.join("app-crates").is_dir() || describe.join("Cargo.toml").is_file() {
+        describe
+    } else {
+        legacy
+    }
+}
+
 /// Whether the app's root is a Rust component (`nsh.json` `"root"`).
 pub(crate) fn is_rust_app(app: &Path) -> bool {
     fs::read_to_string(app.join("nsh.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .is_some_and(|json| json["root"].is_string())
+        .is_some_and(|json| json["root"].as_str().is_some_and(|s| !s.trim().is_empty()))
 }
 
 fn no_deveco(out: &Path) {
@@ -1270,6 +1307,53 @@ mod tests {
 
         clear_build_dir(&build).unwrap();
         assert!(!build.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn resolve_generated_workspace_prefers_rust_describe_and_clears_stale_rust_apps() {
+        let root = std::env::temp_dir().join(format!(
+            "nsh-hm-ws-resolve-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let describe = join_all(&root, [".nsh", "rust-describe"]);
+        let legacy = join_all(&root, [".nsh", "rust"]);
+        fs::create_dir_all(describe.join("rust-app")).unwrap();
+        fs::create_dir_all(legacy.join("rust-app")).unwrap();
+        fs::write(
+            describe.join("rust-app/Cargo.toml"),
+            "[package]\nname=\"a\"\n",
+        )
+        .unwrap();
+        fs::write(
+            legacy.join("rust-app/Cargo.toml"),
+            "[package]\nname=\"b\"\n",
+        )
+        .unwrap();
+        assert_eq!(resolve_generated_workspace(&root, true), describe);
+
+        clear_stale_generated_rust_apps(&root).unwrap();
+        assert!(!describe.join("rust-app").exists());
+        assert!(!legacy.join("rust-app").exists());
+
+        // Legacy fallback when only `.nsh/rust/rust-app` exists.
+        fs::create_dir_all(legacy.join("rust-app")).unwrap();
+        fs::write(
+            legacy.join("rust-app/Cargo.toml"),
+            "[package]\nname=\"b\"\n",
+        )
+        .unwrap();
+        assert_eq!(resolve_generated_workspace(&root, true), legacy);
+
+        // TSX prefers `.nsh/rust-describe` when `app-crates` or `Cargo.toml` is present.
+        assert_eq!(resolve_generated_workspace(&root, false), legacy);
+        fs::create_dir_all(describe.join("app-crates")).unwrap();
+        assert_eq!(resolve_generated_workspace(&root, false), describe);
+
         let _ = fs::remove_dir_all(root);
     }
 }

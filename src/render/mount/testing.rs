@@ -8,6 +8,14 @@ use serde_json::{Value, json};
 const MENU_PATH_SEP: char = '\u{1f}';
 type WindowGeometry = ([f32; 4], [f32; 2]);
 
+#[derive(serde::Serialize)]
+struct WindowSnapshotWire {
+    pixels: [f32; 4],
+    logical: [f32; 2],
+    display_id: Option<u64>,
+    desktop: bool,
+}
+
 impl Mounter {
     fn focused_input(&self) -> Option<(std::rc::Rc<crate::input::editor::Input>, u32)> {
         self.nodes.values().find_map(|node| {
@@ -52,6 +60,14 @@ impl Mounter {
                 .rfind(|c| !matches!(c, 2072 | 2047 | 2045 | 2076))
                 .unwrap_or(codes[codes.len() - 1]);
             let focused_input = self.focused_input();
+            if let Some((input, _)) = &focused_input
+                && crate::input::editor_state::should_suppress_synthetic_return(
+                    primary,
+                    input.is_composing(),
+                )
+            {
+                return Ok(());
+            }
             let (surface, from_editor) = if let Some((_, input_id)) = &focused_input
                 && let Ok(input_node) = self.node(*input_id)
             {
@@ -63,6 +79,8 @@ impl Mounter {
             } else {
                 (self.test_window_hit_root(nsh_core::ROOT_ID)?, false)
             };
+            let (ctrl, alt, shift, cmd) =
+                surface.host.effective_test_modifiers(ctrl, alt, shift, cmd);
             let consumed = if let Some(route) = self.dispatcher.upgrade() {
                 surface.host.test_key_stroke(
                     primary as i32,
@@ -79,14 +97,23 @@ impl Mounter {
             };
             if !consumed
                 && from_editor
-                && let Some((input, _)) = focused_input
+                && let Some((input, _input_id)) = focused_input
             {
-                input.test_key_unconsumed(primary, ctrl, alt, shift, cmd);
+                if ctrl && !alt && !shift && !cmd && primary == 2038 {
+                    input
+                        .paste_from_clipboard_for_test()
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    input.test_key_unconsumed(primary, ctrl, alt, shift, cmd);
+                }
             }
             self.flush_arkui().map_err(|e| e.to_string())?;
             return Ok(());
         }
         if let Some((input, _)) = self.focused_input() {
+            if kind == "return" && input.is_composing() {
+                return Ok(());
+            }
             input.test_key(kind);
             self.flush_arkui().map_err(|e| e.to_string())?;
         }
@@ -230,11 +257,23 @@ impl Mounter {
             self.test_press_at(*window_raw as u32, *x, *y)?;
             return Ok(Value::Null);
         }
+        if let Some(rest) = spec.strip_prefix("window_snapshot:") {
+            let window: u32 = rest
+                .parse()
+                .map_err(|_| format!("invalid window id {rest:?}"))?;
+            return Ok(json!(self.test_window_snapshot(window)?));
+        }
         if let Some(rest) = spec.strip_prefix("window_geom:") {
             let window: u32 = rest
                 .parse()
                 .map_err(|_| format!("invalid window id {rest:?}"))?;
             return Ok(json!(self.test_window_geometry(window)?));
+        }
+        if let Some(rest) = spec.strip_prefix("window_display:") {
+            let window: u32 = rest
+                .parse()
+                .map_err(|_| format!("invalid window id {rest:?}"))?;
+            return Ok(json!(self.test_window_display_id(window)));
         }
         if let Some(rest) = spec.strip_prefix("bounds_in:") {
             let mut parts = rest.splitn(2, ':');
@@ -247,6 +286,28 @@ impl Mounter {
                 .and_then(|s| s.parse().ok())
                 .ok_or("invalid node id")?;
             return Ok(json!(self.test_bounds_in_window(window, id)));
+        }
+        if let Some(rest) = spec.strip_prefix("text_bounds_in:") {
+            let mut parts = rest.splitn(4, ':');
+            let window: u32 = parts
+                .next()
+                .and_then(|s| s.parse().ok())
+                .ok_or("invalid window id")?;
+            let id: u32 = parts
+                .next()
+                .and_then(|s| s.parse().ok())
+                .ok_or("invalid node id")?;
+            let start: u32 = parts
+                .next()
+                .and_then(|s| s.parse().ok())
+                .ok_or("invalid start offset")?;
+            let end: u32 = parts
+                .next()
+                .and_then(|s| s.parse().ok())
+                .ok_or("invalid end offset")?;
+            return Ok(json!(
+                self.test_text_bounds_in_window(window, id, start, end)
+            ));
         }
         if let Some(rest) = spec.strip_prefix("scroll_room:") {
             let mut parts = rest.splitn(2, ':');
@@ -535,6 +596,73 @@ impl Mounter {
         Ok(modal.test_sub_window_screen_geometry())
     }
 
+    fn test_window_snapshot(&self, window: u32) -> Result<Option<WindowSnapshotWire>, String> {
+        let Some((pixels, logical)) = self.test_window_geometry(window)? else {
+            return Ok(None);
+        };
+        let desktop = self.platform.get().os.is_desktop();
+        let display_id = self.test_window_display_id_checked(window, desktop)?;
+        Ok(Some(WindowSnapshotWire {
+            pixels,
+            logical,
+            display_id,
+            desktop,
+        }))
+    }
+
+    fn test_window_display_id_checked(
+        &self,
+        window: u32,
+        is_desktop: bool,
+    ) -> Result<Option<u64>, String> {
+        let is_main =
+            window == nsh_core::ROOT_ID || self.desktop.hosted_main_window == Some(window);
+        let (live_query, state_display) = if is_main {
+            (
+                self.host.query_live_window_display_id(&self.env, 0),
+                self.platform.get().window_state.and_then(|s| s.display),
+            )
+        } else {
+            let Ok(node) = self.node(window) else {
+                return crate::services::desktop::resolve_test_window_display_id(
+                    is_desktop,
+                    Some(None),
+                    None,
+                    crate::services::desktop::resolve_native_display_id,
+                );
+            };
+            let modal = node.modal.borrow();
+            let Some(modal) = modal.as_ref() else {
+                return crate::services::desktop::resolve_test_window_display_id(
+                    is_desktop,
+                    Some(None),
+                    None,
+                    crate::services::desktop::resolve_native_display_id,
+                );
+            };
+            let live = match modal.platform_window_id() {
+                Some(pid) => self.host.query_live_window_display_id(&self.env, pid),
+                None => self.host.has_live_window_display_query().then_some(None),
+            };
+            (
+                live,
+                modal.test_desktop_window_state().and_then(|s| s.display),
+            )
+        };
+        crate::services::desktop::resolve_test_window_display_id(
+            is_desktop,
+            live_query,
+            state_display,
+            crate::services::desktop::resolve_native_display_id,
+        )
+    }
+
+    fn test_window_display_id(&self, window: u32) -> Option<u64> {
+        self.test_window_display_id_checked(window, false)
+            .ok()
+            .flatten()
+    }
+
     fn test_window_hit_root(
         &self,
         window: u32,
@@ -777,32 +905,9 @@ impl Mounter {
             }
             SceneQuery::Bounds { id: u32::MAX } => Ok(json!(self.main_surface_pixel_bounds())),
             SceneQuery::Bounds { id } => Ok(json!(self.test_bounds(id))),
-            SceneQuery::TextBounds { id, start, end } => {
-                let bounds = (|| {
-                    let node = self.node(id).ok()?;
-                    let layout = node.raster.borrow();
-                    let text = layout
-                        .as_ref()?
-                        .0
-                        .downcast_ref::<crate::text::typography::NativeText>()?;
-                    let region = text
-                        .selection_layout(&self.context.fonts)
-                        .and_then(|selection| {
-                            selection
-                                .rectangles(selection.clusters(start..end))
-                                .next()
-                                .map(|r| r.bounds)
-                        })
-                        .or_else(|| {
-                            text.links
-                                .iter()
-                                .find(|(link, _)| link.start <= start && link.end >= end)
-                                .and_then(|(_, boxes)| boxes.first().copied())
-                        })?;
-                    self.test_rect(id, region)
-                })();
-                Ok(json!(bounds))
-            }
+            SceneQuery::TextBounds { id, start, end } => Ok(json!(
+                self.test_text_bounds_in_window(nsh_core::ROOT_ID, id, start, end)
+            )),
             SceneQuery::InputText { id: u32::MAX } => {
                 Ok(json!(self.focused_input().map(|(_, id)| id.to_string())))
             }
@@ -819,6 +924,36 @@ impl Mounter {
         }
     }
 
+    fn test_text_bounds_in_window(
+        &self,
+        window: u32,
+        id: u32,
+        start: u32,
+        end: u32,
+    ) -> Option<[f32; 4]> {
+        let node = self.node(id).ok()?;
+        let layout = node.raster.borrow();
+        let text = layout
+            .as_ref()?
+            .0
+            .downcast_ref::<crate::text::typography::NativeText>()?;
+        let region = text
+            .selection_layout(&self.context.fonts)
+            .and_then(|selection| {
+                selection
+                    .rectangles(selection.clusters(start..end))
+                    .next()
+                    .map(|r| r.bounds)
+            })
+            .or_else(|| {
+                text.links
+                    .iter()
+                    .find(|(link, _)| link.start <= start && link.end >= end)
+                    .and_then(|(_, boxes)| boxes.first().copied())
+            })?;
+        self.test_rect_in_window(window, id, region)
+    }
+
     fn test_bounds(&self, id: u32) -> Option<[f32; 4]> {
         self.test_bounds_in_window(nsh_core::ROOT_ID, id)
     }
@@ -832,17 +967,14 @@ impl Mounter {
         self.test_rect_in_window(window, id, [0.0, 0.0, frame.width, frame.height])
     }
 
-    fn test_rect(&self, id: u32, rect: [f32; 4]) -> Option<[f32; 4]> {
-        self.test_rect_in_window(nsh_core::ROOT_ID, id, rect)
-    }
-
     fn test_rect_in_window(&self, window: u32, id: u32, rect: [f32; 4]) -> Option<[f32; 4]> {
         let node = self.node(id).ok()?;
-        let target_root = if window == nsh_core::ROOT_ID {
-            self.node(nsh_core::ROOT_ID).ok()?
-        } else {
-            self.node(window).ok()?
-        };
+        let target_root =
+            if window == nsh_core::ROOT_ID || self.desktop.hosted_main_window == Some(window) {
+                self.node(nsh_core::ROOT_ID).ok()?
+            } else {
+                self.node(window).ok()?
+            };
         let mut plane = node.clone();
         while plane.id != target_root.id
             && plane.id != nsh_core::ROOT_ID
@@ -960,6 +1092,7 @@ fn encode_window_state_json(state: Option<&nsh_core::desktop::WindowState>) -> V
         "bounds": rect(s.bounds),
         "contentBounds": rect(s.content_bounds),
         "normalBounds": rect(s.placement.bounds),
+        "display": s.display.map(|d| format!("{:016x}", d.0)),
         "scaleFactor": s.scale_factor,
     })
 }

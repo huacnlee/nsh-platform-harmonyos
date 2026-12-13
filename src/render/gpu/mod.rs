@@ -99,6 +99,7 @@ mod runtime {
 mod runtime {
     use std::{
         cell::{Cell, RefCell},
+        collections::hash_map::Entry,
         ffi::{CStr, c_void},
         future::Future,
         marker::PhantomData,
@@ -1337,7 +1338,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         Number(NodeId, Arc<str>, f64),
         Color(NodeId, Arc<str>, Rgba),
         Size(NodeId, (u32, u32), f32),
-        SurfaceCreated(NodeId, NativeWindow, (u32, u32)),
+        SurfaceCreated(NodeId, NativeWindow),
         SurfaceChanged(NodeId, Option<(u32, u32)>),
         SurfaceDestroyed(NodeId, TeardownBarrier),
         Remove(NodeId, TeardownBarrier),
@@ -1533,18 +1534,25 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     }
                     made
                 });
-                let view = views.entry(id).or_insert_with(|| RenderView {
-                    shared,
-                    renderer: None,
-                    prepared: false,
-                    made: Instant::now(),
-                    pixels: (0, 0),
-                    scale: 1.0,
-                    dirty: true,
-                    retry_count: 0,
-                    target: None,
-                    window: None,
-                });
+                let view = match views.entry(id) {
+                    Entry::Occupied(entry) => {
+                        let view = entry.into_mut();
+                        view.shared = shared;
+                        view
+                    }
+                    Entry::Vacant(entry) => entry.insert(RenderView {
+                        shared,
+                        renderer: None,
+                        prepared: false,
+                        made: Instant::now(),
+                        pixels: (0, 0),
+                        scale: 1.0,
+                        dirty: true,
+                        retry_count: 0,
+                        target: None,
+                        window: None,
+                    }),
+                };
                 view.renderer = renderer;
                 view.prepared = false;
                 view.made = Instant::now();
@@ -1616,12 +1624,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 }
                 false
             }
-            Command::SurfaceCreated(id, window, pixels) => {
+            Command::SurfaceCreated(id, window) => {
                 if let Some(view) = views.get_mut(&id) {
                     view.destroy_window(device);
-                    if has_area(pixels) && !has_area(view.pixels) {
-                        view.pixels = pixels;
-                    }
                     view.window = match device.and_then(|d| d.presenter.as_ref()) {
                         Some(BackendPresenter::Vulkan(vk)) => {
                             VulkanWindow::new(vk, window).map(PresenterWindow::Vulkan)
@@ -2286,7 +2291,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             id: NodeId,
             worker: Arc<WorkerShared>,
             dispatcher: std::sync::Weak<Dispatcher>,
-            cached_pixels: Rc<Cell<(u32, u32)>>,
         ) -> Result<Self> {
             let seq = NEXT_SURFACE_SEQ.fetch_add(1, Ordering::Relaxed);
             let name = format!("nsh-gpu-view-{id}-{seq}");
@@ -2306,8 +2310,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
             let created_worker = worker.clone();
             let created_dispatch = dispatcher.clone();
-            let created_pixels = cached_pixels.clone();
-            xcomponent.on_surface_created(move |xc_raw, window_raw| {
+            xcomponent.on_surface_created(move |_, window_raw| {
                 let raw = NonNull::new(window_raw.0).ok_or_else(|| {
                     napi_ohos::Error::from_reason("GPU view native window is null")
                 })?;
@@ -2316,9 +2319,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 // worker's release before returning to ArkUI.
                 let window = unsafe { NativeWindow::retain_from_ptr(raw) }
                     .map_err(|err| napi_ohos::Error::from_reason(err.to_string()))?;
-                let pixels =
-                    surface_size(&xc_raw, window_raw).unwrap_or_else(|| created_pixels.get());
-                created_worker.push(Command::SurfaceCreated(id, window, pixels));
+                created_worker.push(Command::SurfaceCreated(id, window));
                 if let Some(route) = created_dispatch.upgrade() {
                     route.request_frame();
                 }
@@ -2427,7 +2428,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         parent: NativeNode,
         surface: GpuXComponent,
         shared: Arc<Shared>,
-        cached_pixels: Rc<Cell<(u32, u32)>>,
+        cached_pixels: (u32, u32),
         scale: f32,
     }
 
@@ -2435,7 +2436,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         fn wants_frame(&self) -> bool {
             self.shared.due.load(Ordering::Acquire)
                 && !self.shared.hidden.load(Ordering::Acquire)
-                && has_area(self.cached_pixels.get())
+                && has_area(self.cached_pixels)
         }
     }
 
@@ -2491,46 +2492,60 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 return Ok(());
             };
             let worker = self.ensure_worker();
-            let shared = if let Some(existing) = self.views.borrow_mut().get_mut(&id) {
-                existing.owner = Rc::downgrade(owner);
-                existing.shared.due.store(true, Ordering::Release);
-                existing.shared.clone()
-            } else {
-                let cached_pixels = Rc::new(Cell::new((0, 0)));
-                let surface = GpuXComponent::new(
-                    id,
-                    worker.clone(),
-                    self.dispatcher.clone(),
-                    cached_pixels.clone(),
-                )?;
-                owner.promote_direct_paint()?;
-                let index = owner.child_index(0);
-                if let Err(err) = owner
-                    .native
-                    .borrow_mut()
-                    .insert_child(surface.native.clone(), index)
-                {
-                    callback(|| surface.dispose(None));
-                    return Err(err.into());
-                }
-                owner.enable_layout();
-                let shared = Arc::new(Shared::default());
-                shared.due.store(true, Ordering::Release);
-                self.views.borrow_mut().insert(
-                    id,
-                    UiView {
-                        owner: Rc::downgrade(owner),
-                        parent: owner.native.clone(),
-                        surface,
-                        shared: shared.clone(),
-                        cached_pixels,
-                        scale: 0.0,
-                    },
-                );
-                shared
+            let existing_shared = {
+                let mut views = self.views.borrow_mut();
+                views.get_mut(&id).map(|existing| {
+                    existing.owner = Rc::downgrade(owner);
+                    existing.shared.due.store(true, Ordering::Release);
+                    existing.shared.clone()
+                })
             };
+            if let Some(shared) = existing_shared {
+                owner.invalidate_composites();
+                worker.push(Command::Set(id, shared, Some(source)));
+                owner.animator.request_frame();
+                return Ok(());
+            }
+
+            let shared = Arc::new(Shared::default());
+            shared.due.store(true, Ordering::Release);
+            worker.push(Command::Set(id, shared.clone(), Some(source)));
+
+            let surface = match GpuXComponent::new(id, worker.clone(), self.dispatcher.clone()) {
+                Ok(surface) => surface,
+                Err(err) => {
+                    worker.push(Command::Remove(id, TeardownBarrier::default()));
+                    return Err(err);
+                }
+            };
+            if let Err(err) = owner.promote_direct_paint() {
+                callback(|| surface.dispose(None));
+                worker.push(Command::Remove(id, TeardownBarrier::default()));
+                return Err(err);
+            }
+            let index = owner.child_index(0);
+            if let Err(err) = owner
+                .native
+                .borrow_mut()
+                .insert_child(surface.native.clone(), index)
+            {
+                callback(|| surface.dispose(None));
+                worker.push(Command::Remove(id, TeardownBarrier::default()));
+                return Err(err.into());
+            }
+            self.views.borrow_mut().insert(
+                id,
+                UiView {
+                    owner: Rc::downgrade(owner),
+                    parent: owner.native.clone(),
+                    surface,
+                    shared,
+                    cached_pixels: (0, 0),
+                    scale: 0.0,
+                },
+            );
+            owner.enable_layout();
             owner.invalidate_composites();
-            worker.push(Command::Set(id, shared, Some(source)));
             owner.animator.request_frame();
             Ok(())
         }
@@ -2650,10 +2665,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 let frame = node.frame.get();
                 let scale = node.scale.get();
                 let (pixels, effective_scale) = target_pixels(frame.width, frame.height, scale);
-                if view.cached_pixels.get() != pixels
+                if view.cached_pixels != pixels
                     || (view.scale - effective_scale).abs() > f32::EPSILON
                 {
-                    view.cached_pixels.set(pixels);
+                    view.cached_pixels = pixels;
                     view.scale = effective_scale;
                     view.shared.due.store(true, Ordering::Release);
                     size_updates.push((id, pixels, effective_scale));

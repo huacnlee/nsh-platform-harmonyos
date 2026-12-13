@@ -9,6 +9,7 @@ import {
 } from "@kit.AbilityKit";
 import { accessibility } from "@kit.AccessibilityKit";
 import { NodeContent, window } from "@kit.ArkUI";
+import { fileIo as fs } from "@kit.CoreFileKit";
 import { FrameNode } from "@ohos.arkui.node";
 import { UIContext } from "@ohos.arkui.UIContext";
 import deviceInfo from "@ohos.deviceInfo";
@@ -41,6 +42,37 @@ import { createPicker, createSpeech } from "./NshFeatures";
 import { getPlatformProviders } from "../providers/PlatformProviders";
 import { startAbilityForResult } from "./NativeExtensions";
 import { NativeSystem } from "./NativeSystem";
+
+interface HostPastedFileFdEntry {
+  fd?: number;
+}
+
+function closeHostPastedFilesFds(pastedFiles?: string | null): void {
+  if (!pastedFiles) {
+    return;
+  }
+  try {
+    const items = JSON.parse(pastedFiles) as HostPastedFileFdEntry[];
+    if (!Array.isArray(items)) {
+      return;
+    }
+    const seen = new Set<number>();
+    for (const item of items) {
+      if (
+        item &&
+        typeof item.fd === "number" &&
+        Number.isInteger(item.fd) &&
+        item.fd >= 0 &&
+        !seen.has(item.fd)
+      ) {
+        seen.add(item.fd);
+        try {
+          fs.closeSync(item.fd);
+        } catch {}
+      }
+    }
+  } catch {}
+}
 
 interface AvoidRectPayload {
   left: number;
@@ -112,6 +144,7 @@ interface NshNativeModule {
     onCommand: (command: HostCommandPayload) => void,
     tabBar: (context: TabBarContext) => object,
     frames: (callbacks: FrameCallbacks) => (request: FrameRequest) => void,
+    queryWindowDisplayId?: (platformWindowId: number) => number | undefined,
   ): number;
   nshCloseSession(sessionId: number): void;
   nshServiceEvent(sessionId: number, key: number, event: SystemReply): void;
@@ -294,6 +327,7 @@ class ComponentRuntimeContext implements NshRuntimeContext {
   private focusHandler?: (componentId: string) => boolean;
   private uiContextResolver?: (componentId: string) => UIContext | undefined;
   private windowUIContextResolver?: (windowId: number) => UIContext | undefined;
+  private windowDisplayIdResolver?: (platformWindowId: number) => number | undefined;
 
   constructor(ui: UIContext, mod: NshNativeModule) {
     this.ui = ui;
@@ -320,12 +354,20 @@ class ComponentRuntimeContext implements NshRuntimeContext {
     this.windowUIContextResolver = resolver;
   }
 
+  setWindowDisplayIdResolver(resolver?: (platformWindowId: number) => number | undefined): void {
+    this.windowDisplayIdResolver = resolver;
+  }
+
   getUIContextFor(componentId: string): UIContext {
     return this.uiContextResolver?.(componentId) ?? this.ui;
   }
 
   getWindowUIContext(windowId: number): UIContext | undefined {
     return this.windowUIContextResolver?.(windowId);
+  }
+
+  queryWindowDisplayId(platformWindowId: number): number | undefined {
+    return this.windowDisplayIdResolver?.(platformWindowId);
   }
 
   requestFocus(componentId: string): boolean {
@@ -390,11 +432,13 @@ class ComponentRuntimeContext implements NshRuntimeContext {
 
   editorEvent(targetId: number, event: EditorEventPayload): EditorReceipt {
     if (!this.active) {
+      closeHostPastedFilesFds(event.pastedFiles);
       return { accepted: false, count: 0 };
     }
     try {
       return this.mod.nshEditorEvent(targetId, event);
     } catch {
+      closeHostPastedFilesFds(event.pastedFiles);
       return { accepted: false, count: 0 };
     }
   }
@@ -430,8 +474,8 @@ class ComponentRuntimeContext implements NshRuntimeContext {
         inserted,
         normalizePaste,
       );
-    } catch {
-      return { text: current, clipped: "", caret: start, changed: false };
+    } catch (err) {
+      throw err instanceof Error ? err : new Error(String(err));
     }
   }
 
@@ -445,8 +489,8 @@ class ComponentRuntimeContext implements NshRuntimeContext {
     }
     try {
       return this.mod.nshEditorPlanReplace(targetId, previous, candidate);
-    } catch {
-      return { text: previous, clipped: "", caret: previous.length, changed: false };
+    } catch (err) {
+      throw err instanceof Error ? err : new Error(String(err));
     }
   }
 
@@ -829,13 +873,19 @@ class HostSession {
       },
       (callbacks: FrameCallbacks): ((request: FrameRequest) => void) =>
         createFrameSource(uiContext, callbacks),
+      (platformWindowId: number): number | undefined =>
+        this.queryWindowDisplayId(platformWindowId),
     );
 
     let system: NativeSystem | null = null;
     try {
-      system = new NativeSystem(uiContext, abilityContext, (key: number, event: object): void =>
-        this.mod.nshServiceEvent(this.sessionId, key, event),
-      );
+      system = new NativeSystem(uiContext, abilityContext, (key: number, event: SystemReply): void => {
+        if (this.closed) {
+          closeHostPastedFilesFds(event.pastedFiles);
+          return;
+        }
+        this.mod.nshServiceEvent(this.sessionId, key, event);
+      });
       this.system = system;
       this.speech = createSpeech(abilityContext);
       this.picker = createPicker();
@@ -881,6 +931,10 @@ class HostSession {
         );
         this.runtimeContext.setWindowUIContextResolver((windowId: number): UIContext | undefined =>
           this.desktop?.getSubWindowUIContext(windowId),
+        );
+        this.runtimeContext.setWindowDisplayIdResolver(
+          (platformWindowId: number): number | undefined =>
+            this.queryWindowDisplayId(platformWindowId),
         );
         try {
           abilityContext.eventHub.on("nsh.secondInstance", this.onSecondInstance);
@@ -1207,6 +1261,24 @@ class HostSession {
         creases,
       );
     } catch {}
+  }
+
+  private queryWindowDisplayId(platformWindowId: number): number | undefined {
+    if (this.closed) {
+      return undefined;
+    }
+    if (this.desktop !== undefined) {
+      return this.desktop.queryWindowDisplayId(platformWindowId);
+    }
+    if (platformWindowId === 0 || platformWindowId === this.windowId) {
+      try {
+        const id = this.mainWindow.getWindowProperties().displayId;
+        if (id !== undefined && Number.isFinite(id) && id >= 0) {
+          return Math.trunc(id);
+        }
+      } catch {}
+    }
+    return undefined;
   }
 
   private bundleName(): string {

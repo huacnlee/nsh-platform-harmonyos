@@ -2147,6 +2147,16 @@ fn blur_desktop_focus_on_empty_press(root: &Rc<Node>, x: f32, y: f32) -> Result<
         return Ok(());
     }
     let focused_input = focused.kind == nsh_core::ViewKind::Input;
+    let focused_composing = focused_input
+        && (focused
+            .input
+            .borrow()
+            .as_ref()
+            .is_some_and(|input| input.is_composing())
+            || root
+                .dispatcher
+                .upgrade()
+                .is_some_and(|route| route.keyboard.lock().unwrap().composing));
     let Some(mut cur) = crate::input::touch::hit(root, (x, y), &nsh_core::Matrix::IDENTITY)? else {
         return Ok(());
     };
@@ -2159,31 +2169,25 @@ fn blur_desktop_focus_on_empty_press(root: &Rc<Node>, x: f32, y: f32) -> Result<
         {
             return Ok(());
         }
-        if focused_input {
-            // A press outside a field ends its editing on desktop so a list's keys reach the list,
-            // except presses that start a text selection or target a `focusable: false` control.
-            if starts_selection
-                || cur.interaction.selectable_view()
-                || cur.interaction.props.borrow().focusable == Some(false)
-            {
-                return Ok(());
-            }
-        } else {
-            if cur.interaction.wrapper_key_focusable(&cur) {
-                return Ok(());
-            }
-            let mask = cur.interaction.mask();
-            if [
-                EventKind::Press,
-                EventKind::PressDown,
-                EventKind::LongPress,
-                EventKind::Touch,
-            ]
-            .into_iter()
-            .any(|event| mask.contains(event) || cur.text_listens(event))
-            {
-                return Ok(());
-            }
+        let mask = cur.interaction.mask();
+        let hits_pressable = [
+            EventKind::Press,
+            EventKind::PressDown,
+            EventKind::LongPress,
+            EventKind::Touch,
+        ]
+        .into_iter()
+        .any(|event| mask.contains(event) || cur.text_listens(event));
+        if crate::input::intercept::desktop_press_preserves_focus(
+            focused_input,
+            focused_composing,
+            starts_selection,
+            cur.interaction.selectable_view(),
+            cur.interaction.props.borrow().focusable,
+            cur.interaction.wrapper_key_focusable(&cur),
+            hits_pressable,
+        ) {
+            return Ok(());
         }
         if cur.id == root.id {
             break;
