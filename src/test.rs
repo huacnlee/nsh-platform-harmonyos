@@ -20,11 +20,54 @@ use std::{
 
 use crate::paths::join_all;
 
+pub(crate) const UINPUT_DISPLAY_ENV: &str = "NSH_HARMONYOS_UINPUT_DISPLAY";
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UinputDisplayMode {
+    /// Omit `-D` on single-display devices; on multi-display devices, pass `-D <displayId>`
+    /// when `uinput` supports it and fail loudly if a secondary display requires `-D` on an
+    /// older `uinput`.
+    #[default]
+    Auto,
+    /// Always pass `-D <displayId>` to `uinput`.
+    Always,
+    /// Never pass `-D <displayId>` to `uinput`.
+    Never,
+}
+
+impl UinputDisplayMode {
+    pub(crate) fn parse(raw: &str) -> anyhow::Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "always" => Ok(Self::Always),
+            "never" => Ok(Self::Never),
+            other => bail!("--uinput-display is auto, always or never, not {other:?}"),
+        }
+    }
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Options {
     pub(crate) filter: Option<String>,
     pub(crate) trace: bool,
     pub(crate) junit: Option<PathBuf>,
+    pub(crate) uinput_display: Option<UinputDisplayMode>,
+}
+
+impl Options {
+    pub(crate) fn resolve_uinput_display_mode(
+        &self,
+        env_value: Option<&str>,
+    ) -> anyhow::Result<UinputDisplayMode> {
+        if let Some(mode) = self.uinput_display {
+            return Ok(mode);
+        }
+        match env_value.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => UinputDisplayMode::parse(raw)
+                .with_context(|| format!("invalid {UINPUT_DISPLAY_ENV} value {raw:?}")),
+            None => Ok(UinputDisplayMode::Auto),
+        }
+    }
 }
 
 pub(crate) struct Runner<'a> {
@@ -65,11 +108,17 @@ impl<'a> Runner<'a> {
         let hdc = deveco
             .hdc()
             .context("hdc was not found in PATH or the SDK")?;
+        let env_uinput_display = std::env::var(UINPUT_DISPLAY_ENV).ok();
+        let uinput_display_mode = self
+            .options
+            .test
+            .resolve_uinput_display_mode(env_uinput_display.as_deref())?;
         let device = device::Device::discover(
             hdc,
             self.options.device.as_deref(),
             self.plan.work.join("artifacts"),
             cancelled.clone(),
+            uinput_display_mode,
         )?;
         let project = join_all(&self.plan.app, [".nsh", "harmonyos", "project"]);
         let release = self.options.release.unwrap_or(false);
@@ -255,6 +304,38 @@ mod tests {
             Plan::read(&test_file).unwrap().app,
             root.canonicalize().unwrap()
         );
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn uinput_display_mode_prefers_cli_over_env_and_validates_values() {
+        let mut opts = Options::default();
+        assert_eq!(
+            opts.resolve_uinput_display_mode(None).unwrap(),
+            UinputDisplayMode::Auto
+        );
+        assert_eq!(
+            opts.resolve_uinput_display_mode(Some("   ")).unwrap(),
+            UinputDisplayMode::Auto
+        );
+        assert_eq!(
+            opts.resolve_uinput_display_mode(Some("never")).unwrap(),
+            UinputDisplayMode::Never
+        );
+        assert_eq!(
+            opts.resolve_uinput_display_mode(Some("ALWAYS")).unwrap(),
+            UinputDisplayMode::Always
+        );
+        assert!(opts.resolve_uinput_display_mode(Some("invalid")).is_err());
+
+        opts.uinput_display = Some(UinputDisplayMode::Always);
+        assert_eq!(
+            opts.resolve_uinput_display_mode(Some("never")).unwrap(),
+            UinputDisplayMode::Always
+        );
+        assert_eq!(
+            opts.resolve_uinput_display_mode(Some("invalid")).unwrap(),
+            UinputDisplayMode::Always
+        );
     }
 }

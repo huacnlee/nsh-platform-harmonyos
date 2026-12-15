@@ -77,7 +77,10 @@ nsh test examples/testing --target harmonyos --device <ID> --junit .nsh/results.
 ```
 
 The same `*.test.tsx` / `*.test.ts` files importing `nsh/test` run on the device.
-`--filter NAME` selects test names; `--trace` prints mount batches. A test file or
+`--filter NAME` selects test names; `--trace` prints mount batches; `--uinput-display auto|always|never`
+(or `NSH_HARMONYOS_UINPUT_DISPLAY`) controls whether `uinput -D <displayId>` is passed (defaults to
+`auto`, omitting `-D` on single-display devices and probing device `uinput` support on multi-display
+devices). A test file or
 directory may be selected, including nested test directories. Given an app's
 entry, steps are read from standard input, with `app` and `expect` available.
 

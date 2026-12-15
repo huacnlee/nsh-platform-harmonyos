@@ -72,7 +72,9 @@ nsh test examples/testing --target harmonyos --device <ID> --junit .nsh/results.
 ```
 
 直接复用导入 `nsh/test` 的 `*.test.tsx` / `*.test.ts` 用例。可以指定文件或目录，
-`--filter NAME` 按名称筛选，`--trace` 输出挂载批次。指定应用入口时，从标准输入读取步骤，
+`--filter NAME` 按名称筛选，`--trace` 输出挂载批次，`--uinput-display auto|always|never`
+（或环境变量 `NSH_HARMONYOS_UINPUT_DISPLAY`）控制是否向 `uinput` 传递 `-D <displayId>`
+（默认 `auto`：单屏省略 `-D`，多屏自动探测设备能力）。指定应用入口时，从标准输入读取步骤，
 可直接使用 `app` 和 `expect`。
 
 CLI 构建启用 `dev` 特性的独立测试宿主，包名为 `<app-id>.nshtest`，每次运行安装一次。

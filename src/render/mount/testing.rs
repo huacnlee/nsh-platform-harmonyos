@@ -14,6 +14,8 @@ struct WindowSnapshotWire {
     logical: [f32; 2],
     display_id: Option<u64>,
     desktop: bool,
+    display_count: usize,
+    primary_display_id: Option<u64>,
 }
 
 impl Mounter {
@@ -601,12 +603,17 @@ impl Mounter {
             return Ok(None);
         };
         let desktop = self.platform.get().os.is_desktop();
-        let display_id = self.test_window_display_id_checked(window, desktop)?;
+        let (display_count, primary_display_id) =
+            crate::services::desktop::native_display_topology();
+        let require_display_id = desktop && display_count != 1;
+        let display_id = self.test_window_display_id_checked(window, require_display_id)?;
         Ok(Some(WindowSnapshotWire {
             pixels,
             logical,
             display_id,
             desktop,
+            display_count,
+            primary_display_id,
         }))
     }
 

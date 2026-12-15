@@ -1,5 +1,6 @@
 //! Device ownership, bounded hdc commands and temporary remote artifacts.
 
+use super::UinputDisplayMode;
 use anyhow::{Context, bail};
 use std::{
     collections::BTreeSet,
@@ -19,10 +20,37 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct DisplayTarget {
+    pub(super) display_id: Option<u64>,
+    pub(super) display_count: usize,
+    pub(super) primary_display_id: Option<u64>,
+}
+
+impl DisplayTarget {
+    pub(super) fn is_secondary_display(self) -> bool {
+        if self.display_count == 1 {
+            return false;
+        }
+        match (self.display_id, self.primary_display_id) {
+            (Some(did), Some(primary)) => did != primary,
+            (Some(did), None) => did != 0,
+            (None, _) => false,
+        }
+    }
+
+    pub(super) fn is_multi_display(self) -> bool {
+        self.display_count > 1 || self.is_secondary_display()
+    }
+}
+
 pub(super) struct Device {
     hdc: PathBuf,
     serial: String,
     desktop: bool,
+    uinput_display_mode: UinputDisplayMode,
+    uinput_supports_display: bool,
+    screencap_supports_display: bool,
     _lock: File,
     pub(super) cancelled: Arc<AtomicBool>,
     artifacts: PathBuf,
@@ -36,6 +64,7 @@ impl Device {
         serial: Option<&str>,
         artifacts: PathBuf,
         cancelled: Arc<AtomicBool>,
+        uinput_display_mode: UinputDisplayMode,
     ) -> anyhow::Result<Arc<Self>> {
         let mut command = Command::new(&hdc);
         command.args(["list", "targets"]);
@@ -76,6 +105,9 @@ impl Device {
             hdc,
             serial,
             desktop: false,
+            uinput_display_mode,
+            uinput_supports_display: false,
+            screencap_supports_display: false,
             _lock: lock,
             cancelled,
             artifacts,
@@ -87,9 +119,50 @@ impl Device {
             .shell(&["param", "get", "const.product.devicetype"])
             .ok()
             .is_some_and(|value| is_desktop_devicetype(&value));
+        device.uinput_supports_display = match uinput_display_mode {
+            UinputDisplayMode::Auto => device.probe_uinput_display_support(),
+            UinputDisplayMode::Always => true,
+            UinputDisplayMode::Never => false,
+        };
+        device.screencap_supports_display = device
+            .shell(&["uitest", "help"])
+            .ok()
+            .is_some_and(|help| uitest_help_supports_screencap_display(&help));
         let device = Arc::new(device);
         println!("• testing on hdc device {}", device.serial);
         Ok(device)
+    }
+
+    fn probe_uinput_display_support(&self) -> bool {
+        if let Ok(help) = self.shell(&["uinput", "--help"])
+            && uinput_help_supports_display(&help)
+        {
+            return true;
+        }
+        self.shell(&["uinput", "-D", "0", "--help"])
+            .ok()
+            .is_some_and(|output| uinput_probe_accepted(&output))
+    }
+
+    pub(super) fn resolve_uinput_display(
+        &self,
+        desktop: bool,
+        target: DisplayTarget,
+    ) -> Result<Option<u64>, String> {
+        resolve_uinput_display_flag(
+            self.uinput_display_mode,
+            self.uinput_supports_display,
+            desktop,
+            target,
+        )
+    }
+
+    pub(super) fn resolve_screencap_display(
+        &self,
+        desktop: bool,
+        target: DisplayTarget,
+    ) -> Result<Option<u64>, String> {
+        resolve_screencap_display_flag(self.screencap_supports_display, desktop, target)
     }
 
     pub(super) fn is_desktop(&self) -> bool {
@@ -138,23 +211,15 @@ impl Device {
         let _ = self.shell_inner(&["aa", "force-stop", bundle], false);
     }
 
-    pub(super) fn release_touch(&self, display_id: Option<u64>, x: i32, y: i32) {
-        let (xs, ys) = (x.to_string(), y.to_string());
-        let did_str;
-        let mut args: Vec<&str> = vec!["uinput"];
-        if self.desktop
-            && let Some(did) = display_id
-        {
-            did_str = did.to_string();
-            args.push("-D");
-            args.push(&did_str);
-        }
-        args.extend_from_slice(&["-T", "-u", &xs, &ys]);
-        let _ = self.shell_inner(&args, false);
+    pub(super) fn release_touch(&self, uinput_display_id: Option<u64>, x: i32, y: i32) {
+        let args = release_touch_uinput_args(uinput_display_id, x, y);
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let _ = self.shell_inner(&arg_refs, false);
     }
 
-    pub(super) fn set_held_mouse(&self, display_id: Option<u64>, x: i32, y: i32) {
-        *self.held_mouse.lock().unwrap_or_else(|e| e.into_inner()) = Some((display_id, x, y));
+    pub(super) fn set_held_mouse(&self, uinput_display_id: Option<u64>, x: i32, y: i32) {
+        *self.held_mouse.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((uinput_display_id, x, y));
     }
 
     pub(super) fn clear_held_mouse(&self) {
@@ -163,11 +228,11 @@ impl Device {
 
     pub(super) fn release_mouse_checked(
         &self,
-        display_id: Option<u64>,
+        uinput_display_id: Option<u64>,
         x: i32,
         y: i32,
     ) -> anyhow::Result<()> {
-        let args = release_mouse_uinput_args(self.desktop.then_some(display_id).flatten(), x, y);
+        let args = release_mouse_uinput_args(uinput_display_id, x, y);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         self.shell_inner(&arg_refs, false)?;
         self.clear_held_mouse();
@@ -274,6 +339,21 @@ impl Drop for Device {
     fn drop(&mut self) {
         self.release_held_mouse();
     }
+}
+
+fn release_touch_uinput_args(display_id: Option<u64>, x: i32, y: i32) -> Vec<String> {
+    let mut args = vec!["uinput".to_owned()];
+    if let Some(did) = display_id {
+        args.push("-D".to_owned());
+        args.push(did.to_string());
+    }
+    args.extend([
+        "-T".to_owned(),
+        "-u".to_owned(),
+        x.to_string(),
+        y.to_string(),
+    ]);
+    args
 }
 
 fn release_mouse_uinput_args(display_id: Option<u64>, x: i32, y: i32) -> Vec<String> {
@@ -414,6 +494,128 @@ fn is_desktop_devicetype(value: &str) -> bool {
     )
 }
 
+pub(super) fn resolve_uinput_display_flag(
+    mode: UinputDisplayMode,
+    uinput_supports_display: bool,
+    desktop: bool,
+    target: DisplayTarget,
+) -> Result<Option<u64>, String> {
+    match mode {
+        UinputDisplayMode::Never => Ok(None),
+        UinputDisplayMode::Always => {
+            let did = target.display_id.or_else(|| {
+                (target.display_count == 1)
+                    .then_some(target.primary_display_id)
+                    .flatten()
+            });
+            did.map(Some).ok_or_else(|| {
+                "cannot pass -D to uinput: test window display ID is unresolved".to_owned()
+            })
+        }
+        UinputDisplayMode::Auto => {
+            if target.display_count == 1 {
+                return Ok(None);
+            }
+            if target.is_multi_display() {
+                let Some(did) = target.display_id else {
+                    return Err(
+                        "test window display ID is unresolved on a multi-display device".into(),
+                    );
+                };
+                if uinput_supports_display {
+                    return Ok(Some(did));
+                }
+                if target.is_secondary_display() {
+                    return Err(format!(
+                        "target window is on secondary display {did}, but this device's `uinput` does not support `-D`; move the window to the primary display or override with `--uinput-display always|never`"
+                    ));
+                }
+                return Ok(None);
+            }
+            if desktop {
+                let Some(did) = target.display_id else {
+                    return Err("desktop test window display ID is unresolved".into());
+                };
+                return Ok(uinput_supports_display.then_some(did));
+            }
+            Ok(None)
+        }
+    }
+}
+
+pub(super) fn resolve_screencap_display_flag(
+    screencap_supports_display: bool,
+    desktop: bool,
+    target: DisplayTarget,
+) -> Result<Option<u64>, String> {
+    if target.display_count == 1 {
+        return Ok(None);
+    }
+    if target.is_multi_display() {
+        let Some(did) = target.display_id else {
+            return Err("test window display ID is unresolved on a multi-display device".into());
+        };
+        if screencap_supports_display {
+            return Ok(Some(did));
+        }
+        if target.is_secondary_display() {
+            return Err(format!(
+                "target window is on secondary display {did}, but this device's `uitest screenCap` does not support `-d`"
+            ));
+        }
+        return Ok(None);
+    }
+    if desktop {
+        let Some(did) = target.display_id else {
+            return Err("desktop test window display ID is unresolved".into());
+        };
+        return Ok(screencap_supports_display.then_some(did));
+    }
+    Ok(None)
+}
+
+fn uinput_help_supports_display(help: &str) -> bool {
+    help.lines().any(|line| {
+        line.split(|c: char| c.is_whitespace() || c == ',' || c == '|')
+            .any(|token| token == "-D" || token == "--display")
+    })
+}
+
+fn uinput_probe_accepted(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("usage:")
+        && !lower.contains("unrecognized")
+        && !lower.contains("invalid option")
+        && !lower.contains("invalid command")
+        && !lower.contains("invalid display")
+}
+
+fn uitest_help_supports_screencap_display(help: &str) -> bool {
+    let mut in_screencap = false;
+    for line in help.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !line.starts_with(char::is_whitespace) {
+            in_screencap = line
+                .split_whitespace()
+                .next()
+                .is_some_and(|cmd| cmd.eq_ignore_ascii_case("screenCap"));
+            continue;
+        }
+        if in_screencap
+            && trimmed
+                .split(|c: char| c.is_whitespace() || c == ',' || c == '|')
+                .next()
+                == Some("-d")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn failed(output: &str) -> bool {
     let lower = output.to_ascii_lowercase();
     let markers = [
@@ -427,6 +629,7 @@ fn failed(output: &str) -> bool {
         "unrecognized option",
         "uinput: unrecognized option",
         "uinput: invalid option",
+        "invalid displayid",
         "connect server failed",
     ];
     lower.lines().any(|line| {
@@ -509,7 +712,7 @@ mod tests {
         );
     }
     #[test]
-    fn release_mouse_args_include_display_flag_when_present() {
+    fn release_args_include_display_flag_only_when_resolved() {
         assert_eq!(
             release_mouse_uinput_args(Some(2), 150, 240),
             [
@@ -523,5 +726,175 @@ mod tests {
                 "uinput", "-M", "-m", "10", "20", "10", "20", "1", "--trace", "-u", "0"
             ]
         );
+        assert_eq!(
+            release_touch_uinput_args(Some(2), 30, 40),
+            ["uinput", "-D", "2", "-T", "-u", "30", "40"]
+        );
+        assert_eq!(
+            release_touch_uinput_args(None, 30, 40),
+            ["uinput", "-T", "-u", "30", "40"]
+        );
+    }
+    #[test]
+    fn probes_uinput_and_uitest_display_capabilities() {
+        let ohos7_uinput = "\
+Usage: uinput <option> <command> <arg>...
+The option are:
+-K  --keyboard
+-M  --mouse
+-T  --touch";
+        let master_uinput = "\
+Usage: uinput <option> <command> <arg>...
+-D <displayId>  --display <displayId>  -inject event to target display (optional, before device option)
+example: uinput -D 0 -M -m 100 200";
+        assert!(!uinput_help_supports_display(ohos7_uinput));
+        assert!(uinput_help_supports_display(master_uinput));
+        assert!(uinput_probe_accepted(ohos7_uinput));
+        assert!(!uinput_probe_accepted(
+            "uinput: unrecognized option: D\nUsage: uinput <option>"
+        ));
+        assert!(!uinput_probe_accepted("invalid displayId\n"));
+        assert!(failed("invalid displayId\n"));
+
+        let ohos50_uitest = "\
+usage: uitest <command> [options]
+screenCap                                                                        capture the current screen
+  -p                                                                                               savepath
+dumpLayout                                                               get the current layout information
+  -p                                                                                               savepath
+  -d <displayId>                                                         specifies the locate screen";
+        let ohos51_uitest = "\
+usage: uitest <command> [options]
+screenCap                                                                        capture the current screen
+  -p <savePath>                                                                      specifies the savePath
+  -d <displayId>                                                                       specifies the screen
+dumpLayout                                                               get the current layout information";
+        assert!(!uitest_help_supports_screencap_display(ohos50_uitest));
+        assert!(uitest_help_supports_screencap_display(ohos51_uitest));
+    }
+    #[test]
+    fn resolves_uinput_and_screencap_display_flags_by_mode_capability_and_topology() {
+        let single_pc = DisplayTarget {
+            display_id: Some(0),
+            display_count: 1,
+            primary_display_id: Some(0),
+        };
+        let dual_primary = DisplayTarget {
+            display_id: Some(0),
+            display_count: 2,
+            primary_display_id: Some(0),
+        };
+        let dual_secondary = DisplayTarget {
+            display_id: Some(11),
+            display_count: 2,
+            primary_display_id: Some(0),
+        };
+        let dual_unresolved = DisplayTarget {
+            display_id: None,
+            display_count: 2,
+            primary_display_id: Some(0),
+        };
+        let unknown_primary = DisplayTarget {
+            display_id: Some(0),
+            display_count: 0,
+            primary_display_id: None,
+        };
+        let unknown_secondary = DisplayTarget {
+            display_id: Some(11),
+            display_count: 0,
+            primary_display_id: None,
+        };
+
+        // Auto omits -D on single-display devices regardless of OS or uinput capability.
+        assert_eq!(
+            resolve_uinput_display_flag(UinputDisplayMode::Auto, true, true, single_pc),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_uinput_display_flag(UinputDisplayMode::Auto, false, true, single_pc),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_uinput_display_flag(UinputDisplayMode::Auto, false, false, single_pc),
+            Ok(None)
+        );
+
+        // Multi-display HarmonyOS PC (uinput supports -D): emits -D for both primary and secondary.
+        assert_eq!(
+            resolve_uinput_display_flag(UinputDisplayMode::Auto, true, true, dual_primary),
+            Ok(Some(0))
+        );
+        assert_eq!(
+            resolve_uinput_display_flag(UinputDisplayMode::Auto, true, true, dual_secondary),
+            Ok(Some(11))
+        );
+        assert!(
+            resolve_uinput_display_flag(UinputDisplayMode::Auto, true, true, dual_unresolved)
+                .is_err()
+        );
+
+        // Multi-display OHOS PC (uinput lacks -D): primary omits -D; secondary fails loudly.
+        assert_eq!(
+            resolve_uinput_display_flag(UinputDisplayMode::Auto, false, true, dual_primary),
+            Ok(None)
+        );
+        let err = resolve_uinput_display_flag(UinputDisplayMode::Auto, false, true, dual_secondary)
+            .unwrap_err();
+        assert!(err.contains("secondary display 11") && err.contains("--uinput-display"));
+        assert!(
+            resolve_uinput_display_flag(UinputDisplayMode::Auto, false, true, dual_unresolved)
+                .is_err()
+        );
+
+        // Unknown topology (display_count == 0): respects capability on desktop and secondary display.
+        assert_eq!(
+            resolve_uinput_display_flag(UinputDisplayMode::Auto, true, true, unknown_primary),
+            Ok(Some(0))
+        );
+        assert_eq!(
+            resolve_uinput_display_flag(UinputDisplayMode::Auto, false, true, unknown_primary),
+            Ok(None)
+        );
+        assert!(
+            resolve_uinput_display_flag(UinputDisplayMode::Auto, false, true, unknown_secondary)
+                .is_err()
+        );
+
+        // Explicit external overrides Always / Never.
+        assert_eq!(
+            resolve_uinput_display_flag(UinputDisplayMode::Always, false, true, single_pc),
+            Ok(Some(0))
+        );
+        assert!(
+            resolve_uinput_display_flag(UinputDisplayMode::Always, true, true, dual_unresolved)
+                .is_err()
+        );
+        assert_eq!(
+            resolve_uinput_display_flag(UinputDisplayMode::Never, true, true, dual_secondary),
+            Ok(None)
+        );
+
+        // uitest screenCap -d omits on single display, uses -d on multi-display when supported.
+        assert_eq!(
+            resolve_screencap_display_flag(false, false, single_pc),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_screencap_display_flag(true, true, single_pc),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_screencap_display_flag(true, true, dual_primary),
+            Ok(Some(0))
+        );
+        assert_eq!(
+            resolve_screencap_display_flag(true, true, dual_secondary),
+            Ok(Some(11))
+        );
+        assert_eq!(
+            resolve_screencap_display_flag(false, true, dual_primary),
+            Ok(None)
+        );
+        assert!(resolve_screencap_display_flag(false, true, dual_secondary).is_err());
     }
 }

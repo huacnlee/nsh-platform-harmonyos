@@ -1,6 +1,6 @@
 //! The real device's input, and conversion from surface points to screen pixels.
 
-use super::device::Device;
+use super::device::{Device, DisplayTarget};
 use nsh_core::{
     NodeId,
     geometry::{Bounds, Point, Points, Size},
@@ -38,6 +38,8 @@ struct Geometry {
     logical: [f32; 2],
     scale: f32,
     display_id: Option<u64>,
+    display_count: usize,
+    primary_display_id: Option<u64>,
 }
 
 impl Geometry {
@@ -66,12 +68,29 @@ impl Geometry {
             logical,
             scale,
             display_id: None,
+            display_count: 0,
+            primary_display_id: None,
         })
     }
 
-    fn with_display(mut self, display_id: Option<u64>) -> Self {
+    fn with_display(
+        mut self,
+        display_id: Option<u64>,
+        display_count: usize,
+        primary_display_id: Option<u64>,
+    ) -> Self {
         self.display_id = display_id;
+        self.display_count = display_count;
+        self.primary_display_id = primary_display_id;
         self
+    }
+
+    fn display_target(self) -> DisplayTarget {
+        DisplayTarget {
+            display_id: self.display_id,
+            display_count: self.display_count,
+            primary_display_id: self.primary_display_id,
+        }
     }
 
     fn point(self, point: Point<Points>) -> (i32, i32) {
@@ -88,6 +107,10 @@ struct WindowSnapshotWire {
     logical: [f32; 2],
     display_id: Option<u64>,
     desktop: bool,
+    #[serde(default)]
+    display_count: usize,
+    #[serde(default)]
+    primary_display_id: Option<u64>,
 }
 
 fn parse_window_snapshot(
@@ -101,35 +124,31 @@ fn parse_window_snapshot(
             "target test window is not laid out on screen".to_owned()
         }
     })?;
-    if snapshot.desktop && snapshot.display_id.is_none() {
+    if snapshot.desktop && snapshot.display_count != 1 && snapshot.display_id.is_none() {
         return Err("desktop test window display ID is unresolved".into());
     }
     Ok((
-        Geometry::from_surface(snapshot.pixels, snapshot.logical)?
-            .with_display(snapshot.display_id),
+        Geometry::from_surface(snapshot.pixels, snapshot.logical)?.with_display(
+            snapshot.display_id,
+            snapshot.display_count,
+            snapshot.primary_display_id,
+        ),
         snapshot.desktop,
     ))
 }
 
-fn build_uinput_display_args(
-    desktop: bool,
-    display_id: Option<u64>,
-    tail: &[&str],
-) -> Result<Vec<String>, String> {
-    if desktop && display_id.is_none() {
-        return Err("desktop test window display ID is unresolved".into());
-    }
+fn build_uinput_args(uinput_display: Option<u64>, tail: &[&str]) -> Vec<String> {
     let mut args = Vec::with_capacity(tail.len() + 3);
     args.push("uinput".to_owned());
-    if desktop && let Some(did) = display_id {
+    if let Some(did) = uinput_display {
         args.push("-D".to_owned());
         args.push(did.to_string());
     }
     args.extend(tail.iter().map(|s| (*s).to_owned()));
-    Ok(args)
+    args
 }
 
-type HeldDrag = (Option<u64>, i32, i32);
+type HeldDrag = (DisplayTarget, Option<u64>, i32, i32);
 
 #[derive(Clone)]
 pub(super) struct HdcNative {
@@ -234,10 +253,11 @@ impl HdcNative {
     }
 
     fn crop_screen(&self, geometry: Geometry) -> Result<Vec<u8>, String> {
-        if self.is_desktop_mode()? && geometry.display_id.is_none() {
-            return Err("desktop test window display ID is unresolved".into());
-        }
-        let bytes = if let Some(did) = geometry.display_id {
+        let desktop = self.is_desktop_mode()?;
+        let screencap_display = self
+            .device
+            .resolve_screencap_display(desktop, geometry.display_target())?;
+        let bytes = if let Some(did) = screencap_display {
             let did_str = did.to_string();
             self.device
                 .artifact("png", &["uitest", "screenCap", "-d", &did_str])
@@ -313,7 +333,7 @@ impl HdcNative {
                 .unwrap_or_else(|e| e.into_inner())
             && cached_win == target
             && at.elapsed() < GEOMETRY_CACHE_TTL
-            && (!desktop || geom.display_id.is_some())
+            && (!desktop || geom.display_count == 1 || geom.display_id.is_some())
         {
             return Ok(geom);
         }
@@ -351,16 +371,34 @@ impl HdcNative {
             .map_err(|e| format!("{e:#}"))
     }
 
-    fn uinput_display(&self, display_id: Option<u64>, tail: &[&str]) -> Result<(), String> {
-        let args = build_uinput_display_args(self.is_desktop_mode()?, display_id, tail)?;
+    fn resolve_uinput_display(&self, target: DisplayTarget) -> Result<Option<u64>, String> {
+        self.device
+            .resolve_uinput_display(self.is_desktop_mode()?, target)
+    }
+
+    fn run_uinput(&self, uinput_display: Option<u64>, tail: &[&str]) -> Result<(), String> {
+        let args = build_uinput_args(uinput_display, tail);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         self.shell(&arg_refs)
     }
 
-    fn recover_failed_drag(&self, err: String, display_id: Option<u64>, x: i32, y: i32) -> String {
-        *self.held_drag.lock().unwrap_or_else(|e| e.into_inner()) = Some((display_id, x, y));
-        self.device.set_held_mouse(display_id, x, y);
-        match self.device.release_mouse_checked(display_id, x, y) {
+    fn uinput_display(&self, target: DisplayTarget, tail: &[&str]) -> Result<(), String> {
+        let uinput_display = self.resolve_uinput_display(target)?;
+        self.run_uinput(uinput_display, tail)
+    }
+
+    fn recover_failed_drag(
+        &self,
+        err: String,
+        target: DisplayTarget,
+        uinput_display: Option<u64>,
+        x: i32,
+        y: i32,
+    ) -> String {
+        *self.held_drag.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((target, uinput_display, x, y));
+        self.device.set_held_mouse(uinput_display, x, y);
+        match self.device.release_mouse_checked(uinput_display, x, y) {
             Ok(()) => {
                 *self.held_drag.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 err
@@ -420,13 +458,13 @@ impl HdcNative {
             let (x, y) = geometry.point(at);
             let (xs, ys) = (x.to_string(), y.to_string());
             self.uinput_display(
-                geometry.display_id,
+                geometry.display_target(),
                 &["-M", "-m", &xs, &ys, &xs, &ys, "10", "--trace", "-c", "0"],
             )
         } else {
             let (x, y) = geometry.point(at);
             self.uinput_display(
-                geometry.display_id,
+                geometry.display_target(),
                 &["-T", "-c", &x.to_string(), &y.to_string()],
             )
         };
@@ -594,29 +632,31 @@ impl Native for HdcNative {
         let (sx, sy) = clamp_pt(from);
         let (ex, ey) = clamp_pt(to);
         let (sxs, sys) = (sx.to_string(), sy.to_string());
+        let display_target = geometry.display_target();
+        let uinput_display = self.resolve_uinput_display(display_target)?;
         // Record held drag state BEFORE running `uinput ... -d 0` so a failure or
         // timeout mid-command still triggers display-aware emergency release.
         *self.held_drag.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some((geometry.display_id, sx, sy));
-        self.device.set_held_mouse(geometry.display_id, sx, sy);
+            Some((display_target, uinput_display, sx, sy));
+        self.device.set_held_mouse(uinput_display, sx, sy);
         // Use mouse button 0 + `--trace` (absolute screen coordinates; 2-arg `-m`
         // is a relative delta) so the pointer stays pressed across invocations
         // until `drop_at` releases button 0 (`uinput -T -m` always lifts).
-        if let Err(err) = self.uinput_display(
-            geometry.display_id,
+        if let Err(err) = self.run_uinput(
+            uinput_display,
             &[
                 "-M", "-m", &sxs, &sys, &sxs, &sys, "10", "--trace", "-d", "0",
             ],
         ) {
-            return Err(self.recover_failed_drag(err, geometry.display_id, sx, sy));
+            return Err(self.recover_failed_drag(err, display_target, uinput_display, sx, sy));
         }
         std::thread::sleep(options.hold.unwrap_or(nsh_testing::agent::LANDING));
         if (ex, ey) != (sx, sy) {
             *self.held_drag.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((geometry.display_id, ex, ey));
-            self.device.set_held_mouse(geometry.display_id, ex, ey);
-            if let Err(err) = self.uinput_display(
-                geometry.display_id,
+                Some((display_target, uinput_display, ex, ey));
+            self.device.set_held_mouse(uinput_display, ex, ey);
+            if let Err(err) = self.run_uinput(
+                uinput_display,
                 &[
                     "-M",
                     "-m",
@@ -628,7 +668,7 @@ impl Native for HdcNative {
                     "--trace",
                 ],
             ) {
-                return Err(self.recover_failed_drag(err, geometry.display_id, ex, ey));
+                return Err(self.recover_failed_drag(err, display_target, uinput_display, ex, ey));
             }
         }
         Ok(())
@@ -636,7 +676,9 @@ impl Native for HdcNative {
     fn drop_at(&self, at: Point<Points>) -> Result<(), String> {
         let held = *self.held_drag.lock().unwrap_or_else(|e| e.into_inner());
         let recover = |err: String| match held {
-            Some((did, hx, hy)) => self.recover_failed_drag(err, did, hx, hy),
+            Some((target, uinput_did, hx, hy)) => {
+                self.recover_failed_drag(err, target, uinput_did, hx, hy)
+            }
             None => err,
         };
         if !self.is_desktop_mode().map_err(recover)? {
@@ -646,22 +688,39 @@ impl Native for HdcNative {
         }
         let geometry = self.checked_geometry().map_err(recover)?;
         let (end_x, end_y) = geometry.point(at);
-        let end_did = geometry
-            .display_id
-            .or_else(|| held.and_then(|(did, _, _)| did));
+        let end_target = DisplayTarget {
+            display_id: geometry
+                .display_id
+                .or_else(|| held.and_then(|(t, _, _, _)| t.display_id)),
+            display_count: if geometry.display_count > 0 {
+                geometry.display_count
+            } else {
+                held.map_or(0, |(t, _, _, _)| t.display_count)
+            },
+            primary_display_id: geometry
+                .primary_display_id
+                .or_else(|| held.and_then(|(t, _, _, _)| t.primary_display_id)),
+        };
+        let end_uinput_display = self.resolve_uinput_display(end_target).map_err(recover)?;
         let (mx, my) = match held {
-            Some((start_did, start_x, start_y)) if start_did == end_did => (start_x, start_y),
+            Some((start_target, _, start_x, start_y))
+                if start_target.display_id == end_target.display_id =>
+            {
+                (start_x, start_y)
+            }
             _ => (end_x, end_y),
         };
         let args = mouse_drop_uinput_tail(mx, my, end_x, end_y);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        match self.uinput_display(end_did, &arg_refs) {
+        match self.run_uinput(end_uinput_display, &arg_refs) {
             Ok(()) => {
                 *self.held_drag.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.device.clear_held_mouse();
                 Ok(())
             }
-            Err(err) => Err(self.recover_failed_drag(err, end_did, end_x, end_y)),
+            Err(err) => {
+                Err(self.recover_failed_drag(err, end_target, end_uinput_display, end_x, end_y))
+            }
         }
     }
     fn drop_files(&self, at: Point<Points>, uris: Vec<String>) -> Result<(), String> {
@@ -716,13 +775,20 @@ impl Native for HdcNative {
                 return;
             }
         };
+        let uinput_display = match self.resolve_uinput_display(geometry.display_target()) {
+            Ok(did) => did,
+            Err(err) => {
+                self.track::<()>(Err(err));
+                return;
+            }
+        };
         let (x, y) = geometry.point(at);
         let (x_s, y_s) = (x.to_string(), y.to_string());
         let result = if hold.as_millis() > 60_000 {
             Err("long presses over 60 seconds are unsupported".into())
         } else {
-            self.uinput_display(
-                geometry.display_id,
+            self.run_uinput(
+                uinput_display,
                 &[
                     "-T",
                     "-d",
@@ -737,7 +803,7 @@ impl Native for HdcNative {
             )
         };
         if result.is_err() {
-            self.device.release_touch(geometry.display_id, x, y);
+            self.device.release_touch(uinput_display, x, y);
         }
         self.track(result);
     }
@@ -751,6 +817,16 @@ impl Native for HdcNative {
         };
         let desktop = match self.is_desktop_mode() {
             Ok(d) => d,
+            Err(err) => {
+                self.track::<()>(Err(err));
+                return;
+            }
+        };
+        let uinput_display = match self
+            .device
+            .resolve_uinput_display(desktop, geometry.display_target())
+        {
+            Ok(did) => did,
             Err(err) => {
                 self.track::<()>(Err(err));
                 return;
@@ -782,8 +858,8 @@ impl Native for HdcNative {
             let multi = stroke > 0 || rem_x.abs() >= 1.0 || rem_y.abs() >= 1.0;
             let keep = if multi { "60" } else { "120" };
             let smooth = if multi { "180" } else { "300" };
-            let result = self.uinput_display(
-                geometry.display_id,
+            let result = self.run_uinput(
+                uinput_display,
                 &[
                     "-T",
                     "-m",
@@ -797,7 +873,7 @@ impl Native for HdcNative {
                 ],
             );
             if result.is_err() {
-                self.device.release_touch(geometry.display_id, end_x, end_y);
+                self.device.release_touch(uinput_display, end_x, end_y);
                 self.track(result);
                 return;
             }
@@ -819,31 +895,32 @@ impl Native for HdcNative {
         let max_y = (geometry.pixels[1] + geometry.pixels[3]).saturating_sub(1) as i32;
         let (x, y) = (x.clamp(min_x, max_x), y.clamp(min_y, max_y));
         let (end_x, end_y) = (end_x.clamp(min_x, max_x), end_y.clamp(min_y, max_y));
-        if self.is_desktop_mode()? {
+        let desktop = self.is_desktop_mode()?;
+        let uinput_display = self
+            .device
+            .resolve_uinput_display(desktop, geometry.display_target())?;
+        if desktop {
             let args = mouse_drag_uinput_tail(x, y, end_x, end_y);
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            self.device
-                .set_held_mouse(geometry.display_id, end_x, end_y);
-            return match self.uinput_display(geometry.display_id, &arg_refs) {
+            self.device.set_held_mouse(uinput_display, end_x, end_y);
+            return match self.run_uinput(uinput_display, &arg_refs) {
                 Ok(()) => {
                     self.device.clear_held_mouse();
                     Ok(())
                 }
-                Err(err) => {
-                    match self
-                        .device
-                        .release_mouse_checked(geometry.display_id, end_x, end_y)
-                    {
-                        Ok(()) => Err(err),
-                        Err(release_err) => Err(format!(
-                            "{err}; emergency mouse release failed: {release_err:#}"
-                        )),
-                    }
-                }
+                Err(err) => match self
+                    .device
+                    .release_mouse_checked(uinput_display, end_x, end_y)
+                {
+                    Ok(()) => Err(err),
+                    Err(release_err) => Err(format!(
+                        "{err}; emergency mouse release failed: {release_err:#}"
+                    )),
+                },
             };
         }
-        let result = self.uinput_display(
-            geometry.display_id,
+        let result = self.run_uinput(
+            uinput_display,
             &[
                 "-T",
                 "-m",
@@ -857,7 +934,7 @@ impl Native for HdcNative {
             ],
         );
         if result.is_err() {
-            self.device.release_touch(geometry.display_id, end_x, end_y);
+            self.device.release_touch(uinput_display, end_x, end_y);
         }
         self.track(result);
         Ok(())
@@ -1309,26 +1386,34 @@ mod tests {
                 "-M", "-m", "100", "200", "350", "450", "120", "--trace", "-u", "0"
             ]
         );
-        let mk = |display_id, desktop| {
+        let mk = |display_id, desktop, display_count, primary_display_id| {
             Some(WindowSnapshotWire {
                 pixels: [100.0, 50.0, 900.0, 600.0],
                 logical: [600.0, 400.0],
                 display_id,
                 desktop,
+                display_count,
+                primary_display_id,
             })
         };
-        assert!(parse_window_snapshot(mk(None, true), nsh_core::ROOT_ID).is_err());
-        let (mob, is_desk) = parse_window_snapshot(mk(None, false), nsh_core::ROOT_ID).unwrap();
+        // Multi-display or unknown-topology desktop still requires a resolved display ID.
+        assert!(parse_window_snapshot(mk(None, true, 2, Some(0)), nsh_core::ROOT_ID).is_err());
+        assert!(parse_window_snapshot(mk(None, true, 0, None), nsh_core::ROOT_ID).is_err());
+        // Single-display desktop allows an unresolved live display ID.
+        let (single_desk, is_desk) =
+            parse_window_snapshot(mk(None, true, 1, Some(0)), nsh_core::ROOT_ID).unwrap();
+        assert!(is_desk && single_desk.display_count == 1 && single_desk.display_id.is_none());
+        let (mob, is_desk) =
+            parse_window_snapshot(mk(None, false, 1, Some(0)), nsh_core::ROOT_ID).unwrap();
         assert!(!is_desk && mob.display_id.is_none());
-        let (sub, is_desk) = parse_window_snapshot(mk(Some(2), true), 42).unwrap();
-        assert!(is_desk && sub.display_id == Some(2));
-        assert!(build_uinput_display_args(true, None, &["-M", "-c", "0"]).is_err());
+        let (sub, is_desk) = parse_window_snapshot(mk(Some(2), true, 2, Some(0)), 42).unwrap();
+        assert!(is_desk && sub.display_id == Some(2) && sub.display_count == 2);
         assert_eq!(
-            build_uinput_display_args(true, Some(2), &["-M", "-c", "0"]).unwrap(),
+            build_uinput_args(Some(2), &["-M", "-c", "0"]),
             vec!["uinput", "-D", "2", "-M", "-c", "0"]
         );
         assert_eq!(
-            build_uinput_display_args(false, Some(0), &["-T", "-c", "10", "20"]).unwrap(),
+            build_uinput_args(None, &["-T", "-c", "10", "20"]),
             vec!["uinput", "-T", "-c", "10", "20"]
         );
     }

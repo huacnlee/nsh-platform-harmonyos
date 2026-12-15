@@ -123,6 +123,17 @@ mod ohos {
         resolve_display_numeric_id(&screens, target, |info| u64::from(info.id))
     }
 
+    /// Returns `(connected_display_count, primary_display_id)` from OpenHarmony's display manager.
+    #[cfg(feature = "dev")]
+    pub(crate) fn native_display_topology() -> (usize, Option<u64>) {
+        let screens = enumerate_native_display_infos();
+        let screen_ids: Vec<u64> = screens.iter().map(|s| u64::from(s.id)).collect();
+        let primary_id = primary_display().ok().map(|d| u64::from(d.id));
+        let default_id = default_display_id().ok();
+        let primary = select_primary_display_id(&screen_ids, primary_id, default_id);
+        (screens.len(), primary)
+    }
+
     /// RAII owner for native display hotplug/metrics listeners.
     pub(crate) struct DisplayWatcher {
         _listeners: Vec<DisplayListener>,
@@ -357,6 +368,6 @@ mod ohos {
     }
 }
 
-#[cfg(feature = "dev")]
-pub(crate) use ohos::resolve_native_display_id;
 pub(crate) use ohos::{DesktopState, DisplayWatcher, build_tray_icon, read_native_displays};
+#[cfg(feature = "dev")]
+pub(crate) use ohos::{native_display_topology, resolve_native_display_id};

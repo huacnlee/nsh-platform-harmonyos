@@ -50,7 +50,7 @@ Usage (through nsh, which finds this program on PATH):
   nsh package [APP] --target harmonyos [--arch ARCH] [--api LEVEL] [--out DIR] [--runtime-os OS]
   nsh run [APP] --target harmonyos [--arch ARCH] [--api LEVEL] [--device ID] [--release]
   nsh dev [APP] --target harmonyos [--arch ARCH] [--api LEVEL] [--device ID] [--port PORT] [--release]
-  nsh test [PATH] --target harmonyos [--arch ARCH] [--api LEVEL] [--device ID] [--filter NAME] [--junit FILE]
+  nsh test [PATH] --target harmonyos [--arch ARCH] [--api LEVEL] [--device ID] [--filter NAME] [--junit FILE] [--uinput-display MODE]
 
 Commands:
   package   Build the app into a DevEco Studio project (default: .nsh/out/harmonyos),
@@ -76,6 +76,9 @@ Options:
       --filter NAME      Run only tests whose names contain NAME
       --trace            Print test mount batches and timings
       --junit FILE       Also write test results as JUnit XML
+      --uinput-display MODE
+                         When `test` passes `uinput -D <displayId>`: auto (default: omit on
+                         single-display, probe device capability on multi-display), always, or never
   -v, --verbose          Show cargo's and hvigor's output
   -h, --help             Show this help
   -V, --version          Show the version
@@ -84,7 +87,9 @@ Environment:
   OHOS_NDK_HOME          An OpenHarmony SDK's `openharmony` directory (found in DevEco Studio otherwise)
   DEVECO_STUDIO_HOME     DevEco Studio's `Contents` or the command-line tools' directory
   HVIGOR_HOME            Without DevEco: where @ohos/hvigor is installed from npm (run by `node`)
-  OHOS_BASE_SDK_HOME     Without DevEco: the OpenHarmony SDKs hvigor builds with (one directory per API)";
+  OHOS_BASE_SDK_HOME     Without DevEco: the OpenHarmony SDKs hvigor builds with (one directory per API)
+  NSH_HARMONYOS_UINPUT_DISPLAY
+                         Default for `--uinput-display` (`auto`, `always`, or `never`)";
 
 /// What a command was asked to do.
 #[derive(Debug, Default, PartialEq)]
@@ -205,6 +210,12 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> anyhow::Result<Options> {
             Some("--junit") => {
                 options.test.junit = Some(value("--junit")?.into());
             }
+            Some("--uinput-display") => {
+                options.test.uinput_display = Some(test::UinputDisplayMode::parse(&text_arg(
+                    value("--uinput-display")?,
+                    "--uinput-display",
+                )?)?);
+            }
             Some(flag) if flag.starts_with('-') => {
                 bail!("{flag} is not an option of the harmonyos target\n\n{USAGE}")
             }
@@ -237,7 +248,7 @@ fn run(options: anyhow::Result<Options>) -> anyhow::Result<()> {
         && options.command != "help"
         && options.test != test::Options::default()
     {
-        bail!("--filter, --trace and --junit are options of test");
+        bail!("--filter, --trace, --junit and --uinput-display are options of test");
     }
     match options.command.as_str() {
         "" | "help" => println!("{USAGE}"),
@@ -1073,12 +1084,33 @@ mod tests {
     #[test]
     fn device_test_arguments_are_forwarded_without_changing_paths() {
         let options = parse(args(
-            "test examples/counter --device dev --filter counts --trace --junit report.xml",
+            "test examples/counter --device dev --filter counts --trace --junit report.xml --uinput-display never",
         ))
         .unwrap();
         assert_eq!(options.test.filter.as_deref(), Some("counts"));
         assert_eq!(options.test.junit, Some("report.xml".into()));
+        assert_eq!(
+            options.test.uinput_display,
+            Some(test::UinputDisplayMode::Never)
+        );
         assert!(options.test.trace);
+        assert_eq!(
+            parse(args("test --uinput-display=always"))
+                .unwrap()
+                .test
+                .uinput_display,
+            Some(test::UinputDisplayMode::Always)
+        );
+        assert_eq!(
+            parse(args("test --uinput-display auto"))
+                .unwrap()
+                .test
+                .uinput_display,
+            Some(test::UinputDisplayMode::Auto)
+        );
+        assert!(parse(args("test --uinput-display")).is_err());
+        assert!(parse(args("test --uinput-display maybe")).is_err());
+        assert!(run(parse(args("run --uinput-display never"))).is_err());
         assert!(parse(args("test --filter")).is_err());
         #[cfg(unix)]
         {
