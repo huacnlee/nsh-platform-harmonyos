@@ -1,4 +1,5 @@
 import { common } from "@kit.AbilityKit";
+import { deviceInfo } from "@kit.BasicServicesKit";
 import { FrameNode, NodeContent } from "@ohos.arkui.node";
 import { UIContext } from "@ohos.arkui.UIContext";
 import { type WireMenuItem } from "../desktop/DesktopMenuUtils";
@@ -431,6 +432,24 @@ export function adjustDesktopMenuOpen(delta: number): void {
     for (const waiter of waiters) {
       waiter();
     }
+  }
+}
+
+/**
+ * Whether the current HarmonyOS device exposes system folder selection
+ * (requires both desktop form factor and the FolderSelection SysCap; API 26
+ * phones advertise the SysCap for file mode while still rejecting folder and
+ * mixed modes in the FilePicker UI).
+ */
+export function supportsFolderSelection(): boolean {
+  try {
+    const deviceType = (deviceInfo.deviceType ?? "").trim().toLowerCase();
+    if (deviceType !== "2in1" && deviceType !== "pc" && deviceType !== "desktop") {
+      return false;
+    }
+    return canIUse("SystemCapability.FileManagement.UserFileService.FolderSelection");
+  } catch {
+    return false;
   }
 }
 

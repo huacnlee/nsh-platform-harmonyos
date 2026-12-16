@@ -52,23 +52,50 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
+    const deviceType = (deviceInfo.deviceType ?? "").trim().toLowerCase();
+    const isDesktop = deviceType === "2in1" || deviceType === "pc" || deviceType === "desktop";
+    let loaded = false;
+    const loadPage = (): void => {
+      if (loaded) {
+        return;
+      }
+      loaded = true;
+      try {
+        windowStage
+          .loadContent("pages/Index")
+          .then((): void => {
+            if (isDesktop) {
+              return;
+            }
+            try {
+              const mainWin = windowStage.getMainWindowSync();
+              if (!mainWin.getWindowProperties().isLayoutFullScreen) {
+                mainWin.setWindowLayoutFullScreen(true).catch((): void => {});
+              }
+            } catch {}
+          })
+          .catch((): void => {});
+      } catch {}
+    };
+    if (isDesktop) {
+      loadPage();
+      return;
+    }
     try {
       windowStage
-        .loadContent("pages/Index")
-        .then((): void => {
-          const deviceType = (deviceInfo.deviceType ?? "").trim();
-          if (deviceType === "2in1" || deviceType === "pc" || deviceType === "desktop") {
-            return;
-          }
-          try {
-            windowStage
-              .getMainWindowSync()
-              .setWindowLayoutFullScreen(true)
-              .catch((): void => {});
-          } catch {}
-        })
-        .catch((): void => {});
-    } catch {}
+        .getMainWindowSync()
+        .setWindowLayoutFullScreen(true)
+        .then(
+          (): void => {
+            loadPage();
+          },
+          (): void => {
+            loadPage();
+          },
+        );
+    } catch {
+      loadPage();
+    }
   }
 
   onPrepareToTerminateAsync(): Promise<boolean> {

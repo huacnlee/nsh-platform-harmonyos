@@ -890,4 +890,541 @@ function sliceBetween(src, from, until) {
 "#,
         );
     }
+
+    #[test]
+    fn arkts_picker_webview_and_entry_ability_contracts() {
+        run_node_script(
+            "ArkTS picker, webview, and EntryAbility contracts",
+            r#"
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+const { stripTypeScriptTypes } = require('node:module');
+
+function sliceBetween(src, from, until) {
+  const a = src.indexOf(from);
+  const b = src.indexOf(until, a + from.length);
+  assert.ok(a >= 0 && b > a, 'Missing marker: ' + from + ' .. ' + until);
+  return src.slice(a, b);
+}
+
+(async () => {
+  // 1. EntryAbility.ets: mobile sequences loadContent after setWindowLayoutFullScreen(true)
+  //    settles, still loads if full-screen rejects or throws, keeps idempotent post-load fallback,
+  //    and desktop calls loadContent immediately without requesting full-screen layout.
+  const entrySrc = fs.readFileSync('template/entry/src/main/ets/entryability/EntryAbility.ets', 'utf8');
+  const onWindowStageBody = sliceBetween(
+    entrySrc,
+    'onWindowStageCreate(windowStage: window.WindowStage): void {',
+    'onPrepareToTerminateAsync(): Promise<boolean>',
+  );
+  const makeEntryRunner = (deviceType) => new Function(
+    'deviceInfo',
+    stripTypeScriptTypes(
+      'class EntryAbility {\n  ' +
+      onWindowStageBody +
+      '\n}',
+    ) + '\nreturn new EntryAbility();',
+  )({ deviceType });
+
+  for (const mobileType of ['phone', 'Tablet', ' default ']) {
+    // Delayed full-screen IPC: loadContent must wait until setWindowLayoutFullScreen settles.
+    const calls = [];
+    let isFull = false;
+    let resolveFull = null;
+    const win = {
+      setWindowLayoutFullScreen: (v) => {
+        calls.push(['setFull', v]);
+        return new Promise((resolve) => {
+          resolveFull = () => { isFull = v; resolve(); };
+        });
+      },
+      getWindowProperties: () => ({ isLayoutFullScreen: isFull }),
+    };
+    const stage = {
+      getMainWindowSync: () => win,
+      loadContent: async (page) => { calls.push(['loadContent', page]); },
+    };
+    makeEntryRunner(mobileType).onWindowStageCreate(stage);
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(calls, [['setFull', true]], 'loadContent must wait for setWindowLayoutFullScreen');
+    resolveFull();
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(calls, [['setFull', true], ['loadContent', 'pages/Index']]);
+
+    // Rejected pre-loadContent full-screen still calls loadContent and triggers post-load fallback.
+    const rejectCalls = [];
+    const rejectWin = {
+      setWindowLayoutFullScreen: async (v) => {
+        rejectCalls.push(['setFull', v]);
+        if (rejectCalls.length === 1) {
+          throw new Error('pre-load fullscreen rejected');
+        }
+      },
+      getWindowProperties: () => ({ isLayoutFullScreen: false }),
+    };
+    const rejectStage = {
+      getMainWindowSync: () => rejectWin,
+      loadContent: async (page) => { rejectCalls.push(['loadContent', page]); },
+    };
+    makeEntryRunner(mobileType).onWindowStageCreate(rejectStage);
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(rejectCalls, [['setFull', true], ['loadContent', 'pages/Index'], ['setFull', true]]);
+
+    // Synchronous throw in getMainWindowSync() still loads pages/Index once.
+    const syncErrCalls = [];
+    const syncErrStage = {
+      getMainWindowSync: () => { throw new Error('window not ready'); },
+      loadContent: async (page) => { syncErrCalls.push(['loadContent', page]); },
+    };
+    makeEntryRunner(mobileType).onWindowStageCreate(syncErrStage);
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(syncErrCalls, [['loadContent', 'pages/Index']]);
+  }
+
+  for (const desktopType of ['2in1', 'PC', 'desktop']) {
+    const calls = [];
+    const stage = {
+      getMainWindowSync: () => ({
+        setWindowLayoutFullScreen: async (v) => { calls.push(['setFull', v]); },
+        getWindowProperties: () => ({ isLayoutFullScreen: false }),
+      }),
+      loadContent: async (page) => { calls.push(['loadContent', page]); },
+    };
+    makeEntryRunner(desktopType).onWindowStageCreate(stage);
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(calls, [['loadContent', 'pages/Index']]);
+  }
+
+  // 2. NativePicker.ets & supportsFolderSelection: API 26 phone guard, staging, atomic errors,
+  //    concurrent prune protection, closeSync error propagation, UTF-8 byte cap, single-decode.
+  const typesSrc = fs.readFileSync('arkts/src/main/ets/core/NshRuntimeTypes.ets', 'utf8');
+  const pickerSrc = fs.readFileSync('arkts/src/main/ets/features/NativePicker.ets', 'utf8');
+  const supportsFnSrc = sliceBetween(
+    typesSrc,
+    'export function supportsFolderSelection(): boolean {',
+    '/** Runs `waiter`',
+  ).replace('export function', 'function');
+  const pickerBody = sliceBetween(
+    pickerSrc,
+    'const STAGED_CACHE_SUBDIR =',
+    'export async function saveFileDialog(',
+  ).replace(/^export /gm, '');
+
+  // Verify throwing canIUse degrades safely to false even on 2in1.
+  const throwingSupports = new Function(
+    'canIUse', 'deviceInfo',
+    stripTypeScriptTypes(supportsFnSrc) + '\nreturn supportsFolderSelection();',
+  )(() => { throw new Error('unavailable'); }, { deviceType: '2in1' });
+  assert.equal(throwingSupports, false);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nsh-picker-test-'));
+  try {
+    const sandboxFiles = path.join(tmpRoot, 'sandbox', 'files');
+    const sandboxCache = path.join(tmpRoot, 'sandbox', 'cache');
+    const extRoot = path.join(tmpRoot, 'external');
+    fs.mkdirSync(sandboxFiles, { recursive: true });
+    fs.mkdirSync(sandboxCache, { recursive: true });
+    fs.mkdirSync(path.join(extRoot, 'MyAlbum'), { recursive: true });
+    fs.mkdirSync(path.join(extRoot, 'OtherAlbum'), { recursive: true });
+
+    const ownFile = path.join(sandboxFiles, 'own.mp3');
+    fs.writeFileSync(ownFile, 'own-sandbox-audio');
+    const extTrack1 = path.join(extRoot, 'MyAlbum', '01 song.mp3');
+    const extTrack2 = path.join(extRoot, 'MyAlbum', '02 song.mp3');
+    const extDupTrack = path.join(extRoot, 'OtherAlbum', '01 song.mp3');
+    fs.writeFileSync(extTrack1, 'track-one-bytes');
+    fs.writeFileSync(extTrack2, 'track-two-bytes');
+    fs.writeFileSync(extDupTrack, 'duplicate-basename-bytes');
+
+    // Seed an expired staged batch (> 7 days old) to verify pruning.
+    const expiredBatch = path.join(sandboxCache, 'nsh-picked', 'batch-expired');
+    fs.mkdirSync(expiredBatch, { recursive: true });
+    fs.writeFileSync(path.join(expiredBatch, 'stale.txt'), 'old');
+    const oldTime = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+    fs.utimesSync(expiredBatch, oldTime, oldTime);
+
+    const longCjk = '音'.repeat(90); // 270 UTF-8 bytes
+    const cjkUri1 = 'file://docs/storage/Users/currentUser/Music/MyAlbum/' + encodeURIComponent(longCjk + '.flac');
+    const cjkUri2 = 'file://docs/storage/Users/currentUser/Music/OtherAlbum/' + encodeURIComponent(longCjk + '.flac');
+    const hashFolderUri = 'file://docs/storage/Users/currentUser/Music/a%23b/01.mp3?token=abc#frag';
+    const qmarkFolderUri = 'file://docs/storage/Users/currentUser/Music/a%3Fb/01.mp3';
+    const pctFolderUri = 'file://docs/storage/Users/currentUser/Music/100%2520Disco/01.mp3';
+
+    const uriMap = new Map([
+      ['file://com.example.app' + ownFile, ownFile],
+      ['file://com.other.app' + ownFile, extTrack1],
+      ['file://docs/storage/Users/currentUser/Music/MyAlbum/01%20song.mp3', extTrack1],
+      ['file://docs/storage/Users/currentUser/Music/MyAlbum/02%20song.mp3', extTrack2],
+      ['file://docs/storage/Users/currentUser/Music/OtherAlbum/01%20song.mp3', extDupTrack],
+      ['file://docs' + extTrack1, extTrack1],
+      ['file://docs' + path.join(extRoot, 'MyAlbum'), path.join(extRoot, 'MyAlbum')],
+      ['file://media/Audio/42/virtual.flac', extTrack2],
+      [cjkUri1, extTrack1],
+      [cjkUri2, extTrack2],
+      [hashFolderUri, extTrack1],
+      [qmarkFolderUri, extTrack1],
+      [pctFolderUri, extTrack1],
+    ]);
+    const openFds = new Set();
+    const destFds = new Set();
+    const deviceInfo = { deviceType: 'phone' };
+    let allowFolderSysCap = false;
+    let selectedUris = [];
+    let lastSelectOptions = null;
+    let failOnDestClose = false;
+    let failWriteOnMatch = null;
+    let readHook = null;
+
+    const mockFs = {
+      OpenMode: { READ_ONLY: 0, CREATE: 1, WRITE_ONLY: 2, TRUNC: 4 },
+      AccessModeType: { EXIST: 0, WRITE: 2, READ: 4, READ_WRITE: 6 },
+      accessSync: (p, mode) => {
+        try {
+          fs.accessSync(p, mode === 4 ? fs.constants.R_OK : fs.constants.F_OK);
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      statSync: (pOrFd) => {
+        const st = typeof pOrFd === 'number' ? fs.fstatSync(pOrFd) : fs.statSync(pOrFd);
+        return {
+          size: st.size,
+          mtime: Math.floor(st.mtimeMs / 1000),
+          isFile: () => st.isFile(),
+          isDirectory: () => st.isDirectory(),
+        };
+      },
+      listFileSync: (dir) => fs.readdirSync(dir),
+      mkdirSync: (dir, recursive) => fs.mkdirSync(dir, { recursive: Boolean(recursive) }),
+      rmdirSync: (dir) => fs.rmSync(dir, { recursive: true, force: true }),
+      unlinkSync: (file) => fs.unlinkSync(file),
+      openSync: (target, mode) => {
+        const resolved = uriMap.get(target) ?? target;
+        const flags = mode === 0 ? 'r' : 'w';
+        const fd = fs.openSync(resolved, flags);
+        openFds.add(fd);
+        if (mode !== 0) {
+          destFds.add(fd);
+          if (failWriteOnMatch && resolved.includes(failWriteOnMatch)) {
+            destFds.add('fail-write:' + fd);
+          }
+        }
+        return { fd };
+      },
+      closeSync: (fileOrFd) => {
+        const fd = typeof fileOrFd === 'number' ? fileOrFd : fileOrFd.fd;
+        const wasDest = destFds.delete(fd);
+        destFds.delete('fail-write:' + fd);
+        if (openFds.delete(fd)) {
+          fs.closeSync(fd);
+        }
+        if (wasDest && failOnDestClose) {
+          throw new Error('ENOSPC on close');
+        }
+      },
+      read: async (fd, buf) => {
+        if (readHook) {
+          await readHook(fd);
+        }
+        const u8 = new Uint8Array(buf);
+        const bytesRead = fs.readSync(fd, u8, 0, u8.length, null);
+        return bytesRead;
+      },
+      write: async (fd, buf, opts) => {
+        if (destFds.has('fail-write:' + fd)) {
+          throw new Error('EIO on write');
+        }
+        const u8 = new Uint8Array(buf, 0, opts?.length ?? buf.byteLength);
+        return fs.writeSync(fd, u8, 0, u8.length);
+      },
+    };
+    const mockFileUri = {
+      FileUri: class {
+        constructor(u) {
+          const rest = u.slice(7);
+          const slash = rest.indexOf('/');
+          this.path = decodeURIComponent(slash >= 0 ? rest.slice(slash) : rest);
+          this.name = path.basename(this.path);
+        }
+      },
+      getUriFromPath: (p) => 'file://docs' + p,
+    };
+    const mockPicker = {
+      DocumentSelectMode: { FILE: 0, FOLDER: 1, MIXED: 2 },
+      DocumentSelectOptions: class {},
+      DocumentViewPicker: class {
+        async select(opts) {
+          lastSelectOptions = opts;
+          return selectedUris;
+        }
+      },
+    };
+
+    const pickerApi = new Function(
+      'canIUse', 'deviceInfo', 'fs', 'fileUri', 'picker', 'photoAccessHelper',
+      stripTypeScriptTypes(supportsFnSrc + '\n' + pickerBody) +
+      '\nreturn { supportsFolderSelection, openFileDialog, activeBatchDirs };',
+    )(
+      (cap) => cap === 'SystemCapability.FileManagement.UserFileService.FolderSelection' && allowFolderSysCap,
+      deviceInfo,
+      mockFs,
+      mockFileUri,
+      mockPicker,
+      {},
+    );
+
+    const ctx = {
+      filesDir: sandboxFiles,
+      cacheDir: sandboxCache,
+      abilityInfo: { bundleName: 'com.example.app' },
+    };
+
+    // (a) API 26 Phone hardware case (ALN-AL00): deviceType='phone' with FolderSelection SysCap=true
+    //     MUST still return supportsFolderSelection() === false, use FILE mode, and stage into sandbox!
+    deviceInfo.deviceType = 'phone';
+    allowFolderSysCap = true;
+    assert.equal(pickerApi.supportsFolderSelection(), false, 'API 26 phone must NOT report folder selection support');
+    selectedUris = [
+      'file://docs/storage/Users/currentUser/Music/MyAlbum/01%20song.mp3',
+      'file://docs/storage/Users/currentUser/Music/MyAlbum/02%20song.mp3',
+    ];
+    const openCountsDuringCopy = [];
+    readHook = async () => { openCountsDuringCopy.push(openFds.size); };
+    const mobileFolder = await pickerApi.openFileDialog(ctx, 1, 'folders', ['.mp3']);
+    readHook = null;
+    assert.equal(lastSelectOptions.selectMode, 0);
+    assert.equal(lastSelectOptions.maxSelectNumber, 500);
+    assert.equal(lastSelectOptions.fileSuffixFilters, undefined);
+    assert.equal(mobileFolder.length, 1);
+    assert.equal(path.basename(mobileFolder[0]), 'MyAlbum');
+    assert.equal(fs.readFileSync(path.join(mobileFolder[0], '01 song.mp3'), 'utf8'), 'track-one-bytes');
+    assert.equal(fs.readFileSync(path.join(mobileFolder[0], '02 song.mp3'), 'utf8'), 'track-two-bytes');
+    assert.equal(fs.existsSync(expiredBatch), false, 'expired staged batch should be pruned');
+    // During file 1 read: 2 source FDs + 1 dest FD = 3; during file 2 read: file 1 source FD already closed -> 2!
+    assert.ok(openCountsDuringCopy[0] === 3 && openCountsDuringCopy[openCountsDuringCopy.length - 1] === 2,
+      'source FDs should be released immediately after each file copies: ' + JSON.stringify(openCountsDuringCopy));
+    assert.equal(openFds.size, 0, 'all FDs must be closed');
+
+    // (b) Mobile folder mode with duplicate basenames disambiguates cleanly; UTF-8 byte budget caps CJK names <= 180 bytes.
+    selectedUris = [
+      'file://docs/storage/Users/currentUser/Music/MyAlbum/01%20song.mp3',
+      'file://docs/storage/Users/currentUser/Music/OtherAlbum/01%20song.mp3',
+    ];
+    const dupFolder = await pickerApi.openFileDialog(ctx, 1, 'folders');
+    assert.equal(dupFolder.length, 1);
+    assert.equal(path.basename(dupFolder[0]), 'picked-folder');
+    assert.equal(fs.readFileSync(path.join(dupFolder[0], '01 song.mp3'), 'utf8'), 'track-one-bytes');
+    assert.equal(fs.readFileSync(path.join(dupFolder[0], '01 song-2.mp3'), 'utf8'), 'duplicate-basename-bytes');
+    assert.equal(openFds.size, 0);
+
+    selectedUris = [cjkUri1, cjkUri2];
+    const cjkFolder = await pickerApi.openFileDialog(ctx, 1, 'folders');
+    const cjkEntries = fs.readdirSync(cjkFolder[0]).sort();
+    assert.equal(cjkEntries.length, 2);
+    for (const entry of cjkEntries) {
+      assert.ok(Buffer.byteLength(entry, 'utf8') <= 180, `CJK filename exceeded 180 UTF-8 bytes: ${Buffer.byteLength(entry, 'utf8')}`);
+      assert.ok(entry.endsWith('.flac'), `extension lost: ${entry}`);
+    }
+    assert.equal(openFds.size, 0);
+
+    // (c) Single-decode folder names containing #, ?, and literal %20.
+    for (const [uri, expectedName] of [[hashFolderUri, 'a#b'], [qmarkFolderUri, 'a?b'], [pctFolderUri, '100%20Disco']]) {
+      selectedUris = [uri];
+      const staged = await pickerApi.openFileDialog(ctx, 1, 'folders');
+      assert.equal(path.basename(staged[0]), expectedName);
+    }
+
+    // (d) Mobile folder mode cancellation returns [].
+    selectedUris = [];
+    assert.deepEqual(await pickerApi.openFileDialog(ctx, 1, 'folders'), []);
+
+    // (e) Atomic failure on partial error in stagePickedFolder & resolveOrStagePickedItems,
+    //     including destination closeSync errors, cleans up batchDir and leaks 0 FDs.
+    const cacheRoot = path.join(sandboxCache, 'nsh-picked');
+    const batchesBeforeFail = new Set(fs.readdirSync(cacheRoot));
+
+    // Partial pin failure in folder mode (2nd URI missing) -> atomic throw, 0 FDs leaked, no batch created.
+    selectedUris = [
+      'file://docs/storage/Users/currentUser/Music/MyAlbum/01%20song.mp3',
+      'file://docs/storage/Users/currentUser/Music/MyAlbum/missing.mp3',
+    ];
+    await assert.rejects(() => pickerApi.openFileDialog(ctx, 1, 'folders'));
+    assert.equal(openFds.size, 0);
+    assert.deepEqual(new Set(fs.readdirSync(cacheRoot)), batchesBeforeFail);
+
+    // Partial write failure on 2nd file in folder mode -> entire batchDir removed atomically.
+    selectedUris = [
+      'file://docs/storage/Users/currentUser/Music/MyAlbum/01%20song.mp3',
+      'file://docs/storage/Users/currentUser/Music/MyAlbum/02%20song.mp3',
+    ];
+    failWriteOnMatch = '02 song.mp3';
+    await assert.rejects(() => pickerApi.openFileDialog(ctx, 1, 'folders'), /EIO on write/);
+    failWriteOnMatch = null;
+    assert.equal(openFds.size, 0);
+    assert.deepEqual(new Set(fs.readdirSync(cacheRoot)), batchesBeforeFail);
+
+    // Partial write failure on 2nd file in file mode -> entire batchDir removed atomically.
+    failWriteOnMatch = '02 song.mp3';
+    await assert.rejects(() => pickerApi.openFileDialog(ctx, 10, 'files'), /EIO on write/);
+    failWriteOnMatch = null;
+    assert.equal(openFds.size, 0);
+    assert.deepEqual(new Set(fs.readdirSync(cacheRoot)), batchesBeforeFail);
+
+    // Destination closeSync error (e.g. ENOSPC on flush) -> rejects, deletes batchDir, leaks 0 FDs.
+    selectedUris = ['file://docs/storage/Users/currentUser/Music/MyAlbum/01%20song.mp3'];
+    failOnDestClose = true;
+    await assert.rejects(() => pickerApi.openFileDialog(ctx, 1, 'files'), /ENOSPC on close/);
+    failOnDestClose = false;
+    assert.equal(openFds.size, 0);
+    assert.deepEqual(new Set(fs.readdirSync(cacheRoot)), batchesBeforeFail);
+
+    // (f) Concurrent pruneStagedCache never deletes an active in-flight batch.
+    let pauseFirstCopy = null;
+    let firstCopyPaused = null;
+    const firstPausedPromise = new Promise((r) => { firstCopyPaused = r; });
+    let hitOnce = false;
+    readHook = async () => {
+      if (!hitOnce) {
+        hitOnce = true;
+        firstCopyPaused();
+        await new Promise((r) => { pauseFirstCopy = r; });
+      }
+    };
+    selectedUris = ['file://docs/storage/Users/currentUser/Music/MyAlbum/01%20song.mp3'];
+    const p1 = pickerApi.openFileDialog(ctx, 1, 'files');
+    await firstPausedPromise;
+    assert.equal(pickerApi.activeBatchDirs.size, 1);
+    const activeDir = [...pickerApi.activeBatchDirs][0];
+    // Backdate activeDir > 7 days so pruneStagedCache would delete it if not protected!
+    fs.utimesSync(activeDir, oldTime, oldTime);
+    selectedUris = ['file://docs/storage/Users/currentUser/Music/MyAlbum/02%20song.mp3'];
+    const p2Result = await pickerApi.openFileDialog(ctx, 1, 'files');
+    assert.equal(fs.existsSync(activeDir), true, 'active in-flight batch must survive concurrent prune');
+    pauseFirstCopy();
+    readHook = null;
+    const p1Result = await p1;
+    assert.equal(fs.readFileSync(p1Result[0], 'utf8'), 'track-one-bytes');
+    assert.equal(fs.readFileSync(p2Result[0], 'utf8'), 'track-two-bytes');
+    assert.equal(pickerApi.activeBatchDirs.size, 0);
+    assert.equal(openFds.size, 0);
+
+    // (g) Mobile files/both mode: never uses MIXED, returns own sandbox directly, stages external
+    //     and cross-app URIs into sandbox cache without leaking own sandbox path for other bundle.
+    selectedUris = [
+      'file://com.example.app' + ownFile,
+      'file://docs/storage/Users/currentUser/Music/MyAlbum/01%20song.mp3',
+      'file://com.other.app' + ownFile,
+    ];
+    const mobileFiles = await pickerApi.openFileDialog(ctx, undefined, 'both', ['Audio|.mp3']);
+    assert.equal(lastSelectOptions.selectMode, 0);
+    assert.equal(lastSelectOptions.maxSelectNumber, 500);
+    assert.deepEqual(lastSelectOptions.fileSuffixFilters, ['Audio|.mp3']);
+    assert.equal(mobileFiles.length, 3);
+    assert.equal(mobileFiles[0], ownFile);
+    assert.ok(mobileFiles[1].startsWith(path.join(sandboxCache, 'nsh-picked')));
+    assert.equal(fs.readFileSync(mobileFiles[1], 'utf8'), 'track-one-bytes');
+    assert.ok(mobileFiles[2].startsWith(path.join(sandboxCache, 'nsh-picked')));
+    assert.notEqual(mobileFiles[2], ownFile);
+    assert.equal(fs.readFileSync(mobileFiles[2], 'utf8'), 'track-one-bytes');
+    assert.equal(openFds.size, 0);
+
+    // (h) Desktop / 2-in-1 mode requires BOTH desktop deviceType and SysCap=true;
+    //     never returns unreadable decodedPath when neither POSIX read nor openSync succeeds.
+    deviceInfo.deviceType = '2in1';
+    allowFolderSysCap = false;
+    assert.equal(pickerApi.supportsFolderSelection(), false);
+
+    allowFolderSysCap = true;
+    assert.equal(pickerApi.supportsFolderSelection(), true);
+    selectedUris = ['file://docs' + path.join(extRoot, 'MyAlbum')];
+    const desktopFolder = await pickerApi.openFileDialog(ctx, 1, 'folders');
+    assert.equal(lastSelectOptions.selectMode, 1);
+    assert.deepEqual(desktopFolder, [path.join(extRoot, 'MyAlbum')]);
+
+    selectedUris = [
+      'file://docs' + extTrack1,
+      'file://media/Audio/42/virtual.flac',
+    ];
+    const desktopMixed = await pickerApi.openFileDialog(ctx, 10, 'both', ['.mp3,.flac']);
+    assert.equal(lastSelectOptions.selectMode, 2);
+    assert.equal(lastSelectOptions.maxSelectNumber, 10);
+    assert.equal(desktopMixed.length, 2);
+    assert.equal(desktopMixed[0], extTrack1);
+    assert.ok(desktopMixed[1].startsWith(path.join(sandboxCache, 'nsh-picked')));
+    assert.equal(fs.readFileSync(desktopMixed[1], 'utf8'), 'track-two-bytes');
+    assert.equal(openFds.size, 0);
+
+    // Unreadable desktop URI must throw instead of returning an unusable decodedPath.
+    selectedUris = ['file://docs/nonexistent/ghost.mp3'];
+    await assert.rejects(() => pickerApi.openFileDialog(ctx, 1, 'files'));
+    assert.equal(openFds.size, 0);
+
+    // 3. NativeWebViews.ets: FileOpenFolderMode respects supportsFolderSelection() on API 26 phones
+    //    and deduplicates/caps fileSuffixFilters at 100 items & 255 chars per suffix.
+    const webSrc = fs.readFileSync('arkts/src/main/ets/features/NativeWebViews.ets', 'utf8');
+    assert.equal(webSrc.includes('NativePicker'), false, 'NativeWebViews must remain independent of pruned NativePicker');
+    const webPickBody = sliceBetween(
+      webSrc,
+      '  private async pickFiles(selector: FileSelectorParam): Promise<string[]> {',
+      '  onLoadIntercept(',
+    );
+    let webSelectOpts = null;
+    const WebStub = new Function(
+      'canIUse', 'deviceInfo', 'picker', 'FileSelectorMode',
+      stripTypeScriptTypes(
+        supportsFnSrc + '\nclass WebStub {\n  closed = false;\n  context = { isActive: () => true };\n  webUIContext() { return { getHostContext: () => ({}) }; }\n' +
+        webPickBody + '\n}',
+      ) + '\nreturn WebStub;',
+    )(
+      (cap) => cap === 'SystemCapability.FileManagement.UserFileService.FolderSelection' && allowFolderSysCap,
+      deviceInfo,
+      {
+        DocumentSelectMode: { FILE: 0, FOLDER: 1, MIXED: 2 },
+        DocumentSelectOptions: class {},
+        DocumentViewPicker: class {
+          async select(opts) {
+            webSelectOpts = opts;
+            return ['file://docs/a'];
+          }
+        },
+      },
+      { FileOpenMode: 0, FileOpenMultipleMode: 1, FileOpenFolderMode: 2, FileSaveMode: 3 },
+    );
+    const webStub = new WebStub();
+
+    // API 26 phone (deviceType='phone', SysCap=true): falls back to FILE mode with maxSelectNumber=500.
+    deviceInfo.deviceType = 'phone';
+    allowFolderSysCap = true;
+    await webStub.pickFiles({ getMode: () => 2, getAcceptType: () => [] });
+    assert.equal(webSelectOpts.selectMode, 0);
+    assert.equal(webSelectOpts.maxSelectNumber, 500);
+
+    // Desktop 2in1 (deviceType='2in1', SysCap=true): uses FOLDER mode and omits fileSuffixFilters.
+    deviceInfo.deviceType = '2in1';
+    await webStub.pickFiles({ getMode: () => 2, getAcceptType: () => ['.mp3'] });
+    assert.equal(webSelectOpts.selectMode, 1);
+    assert.equal(webSelectOpts.fileSuffixFilters, undefined);
+
+    // File mode deduplicates, rejects > 255-char suffix, and caps at 100 items.
+    const manyAccept = ['.mp3', '.mp3', '.' + 'x'.repeat(255)];
+    for (let i = 0; i < 110; i++) {
+      manyAccept.push('.e' + i);
+    }
+    await webStub.pickFiles({ getMode: () => 1, getAcceptType: () => manyAccept });
+    assert.equal(webSelectOpts.fileSuffixFilters.length, 100);
+    assert.equal(webSelectOpts.fileSuffixFilters[0], '.mp3');
+    assert.equal(webSelectOpts.fileSuffixFilters[1], '.e0');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#,
+        );
+    }
 }

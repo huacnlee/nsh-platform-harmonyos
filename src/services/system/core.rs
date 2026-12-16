@@ -332,19 +332,41 @@ pub(crate) fn read_picked_with(
     }
 }
 
+const MAX_OHOS_FILTER_ITEMS: usize = 100;
+const MAX_OHOS_SUFFIX_LEN: usize = 255;
+
+fn sanitize_ohos_suffix(ext: &str) -> Option<String> {
+    let clean = ext.trim().trim_start_matches('.');
+    if clean.is_empty()
+        || clean.contains('|')
+        || clean.contains(',')
+        || clean.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let dotted = format!(".{clean}");
+    (dotted.len() <= MAX_OHOS_SUFFIX_LEN).then_some(dotted)
+}
+
 /// Formats `FileFilter` entries for HarmonyOS `DocumentSelectOptions.fileSuffixFilters`
-/// (`"Description|.ext1,.ext2"`).
+/// (`"Description|.ext1,.ext2"`), enforcing the SDK's 100-element array cap and
+/// individual suffix validity (`<= 255` bytes, deduplicated).
 pub(crate) fn format_ohos_open_filters(
     filters: &[nsh_core::file_dialog::FileFilter],
 ) -> Vec<String> {
     let mut out = Vec::new();
     for filter in filters {
-        let suffixes: Vec<String> = filter
-            .extensions
-            .iter()
-            .filter(|ext| !ext.is_empty())
-            .map(|ext| format!(".{ext}"))
-            .collect();
+        if out.len() >= MAX_OHOS_FILTER_ITEMS {
+            break;
+        }
+        let mut suffixes: Vec<String> = Vec::new();
+        for ext in &filter.extensions {
+            if let Some(dotted) = sanitize_ohos_suffix(ext)
+                && !suffixes.contains(&dotted)
+            {
+                suffixes.push(dotted);
+            }
+        }
         if suffixes.is_empty() {
             continue;
         }
@@ -361,7 +383,8 @@ pub(crate) fn format_ohos_open_filters(
 }
 
 /// Formats `FileFilter` entries for HarmonyOS `DocumentSaveOptions.fileSuffixChoices`
-/// (one `"Description|.ext"` option per suffix).
+/// (one `"Description|.ext"` option per suffix), capped to 100 elements with validated
+/// individual suffixes (`<= 255` bytes, deduplicated).
 pub(crate) fn format_ohos_save_choices(
     filters: &[nsh_core::file_dialog::FileFilter],
 ) -> Vec<String> {
@@ -369,14 +392,22 @@ pub(crate) fn format_ohos_save_choices(
     for filter in filters {
         let name = filter.name.replace('|', " ");
         let trimmed = name.trim();
+        let mut seen: Vec<String> = Vec::new();
         for ext in &filter.extensions {
-            if ext.is_empty() {
+            if out.len() >= MAX_OHOS_FILTER_ITEMS {
+                return out;
+            }
+            let Some(dotted) = sanitize_ohos_suffix(ext) else {
+                continue;
+            };
+            if seen.contains(&dotted) {
                 continue;
             }
+            seen.push(dotted.clone());
             if trimmed.is_empty() {
-                out.push(format!(".{ext}"));
+                out.push(dotted);
             } else {
-                out.push(format!("{trimmed}|.{ext}"));
+                out.push(format!("{trimmed}|{dotted}"));
             }
         }
     }
@@ -600,6 +631,59 @@ mod tests {
         );
         assert!(parse_file_request_paths(Some("[]")).is_empty());
         assert!(parse_file_request_paths(None).is_empty());
+    }
+
+    #[test]
+    fn ohos_open_filters_enforce_sdk_array_cap_and_suffix_validity() {
+        use nsh_core::file_dialog::FileFilter;
+
+        // Multi-suffix groups with descriptive labels (>100 chars total) are kept intact as one
+        // option rather than artificially split or stripped; HarmonyOS caps array length at 100.
+        let audio = FileFilter::new(
+            "Audio Files (MP3, FLAC, WAV, AAC, M4A, OGG, OPUS, ALAC, AIFF, WMA, DSD, DSF, DFF)",
+            [
+                "mp3", "flac", "wav", "aac", "m4a", "ogg", "opus", "alac", "aiff", "wma", "dsd",
+                "dsf", "dff", "mp3",
+            ],
+        );
+        assert_eq!(
+            format_ohos_open_filters(&[audio]),
+            vec![
+                "Audio Files (MP3, FLAC, WAV, AAC, M4A, OGG, OPUS, ALAC, AIFF, WMA, DSD, DSF, DFF)|.mp3,.flac,.wav,.aac,.m4a,.ogg,.opus,.alac,.aiff,.wma,.dsd,.dsf,.dff"
+            ]
+        );
+
+        // Individual suffixes > 255 bytes or containing delimiters/whitespace are rejected;
+        // valid suffixes (including 254-char extension -> 255 bytes with dot) are preserved.
+        let mut custom = FileFilter::new("Pipe|Label", ["ok"]);
+        custom.extensions = vec![
+            ".flac".into(),
+            "flac".into(),
+            "bad|ext".into(),
+            "bad,ext".into(),
+            "bad ext".into(),
+            "a".repeat(254),
+            "b".repeat(255),
+        ];
+        assert_eq!(
+            format_ohos_open_filters(&[custom.clone()]),
+            vec![format!("Pipe Label|.flac,.{}", "a".repeat(254))]
+        );
+        assert_eq!(
+            format_ohos_save_choices(&[custom]),
+            vec![
+                "Pipe Label|.flac".to_owned(),
+                format!("Pipe Label|.{}", "a".repeat(254))
+            ]
+        );
+
+        // More than 100 filters is capped at 100 array entries.
+        let overflow: Vec<FileFilter> = (0..125)
+            .map(|i| FileFilter::new(format!("Type {i}"), [format!("t{i}")]))
+            .collect();
+        let capped = format_ohos_open_filters(&overflow);
+        assert_eq!(capped.len(), MAX_OHOS_FILTER_ITEMS);
+        assert_eq!(format_ohos_save_choices(&overflow).len(), MAX_OHOS_FILTER_ITEMS);
     }
 
     #[test]

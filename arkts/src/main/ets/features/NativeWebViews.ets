@@ -5,6 +5,7 @@ import picker from "@ohos.file.picker";
 import webview from "@ohos.web.webview";
 import {
   NshRuntimeContext,
+  supportsFolderSelection,
   WebCommand,
   WebHeader,
   WebSettings,
@@ -718,10 +719,21 @@ class WebEntry {
     const options = new picker.DocumentSelectOptions();
     options.maxSelectNumber = limit;
     if (mode === FileSelectorMode.FileOpenFolderMode) {
-      options.selectMode = picker.DocumentSelectMode.FOLDER;
+      if (supportsFolderSelection()) {
+        options.selectMode = picker.DocumentSelectMode.FOLDER;
+      } else {
+        options.selectMode = picker.DocumentSelectMode.FILE;
+        options.maxSelectNumber = Math.max(limit, 500);
+      }
     }
-    const suffixes = accept.filter((type: string) => /^\.[a-z0-9]+$/.test(type));
-    if (suffixes.length > 0) {
+    const suffixes: string[] = [];
+    for (let i = 0; i < accept.length && suffixes.length < 100; i++) {
+      const type = accept[i];
+      if (/^\.[a-z0-9]+$/.test(type) && type.length <= 255 && !suffixes.includes(type)) {
+        suffixes.push(type);
+      }
+    }
+    if (suffixes.length > 0 && options.selectMode !== picker.DocumentSelectMode.FOLDER) {
       options.fileSuffixFilters = suffixes;
     }
     return documents.select(options);

@@ -3468,7 +3468,33 @@ mod tests {
             "entry/src/main/ets/entryability/EntryAbility.ets",
         ))
         .unwrap();
-        assert!(entry_ability.contains("setWindowLayoutFullScreen(true)"));
+        assert!(
+            entry_ability.contains("const loadPage = (): void =>"),
+            "EntryAbility.ets should sequence loadContent behind a one-shot loadPage helper:\n{entry_ability}"
+        );
+        assert!(
+            entry_ability.contains("loadContent(\"pages/Index\")"),
+            "EntryAbility.ets should load pages/Index:\n{entry_ability}"
+        );
+        let pre_load_section = entry_ability
+            .split("if (isDesktop) {\n      loadPage();")
+            .nth(1)
+            .expect("EntryAbility.ets should branch desktop vs mobile before full-screen setup");
+        let full_screen_pos = pre_load_section
+            .find("setWindowLayoutFullScreen(true)")
+            .expect("EntryAbility.ets should request full-screen layout before loadPage on mobile");
+        let then_load_pos = pre_load_section[full_screen_pos..]
+            .find("loadPage()")
+            .expect("EntryAbility.ets should invoke loadPage() after setWindowLayoutFullScreen(true) settles");
+        assert!(then_load_pos > 0);
+        assert!(
+            entry_ability.contains(".toLowerCase()"),
+            "EntryAbility.ets should normalize deviceType:\n{entry_ability}"
+        );
+        assert!(
+            entry_ability.contains("isLayoutFullScreen"),
+            "EntryAbility.ets should keep an idempotent post-loadContent fallback:\n{entry_ability}"
+        );
         let app = fs::read_to_string(join_all(&out, ["AppScope", "app.json5"])).unwrap();
         assert!(
             app.contains("\"bundleName\": \"com.example.counter\""),

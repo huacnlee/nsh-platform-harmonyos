@@ -1519,25 +1519,7 @@ impl Services {
                 ..Default::default()
             },
             nsh_core::picker::Pick::Files(r) => {
-                let filters: Vec<String> = r
-                    .filters
-                    .iter()
-                    .filter(|f| !f.extensions.is_empty())
-                    .map(|f| {
-                        let suffixes = f
-                            .extensions
-                            .iter()
-                            .map(|ext| format!(".{ext}"))
-                            .collect::<Vec<_>>()
-                            .join(",");
-                        let label = f.name.replace('|', " ").trim().to_owned();
-                        if label.is_empty() {
-                            suffixes
-                        } else {
-                            format!("{label}|{suffixes}")
-                        }
-                    })
-                    .collect();
+                let filters = crate::services::system::format_ohos_open_filters(&r.filters);
                 HostCommand {
                     kind: "pick-files".into(),
                     open_id: Some(pick_id),
