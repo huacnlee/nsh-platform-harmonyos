@@ -1,4 +1,5 @@
 pub(crate) mod controller;
+mod fade;
 pub(crate) mod motion;
 pub(crate) mod overlay;
 mod refresh;

@@ -73,6 +73,7 @@ pub(crate) struct Scroller {
     scroll_value: Cell<Option<u32>>,
     pull_value: Cell<Option<u32>>,
     pull: Cell<f32>,
+    fade: RefCell<Option<super::fade::Fade>>,
     horizontal: Cell<bool>,
     indicator: Cell<bool>,
     mirrored: Cell<bool>,
@@ -215,6 +216,7 @@ impl Scroller {
             scroll_value: Cell::new(None),
             pull_value: Cell::new(None),
             pull: Cell::new(0.0),
+            fade: RefCell::default(),
             horizontal: Cell::new(false),
             indicator: Cell::new(true),
             mirrored: Cell::new(false),
@@ -480,6 +482,7 @@ impl Scroller {
             (0.0, 0.0)
         };
         drop(behavior);
+        self.update_fade(None)?;
         if self.centering.replace(center) != center {
             self.content
                 .borrow()
@@ -566,24 +569,8 @@ impl Scroller {
         {
             return Some([0.0, 0.0]);
         }
-        let size = self.size.get();
-        let viewport = self.viewport_size.get();
-        let (length, view_len, lead, trail) = if horizontal {
-            (
-                size.width,
-                viewport.width,
-                behavior.content_inset.left.0,
-                behavior.content_inset.right.0,
-            )
-        } else {
-            (
-                size.height,
-                viewport.height,
-                behavior.content_inset.top.0,
-                self.effective_bottom_inset(),
-            )
-        };
-        let max = super::motion::native_max_offset(length, self.zoom.get(), view_len, lead, trail);
+        let (view, total) = self.axis_lengths(horizontal);
+        let max = (total - view).max(0.);
         let raw = if horizontal {
             self.effective_native_offset().0
         } else {
@@ -649,6 +636,7 @@ impl Scroller {
             return Ok(false);
         }
         self.keyboard_bottom_inset.set(inset);
+        self.update_fade(None)?;
         self.apply_padding_and_scrollbar()?;
         self.layout_pending.set(true);
         self.native
@@ -870,7 +858,7 @@ impl Scroller {
         }
         drop(native);
         self.apply_padding_and_scrollbar()?;
-        Ok(())
+        self.update_fade(None)
     }
     pub(crate) fn behavior(self: &Rc<Self>, behavior: &ScrollBehavior) -> Result<()> {
         if !behavior.enabled || (self.behavior.borrow().zooms() && !behavior.zooms()) {
@@ -884,19 +872,6 @@ impl Scroller {
             behavior.enabled && !self.blocked.get(),
         )?;
         native.set_bool_attribute(A::ScrollEnablePaging, behavior.paging && !behavior.snaps())?;
-        if behavior.fading_edge != self.behavior.borrow().fading_edge {
-            let fade = behavior.fading_edge;
-            if fade.is_none() {
-                native.reset_attribute(A::ScrollFadingEdge)?;
-            } else {
-                // ArkUI takes one length for both ends and fades only where
-                // there is scrollable content beyond the viewport.
-                native.set_number_attribute(
-                    A::ScrollFadingEdge,
-                    vec![N::Int(1), N::Float(fade.start.0.max(fade.end.0))],
-                )?;
-            }
-        }
         if behavior.deceleration > 0.0 && behavior.deceleration < 1.0 {
             // ArkUI's fling projection is v/(4.2*friction); the shared rate
             // retains v*rate/(1-rate) milliseconds of travel.
@@ -949,7 +924,7 @@ impl Scroller {
         self.configure_refresh()?;
         self.zoom_to(self.zoom.get(), None, false)?;
         self.configure_pinch()?;
-        Ok(())
+        self.update_fade(None)
     }
     pub(crate) fn command_to(&self, x: f32, y: f32, animated: bool) -> Result<()> {
         self.corrections.set(self.corrections.get().wrapping_add(1));
@@ -1270,7 +1245,64 @@ impl Scroller {
     fn flush_scroll_visuals(&self) -> Result<()> {
         self.flush_scroll_visuals_with(None)
     }
+    // Native scroll positions include the leading padding and start at zero.
+    fn axis_lengths(&self, horizontal: bool) -> (f32, f32) {
+        let inset = self.content_inset();
+        let size = self.size.get();
+        let viewport = self.viewport_size.get();
+        let (length, view_len, lead, trail) = if horizontal {
+            (size.width, viewport.width, inset.left.0, inset.right.0)
+        } else {
+            (
+                size.height,
+                viewport.height,
+                inset.top.0,
+                self.effective_bottom_inset(),
+            )
+        };
+        (view_len, length * self.zoom.get() + lead + trail)
+    }
+
+    fn update_fade(&self, known_offset: Option<(f32, f32)>) -> Result<()> {
+        let fade = self.behavior.borrow().fading_edge;
+        if fade.is_none() && self.fade.borrow().is_none() {
+            return Ok(());
+        }
+        let horizontal = self.horizontal.get();
+        let (view, total) = self.axis_lengths(horizontal);
+        let pos = known_offset.unwrap_or_else(|| self.effective_native_offset());
+        let offset = if horizontal { pos.0 } else { pos.1 };
+        let Some(edges) =
+            super::motion::visible_fades(fade, view, total, offset, self.mirrored.get())
+        else {
+            if let Some(layer) = self.fade.borrow().as_ref() {
+                layer.update(&self.wrapper, None)?;
+            }
+            return Ok(());
+        };
+        let Some(owner) = self.owner.upgrade() else {
+            return Ok(());
+        };
+        let scale = owner.scale.get();
+        let viewport = self.viewport_size.get();
+        let mask = super::fade::Mask {
+            size: [
+                (viewport.width * scale).round() as i32,
+                (viewport.height * scale).round() as i32,
+            ],
+            horizontal,
+            edges,
+            scale,
+        };
+        let mut layer = self.fade.borrow_mut();
+        let layer = match layer.as_ref() {
+            Some(layer) => layer,
+            None => layer.insert(super::fade::Fade::new(&self.wrapper)?),
+        };
+        layer.update(&self.wrapper, Some(mask))
+    }
     fn flush_scroll_visuals_with(&self, known_offset: Option<(f32, f32)>) -> Result<()> {
+        self.update_fade(known_offset)?;
         self.update_child_culling_with(known_offset)?;
         if let Some(owner) = self.owner.upgrade() {
             // ArkUI exports the scrolled pixels; NativeImage's buffer listener

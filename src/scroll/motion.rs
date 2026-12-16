@@ -76,6 +76,24 @@ impl ZoomMotion {
     }
 }
 
+/// The fade mask is a sibling of the native scroller, so it does not
+/// inherit the horizontal mirror transform applied to that scroller.
+pub(crate) fn visible_fades(
+    fade: nsh_core::FadingEdge,
+    viewport: f32,
+    total: f32,
+    offset: f32,
+    mirrored: bool,
+) -> Option<[nsh_core::scroll::EdgeFade; 2]> {
+    use nsh_core::Points;
+    let (start, end) =
+        nsh_core::scroll::fading_edges(fade, Points(viewport), Points(total), Points(offset));
+    if !start.is_visible() && !end.is_visible() {
+        return None;
+    }
+    Some(if mirrored { [end, start] } else { [start, end] })
+}
+
 /// Maximum native ArkUI scroll offset along one axis when `content_inset` is
 /// applied as ArkUI `Padding = [top, right, bottom, left]`.
 pub(crate) fn native_max_offset(
@@ -295,6 +313,31 @@ mod tests {
         assert_eq!(focal_offset(90.0, 30.0, 2.0, 400.0, 200.0), 150.0);
         assert_eq!(focal_offset(10.0, 80.0, 1.0, 400.0, 200.0), 0.0);
         assert_eq!(focal_offset(390.0, 30.0, 2.0, 400.0, 200.0), 600.0);
+    }
+
+    #[test]
+    fn scroll_fades_track_logical_edges_and_reverse_with_the_scroller() {
+        use nsh_core::{FadingEdge, Points};
+        let fade = FadingEdge {
+            start: Points(16.),
+            end: Points(80.),
+        };
+        let [left, right] = visible_fades(fade, 100., 300., 8., false).unwrap();
+        assert_eq!((left.length, left.strength), (Points(16.), 0.5));
+        assert_eq!((right.length, right.strength), (Points(50.), 1.));
+        assert_eq!(
+            visible_fades(fade, 100., 300., 8., true),
+            Some([right, left])
+        );
+        assert_eq!(visible_fades(fade, 100., 100., 8., false), None);
+        let one = FadingEdge {
+            start: Points::ZERO,
+            ..fade
+        };
+        let [top, bottom] = visible_fades(one, 100., 300., -5., false).unwrap();
+        assert!(!top.is_visible());
+        assert!(bottom.is_visible());
+        assert_eq!(visible_fades(one, 100., 300., 205., false), None);
     }
 
     #[test]
