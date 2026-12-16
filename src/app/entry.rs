@@ -305,7 +305,17 @@ pub(crate) fn nsh_pick_images_result(
         })
         .collect();
     if let Ok(host) = crate::app::session::get(session_id) {
-        host.complete_pick(pick_id, files);
+        host.complete_pick(pick_id, crate::services::system::Picked::Files(files));
+    }
+}
+
+#[napi]
+pub(crate) fn nsh_pick_folder_result(session_id: u32, pick_id: u32, path: Option<String>) {
+    if let Ok(host) = crate::app::session::get(session_id) {
+        let folder = path
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute());
+        host.complete_pick(pick_id, crate::services::system::Picked::Folder(folder));
     }
 }
 

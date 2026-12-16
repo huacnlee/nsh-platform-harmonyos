@@ -14,8 +14,8 @@ use nsh_core::{Command, EventKind, EventPayload, PayloadValue};
 
 #[allow(unused_imports)]
 pub(crate) use self::core::{
-    PickedHandle, format_ohos_open_filters, format_ohos_save_choices, parse_file_request_paths,
-    validate_existing_file_request_path,
+    Picked, PickedHandle, format_ohos_open_filters, format_ohos_save_choices,
+    parse_file_request_paths, validate_existing_file_request_path,
 };
 use self::core::{Request, insert_request};
 use crate::app::{
@@ -635,10 +635,10 @@ impl PickedDescriptor {
 }
 
 pub(crate) fn read_picked(
-    handles: Vec<PickedHandle>,
+    picked: Picked,
     request: &nsh_core::picker::Pick,
 ) -> Vec<nsh_core::picker::PickedFile> {
-    core::read_picked_with(handles, request, crate::extensions::prepare_image_owned)
+    core::read_picked_with(picked, request, crate::extensions::prepare_image_owned)
 }
 
 pub(crate) fn clipboard_payload(id: u32, value: SystemEvent) -> nsh_core::EventPayload {

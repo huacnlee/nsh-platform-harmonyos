@@ -19,6 +19,13 @@ pub(crate) fn answer_extended(model: &Model, step: &TestStep) -> Option<Result<V
         return None;
     };
     let spec = selector.strip_prefix("__nsh_test__:scene:")?;
+    if let Some(value) = spec.strip_prefix("native_header:") {
+        return Some(
+            model
+                .set_native_header(value == "true")
+                .map(|()| Value::Null),
+        );
+    }
     if spec == "window_ids" {
         return Some(model.window_ids().map(|ids| json!(ids)));
     }

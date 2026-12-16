@@ -388,7 +388,7 @@ mod tests {
                 min: Some(20.0),
                 max: Some(40.0),
                 now: Some(25.0),
-                text: None,
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -423,7 +423,7 @@ mod tests {
                 min: Some(0.0),
                 max: Some(100.0),
                 now: None,
-                text: None,
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -434,7 +434,7 @@ mod tests {
                 min: None,
                 max: None,
                 now: Some(50.0),
-                text: None,
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -445,7 +445,7 @@ mod tests {
                 min: Some(0.0),
                 max: Some(100.0),
                 now: Some(42.4),
-                text: None,
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -456,7 +456,7 @@ mod tests {
                 min: Some(10.0),
                 max: Some(20.0),
                 now: Some(25.0),
-                text: None,
+                ..Default::default()
             }),
             ..Default::default()
         };

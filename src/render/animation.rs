@@ -218,7 +218,7 @@ impl Animator {
             let mut state = self.state.borrow_mut();
             let State { graph, finished } = &mut *state;
             let changed = (graph.is_animating() || self.dirty.get())
-                && graph.tick(self.graph_clock.borrow_mut().sample(now) / 1000.0, finished);
+                && graph.tick_frame(self.graph_clock.borrow_mut().sample(now) / 1000.0, finished);
             (
                 changed,
                 UiDemand::from_animation(graph.is_animating(), graph.frame_rate()),

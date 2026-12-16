@@ -581,6 +581,7 @@ impl State {
                 url_schemes,
                 window,
                 application,
+                extensions,
                 limits,
                 ..
             } => {
@@ -593,7 +594,30 @@ impl State {
                     url_schemes,
                     window,
                     application,
-                )?;
+                )?
+                .with_extensions(
+                    extensions
+                        .into_iter()
+                        .filter_map(|e| {
+                            let extension = nsh_engine::LaunchedExtension::development(
+                                e.id.clone(),
+                                e.version,
+                                e.build,
+                                &e.api,
+                                e.source,
+                                e.source_map,
+                            );
+                            if extension.is_none() {
+                                log::warn!(
+                                    "OHOS extension {} has invalid API version {:?}",
+                                    e.id,
+                                    e.api
+                                );
+                            }
+                            extension
+                        })
+                        .collect(),
+                );
                 let parsed_limits = match nsh_core::js::Limits::development(limits.as_deref()) {
                     Ok(limits) => Some(limits),
                     Err(message) => {

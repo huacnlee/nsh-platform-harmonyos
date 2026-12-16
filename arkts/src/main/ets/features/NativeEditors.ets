@@ -1881,7 +1881,31 @@ class EditorEntry {
   }
   private blurForced = false;
   private focusRefreshed = false;
-  private blurHeld = false;
+  private heldBlurGen?: number;
+
+  private settleMenuBlur(gen: number): void {
+    onDesktopMenusClosed((): void => {
+      if (this.closed || this.heldBlurGen !== gen) {
+        return;
+      }
+      // ArkUI can restore keyboard focus one frame after the menu has
+      // disappeared. Coalesce that handoff with the held blur, keeping
+      // explicit focus changes immediate and independent of the frame clock.
+      setTimeout((): void => {
+        if (this.closed || this.heldBlurGen !== gen) {
+          return;
+        }
+        if (isDesktopMenuOpen()) {
+          this.settleMenuBlur(gen);
+          return;
+        }
+        this.heldBlurGen = undefined;
+        if (this.focused && this.focusGen === gen && !this.focusRefreshed) {
+          this.forceBlur();
+        }
+      }, 32);
+    });
+  }
   blurFromOther(nextUi: UIContext): void {
     if (!this.focused || this.closed) {
       return;
@@ -1960,22 +1984,16 @@ class EditorEntry {
       this.requestEditorFocus();
       return;
     }
-    if (kind === "blur" && !this.blurForced && isDesktopMenuOpen()) {
-      // ArkUI blurs the field while a desktop menu holds focus. Hold the blur
-      // until every menu closes, then send it unless the field got focus back.
+    if (
+      kind === "blur" &&
+      !this.blurForced &&
+      (isDesktopMenuOpen() || this.heldBlurGen === this.focusGen)
+    ) {
       this.focusRefreshed = false;
-      if (this.blurHeld) {
-        return;
+      if (this.heldBlurGen !== this.focusGen) {
+        this.heldBlurGen = this.focusGen;
+        this.settleMenuBlur(this.focusGen);
       }
-      this.blurHeld = true;
-      const gen = this.focusGen;
-      onDesktopMenusClosed(() => {
-        this.blurHeld = false;
-        if (!this.closed && this.focused && this.focusGen === gen && !this.focusRefreshed) {
-          this.forceBlur();
-        }
-        this.focusRefreshed = false;
-      });
       return;
     }
     if (kind === "focus") {

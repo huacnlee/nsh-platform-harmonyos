@@ -21,8 +21,8 @@ NSH 的 Gallery 运行在 OpenHarmony 7.0（API 26）模拟器上。
 
 ## 使用
 
-这个平台是一个提供 `harmonyos` target 的 [nshm](https://nsh.dev/docs/nshm#platform-nshm)。它跟随 NSH 的正式发布版本（`0.9`），
-使用对应的[正式版](https://nsh.dev/docs/installation) `nsh`（`0.9`）即可。在应用目录里执行：
+这个平台是一个提供 `harmonyos` target 的 [nshm](https://nsh.dev/docs/nshm#platform-nshm)。它跟随 NSH 的正式发布版本（`0.10`），
+使用对应的[正式版](https://nsh.dev/docs/installation) `nsh`（`0.10`）即可。在应用目录里执行：
 
 ```sh
 nsh add nsh-platform-harmonyos
@@ -77,9 +77,9 @@ nsh test examples/testing --target harmonyos --device <ID> --junit .nsh/results.
 （默认 `auto`：单屏省略 `-D`，多屏自动探测设备能力）。指定应用入口时，从标准输入读取步骤，
 可直接使用 `app` 和 `expect`。
 
-CLI 构建启用 `dev` 特性的独立测试宿主，包名为 `<app-id>.nshtest`，每次运行安装一次。
-每个 `open` 都有独立连接、存储、文件目录和缓存。生成工程、测试产物和失败截图保存在应用的
-`.nsh/harmonyos/test/` 下。华为真机需要在其中的 `project/` 为测试包名单独配置签名；
+CLI 构建启用 `dev` 特性的测试宿主，使用应用自身的包名。建议使用专用测试包名，以免覆盖已有安装。
+每个 `open` 都有独立连接、存储、文件目录和缓存。测试 bundle 和失败截图保存在应用的
+`.nsh/harmonyos/test/` 下。华为真机需要在 `.nsh/harmonyos/project/` 为该包名配置签名。
 OpenHarmony 可使用前述 SDK 调试签名。允许安装未签名 HAP 的模拟器无需配置签名。
 
 测试需要解锁并保持前台的设备，设备应提供 `uitest` 和 `uinput`，并先完成输入法的首次启动提示。
@@ -167,15 +167,14 @@ CLI 写出的是标准的 Stage 模型应用：`EntryAbility` 加载 `pages/Inde
 
 - 支持 **Rust** 写的应用（`nsh.json` 里有 `"rust"` 和 `"root"`）、**TSX** 应用，以及带着自己 Rust crate 的 TSX 应用（有
   `"rust"` 没有 `"root"`）：runner 会链接这些 crate 导出的组件、模块和类，供 bundle 导入。
-- 后端覆盖了 NSH 移动端后端的全部能力：视图和装饰、文字、图片、canvas、shader 视图、滚动视图和带下拉刷新的列表、文本输入、手势和 responder
+- 后端支持视图和装饰、文字、图片、canvas、shader 视图、滚动视图和带下拉刷新的列表、文本输入、手势和 responder
   系统、原生动画图、带鸿蒙标题栏的导航栈、模态和 sheet、弹出层、视频、网页、无障碍、签名包，以及 `nsh dev`（特性 `dev`），并在 `2in1`/PC
   桌面设备上支持多窗口、应用菜单和状态栏托盘。
-- 这里已验证：后端针对 NSH `0.9` 正式版能为 `aarch64-unknown-linux-ohos` 编译，所有特性组合（精简 Rust/JS、`backend`、`dev`、`api-23`、`api-26`）都通过；
-  NSH 的 Gallery（TSX）、counter（Rust）与设备端测试套件均已在 OpenHarmony 7.0（API 26）模拟器以及鸿蒙手机和 `2in1`/PC 设备上验证运行。
+- NSH `0.10.0` 已在 HarmonyOS API 26 的 `2in1` 真机和手机模拟器上回归。
 
 ## 跟进 NSH
 
-这个平台针对 crates.io 上发布的 NSH `0.9` 系列 crate 构建（如需测试本地 NSH 仓库，可以在 `Cargo.toml` 里临时添加
+这个平台针对 crates.io 上发布的 NSH `0.10` 系列 crate 构建（如需测试本地 NSH 仓库，可以在 `Cargo.toml` 里临时添加
 `[patch.crates-io]` 指向本地路径）。mount item、文本引擎和事件都是 NSH 的协议，会随版本增长；新版 NSH 可能加入这个后端还没处理的
 mount item，在处理之前会被跳过（`render/mount.rs`）。
 

@@ -538,6 +538,44 @@ function sliceBetween(src, from, until) {
   assert.equal(editor.selEnd, 3);
   assert.deepEqual(edEvents.filter((e) => e[0] === 'change'), [['change', 'ab中']]);
 
+  // Menu dismissal and keyboard focus restoration can arrive in different frames.
+  const closed = [];
+  const timers = [];
+  let open = false;
+  const Field = new Function('onDesktopMenusClosed', 'isDesktopMenuOpen', 'setTimeout',
+    stripTypeScriptTypes('class Field {\n' +
+      sliceBetween(edSrc, '  private settleMenuBlur(', '  blurFromOther(') +
+      '\n}') + '\nreturn Field;'
+  )((cb) => closed.push(cb), () => open, (cb) => timers.push(cb));
+  let blurs = 0;
+  const field = Object.assign(new Field(), {
+    closed: false, focused: true, focusGen: 1, heldBlurGen: 1, focusRefreshed: false,
+    forceBlur: () => blurs++,
+  });
+  field.settleMenuBlur(1);
+  closed.shift()();
+  field.focusRefreshed = true;
+  timers.shift()();
+  assert.equal(blurs, 0);
+  assert.equal(field.heldBlurGen, undefined);
+  field.focusRefreshed = false;
+  field.heldBlurGen = 1;
+  field.settleMenuBlur(1);
+  closed.shift()();
+  open = true;
+  timers.shift()();
+  assert.equal(blurs, 0);
+  open = false;
+  closed.shift()();
+  timers.shift()();
+  assert.equal(blurs, 1);
+  field.heldBlurGen = 2;
+  field.settleMenuBlur(2);
+  closed.shift()();
+  field.focusGen = 3;
+  timers.shift()();
+  assert.equal(blurs, 1);
+
   // 2. NativeMobileMenus.ets: rejected openMenu never emits open; late dismissal does not close second menu.
   const menuSrc = readEts('core/NativeMobileMenus');
   const Menu = new Function('Placement', 'ComponentContent', 'wrapBuilder', 'mobileMenuBuilder',

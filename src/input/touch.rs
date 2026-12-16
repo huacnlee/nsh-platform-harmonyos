@@ -138,6 +138,7 @@ pub(crate) struct Touches {
     selection: Option<SelectionDrag>,
     window_resize: Option<WindowResize>,
     pending_window_drag: Option<PendingWindowDrag>,
+    pub(super) aux_clicks: nsh_core::input::AuxClickTracker<super::mouse::Target>,
     mouse_up_targets: Vec<Weak<Node>>,
     last_pointer: rustc_hash::FxHashMap<nsh_core::NodeId, (f32, f32)>,
     last_tap: Option<LastTap>,
@@ -247,6 +248,7 @@ impl Touches {
         self.window_resize = None;
         self.pending_window_drag = None;
         self.mouse_up_targets.clear();
+        self.aux_clicks.cancel_all();
         self.pan_tracker.clear();
         root.clear_axis_router(root.self_ref().map_or(root.id, |n| n.key_surface_root().id));
         if let Some(drag) = self.selection.take() {

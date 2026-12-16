@@ -73,6 +73,14 @@ impl Input {
             });
         }
     }
+    pub(crate) fn passes_key(&self, stroke: Option<&nsh_core::keymap::Keystroke>) -> bool {
+        let config = self.config.borrow();
+        nsh_core::keyboard::input_passes_key(
+            stroke,
+            config.multiline && !config.secure,
+            self.is_composing(),
+        )
+    }
     pub(crate) fn is_composing(&self) -> bool {
         self.state.borrow().is_composing()
     }

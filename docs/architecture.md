@@ -70,7 +70,7 @@ Features:
   CLI runs NSH's public `TestRun` and `Agent`, with a `RemoteScene` over the dev protocol. The device's `Model`
   observes mount batches and provides selectors, storage, network mocks and the manual clock. ArkUI answers native
   geometry queries on its UI thread; the CLI injects system input through hdc (`uitest` / `uinput`) and captures the
-  marked surface. A separate `.nshtest` bundle and per-open data directories isolate tests from the normal app.
+  marked surface. The test host uses the app's bundle ID and isolates each open in its own data directory.
   Quit retires the engine before removing its files; the CLI stops the host and removes its reverse forward.
 - **Shaders and composition** (`src/render/shader/`, `src/render/composition/`, `src/interop/`): a per-surface
   `nsh-compositor` worker thread owns an EGL / GLES 3 (`glow`) context and renders outside the ArkUI UI thread across

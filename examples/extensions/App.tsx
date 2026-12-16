@@ -1,7 +1,7 @@
 // Demonstrates calling HarmonyOS ArkTS APIs and Ability lifecycle hooks from
 // TSX through a Rust native module (`examples/extensions/native`, nsh.json `"rust": "native"`).
 // TypeScript types are generated into `.nsh/types/extensions/harmony.d.ts`.
-import { mount, Scroll, signal, Text, View } from "nsh";
+import { mount, platform, Scroll, signal, Text, View } from "nsh";
 import { type DeviceInfo, HarmonyBridge, type WantInfo } from "extensions/harmony";
 
 function ActionButton(props: { label: string; color?: string; onPress: () => void }) {
@@ -61,6 +61,7 @@ function App() {
 
   return (
     <View
+      testID={platform.name === "harmonyos" ? "device-bridge" : "host-bridge"}
       style={{
         flex: 1,
         backgroundColor: "#f4f5f7",

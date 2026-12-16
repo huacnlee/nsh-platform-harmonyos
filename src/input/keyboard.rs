@@ -397,11 +397,17 @@ impl KeyboardWindow {
         let editing = input.from_editor
             || (!covered
                 && (focus.as_ref().is_some_and(|node| native_owns(node)) || snapshot_editing));
-        // Native inputs, web views, video players and hosted native views own
-        // their own editing keys: ancestor `captureKeys` and raw key listeners
-        // must not intercept them; only keymap bindings allowed while editing
-        // (`KeyFocus::editing = true`) apply.
-        let native_owned = input.from_editor || editing;
+        // Let the shared input policy pass Tab and function keys to ancestor
+        // handlers. Native editors retain editing keys, including IME input.
+        let passes_key = !covered
+            && !composing
+            && focus.as_ref().is_some_and(|node| {
+                node.input
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|editor| editor.passes_key(stroke.as_ref()))
+            });
+        let native_owned = editing && !passes_key;
         let focused_control = (!native_owned && !covered)
             .then(|| {
                 focus.as_ref().filter(|node| {
@@ -468,6 +474,7 @@ impl KeyboardWindow {
                 }
                 _ => {}
             }
+            details.is_composing = composing;
             details.repeat = repeat;
             details.default_prevented = default_prevented;
             details.timestamp = input.timestamp as f64 / 1_000_000.0;
@@ -1378,6 +1385,7 @@ fn logical_key(
     key_text: &str,
 ) -> String {
     let named = match code {
+        N::Sysrq => "PrintScreen",
         N::ShiftLeft | N::ShiftRight => "Shift",
         N::AltLeft | N::AltRight => "Alt",
         N::CtrlLeft | N::CtrlRight => "Control",
@@ -1531,6 +1539,7 @@ fn physical_code(code: N) -> &'static str {
         N::MetaRight => "MetaRight",
         N::CapsLock => "CapsLock",
         N::NumLock => "NumLock",
+        N::Sysrq => "PrintScreen",
         N::ScrollLock => "ScrollLock",
         N::Enter => "Enter",
         N::Escape => "Escape",

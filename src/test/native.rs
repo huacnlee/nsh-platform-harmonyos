@@ -556,6 +556,9 @@ impl Native for HdcNative {
         let geom = self.read_window_geometry(window)?;
         self.crop_screen(geom)
     }
+    fn native_header(&self) -> bool {
+        !self.device.is_desktop()
+    }
     fn mouse(&self) -> bool {
         self.track(self.is_desktop_mode())
     }

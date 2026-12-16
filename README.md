@@ -24,7 +24,7 @@ NSH's gallery on OpenHarmony 7.0 (API 26), in an emulator.
 ## Usage
 
 The platform is an [nshm](https://nsh.dev/docs/nshm#platform-nshm) that provides the `harmonyos` target. It follows
-NSH's releases (`0.9`), so use a matching [stable](https://nsh.dev/docs/installation) `nsh` release (`0.9`). In the
+NSH's releases (`0.10`), so use a matching [stable](https://nsh.dev/docs/installation) `nsh` release (`0.10`). In the
 app's directory:
 
 ```sh
@@ -84,12 +84,10 @@ devices). A test file or
 directory may be selected, including nested test directories. Given an app's
 entry, steps are read from standard input, with `app` and `expect` available.
 
-The CLI builds a host with the `dev` feature and the separate bundle ID
-`<app-id>.nshtest`, installs it once, and creates a fresh connection, storage,
-filesystem and cache for each `open`. Generated projects, reports and failure
-screenshots are under the app's `.nsh/harmonyos/test/`. For a Huawei phone,
-configure signing in that directory's `project/` for the test bundle ID; an
-OpenHarmony host can use the SDK's debug keys as above. Emulators that accept
+The CLI installs a `dev` host using the app's bundle ID. Use a test app ID to avoid replacing an existing
+installation. Each `open` gets a fresh connection, storage, filesystem and cache. The test bundles and
+failure screenshots live under `.nsh/harmonyos/test/`. Configure Huawei device signing for the app ID in
+`.nsh/harmonyos/project/`. An OpenHarmony host can use the SDK's debug keys as above. Emulators that accept
 unsigned HAPs do not need signing configuration.
 
 Tests require a foreground, unlocked device with `uitest`, `uinput`, and a
@@ -192,17 +190,15 @@ existing HarmonyOS project; [docs/architecture.md](docs/architecture.md) describ
 
 - Apps written in **Rust** (`nsh.json` `"rust"` and `"root"`), in **TSX**, and in TSX with Rust crates of their own
   (`"rust"` without `"root"`), whose components, modules and classes the runner links for the bundle to import.
-- The backend covers what NSH's mobile backends do: views and their decoration, text, images, canvases, shader views,
+- The backend supports views and their decoration, text, images, canvases, shader views,
   scroll views and lists with pull to refresh, text inputs, gestures and the responder system, the native animation
   graph, navigation stacks with HarmonyOS's headers, modals and sheets, popups, video, web views, accessibility,
   signed packages, `nsh dev` (feature `dev`), plus desktop multi-window, menus and tray support on `2in1`/PC devices.
-- Checked here: the backend builds for `aarch64-unknown-linux-ohos` against NSH `0.9` with every feature set
-  (minimal Rust/JS, `backend`, `dev`, `api-23`, `api-26`), and NSH's gallery (TSX), counter (Rust), and device test
-  suites run on OpenHarmony 7.0 (API 26) emulators as well as HarmonyOS phones and `2in1`/PC devices.
+- NSH `0.10.0` was tested on an API 26 HarmonyOS `2in1` device and phone emulator.
 
 ## Following NSH
 
-The platform builds against NSH's released `0.9` crates on crates.io (to test a local NSH checkout, add a
+The platform builds against NSH's released `0.10` crates on crates.io (to test a local NSH checkout, add a
 `[patch.crates-io]` section pointing at it). Mount items, the text engine and events are NSH's protocol and grow
 with each release; a new NSH may add mount items this backend skips until it handles them (`render/mount.rs`).
 

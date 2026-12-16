@@ -251,6 +251,8 @@ export interface NshEnvironment {
   keyboardDuration?: number
   /** Preferred text scale (0.25 through 8). */
   fontScale?: number
+  /** Interface zoom (0.5 through 3), independent of the preferred text scale. */
+  uiScale?: number
   /** System appearance: `light` or `dark`. */
   colorScheme?: string
   /** BCP 47 locale tag. */
@@ -558,6 +560,8 @@ export declare function nshEditorPlanReplace(targetId: number, previous: string,
 export declare function nshMemoryPressure(sessionId: number, level: number): void
 
 export declare function nshOpenUrlResult(sessionId: number, openId: number, opened: boolean): void
+
+export declare function nshPickFolderResult(sessionId: number, pickId: number, path?: string | undefined | null): void
 
 export declare function nshPickImagesResult(sessionId: number, pickId: number, files: Array<PickedDescriptor>): void
 

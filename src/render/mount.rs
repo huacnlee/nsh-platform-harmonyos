@@ -1445,7 +1445,10 @@ impl Mounter {
             DesktopCommand::PerformMenuRole(role) => {
                 self.desktop_menu_action(0, Some(role))?;
             }
-            DesktopCommand::OpenWindow(_) | DesktopCommand::SetQuitMode(_) => {}
+            // Dock menus are macOS-only.
+            DesktopCommand::SetDockMenu(_)
+            | DesktopCommand::OpenWindow(_)
+            | DesktopCommand::SetQuitMode(_) => {}
         }
         Ok(())
     }

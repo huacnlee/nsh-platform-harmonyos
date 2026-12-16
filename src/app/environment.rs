@@ -43,6 +43,8 @@ pub struct NshEnvironment {
     pub keyboard_duration: Option<f64>,
     /// Preferred text scale (0.25 through 8).
     pub font_scale: Option<f64>,
+    /// Interface zoom (0.5 through 3), independent of the preferred text scale.
+    pub ui_scale: Option<f64>,
     /// System appearance: `light` or `dark`.
     pub color_scheme: Option<String>,
     /// BCP 47 locale tag.
@@ -90,6 +92,7 @@ impl NshEnvironment {
             keyboard_height,
             keyboard_duration,
             font_scale,
+            ui_scale,
             color_scheme,
             locale,
             languages,
@@ -129,6 +132,7 @@ impl NshEnvironment {
             keyboard_height: Some(env.keyboard_height.0 as f64),
             keyboard_duration: Some(env.keyboard_duration as f64),
             font_scale: Some(env.font_scale as f64),
+            ui_scale: Some(env.ui_scale as f64),
             color_scheme: Some(
                 if env.color_scheme == ColorScheme::Dark {
                     "dark"
@@ -243,6 +247,7 @@ impl NshEnvironment {
             10_000.0,
         )?;
         number(self.pixel_ratio, &mut env.pixel_ratio, 0.25, 8.0)?;
+        number(self.ui_scale, &mut env.ui_scale, 0.5, 3.0)?;
         number(self.font_scale, &mut env.font_scale, 0.25, 8.0)?;
         if let Some(value) = self.color_scheme {
             env.color_scheme = match value.as_str() {

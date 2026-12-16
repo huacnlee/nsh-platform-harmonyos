@@ -293,7 +293,7 @@ impl Live {
         let prev_bounds = Bounds::<Points>::from(current_frame);
         let mut bounds = prev_bounds;
         let had_frame = self.inner.frame_target().is_some();
-        let s = self.inner.step(now, &mut bounds, style);
+        let s = self.inner.step_frame(now, &mut bounds, style);
         let color = self.inner.text_color();
         self.recolor = self.text_color != color;
         self.text_color = color;
@@ -498,6 +498,7 @@ mod tests {
 
         let mut style = Box::default();
         live.step(0.0, wide_marks, &mut style);
+        live.step(16.0, wide_marks, &mut style);
         let mid = live.step(150.0, wide_marks, &mut style);
         assert!(mid.active);
         let mid_rect = mid.frame.expect("interpolated mid-slide frame");
@@ -688,6 +689,21 @@ mod tests {
     }
 
     #[test]
+    fn delayed_first_display_frame_does_not_skip_the_exit() {
+        let mut live = Live::default();
+        live.disappear(LayoutTransition {
+            property: nsh_core::LayoutProperty::Opacity,
+            ..LayoutTransition::new(nsh_core::LayoutCurve::EaseOut, 200.0)
+        });
+        let mut style = Box::default();
+        live.step(0.0, Rect::default(), &mut style);
+        let first = live.step(350.0, Rect::default(), &mut style);
+        assert!(first.active && !first.removed);
+        assert!(first.opacity > 0.0 && first.opacity < 1.0);
+        assert!(live.step(550.0, Rect::default(), &mut style).removed);
+    }
+
+    #[test]
     fn shared_bounds_old_view_moves_while_fading_out() {
         let fade_transition = LayoutTransition::new(nsh_core::LayoutCurve::EaseOut, 250.0);
         let fade = LayoutAnimation {
@@ -716,6 +732,7 @@ mod tests {
 
         let mut style = Box::default();
         live.step(0.0, start, &mut style);
+        live.step(16.0, start, &mut style);
         let mid = live.step(125.0, start, &mut style);
         assert!(mid.active);
         assert!(!mid.removed);

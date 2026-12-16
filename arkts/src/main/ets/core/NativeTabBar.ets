@@ -304,6 +304,7 @@ class TabSettings {
   @Trace items: TabItem[] = [];
   @Trace selected: number = 0;
   appHidden: boolean = false;
+  @Trace labelsHidden: boolean = false;
   pushHidden: boolean = false;
   @Trace hidden: boolean = false;
   @Trace tint?: string;
@@ -455,7 +456,7 @@ struct TabBarItemView {
       } else if (this.hasIcon()) {
         this.itemIcon();
       }
-      if (this.hasIcon() || this.item.badge === undefined) {
+      if (this.hasIcon() ? !this.settings.labelsHidden : this.item.badge === undefined) {
         Text(this.item.title)
           .fontSize(this.hasIcon() ? $r("sys.float.Caption_M") : $r("sys.float.Caption_L"))
           .fontWeight(this.isSelected() ? FontWeight.Medium : FontWeight.Regular)
@@ -683,6 +684,9 @@ export class NativeTabBar {
           break;
         case "selectedIndex":
           this.settings.selected = change.removed ? 0 : (change.value as number);
+          break;
+        case "labelVisibility":
+          this.settings.labelsHidden = !change.removed && change.value === "hidden";
           break;
         case "hidden":
           this.settings.appHidden = !change.removed && (change.value as boolean);

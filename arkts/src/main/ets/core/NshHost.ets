@@ -185,6 +185,7 @@ interface NshNativeModule {
     foldCreases?: AvoidRectPayload[],
   ): void;
   nshOpenUrlResult(sessionId: number, openId: number, opened: boolean): void;
+  nshPickFolderResult(sessionId: number, pickId: number, path?: string): void;
   nshPickImagesResult(sessionId: number, pickId: number, files: PickedDescriptor[]): void;
   nshRunUiTask(
     sessionId: number,
@@ -1725,6 +1726,23 @@ class HostSession {
         this.picker.pickImages(limit, (): boolean => this.closed, deliver);
       } else if (!this.closed) {
         deliver([]);
+      }
+      return;
+    }
+
+    if (command.kind === "pick-folder") {
+      const pickId = command.openId ?? 0;
+      const finish = (path?: string): void => {
+        if (!this.closed) {
+          this.mod.nshPickFolderResult(this.sessionId, pickId, path);
+        }
+      };
+      if (this.picker) {
+        this.picker.openFileDialog(this.abilityContext, 1, "folders")
+          .then((paths: string[]): void => finish(paths[0]))
+          .catch((): void => finish());
+      } else {
+        finish();
       }
       return;
     }

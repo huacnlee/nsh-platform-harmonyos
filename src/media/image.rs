@@ -1058,6 +1058,12 @@ impl ImageView {
         self.blur_radius.set(options.blur_radius.0);
         self.mode.set(mode);
         self.position.set(options.position);
+        // ARKUI_IMAGE_INTERPOLATION_NONE / LOW. Update even for a cached
+        // source: a style change alone can switch the sampling mode.
+        self.native.borrow().set_i32_attribute(
+            A::ImageInterpolation,
+            i32::from(!options.rendering.is_pixelated()),
+        )?;
         self.sync_blur()?;
         self.sync_layout()?;
         if same_sources {

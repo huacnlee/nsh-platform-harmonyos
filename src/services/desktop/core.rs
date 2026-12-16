@@ -6,9 +6,9 @@ use nsh_core::{
     desktop::{
         Backdrop, CloseReason, DesktopCommand, Display, DisplayId, Key as DesktopKey,
         MainWindowOptions, MenuBarMode, MenuItem, MenuLabels, MenuRole, OpenWindow,
-        QuitRequestOptions, ResizeEdge, Shortcut, SizeToContent, TitleBarStyle, WindowAttributes,
-        WindowFrameStyle, WindowKind, WindowLevel, WindowMode, WindowPlacement,
-        WindowPointerEvents, WindowPosition, WindowRequest, WindowState,
+        QuitRequestOptions, ResizeEdge, Shortcut, SizeToContent, TitleBarControls, TitleBarOptions,
+        TitleBarStyle, WindowAttributes, WindowFrameStyle, WindowKind, WindowLevel, WindowMode,
+        WindowPlacement, WindowPointerEvents, WindowPosition, WindowRequest, WindowState,
     },
     keymap::{Key as KeymapKey, Keystroke},
     platform::{Idiom, Os},
@@ -1152,6 +1152,22 @@ pub(crate) fn backdrop_name(backdrop: Backdrop) -> &'static str {
     }
 }
 
+// ArkUI draws the caption and its controls together. Hide both when the
+// app owns the controls, leaving the window's frame and resize edges intact.
+fn title_bar_hidden(title: TitleBarOptions) -> bool {
+    title.style == TitleBarStyle::Hidden || title.controls == TitleBarControls::App
+}
+
+fn wire_level(level: WindowLevel) -> &'static str {
+    match level {
+        WindowLevel::Normal => "normal",
+        WindowLevel::Floating => "floating",
+        WindowLevel::AboveDock | WindowLevel::ScreenSaver => "aboveDock",
+        WindowLevel::DesktopIcon => "desktopIcon",
+        _ => "normal",
+    }
+}
+
 pub(crate) fn wire_attributes(attrs: &WindowAttributes) -> WireCommand {
     wire_attributes_for(None, attrs)
 }
@@ -1160,9 +1176,12 @@ pub(crate) fn wire_attributes_for(window_id: Option<u32>, attrs: &WindowAttribut
     WireCommand::SetAttributes {
         window_id,
         title: attrs.title.clone(),
-        title_bar_style: attrs.title_bar.map(|tb| match tb.style {
-            TitleBarStyle::Default => "default",
-            TitleBarStyle::Hidden => "hidden",
+        title_bar_style: attrs.title_bar.map(|tb| {
+            if title_bar_hidden(tb) {
+                "hidden"
+            } else {
+                "default"
+            }
         }),
         title_bar_height: attrs.title_bar.and_then(|tb| tb.height.map(|h| h.0)),
         frame: attrs.frame.map(|frame| match frame {
@@ -1191,12 +1210,7 @@ pub(crate) fn wire_attributes_for(window_id: Option<u32>, attrs: &WindowAttribut
         activate: attrs.activate,
         close_on_press: attrs.close_on_press,
         close_on_blur: attrs.close_on_blur,
-        level: attrs.level.map(|level| match level {
-            WindowLevel::Normal => "normal",
-            WindowLevel::Floating => "floating",
-            WindowLevel::AboveDock => "aboveDock",
-            WindowLevel::DesktopIcon => "desktopIcon",
-        }),
+        level: attrs.level.map(wire_level),
         pointer_events: attrs.pointer_events.map(|pe| match pe {
             WindowPointerEvents::Auto => "auto",
             WindowPointerEvents::None => "none",
@@ -1269,9 +1283,12 @@ pub(crate) fn wire_open_sub_window_for(
         y,
         mode: mode_name(mode),
         title: attrs.title.clone(),
-        title_bar_style: attrs.title_bar.map(|tb| match tb.style {
-            TitleBarStyle::Default => "default",
-            TitleBarStyle::Hidden => "hidden",
+        title_bar_style: attrs.title_bar.map(|tb| {
+            if title_bar_hidden(tb) {
+                "hidden"
+            } else {
+                "default"
+            }
         }),
         title_bar_height: attrs.title_bar.and_then(|tb| tb.height.map(|h| h.0)),
         frame: attrs.frame.map(|frame| match frame {
@@ -1300,12 +1317,7 @@ pub(crate) fn wire_open_sub_window_for(
         activate: attrs.activate,
         close_on_press: attrs.close_on_press,
         close_on_blur: attrs.close_on_blur,
-        level: attrs.level.map(|level| match level {
-            WindowLevel::Normal => "normal",
-            WindowLevel::Floating => "floating",
-            WindowLevel::AboveDock => "aboveDock",
-            WindowLevel::DesktopIcon => "desktopIcon",
-        }),
+        level: attrs.level.map(wire_level),
         pointer_events: attrs.pointer_events.map(|pe| match pe {
             WindowPointerEvents::Auto => "auto",
             WindowPointerEvents::None => "none",
@@ -1380,10 +1392,7 @@ pub(crate) fn wire_main_window_launch(
     // `MainWindowOptions::default_visible` was retired in NSH 0.9.
     let visible = None;
     let title_bar_hidden = options.attributes.frame == Some(WindowFrameStyle::None)
-        || options
-            .attributes
-            .title_bar
-            .is_some_and(|tb| tb.style == TitleBarStyle::Hidden);
+        || options.attributes.title_bar.is_some_and(title_bar_hidden);
     if let Some(placement) = kept {
         return Some(WireCommand::ApplyMainWindowLaunch {
             x: Some(placement.bounds.origin.x.0),
@@ -2180,7 +2189,10 @@ pub(crate) fn ohos_hotkey(shortcut: Shortcut) -> Option<(Vec<i32>, i32)> {
     if shortcut.meta {
         pre_keys.push(2076); // KEYCODE_META_LEFT
     }
-    let is_function_key = matches!(shortcut.key, DesktopKey::F(1..=24));
+    let is_function_key = matches!(
+        shortcut.key,
+        DesktopKey::F(1..=24) | DesktopKey::PrintScreen
+    );
     if pre_keys.is_empty() && !is_function_key {
         return None;
     }
@@ -2214,6 +2226,7 @@ pub(crate) fn ohos_hotkey(shortcut: Shortcut) -> Option<(Vec<i32>, i32)> {
         DesktopKey::PageDown => 2069,
         DesktopKey::Escape => 2070,
         DesktopKey::Delete => 2071,
+        DesktopKey::PrintScreen => 2079, // KEYCODE_SYSRQ
         DesktopKey::Home => 2081,
         DesktopKey::End => 2082,
         DesktopKey::Insert => 2083,
@@ -2481,7 +2494,7 @@ impl MainWindowState {
             self.frame_none = frame == WindowFrameStyle::None;
         }
         if let Some(title_bar) = attrs.title_bar {
-            self.title_bar_hidden = title_bar.style == TitleBarStyle::Hidden;
+            self.title_bar_hidden = title_bar_hidden(title_bar);
         }
         if let Some(min_size) = attrs.min_size {
             self.min_size = min_size;
@@ -2514,7 +2527,7 @@ impl MainWindowState {
 mod tests {
     use super::*;
     use nsh_core::{
-        desktop::{MenuAction, TitleBarOptions},
+        desktop::MenuAction,
         keymap::{Modifiers, When},
     };
 
@@ -2690,6 +2703,7 @@ mod tests {
             when: When::Always,
             icon: None,
             symbol: None,
+            subtitle: None,
             destructive: false,
         })];
         assert!(menu_bar_has_initial(&role_items, 'q', &labels));
@@ -2733,6 +2747,7 @@ mod tests {
                 when: When::Always,
                 icon: None,
                 symbol: None,
+                subtitle: None,
                 destructive: false,
             })
         };
@@ -2765,6 +2780,7 @@ mod tests {
                     when: When::Always,
                     icon: None,
                     symbol: None,
+                    subtitle: None,
                     destructive: false,
                 })],
             },
@@ -2826,6 +2842,18 @@ mod tests {
         assert_eq!(list[0].name, "Built-in Display");
         assert!(list[0].primary);
         assert_eq!(list[0].refresh_rate, Some(60.0));
+    }
+
+    #[test]
+    fn app_window_controls_hide_native_buttons_and_screen_saver_uses_top_level() {
+        let mut attrs = WindowAttributes::default();
+        let mut bar = TitleBarOptions::default();
+        bar.controls = TitleBarControls::App;
+        attrs.title_bar = Some(bar);
+        attrs.level = Some(WindowLevel::ScreenSaver);
+        let wire = serde_json::to_value(wire_attributes(&attrs)).unwrap();
+        assert_eq!(wire["titleBarStyle"], "hidden");
+        assert_eq!(wire["level"], "aboveDock");
     }
 
     #[test]
@@ -2892,7 +2920,11 @@ mod tests {
             Some((vec![], 2094))
         );
 
-        // Unmodified non-function keys are rejected.
+        assert_eq!(
+            ohos_hotkey(Shortcut::parse("PrintScreen", false).unwrap()),
+            Some((vec![], 2079))
+        );
+        // Unmodified character keys are rejected.
         assert_eq!(ohos_hotkey(Shortcut::parse("k", false).unwrap()), None);
     }
 
@@ -3401,6 +3433,7 @@ mod tests {
                 when: When::Always,
                 icon: None,
                 symbol: None,
+                subtitle: None,
                 destructive: false,
             })
         };
@@ -3733,6 +3766,7 @@ mod tests {
         let items = vec![MenuItem::Action(MenuAction {
             id: 42,
             label: "Export".into(),
+            subtitle: None,
             shortcut: None,
             enabled: true,
             checked: None,

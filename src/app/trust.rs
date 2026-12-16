@@ -268,7 +268,13 @@ impl NshTrust {
         let _directory = directory_lock.lock().unwrap();
         let mut store = store.lock().unwrap();
         Self::refresh(&mut store, assets)?;
-        let loaded = nsh_engine::load_package(&mut store, bytes, assets).map_err(error)?;
+        let loaded = nsh_engine::load_package(
+            &mut store,
+            bytes,
+            assets,
+            &nsh_engine::host_profile(&crate::ui_sets()),
+        )
+        .map_err(error)?;
         std::fs::create_dir_all(&loaded.assets).map_err(error)?;
         let directory = AssetDirectory::from_path(&loaded.assets).map_err(error)?;
         Ok(NshPackage {

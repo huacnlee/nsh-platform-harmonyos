@@ -141,7 +141,10 @@ impl Node {
     /// `presentation`, navigation slide, and our own `keyboard_pan`) while
     /// preserving layout transforms, sticky `pinned` offsets, and RTL scroll
     /// mirroring against the node's target `laid_out_frame`.
-    pub(crate) fn laid_out_transform(&self, frame: crate::render::geometry::Rect) -> nsh_core::Matrix {
+    pub(crate) fn laid_out_transform(
+        &self,
+        frame: crate::render::geometry::Rect,
+    ) -> nsh_core::Matrix {
         use nsh_core::{Matrix, TransformKind as K};
         let parent_mirrored = self.parent_node.borrow().upgrade().is_some_and(|parent| {
             parent

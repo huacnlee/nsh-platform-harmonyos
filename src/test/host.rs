@@ -29,6 +29,20 @@ use std::{
 const ASK: Duration = Duration::from_secs(10);
 const CONNECT: Duration = Duration::from_secs(20);
 
+// The OS picks a free port on the host. HDC needs that same port to be
+// available on the device too, which can fail independently.
+fn with_device_port<T>(mut open: impl FnMut() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    let mut retries = 2;
+    loop {
+        match open() {
+            Err(e) if retries > 0 && e.to_string().contains("[Fail]TCP Port listen failed at ") => {
+                retries -= 1;
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(super) struct Hosts {
     pub(super) device: Arc<Device>,
     pub(super) bundle: Arc<str>,
@@ -91,9 +105,12 @@ impl Hosts {
             );
         }
         let slot = Slot(self.active.clone());
-        let server = Arc::new(self.serve(entry, options)?);
-        let port = server.local_addr().port();
-        let forward = Forward::new(self.device.clone(), port)?;
+        let (server, port, forward) = with_device_port(|| {
+            let server = Arc::new(self.serve(entry, options)?);
+            let port = server.local_addr().port();
+            let forward = Forward::new(self.device.clone(), port)?;
+            Ok((server, port, forward))
+        })?;
         self.device.stop(&self.bundle);
         let running = Running {
             device: self.device.clone(),
@@ -221,6 +238,7 @@ impl Hosts {
                     url_schemes: built.url_schemes.clone(),
                     window,
                     application: built.application.clone(),
+                    extensions: Vec::new(),
                 },
                 None,
                 built.ui_sets.clone(),
@@ -464,6 +482,9 @@ impl Scene for HarmonyScene {
     ) -> Result<(), String> {
         self.inner.set_viewport(size)
     }
+    fn set_native_header(&self, native_header: bool) -> Result<(), String> {
+        self.ext(&format!("native_header:{native_header}"))
+    }
     fn span(&self, id: nsh_core::NodeId) -> Result<Option<(nsh_core::NodeId, u32, u32)>, String> {
         self.inner.span(id)
     }
@@ -632,6 +653,29 @@ fn apply_test_window_size(
 mod tests {
     use super::*;
     use nsh_core::geometry::{Points, Size};
+
+    #[test]
+    fn device_port_conflicts_retry_only_the_failed_mapping() {
+        let mut tries = 0;
+        let mut open = || {
+            tries += 1;
+            if tries == 2 {
+                return Ok(tries);
+            }
+            bail!("hdc failed: [Fail]TCP Port listen failed at 56350")
+        };
+        assert_eq!(with_device_port(&mut open).unwrap(), 2);
+        assert!(with_device_port(open).is_err());
+        assert_eq!(tries, 5);
+
+        let mut attempts = 0;
+        let result = with_device_port(|| -> anyhow::Result<()> {
+            attempts += 1;
+            bail!("test run interrupted")
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
+    }
 
     #[test]
     fn test_window_size_merges_into_existing_window_json() {

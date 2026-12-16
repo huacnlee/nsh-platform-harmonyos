@@ -24,7 +24,7 @@ impl Decoration {
                 continue;
             }
             let metrics = style_metrics.unwrap_or(line.first_char_metrics);
-            let baseline = (line.y + line.ascender) as f32;
+            let baseline = (line.y + line.ascender) as f32 - self.style.baseline_shift.0;
             for (enabled, top, default_thickness) in [
                 (
                     self.style.decoration.underline,
@@ -83,7 +83,7 @@ impl Decoration {
             if start >= end {
                 continue;
             }
-            let baseline = (line.y + line.ascender) as f32;
+            let baseline = (line.y + line.ascender) as f32 - self.style.baseline_shift.0;
             for rect in paragraph.range_rectangles(start, end) {
                 let range = (rect[0].max(0.0), rect[2].min(width));
                 if self.style.decoration.underline {

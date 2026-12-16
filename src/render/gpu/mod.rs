@@ -108,7 +108,7 @@ mod runtime {
         rc::{Rc, Weak},
         sync::{
             Arc, Condvar, Mutex, PoisonError,
-            atomic::{AtomicBool, AtomicU64, Ordering},
+            atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         },
         task::{Context, Poll, Waker},
         time::Instant,
@@ -1392,6 +1392,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         shared: Arc<Shared>,
         renderer: Option<Box<dyn GpuRenderer>>,
         prepared: bool,
+        // Replaced with the renderer so older wakers cannot dirty its successor.
+        external_dirty: Arc<AtomicBool>,
         made: Instant,
         pixels: (u32, u32),
         scale: f32,
@@ -1404,7 +1406,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     impl RenderView {
         fn update_flags(&self) {
             let due = self.renderer.is_some()
-                && (self.dirty || self.renderer.as_ref().is_some_and(|r| r.animating()));
+                && (self.dirty
+                    || self.external_dirty.load(Ordering::Acquire)
+                    || self.renderer.as_ref().is_some_and(|r| r.animating()));
             self.shared.due.store(due, Ordering::Release);
             self.shared
                 .has_window
@@ -1452,15 +1456,27 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let _exit = WorkerExitGuard(shared.clone());
         let mut device = open_device();
         let mut views: FxHashMap<NodeId, RenderView> = FxHashMap::default();
+        let pending = Arc::new(AtomicUsize::new(0));
 
         loop {
             let (commands, want_frame, shutdown) = {
                 let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
                 while state.commands.is_empty() && !state.frame_pending && !state.shutdown {
-                    state = shared
-                        .cv
-                        .wait(state)
-                        .unwrap_or_else(PoisonError::into_inner);
+                    if pending.load(Ordering::Acquire) == 0 {
+                        state = shared
+                            .cv
+                            .wait(state)
+                            .unwrap_or_else(PoisonError::into_inner);
+                    } else {
+                        // wgpu callbacks also need polling once the last frame
+                        // has stopped. Never hold the lock across a callback.
+                        state = shared
+                            .cv
+                            .wait_timeout(state, std::time::Duration::from_millis(8))
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .0;
+                        break;
+                    }
                 }
                 (
                     std::mem::take(&mut state.commands),
@@ -1471,7 +1487,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
             let mut need_frame = want_frame;
             for command in commands {
-                need_frame |= apply_command(&mut views, device.as_ref(), command);
+                need_frame |= apply_command(&mut views, device.as_ref(), &shared, command);
             }
             if shutdown {
                 break;
@@ -1482,6 +1498,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 }
                 continue;
             };
+            if pending.load(Ordering::Acquire) != 0 {
+                let _ = dev.device.poll(wgpu::PollType::Poll);
+            }
             if !need_frame {
                 continue;
             }
@@ -1489,7 +1508,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let mut events = Vec::new();
             let mut request_retry = false;
             for (&id, view) in &mut views {
-                request_retry |= render_and_present(dev, view, |ev| {
+                request_retry |= render_and_present(dev, view, &shared, &pending, |ev| {
                     events.push((id, ev.name, ev.data));
                 });
             }
@@ -1520,9 +1539,32 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         drop(device);
     }
 
+    fn prepare_renderer(
+        renderer: &mut dyn GpuRenderer,
+        dev: &Device,
+        dirty: &Arc<AtomicBool>,
+        worker: &Arc<WorkerShared>,
+    ) {
+        if let Some(BackendPresenter::Gles(egl)) = dev.presenter.as_ref() {
+            egl.make_pbuffer_current();
+        }
+        let dirty = Arc::downgrade(dirty);
+        let worker = Arc::downgrade(worker);
+        let waker = nsh_gpu::GpuWaker::new(move || {
+            if let Some(dirty) = dirty.upgrade()
+                && !dirty.swap(true, Ordering::AcqRel)
+                && let Some(worker) = worker.upgrade()
+            {
+                worker.request_frame();
+            }
+        });
+        renderer.prepare(&GpuContext::new(&dev.device, &dev.queue).with_waker(waker));
+    }
+
     fn apply_command(
         views: &mut FxHashMap<NodeId, RenderView>,
         device: Option<&Device>,
+        worker: &Arc<WorkerShared>,
         command: Command,
     ) -> bool {
         match command {
@@ -1538,12 +1580,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     Entry::Occupied(entry) => {
                         let view = entry.into_mut();
                         view.shared = shared;
+                        view.external_dirty = Arc::default();
                         view
                     }
                     Entry::Vacant(entry) => entry.insert(RenderView {
                         shared,
                         renderer: None,
                         prepared: false,
+                        external_dirty: Arc::default(),
                         made: Instant::now(),
                         pixels: (0, 0),
                         scale: 1.0,
@@ -1561,10 +1605,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 if view.renderer.is_none() {
                     view.target = None;
                 } else if let (Some(dev), Some(renderer)) = (device, view.renderer.as_mut()) {
-                    if let Some(BackendPresenter::Gles(egl)) = dev.presenter.as_ref() {
-                        egl.make_pbuffer_current();
-                    }
-                    renderer.prepare(&GpuContext::new(&dev.device, &dev.queue));
+                    prepare_renderer(renderer.as_mut(), dev, &view.external_dirty, worker);
                     view.prepared = true;
                 }
                 view.update_flags();
@@ -1682,6 +1723,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     fn render_and_present(
         dev: &mut Device,
         view: &mut RenderView,
+        worker: &Arc<WorkerShared>,
+        pending: &Arc<AtomicUsize>,
         mut emit: impl FnMut(GpuEvent),
     ) -> bool {
         if !has_area(view.pixels) || view.window.is_none() {
@@ -1694,12 +1737,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             return false;
         }
         if !view.prepared {
-            if let Some(BackendPresenter::Gles(egl)) = dev.presenter.as_ref() {
-                egl.make_pbuffer_current();
-            }
-            renderer.prepare(&GpuContext::new(&dev.device, &dev.queue));
+            prepare_renderer(renderer.as_mut(), dev, &view.external_dirty, worker);
             view.prepared = true;
         }
+        view.dirty |= view.external_dirty.swap(false, Ordering::AcqRel);
         if !view.dirty && !renderer.animating() {
             return false;
         }
@@ -1716,6 +1757,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         };
 
         let mut events = Vec::new();
+        let mut callbacks = Vec::new();
         let outcome = match (dev.presenter.as_mut(), view.window.as_mut()) {
             (Some(BackendPresenter::Vulkan(vk)), Some(PresenterWindow::Vulkan(vk_win))) => {
                 present_vulkan(
@@ -1728,6 +1770,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     view.scale,
                     view.made.elapsed(),
                     &mut events,
+                    &mut callbacks,
                 )
             }
             (Some(BackendPresenter::Gles(egl)), Some(PresenterWindow::Gles(gles_win))) => {
@@ -1741,11 +1784,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     view.scale,
                     view.made.elapsed(),
                     &mut events,
+                    &mut callbacks,
                 )
             }
             _ => return false,
         };
 
+        if !callbacks.is_empty() {
+            let pending = pending.clone();
+            pending.fetch_add(1, Ordering::AcqRel);
+            dev.queue.on_submitted_work_done(move || {
+                for done in callbacks {
+                    done();
+                }
+                pending.fetch_sub(1, Ordering::AcqRel);
+            });
+        }
         for event in events {
             emit(event);
         }
@@ -1779,6 +1833,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         scale: f32,
         elapsed: std::time::Duration,
         events: &mut Vec<GpuEvent>,
+        callbacks: &mut Vec<Box<dyn FnOnce() + Send>>,
     ) -> PresentOutcome {
         let (width, height) = (target.width, target.height);
         for attempt in 0..2 {
@@ -1901,13 +1956,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             };
             // SAFETY: `hal_tex` matches `wgpu_desc`.
             let swap_wgpu_tex = unsafe {
-                device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(hal_tex, &wgpu_desc)
+                // Each acquisition overwrites the entire image; previous
+                // swapchain contents need no layout or data preservation.
+                device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(
+                    hal_tex,
+                    &wgpu_desc,
+                    wgpu::TextureUses::UNINITIALIZED,
+                )
             };
 
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("nsh GPU view"),
             });
-            renderer.render(&mut GpuFrame::new(GpuFrameParts::new(
+            let mut frame = GpuFrame::new(GpuFrameParts::new(
                 device,
                 queue,
                 &target.view,
@@ -1917,7 +1978,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 elapsed,
                 &mut encoder,
                 events,
-            )));
+            ));
+            renderer.render(&mut frame);
+            callbacks.extend(frame.take_on_gpu_done());
 
             if direct_copy {
                 encoder.copy_texture_to_texture(
@@ -2110,6 +2173,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         scale: f32,
         elapsed: std::time::Duration,
         events: &mut Vec<GpuEvent>,
+        callbacks: &mut Vec<Box<dyn FnOnce() + Send>>,
     ) -> PresentOutcome {
         let (width, height) = (target.width, target.height);
         egl.make_pbuffer_current();
@@ -2117,7 +2181,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("nsh GPU view"),
         });
-        renderer.render(&mut GpuFrame::new(GpuFrameParts::new(
+        let mut frame = GpuFrame::new(GpuFrameParts::new(
             device,
             queue,
             &target.view,
@@ -2127,7 +2191,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             elapsed,
             &mut encoder,
             events,
-        )));
+        ));
+        renderer.render(&mut frame);
+        callbacks.extend(frame.take_on_gpu_done());
         queue.submit([encoder.finish()]);
 
         // SAFETY: extract the raw GL texture/renderbuffer handle owned by `target.texture`

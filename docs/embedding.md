@@ -120,7 +120,7 @@ When enabled, touches that do not hit any app content (including while no app is
 | `readonly content: NodeContent` | The platform `NodeContent` to mount inside a standard `ContentSlot`. |
 | `setErrorHandler(handler: (message: string) => void)` | Receive fatal app errors on the UI thread (failed loads, uncaught JS exceptions, VM stopped by a limit). Errors are always logged. |
 | `setThemeOverrides(json?: string \| null)` | Put the host's brand over the app's [theme](https://github.com/longbridge/nsh/blob/main/website/docs/tailwind.md#theme-tokens): a theme file in the format of `nsh.json`'s `"theme"`. Applies at once and to apps loaded later; `null` restores the app's own theme. Throws if the JSON does not parse. |
-| `setEnvironment(changes: NshEnvironment)` | Override locale, font scale, color scheme (`"light"` / `"dark"`), safe-area insets or keyboard height for this surface. Omitted fields keep their current values. |
+| `setEnvironment(changes: NshEnvironment)` | Override locale, font scale, interface zoom (`uiScale` from 0.5 to 3, independent of font scale), color scheme (`"light"` / `"dark"`), safe-area insets or keyboard height for this surface. Omitted fields keep their current values. |
 | `runApp()` | Run the app written in Rust that is linked into the library; `hasApp` says whether one is. |
 | `loadResource(name: string, sourceMap?: string): Promise<void>` | Run a bundle (`bundle.js` or `bundle.nshc`) from `resources/rawfile/`; app assets are read from `rawfile/assets/`. |
 | `loadSource(source: string, sourceMap?: string)` | Run trusted JS source directly, replacing the running app. |

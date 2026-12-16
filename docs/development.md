@@ -18,8 +18,8 @@ This guide covers developing [Native Shell](https://github.com/longbridge/nsh) (
    # rustup target add armv7-unknown-linux-ohos x86_64-unknown-linux-ohos
    ```
 
-2. **The `nsh` CLI (`0.9`) and the HarmonyOS platform nshm**:
-   The platform follows NSH's releases (`0.9`), so install the stable [`nsh`](https://nsh.dev/docs/installation) CLI (or run `nsh update`):
+2. **The `nsh` CLI (`0.10`) and the HarmonyOS platform nshm**:
+   The platform follows NSH's releases (`0.10`), so install the stable [`nsh`](https://nsh.dev/docs/installation) CLI (or run `nsh update`):
    ```sh
    curl -fsSL https://nsh.dev/install.sh | sh
    ```
@@ -63,7 +63,7 @@ my-app/
   "version": "1.0.0",
   "build": 1,
   "dependencies": {
-    "nsh-platform-harmonyos": "0.9"
+    "nsh-platform-harmonyos": "0.10"
   }
 }
 ```
@@ -121,7 +121,7 @@ my-rust-app/
   "rust": ".",
   "root": "App",
   "dependencies": {
-    "nsh-platform-harmonyos": "0.9"
+    "nsh-platform-harmonyos": "0.10"
   }
 }
 ```
@@ -140,8 +140,8 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
-nsh-core = "0.9"
-nsh-base = "0.9"
+nsh-core = "0.10"
+nsh-base = "0.10"
 ```
 
 **`src/lib.rs`**:
@@ -188,7 +188,7 @@ If your app is written in TSX but includes custom Rust components, modules, or c
   "build": 1,
   "rust": ["./crates/native"],
   "dependencies": {
-    "nsh-platform-harmonyos": "0.9"
+    "nsh-platform-harmonyos": "0.10"
   }
 }
 ```
@@ -221,7 +221,7 @@ The HarmonyOS runner links each listed crate's `#[native_module]` registry into 
    ```sh
    nsh test . --target harmonyos --device <DEVICE_ID>
    ```
-   Runs `*.test.tsx` / `*.test.ts` suites (`import { ... } from "nsh/test"`) on the device under the isolated bundle ID `<app-id>.nshtest` (project located at `.nsh/harmonyos/test/project`).
+   Runs `*.test.tsx` / `*.test.ts` suites (`import { ... } from "nsh/test"`) using the app's bundle ID. Configure signing in `.nsh/harmonyos/project` and use a dedicated test ID to avoid replacing an existing installation.
 
 ---
 

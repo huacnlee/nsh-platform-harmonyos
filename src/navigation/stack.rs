@@ -45,6 +45,7 @@ pub(crate) struct Screen {
     pub(crate) peer: RefCell<Weak<Node>>,
     motion: RefCell<Option<Motion>>,
     shader: RefCell<Option<Rc<crate::render::shader::navigation::Navigation>>>,
+    transition_closing: Cell<Option<bool>>,
     immediate_removal: Cell<bool>,
     detached_for_pop: Cell<Option<usize>>,
     insets: Cell<Option<EdgeInsets>>,
@@ -111,6 +112,7 @@ impl Screen {
             peer: RefCell::default(),
             motion: RefCell::default(),
             shader: RefCell::default(),
+            transition_closing: Cell::new(None),
             immediate_removal: Cell::new(false),
             detached_for_pop: Cell::new(None),
             insets: Cell::new(None),
@@ -650,7 +652,36 @@ impl Screen {
         self.start_motion(&owner, to)
     }
 
+    fn transition_event(&self, kind: EventKind, closing: bool) {
+        if let Some(owner) = self.owner.upgrade()
+            && owner.interaction.mask().contains(kind)
+        {
+            // The outgoing screen can already be marked as leaving, which
+            // filters ordinary input events in Node::emit.
+            owner.control.dispatch_event(
+                owner.id,
+                kind,
+                nsh_core::navigation::transition_payload(closing),
+            );
+        }
+    }
+
+    fn begin_transition(&self, closing: bool) {
+        if self.transition_closing.get() != Some(closing) {
+            self.end_transition(EventKind::TransitionEnd);
+            self.transition_closing.set(Some(closing));
+            self.transition_event(EventKind::TransitionStart, closing);
+        }
+    }
+
+    fn end_transition(&self, kind: EventKind) {
+        if let Some(closing) = self.transition_closing.take() {
+            self.transition_event(kind, closing);
+        }
+    }
+
     fn push(&self) -> Result<()> {
+        self.begin_transition(false);
         let shader = self
             .owner
             .upgrade()
@@ -658,6 +689,8 @@ impl Screen {
         if (shader || self.config.borrow().animation != ScreenAnimation::None) && self.reveal()? {
             self.progress.set(1.0);
             self.animate(0.0)?;
+        } else {
+            self.end_transition(EventKind::TransitionEnd);
         }
         Ok(())
     }
@@ -679,6 +712,7 @@ impl Screen {
         {
             return Ok(true);
         }
+        self.begin_transition(true);
         if (self.config.borrow().animation == ScreenAnimation::None
             && owner.navigation_shader.borrow().is_none())
             || !self.reveal()?
@@ -687,6 +721,7 @@ impl Screen {
             let sign = if owner.platform.get().rtl { -1.0 } else { 1.0 };
             owner.navigation_presentation(0.0, owner.frame.get().width * sign)?;
             self.show()?;
+            self.end_transition(EventKind::TransitionEnd);
             return Ok(false);
         }
         owner.set_leaving(true);
@@ -767,6 +802,7 @@ impl Screen {
         {
             owner.shaders.end_navigation(owner.id)?;
         }
+        self.end_transition(EventKind::TransitionEnd);
         self.notify_settled(!popped);
         Ok(())
     }
@@ -845,6 +881,7 @@ impl Screen {
         if self.peer.borrow().upgrade().is_none() {
             self.reveal()?;
         }
+        self.begin_transition(true);
         let raw = (dx / owner.frame.get().width.max(1.0)).clamp(0.0, 1.0);
         let progress = if self.config.borrow().prevent_back {
             raw * 0.25
@@ -857,10 +894,12 @@ impl Screen {
     pub(crate) fn finish_swipe(&self, complete: bool) -> Result<()> {
         if complete && self.is_top() && self.config.borrow().gesture_enabled {
             if self.config.borrow().prevent_back {
+                self.end_transition(EventKind::GestureCancel);
                 self.animate(0.0)?;
             }
             self.request_back()
         } else {
+            self.end_transition(EventKind::GestureCancel);
             self.animate(0.0)
         }
     }

@@ -26,6 +26,7 @@ pub(crate) fn argb(color: Color) -> u32 {
 }
 
 unsafe extern "C" {
+    fn OH_Drawing_TextStyleSetBaselineShift(style: *mut c_void, shift: f64);
     fn OH_Drawing_SetTypographyTextUseLineStyle(style: *mut c_void, use_line_style: bool);
     fn OH_Drawing_SetTypographyTextLineStyleFontWeight(style: *mut c_void, weight: c_int);
     fn OH_Drawing_SetTypographyTextLineStyleFontStyle(style: *mut c_void, font_style: c_int);
@@ -430,6 +431,16 @@ fn build_typography(
             ));
         }
         style.set_font_size(span.style.font_size.0 as f64);
+        if span.style.baseline_shift != Points::ZERO {
+            // The paragraph is laid out in points and scaled when painted.
+            // SAFETY: style owns this live OH_Drawing_TextStyle (API 12+).
+            unsafe {
+                OH_Drawing_TextStyleSetBaselineShift(
+                    style.as_ptr().cast(),
+                    f64::from(span.style.baseline_shift.0),
+                );
+            }
+        }
         style.set_font_style(FontStyle::new(
             FontWeight::from_css(span.style.font_weight),
             FontWidth::Normal,
@@ -479,7 +490,10 @@ fn build_typography(
             add_slice(&mut builder, start, at);
             let align = alignments.get(attachment.index);
             let has_baseline = alignments.baseline(attachment.index).is_some();
-            let placeholder = if align == VerticalAlign::Baseline && !has_baseline {
+            let placeholder = if align == VerticalAlign::Baseline
+                && !has_baseline
+                && alignments.shift(attachment.index) == Points::ZERO
+            {
                 ohos_drawing_binding::PlaceholderSpan {
                     width: attachment.width.0 as f64,
                     height: attachment.height.0 as f64,

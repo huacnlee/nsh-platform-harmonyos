@@ -884,6 +884,19 @@ impl Scroller {
             behavior.enabled && !self.blocked.get(),
         )?;
         native.set_bool_attribute(A::ScrollEnablePaging, behavior.paging && !behavior.snaps())?;
+        if behavior.fading_edge != self.behavior.borrow().fading_edge {
+            let fade = behavior.fading_edge;
+            if fade.is_none() {
+                native.reset_attribute(A::ScrollFadingEdge)?;
+            } else {
+                // ArkUI takes one length for both ends and fades only where
+                // there is scrollable content beyond the viewport.
+                native.set_number_attribute(
+                    A::ScrollFadingEdge,
+                    vec![N::Int(1), N::Float(fade.start.0.max(fade.end.0))],
+                )?;
+            }
+        }
         if behavior.deceleration > 0.0 && behavior.deceleration < 1.0 {
             // ArkUI's fling projection is v/(4.2*friction); the shared rate
             // retains v*rate/(1-rate) milliseconds of travel.
@@ -1678,18 +1691,12 @@ impl Scroller {
                     .offset
                     .and_then(|id| owner.as_ref().map(|o| o.animator.value(id)))
                     .unwrap_or(0.0);
-                let shift = nsh_core::scroll::sticky_shift(
-                    nsh_core::geometry::Points(
-                        (if horizontal { offset.0 } else { offset.1 }) + extra,
-                    ),
-                    cell.start,
-                    cell.end,
-                )
-                .0;
-                node.pin(
-                    if horizontal { shift } else { 0.0 },
-                    if horizontal { 0.0 } else { shift },
-                )?;
+                let shift = cell.shift(
+                    Point::new(Points(offset.0), Points(offset.1)),
+                    horizontal,
+                    Points(extra),
+                );
+                node.pin(shift.x.0, shift.y.0)?;
             }
         }
         Ok(())

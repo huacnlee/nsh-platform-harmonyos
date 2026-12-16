@@ -162,7 +162,12 @@ pub(crate) fn load_resource_bundle(
     #[cfg(feature = "js")]
     {
         let package = if !has_custom_assets {
-            nsh_engine::updates::package_to_run(&mut bundle, updater, Some(&host.data_directory()))
+            nsh_engine::updates::package_to_run(
+                &mut bundle,
+                updater,
+                Some(&host.data_directory()),
+                &nsh_engine::host_profile(&crate::ui_sets()),
+            )
         } else {
             bundle.updater_config = updater.map(Arc::from);
             None
