@@ -179,6 +179,8 @@ pub(crate) enum Message {
     ShadersUnavailable,
     #[cfg(feature = "api-23")]
     AccessibilityEvent(nsh_core::NodeId, ohos_accessibility_binding::EventType),
+    #[cfg(feature = "api-23")]
+    AccessibilityEditorFocus(nsh_core::NodeId),
     HostClosed,
     Close,
     Image(crate::media::image::Ready),
@@ -765,6 +767,13 @@ impl State {
                     .as_ref()
                     .unwrap()
                     .accessibility_event(id, event)?;
+            }
+            #[cfg(feature = "api-23")]
+            Message::AccessibilityEditorFocus(id) => {
+                self.mounter
+                    .as_ref()
+                    .unwrap()
+                    .accessibility_editor_focus(id)?;
             }
             Message::Image(ready) => self.mounter.as_mut().unwrap().image_ready(ready)?,
             Message::ImageProgress(progress) => {

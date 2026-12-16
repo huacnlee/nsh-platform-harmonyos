@@ -228,6 +228,13 @@ impl crate::render::mount::UiContext {
         let focus = std::mem::take(&mut *self.accessibility_focus.borrow_mut());
         for owner in focus.into_iter().filter_map(|owner| owner.upgrade()) {
             if owner.visible_in_tree() {
+                #[cfg(feature = "api-23")]
+                if owner.kind == nsh_core::ViewKind::Input && owner.has_accessibility_provider() {
+                    owner.accessibility_provider.send_event(
+                        ohos_accessibility_binding::EventType::RequestAccessibilityFocus,
+                    )?;
+                    continue;
+                }
                 let (id, custom_id) = owner.accessibility_custom_id()?;
                 self.host.accessibility_event(
                     self.dispatcher.clone(),

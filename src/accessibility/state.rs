@@ -43,6 +43,19 @@ fn effective_live_region(spec: &Accessibility) -> LiveRegion {
     }
 }
 
+impl Node {
+    pub(crate) fn has_accessibility_provider(&self) -> bool {
+        #[cfg(feature = "api-23")]
+        {
+            self.accessibility_provider.hides_native_children()
+        }
+        #[cfg(not(feature = "api-23"))]
+        {
+            false
+        }
+    }
+}
+
 impl State {
     pub(crate) fn has_live(&self) -> bool {
         self.has_live_region.get()
@@ -79,16 +92,7 @@ impl State {
         let needs_self_flush = owner.wrapper.borrow().is_some()
             || owner.input.borrow().is_some()
             || effective_live_region(&self.spec.borrow()) != LiveRegion::None
-            || {
-                #[cfg(feature = "api-23")]
-                {
-                    owner.accessibility_provider.hides_native_children()
-                }
-                #[cfg(not(feature = "api-23"))]
-                {
-                    false
-                }
-            };
+            || owner.has_accessibility_provider();
         if needs_self_flush && !self.dirty.replace(true) {
             owner
                 .accessibility_dirty
@@ -160,9 +164,13 @@ impl State {
         if spec_dirty || owner.wrapper.borrow().is_some() {
             owner.update_wrapper()?;
         }
+        #[cfg(feature = "api-23")]
+        if spec_dirty || owner.accessibility_provider.hides_native_children() {
+            owner.accessibility_provider.configure(owner)?;
+        }
         if let Some(input) = owner.input.borrow().as_ref() {
             input.update();
-            if !owner.wrapper_owns_semantics() {
+            if !owner.wrapper_owns_semantics() && !owner.has_accessibility_provider() {
                 use ohos_arkui_binding::{
                     component::attribute::ArkUICommonAttribute,
                     types::{attribute::ArkUINodeAttributeType as A, view::AccessibilityMode},
@@ -181,10 +189,6 @@ impl State {
                     .into(),
                 )?;
             }
-        }
-        #[cfg(feature = "api-23")]
-        if spec_dirty || owner.accessibility_provider.hides_native_children() {
-            owner.accessibility_provider.configure(owner)?;
         }
         #[cfg(feature = "api-23")]
         if spec_dirty {
@@ -261,10 +265,10 @@ impl State {
                 let spec = self.spec.borrow();
                 let mode = if spec.hidden {
                     M::DisabledForDescendants
-                } else if owner.input.borrow().is_some() {
-                    M::Disabled
                 } else if owner.accessibility_provider.hides_native_children() {
                     M::Enabled
+                } else if owner.input.borrow().is_some() {
+                    M::Disabled
                 } else {
                     match spec.accessible {
                         Some(true) => M::Enabled,

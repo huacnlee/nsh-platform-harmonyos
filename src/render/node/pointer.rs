@@ -66,6 +66,13 @@ impl Node {
                 self.host.activate(self.dispatcher.clone());
             }
             if matches!(event, EventKind::Focus | EventKind::Blur) {
+                #[cfg(feature = "api-23")]
+                if self.kind == ViewKind::Input && self.has_accessibility_provider() {
+                    callback(|| {
+                        self.accessibility_provider
+                            .input_focus(event == EventKind::Focus)
+                    });
+                }
                 if event == EventKind::Focus {
                     self.key_focus.replace(self.weak.clone());
                 } else if self.key_focus.borrow().ptr_eq(&self.weak) {

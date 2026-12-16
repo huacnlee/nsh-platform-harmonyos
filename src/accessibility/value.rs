@@ -2,6 +2,17 @@
 
 use nsh_core::{Accessibility, AccessibilityCurrent, AccessibilityRole, Checked};
 
+/// Only the editor's keyboard sink supplies document offsets. They already
+/// count UTF-16 code units and must never be clamped to the IME buffer.
+#[cfg(any(feature = "api-23", test))]
+pub(crate) fn document_selection(spec: &Accessibility) -> Option<(i32, i32)> {
+    let value = spec.value.as_ref()?;
+    value.text.as_ref()?;
+    let (a, b) = value.text_selection?;
+    let index = |n: u32| i32::try_from(n).unwrap_or(i32::MAX);
+    Some((index(a.min(b)), index(a.max(b))))
+}
+
 /// Canonical ArkUI / accessibility-provider role name shared across ArkTS
 /// wrappers and the native virtual provider.
 pub(crate) fn role_str(role: AccessibilityRole) -> &'static str {
@@ -296,6 +307,25 @@ mod tests {
     use nsh_core::{AccessibilityState, AccessibilityValue};
 
     use super::*;
+
+    #[test]
+    fn document_selection_preserves_utf16_offsets_and_requires_a_document() {
+        let mut spec = Accessibility::default();
+        let value = AccessibilityValue {
+            text: Some("A😀中\nB".into()),
+            ..Default::default()
+        };
+        spec.value = Some(value);
+        assert_eq!(document_selection(&spec), None);
+        spec.value.as_mut().unwrap().text_selection = Some((1, 4));
+        assert_eq!(document_selection(&spec), Some((1, 4)));
+        spec.value.as_mut().unwrap().text_selection = Some((6, 6));
+        assert_eq!(document_selection(&spec), Some((6, 6)));
+        spec.value.as_mut().unwrap().text_selection = Some((6, 3));
+        assert_eq!(document_selection(&spec), Some((3, 6)));
+        spec.value.as_mut().unwrap().text = None;
+        assert_eq!(document_selection(&spec), None);
+    }
 
     #[test]
     fn api20_selected_nodes_keep_wrapper_semantics_without_dead_adjustable_wrapper() {

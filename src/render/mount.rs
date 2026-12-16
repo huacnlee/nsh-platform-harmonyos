@@ -321,6 +321,18 @@ impl Mounter {
         Ok(())
     }
     #[cfg(feature = "api-23")]
+    pub(crate) fn accessibility_editor_focus(&self, id: NodeId) -> Result<()> {
+        if let Some(node) = self.nodes.get(&id)
+            && node.accessibility_provider.hides_native_children()
+            && node.visible_in_tree()
+            && !node.accessibility_state.spec.borrow().state.disabled
+            && let Some(input) = node.input.borrow().as_ref()
+        {
+            input.focus(true)?;
+        }
+        Ok(())
+    }
+    #[cfg(feature = "api-23")]
     pub(crate) fn accessibility_event(
         &self,
         id: NodeId,
