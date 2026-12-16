@@ -28,6 +28,7 @@ struct State {
 pub(crate) struct Animator {
     state: RefCell<State>,
     dirty: std::cell::Cell<bool>,
+    finished_since_check: std::cell::Cell<bool>,
     bindings: RefCell<Active<Bindings>>,
     motion: RefCell<Active<Weak<Node>>>,
     scrolls: RefCell<Active<Weak<Node>>>,
@@ -62,6 +63,7 @@ impl Animator {
         Rc::new(Self {
             state: RefCell::default(),
             dirty: std::cell::Cell::new(false),
+            finished_since_check: std::cell::Cell::new(false),
             bindings: RefCell::default(),
             motion: RefCell::default(),
             scrolls: RefCell::default(),
@@ -182,6 +184,17 @@ impl Animator {
     }
     pub(crate) fn eval(&self, node: u32) -> AnimationValue {
         self.state.borrow().graph.eval(node)
+    }
+    pub(crate) fn bound_transform(&self, owner: u32, index: usize) -> Option<f32> {
+        let bindings = self.bindings.borrow();
+        let (_, props) = bindings.get(owner)?;
+        let node = props.iter().find_map(|(prop, node)| {
+            (*prop == AnimationProp::Transform(index as u8)).then_some(*node)
+        })?;
+        Some(self.state.borrow().graph.eval(node).number())
+    }
+    pub(crate) fn take_finished_flag(&self) -> bool {
+        self.finished_since_check.replace(false)
     }
     pub(crate) fn settle(&self, node: u32) {
         let started = self.state.borrow_mut().graph.settle(node);
@@ -326,6 +339,7 @@ impl Animator {
     fn report_finished(&self) {
         let finished = std::mem::take(&mut self.state.borrow_mut().finished);
         if !finished.is_empty() {
+            self.finished_since_check.set(true);
             self.control.animations_finished(finished);
         }
     }

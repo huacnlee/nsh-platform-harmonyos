@@ -19,6 +19,7 @@ use super::Mounter;
 use crate::render::{
     keyboard_avoid::{
         self, DEFAULT_KEYBOARD_DURATION_MS, KEYBOARD_MARGIN_VP, KeyboardPanAnimation,
+        PendingKeyboard,
     },
     node::{Node, Result},
 };
@@ -32,8 +33,9 @@ pub(super) struct State {
     avoiding: Cell<Option<NodeId>>,
     panned: Cell<Option<(NodeId, f32)>>,
     pan_anim: Cell<Option<(NodeId, KeyboardPanAnimation)>>,
-    pending: Cell<bool>,
+    pending: Cell<PendingKeyboard>,
     scroll_pending: Cell<bool>,
+    scroll_reveal_after_frame: Cell<Option<NodeId>>,
     blur_generation: Cell<u64>,
     height: Cell<f32>,
     duration_ms: Cell<f32>,
@@ -45,8 +47,9 @@ impl State {
             avoiding: Cell::new(None),
             panned: Cell::new(None),
             pan_anim: Cell::new(None),
-            pending: Cell::new(false),
+            pending: Cell::new(PendingKeyboard::default()),
             scroll_pending: Cell::new(false),
+            scroll_reveal_after_frame: Cell::new(None),
             blur_generation: Cell::new(0),
             height: Cell::new(initial_height),
             duration_ms: Cell::new(initial_duration_ms),
@@ -55,6 +58,14 @@ impl State {
 }
 
 impl Mounter {
+    pub(crate) fn pending_keyboard_generation(&self) -> Option<u64> {
+        self.keyboard.pending.get().pending_generation()
+    }
+
+    fn is_keyboard_pending(&self) -> bool {
+        self.keyboard.pending.get().is_pending()
+    }
+
     pub(super) fn on_keyboard_environment(&self, height: f32, duration_ms: f32) -> Result<()> {
         let prev = self.keyboard.height.replace(height);
         self.keyboard.duration_ms.set(duration_ms);
@@ -63,48 +74,64 @@ impl Mounter {
             return Ok(());
         }
         self.bump_blur_generation();
-        self.avoid_keyboard(true)?;
         if height <= 0.0 {
-            self.keyboard.pending.set(false);
+            let mut pending = self.keyboard.pending.get();
+            pending.cancel();
+            self.keyboard.pending.set(pending);
+            self.keyboard.scroll_pending.set(false);
+            self.keyboard.scroll_reveal_after_frame.set(None);
+            self.avoid_keyboard(true)?;
             self.pan_for_keyboard(None)?;
         } else {
             // Showing or resizing: wait for the engine to finish handling
-            // `keyboardHeight` before panning non-scroll content.
-            self.keyboard.pending.set(true);
+            // `keyboardHeight` before measuring scroll insets or panning
+            // containers so apps that lay out around `keyboard_height()` are
+            // neither given stale bottom padding nor double-shifted.
+            let mut pending = self.keyboard.pending.get();
+            pending.begin_wait();
+            self.keyboard.pending.set(pending);
+            self.keyboard.scroll_pending.set(true);
+            self.keyboard.scroll_reveal_after_frame.set(None);
         }
         Ok(())
     }
 
     pub(super) fn after_mount_batch_keyboard(&self) -> Result<()> {
-        if self.keyboard.height.get() <= 0.0 {
+        if self.keyboard.height.get() <= 0.0 || self.is_keyboard_pending() {
             return Ok(());
         }
         if self.keyboard.scroll_pending.get() || self.keyboard.avoiding.get().is_some() {
             self.avoid_keyboard(self.keyboard.scroll_pending.get())?;
         }
-        if !self.keyboard.pending.get() && self.focused_input_id().is_some() {
+        if self.focused_input_id().is_some() {
             self.pan_for_keyboard(None)?;
         }
         Ok(())
     }
 
-    pub(crate) fn keyboard_settled(&self) -> Result<()> {
-        if self.keyboard.pending.replace(false) {
-            let reveal_scroll = self.keyboard.scroll_pending.get();
-            self.avoid_keyboard(reveal_scroll)?;
-            self.pan_for_keyboard(None)?;
+    pub(crate) fn keyboard_settled(&self, generation: u64) -> Result<()> {
+        let mut pending = self.keyboard.pending.get();
+        if !pending.settle(generation) {
+            return Ok(());
         }
+        self.keyboard.pending.set(pending);
+        let reveal_scroll = self.keyboard.scroll_pending.get();
+        self.avoid_keyboard(reveal_scroll)?;
+        self.pan_for_keyboard(None)?;
         Ok(())
     }
 
     pub(crate) fn keyboard_focus_changed(&self) -> Result<()> {
         let generation = self.bump_blur_generation();
         if self.focused_input_id().is_some() {
-            self.avoid_keyboard(true)?;
-            if !self.keyboard.pending.get() {
+            if self.is_keyboard_pending() {
+                self.keyboard.scroll_pending.set(true);
+            } else {
+                self.avoid_keyboard(true)?;
                 self.pan_for_keyboard(Some(DEFAULT_KEYBOARD_DURATION_MS))?;
             }
         } else if self.keyboard.height.get() <= 0.0 {
+            self.keyboard.scroll_reveal_after_frame.set(None);
             self.avoid_keyboard(true)?;
             self.pan_for_keyboard(None)?;
         } else {
@@ -129,8 +156,32 @@ impl Mounter {
 
     pub(crate) fn keyboard_blur_settled(&self, generation: u64) -> Result<()> {
         if self.keyboard.blur_generation.get() == generation && self.focused_input_id().is_none() {
+            self.keyboard.scroll_reveal_after_frame.set(None);
             self.avoid_keyboard(true)?;
             self.pan_for_keyboard(Some(DEFAULT_KEYBOARD_DURATION_MS))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn reconcile_keyboard_after_frame(&self, animations_finished: bool) -> Result<()> {
+        if self.keyboard.height.get() <= 0.0 || self.is_keyboard_pending() {
+            return Ok(());
+        }
+        if let Some(scroll_id) = self.keyboard.scroll_reveal_after_frame.get() {
+            let still_animating = self
+                .node(scroll_id)
+                .ok()
+                .is_some_and(|node| node.is_frame_animating());
+            if !still_animating {
+                self.keyboard.scroll_reveal_after_frame.set(None);
+                self.avoid_keyboard(true)?;
+                self.pan_for_keyboard(None)?;
+                return Ok(());
+            }
+        }
+        if animations_finished && self.focused_input_id().is_some() {
+            self.avoid_keyboard(false)?;
+            self.pan_for_keyboard(None)?;
         }
         Ok(())
     }
@@ -249,7 +300,7 @@ impl Mounter {
         let root_height = self
             .node(nsh_core::ROOT_ID)
             .ok()
-            .map(|root| root.frame.get().height)
+            .map(|root| root.laid_out_frame().height)
             .filter(|h| *h > 0.0)
             .unwrap_or_else(|| self.surface_size.get().height);
         (root_height > 0.0).then_some(root_height - keyboard)
@@ -257,7 +308,7 @@ impl Mounter {
 
     fn unpanned_surface_span(&self, node: &Rc<Node>) -> Option<(f32, f32)> {
         use nsh_core::{Matrix, TransformKind as K};
-        let frame = node.frame.get();
+        let frame = node.laid_out_frame();
         if frame.width <= 0.0 && frame.height <= 0.0 {
             return None;
         }
@@ -265,12 +316,8 @@ impl Mounter {
         let mut matrix = Matrix::IDENTITY;
         let mut cur = node.clone();
         while cur.id != nsh_core::ROOT_ID && cur.kind != ViewKind::Modal {
-            let mut local = cur.input_transform.get();
-            let pan_y = cur.keyboard_pan_y();
-            if pan_y != 0.0 {
-                local = local.mul(&Matrix::of(K::TranslateY, -pan_y as f64));
-            }
-            let cur_frame = cur.frame.get();
+            let cur_frame = cur.laid_out_frame();
+            let mut local = cur.laid_out_transform(cur_frame);
             local = local
                 .mul(&Matrix::of(K::TranslateX, cur_frame.x as f64))
                 .mul(&Matrix::of(K::TranslateY, cur_frame.y as f64));
@@ -291,7 +338,10 @@ impl Mounter {
                 if scroll.mirrored() {
                     child_plane = child_plane
                         .mul(&Matrix::of(K::ScaleX, -1.0))
-                        .mul(&Matrix::of(K::TranslateX, parent.frame.get().width as f64));
+                        .mul(&Matrix::of(
+                            K::TranslateX,
+                            parent.laid_out_frame().width as f64,
+                        ));
                 }
                 local = local.mul(&child_plane);
             }
@@ -336,7 +386,7 @@ impl Mounter {
         keyboard_top: Option<f32>,
     ) -> Option<(NodeId, Rc<Node>, Rc<crate::scroll::controller::Scroller>)> {
         let input_node = self.node(id).ok()?;
-        let input_height = input_node.frame.get().height;
+        let input_height = input_node.laid_out_frame().height;
         let mut cur = input_node.parent_node.borrow().upgrade();
         while let Some(node) = cur {
             if node.kind == ViewKind::Modal {
@@ -433,6 +483,14 @@ impl Mounter {
                 KEYBOARD_MARGIN_VP,
             );
             scroller.scroll_vertical_delta(delta, true)?;
+            if delta.abs() > 0.5 && scroll_node.is_frame_animating() {
+                // While the scroll viewport is shrinking under a layout
+                // animation, `command_to` clamps against the pre-shrink
+                // viewport height. Re-reveal once the frame transition lands.
+                self.keyboard.scroll_reveal_after_frame.set(Some(scroll_id));
+            } else {
+                self.keyboard.scroll_reveal_after_frame.set(None);
+            }
             self.keyboard.scroll_pending.set(false);
         }
         Ok(())

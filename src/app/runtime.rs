@@ -111,7 +111,7 @@ pub(crate) enum Message {
     /// Native controls changed Back priority outside an engine commit.
     UpdateBack,
     DismissKeyboard,
-    KeyboardSettled,
+    KeyboardSettled(u64),
     KeyboardBlurSettled(u64),
     InputFocusChanged,
     ReconcileNavigation,
@@ -576,8 +576,11 @@ impl State {
             Message::DismissKeyboard => {
                 self.mounter.as_ref().unwrap().dismiss_keyboard()?;
             }
-            Message::KeyboardSettled => {
-                self.mounter.as_ref().unwrap().keyboard_settled()?;
+            Message::KeyboardSettled(generation) => {
+                self.mounter
+                    .as_ref()
+                    .unwrap()
+                    .keyboard_settled(generation)?;
                 self.request_frame()?;
             }
             Message::KeyboardBlurSettled(generation) => {
@@ -989,13 +992,22 @@ impl State {
             // an independent input/scroll owner failed.
             updated = updated.and(mounter.environment(effective));
         }
-        if keyboard_shown_or_resized && let Some(engine) = &self.engine {
-            let dispatcher = self.dispatcher.clone();
-            engine.control().flush(move |_| {
-                if let Some(dispatcher) = dispatcher.upgrade() {
-                    dispatcher.send(Message::KeyboardSettled);
-                }
-            });
+        if keyboard_shown_or_resized
+            && let Some(generation) = self
+                .mounter
+                .as_ref()
+                .and_then(|mounter| mounter.pending_keyboard_generation())
+        {
+            if let Some(engine) = &self.engine {
+                let dispatcher = self.dispatcher.clone();
+                engine.control().flush(move |_| {
+                    if let Some(dispatcher) = dispatcher.upgrade() {
+                        dispatcher.send(Message::KeyboardSettled(generation));
+                    }
+                });
+            } else if let Some(mounter) = &self.mounter {
+                updated = updated.and(mounter.keyboard_settled(generation));
+            }
         }
         // A failed native cleanup must not leave the old active frame vote or
         // worker visibility in place after the lifecycle has already changed.

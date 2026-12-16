@@ -29,6 +29,19 @@ impl Node {
                 .upgrade()
                 .is_some_and(|p| p.kind == ViewKind::Stack)
     }
+    pub(crate) fn laid_out_frame(&self) -> Rect {
+        self.live
+            .borrow()
+            .as_ref()
+            .and_then(|live| live.frame_target())
+            .unwrap_or_else(|| self.frame.get())
+    }
+    pub(crate) fn is_frame_animating(&self) -> bool {
+        self.live
+            .borrow()
+            .as_ref()
+            .is_some_and(|live| live.frame_target().is_some())
+    }
     pub(crate) fn animated_frame(
         self: &Rc<Self>,
         raw: Rect,
@@ -36,8 +49,7 @@ impl Node {
     ) -> Result<()> {
         self.raw_frame.set(raw);
         let frame = self.adjusted_frame(raw);
-        let target = self.live.borrow().as_ref().and_then(|l| l.frame_target());
-        if target.unwrap_or(self.frame.get()) == frame {
+        if self.laid_out_frame() == frame {
             return Ok(());
         }
         let animate = animation.filter(|_| !self.navigated() && !self.platform.get().reduce_motion);

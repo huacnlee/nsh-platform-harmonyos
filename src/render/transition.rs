@@ -218,6 +218,10 @@ impl Live {
         self.inner.frame_target().map(Rect::from)
     }
 
+    pub(crate) fn target_style(&self) -> Option<&ViewStyle> {
+        self.target_style.as_deref()
+    }
+
     pub(crate) fn frame(
         &mut self,
         from: Rect,

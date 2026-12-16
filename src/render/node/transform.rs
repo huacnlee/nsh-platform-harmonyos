@@ -136,8 +136,68 @@ impl Node {
     pub(crate) fn keyboard_pan_shift(&self) -> f32 {
         (-self.keyboard_pan.get()).max(0.0)
     }
-    pub(crate) fn keyboard_pan_y(&self) -> f32 {
-        self.keyboard_pan.get()
+    /// Settled, unpanned local transform used for keyboard-avoidance geometry.
+    /// Excludes transient presentation/transition offsets (`extra`, sheet
+    /// `presentation`, navigation slide, and our own `keyboard_pan`) while
+    /// preserving layout transforms, sticky `pinned` offsets, and RTL scroll
+    /// mirroring against the node's target `laid_out_frame`.
+    pub(crate) fn laid_out_transform(&self, frame: crate::render::geometry::Rect) -> nsh_core::Matrix {
+        use nsh_core::{Matrix, TransformKind as K};
+        let parent_mirrored = self.parent_node.borrow().upgrade().is_some_and(|parent| {
+            parent
+                .scroll
+                .borrow()
+                .as_ref()
+                .is_some_and(|scroll| scroll.mirrored())
+        });
+        let pinned = self.pinned.get();
+        let live = self.live.borrow();
+        let style_ref;
+        let style: &ViewStyle = match live.as_ref().and_then(|live| live.target_style()) {
+            Some(target) => target,
+            None => {
+                style_ref = self.style.borrow();
+                &style_ref
+            }
+        };
+        if style.transform.ops().is_empty() && !parent_mirrored && pinned == (0.0, 0.0) {
+            return Matrix::IDENTITY;
+        }
+        let mut m = style
+            .transform
+            .matrix(|i| self.animator.bound_transform(self.id, i));
+        if parent_mirrored {
+            m = Matrix::of(K::ScaleX, -1.0).mul(&m);
+        }
+        let mut matrix = m.0;
+        matrix[12] += pinned.0 as f64;
+        matrix[13] += pinned.1 as f64;
+        let ox = style
+            .transform_origin
+            .x
+            .to_points(
+                nsh_core::geometry::AbsoluteLength::Points(Points(frame.width)),
+                nsh_core::geometry::REM_SIZE,
+            )
+            .0 as f64;
+        let oy = style
+            .transform_origin
+            .y
+            .to_points(
+                nsh_core::geometry::AbsoluteLength::Points(Points(frame.height)),
+                nsh_core::geometry::REM_SIZE,
+            )
+            .0 as f64;
+        let oz = style.transform_origin.z.0 as f64;
+        let mut before = Matrix::IDENTITY;
+        before.0[12] = -ox;
+        before.0[13] = -oy;
+        before.0[14] = -oz;
+        let mut after = Matrix::IDENTITY;
+        after.0[12] = ox;
+        after.0[13] = oy;
+        after.0[14] = oz;
+        before.mul(&Matrix(matrix)).mul(&after)
     }
     pub(crate) fn transform(
         &self,

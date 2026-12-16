@@ -138,6 +138,46 @@ pub(crate) fn should_update_pan(current_shift: f32, next_shift: f32) -> bool {
         || (next_shift == 0.0 && current_shift != 0.0)
 }
 
+/// Tracks in-flight engine flushes waiting for the app to lay out around a
+/// newly shown or resized software keyboard.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PendingKeyboard {
+    generation: u64,
+    pending: Option<u64>,
+}
+
+impl PendingKeyboard {
+    pub(crate) fn begin_wait(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = Some(self.generation);
+        self.generation
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.pending = None;
+    }
+
+    pub(crate) fn pending_generation(&self) -> Option<u64> {
+        self.pending
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Consumes the pending wait only if `generation` matches the latest
+    /// keyboard height update, ignoring stale flushes from earlier resizes or
+    /// cancelled waits after the keyboard hid.
+    pub(crate) fn settle(&mut self, generation: u64) -> bool {
+        if self.pending == Some(generation) {
+            self.pending = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Smooth ease-out cubic animation for container keyboard panning, ticked from
 /// the surface's VSync frame clock so non-scroll content moves smoothly along
 /// with the software keyboard.
@@ -327,5 +367,58 @@ mod tests {
         // Zero-duration animation snaps immediately
         let mut instant = KeyboardPanAnimation::new(100.0, 0.0, 0.0);
         assert_eq!(instant.sample(2000.0), (0.0, false));
+    }
+
+    #[test]
+    fn pending_keyboard_matches_latest_generation_and_ignores_stale_or_hidden() {
+        let mut state = PendingKeyboard::default();
+        assert!(!state.is_pending());
+        assert_eq!(state.pending_generation(), None);
+
+        // Keyboard opens (gen 1) then resizes before flush completes (gen 2).
+        let g1 = state.begin_wait();
+        let g2 = state.begin_wait();
+        assert_ne!(g1, g2);
+        assert!(state.is_pending());
+        assert_eq!(state.pending_generation(), Some(g2));
+
+        // Earlier flush (g1) is ignored; latest flush (g2) settles cleanly.
+        assert!(!state.settle(g1));
+        assert!(state.is_pending());
+        assert!(state.settle(g2));
+        assert!(!state.is_pending());
+        assert!(!state.settle(g2));
+
+        // Keyboard opens (g3) then hides before flush arrives: stale flush ignored.
+        let g3 = state.begin_wait();
+        state.cancel();
+        assert!(!state.is_pending());
+        assert!(!state.settle(g3));
+    }
+
+    #[test]
+    fn lifted_bottom_sheet_target_geometry_avoids_double_pan_and_phantom_inset() {
+        // 412x888 surface with 336vp IME => keyboard_top = 552.
+        // A short bottom sheet lifts via LayoutAnimation::Keyboard to sit above
+        // keyboard_top: scroll target [382, 540], input target [412, 454].
+        let keyboard_top = 552.0;
+        let keyboard_height = 336.0;
+        assert!(scroll_can_clear_input(
+            382.0,
+            keyboard_top,
+            42.0,
+            KEYBOARD_MARGIN_VP
+        ));
+        assert_eq!(scroll_keyboard_inset(540.0, keyboard_top), 0.0);
+        assert_eq!(
+            scroll_reveal_delta(382.0, 540.0, 412.0, 454.0, KEYBOARD_MARGIN_VP),
+            0.0
+        );
+        // Even for a non-scroll bottom sheet that already lifted its input to
+        // bottom = 540, pan_shift must stay 0 (no double-lift).
+        assert_eq!(
+            pan_shift(540.0, keyboard_top, keyboard_height, KEYBOARD_MARGIN_VP),
+            0.0
+        );
     }
 }

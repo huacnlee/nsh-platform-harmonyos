@@ -4244,6 +4244,7 @@ impl Mounter {
                 None,
             ));
         }
+        self.reconcile_keyboard_after_frame(self.animator.take_finished_flag())?;
         demand = demand.merge(UiDemand::from_animation(
             self.tick_keyboard_pan(self.animator.frame_time())?,
             None,
