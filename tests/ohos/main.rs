@@ -4,6 +4,8 @@ extern crate self as ohos_arkui_binding;
 use native_ownership::{common, component, event, render, types};
 mod native_ownership;
 
+#[path = "../../src/accessibility/selection.rs"]
+mod accessibility_selection;
 #[path = "../../src/accessibility/value.rs"]
 mod accessibility_value;
 #[path = "../../src/accessibility/action_descriptions.rs"]

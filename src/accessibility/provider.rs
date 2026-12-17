@@ -30,6 +30,7 @@ struct Snapshot {
     label: String,
     locale: String,
     bounds: AccessibleRect,
+    lines: Vec<AccessibleRect>,
     visible: bool,
     focused: bool,
     editor: Option<Editor>,
@@ -122,15 +123,8 @@ impl State {
             }
             return Ok(());
         }
-        self.update_snapshot(
-            &spec,
-            owner.accessibility_state.label(owner),
-            owner.spoken_locale().to_string(),
-            owner.visible_in_tree(),
-            editor,
-        )?;
+        self.update_snapshot(owner, &spec, editor)?;
         drop(spec);
-        self.update_bounds(owner)?;
         if self.registration.borrow().is_none() {
             if self.instance.get() == 0 {
                 self.instance.set(
@@ -152,13 +146,13 @@ impl State {
             *self.registration.borrow_mut() = Some(registration);
         }
         // The virtual root is structural. Grouping the host would merge that
-        // root with its leaf and prevent a reader from traversing the leaf.
+        // root with its content and prevent a reader from traversing it.
         owner
             .native
             .borrow()
             .set_bool_attribute(Attribute::AccessibilityGroup, false)?;
         // Keep the host as the native traversal anchor; its semantic text and
-        // role belong only to the virtual leaf below.
+        // role belong only to the virtual element below.
         owner.native.borrow().set_i32_attribute(
             Attribute::AccessibilityMode,
             AccessibilityMode::Enabled.into(),
@@ -213,16 +207,22 @@ impl State {
         if self.registration.borrow().is_none() {
             return Ok(());
         }
-        self.update_bounds(owner)
+        let geometry = Geometry::read(owner);
+        self.snapshot.lock().unwrap().set_geometry(geometry);
+        Ok(())
     }
     fn update_snapshot(
         &self,
+        owner: &Node,
         spec: &Accessibility,
-        label: String,
-        locale: String,
-        visible: bool,
         editor: Option<Editor>,
     ) -> Result<()> {
+        // Read ArkUI on the UI thread before locking. A provider query must
+        // see the selection offsets and its line boxes from the same update.
+        let geometry = Geometry::read(owner);
+        let label = owner.accessibility_state.label(owner);
+        let locale = owner.spoken_locale().to_string();
+        let visible = owner.visible_in_tree();
         let mut actions = Snapshot::actions(spec)?;
         if editor.is_some() && !actions.iter().any(|(kind, _)| *kind == A::Click) {
             actions.push((A::Click, c"focus editor"));
@@ -234,36 +234,54 @@ impl State {
         snapshot.visible = visible;
         snapshot.editor = editor;
         snapshot.actions = actions;
+        snapshot.set_geometry(geometry);
         Ok(())
     }
-    fn update_bounds(&self, owner: &Node) -> Result<()> {
-        // The keyboard sink follows the caret and is only one point wide.
-        // ArkUI exposes one screen rect per element, so use the document
-        // viewport, never a line of the selection or the caret itself.
+}
+
+struct Geometry {
+    bounds: AccessibleRect,
+    sink: Option<(i32, i32)>,
+    scale: f32,
+}
+
+impl Geometry {
+    fn read(owner: &Node) -> Self {
+        // The one-point keyboard sink follows the caret. Its parent is the
+        // editor viewport, which remains the focus target for any selection.
         let parent = if owner.kind == ViewKind::Input {
             owner.parent_node.borrow().upgrade()
         } else {
             None
         };
-        let owner = parent.as_deref().unwrap_or(owner);
-        let frame = owner.frame.get();
-        let origin = owner
-            .native
-            .borrow()
-            .layout_position_in_screen()
-            .ok()
-            .map_or((0, 0), |pos| (pos.x, pos.y));
-        let width = (frame.width * owner.scale.get()).round() as i32;
-        let height = (frame.height * owner.scale.get()).round() as i32;
-        self.snapshot.lock().unwrap().bounds = AccessibleRect {
-            left: origin.0,
-            top: origin.1,
-            right: origin.0.saturating_add(width),
-            bottom: origin.1.saturating_add(height),
+        let viewport = parent.as_deref().unwrap_or(owner);
+        let frame = viewport.frame.get();
+        let scale = viewport.scale.get();
+        let origin = viewport.native.borrow().layout_position_in_screen().ok();
+        let sink = if parent.is_some() && origin.is_some() {
+            owner
+                .native
+                .borrow()
+                .layout_position_in_screen()
+                .ok()
+                .map(|pos| (pos.x, pos.y))
+        } else {
+            None
         };
-        Ok(())
+        let (left, top) = origin.map_or((0, 0), |pos| (pos.x, pos.y));
+        Self {
+            bounds: AccessibleRect {
+                left,
+                top,
+                right: left.saturating_add((frame.width * scale).round() as i32),
+                bottom: top.saturating_add((frame.height * scale).round() as i32),
+            },
+            sink,
+            scale,
+        }
     }
 }
+
 struct Callbacks {
     snapshot: Arc<Mutex<Snapshot>>,
     control: nsh_engine::EngineControl,
@@ -271,6 +289,36 @@ struct Callbacks {
     dispatcher: std::sync::Weak<crate::app::runtime::Dispatcher>,
 }
 impl Snapshot {
+    fn set_geometry(
+        &mut self,
+        Geometry {
+            bounds,
+            sink,
+            scale,
+        }: Geometry,
+    ) {
+        self.bounds = bounds;
+        self.lines.clear();
+        let (Some(sink), Some(editor), Some(value)) = (sink, self.editor, &self.spec.value) else {
+            return;
+        };
+        if editor.selection.0 == editor.selection.1 {
+            return;
+        }
+        let viewport = [bounds.left, bounds.top, bounds.right, bounds.bottom];
+        for &line in value.text_selection_rects.iter() {
+            if let Some([left, top, right, bottom]) =
+                super::selection::screen_line(line, sink, scale, viewport)
+            {
+                self.lines.push(AccessibleRect {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                });
+            }
+        }
+    }
     fn root(&self, element: &mut ElementInfo<'_>) -> ohos_accessibility_binding::Result<()> {
         element
             .set_element_id(0)?
@@ -325,6 +373,27 @@ impl Snapshot {
     fn document(&self) -> Option<&str> {
         self.editor?;
         self.spec.value.as_ref()?.text.as_deref()
+    }
+    // Geometry only. The editor retains the document, UTF-16 offsets,
+    // focus and actions. Repeating text here would add speech stops.
+    fn line(
+        &self,
+        id: i32,
+        element: &mut ElementInfo<'_>,
+    ) -> ohos_accessibility_binding::Result<()> {
+        let rect = self.lines.get((id - 2) as usize).ok_or(E::BadParameter)?;
+        element
+            .set_element_id(id)?
+            .set_parent_id(1)?
+            .set_component_type("Span")?
+            .set_screen_rect(*rect)?
+            .set_visible(self.visible)?
+            .set_enabled(!self.spec.state.disabled)?
+            .set_selected(true)?
+            .set_focusable(false)?
+            .set_clickable(false)?
+            .set_accessibility_level("no")?;
+        Ok(())
     }
     fn fill(&self, element: &mut ElementInfo<'_>) -> ohos_accessibility_binding::Result<()> {
         let component = match crate::accessibility::value::role_str(self.spec.role) {
@@ -382,6 +451,10 @@ impl Snapshot {
             .set_accessibility_level("yes")?
             .set_accessibility_focused(self.focused)?
             .set_operation_actions(&self.actions)?;
+        if !self.lines.is_empty() {
+            let children: Vec<_> = (2..self.lines.len() as i64 + 2).collect();
+            element.set_child_node_ids(&children)?;
+        }
         if let Some(value) = &self.spec.value
             && let (Some(min), Some(max), Some(now)) = (value.min, value.max, value.now)
             && min.is_finite()
@@ -406,32 +479,35 @@ impl ProviderCallbacks for Callbacks {
         _request: i32,
         elements: &mut ElementInfoList<'_>,
     ) -> ohos_accessibility_binding::Result<()> {
-        if !matches!(id, -1..=1) {
-            return Err(E::BadParameter);
-        }
         let state = self.snapshot.lock().map_err(|_| E::LockPoisoned)?;
-        if id == 1 {
-            state.fill(&mut elements.add()?)?;
-            if mode.contains(SearchMode::PREDECESSORS) {
-                state.root(&mut elements.add()?)?;
-            }
-        } else {
-            state.root(&mut elements.add()?)?;
-            if mode.contains(SearchMode::CHILDREN) || mode.contains(SearchMode::RECURSIVE_CHILDREN)
-            {
-                state.fill(&mut elements.add()?)?;
+        let query = super::selection::Prefetch {
+            parents: mode.contains(SearchMode::PREDECESSORS),
+            siblings: mode.contains(SearchMode::SIBLINGS),
+            children: mode.contains(SearchMode::CHILDREN),
+            recursive: mode.contains(SearchMode::RECURSIVE_CHILDREN),
+        };
+        for node in query.nodes(id, state.lines.len()).ok_or(E::BadParameter)? {
+            let mut element = elements.add()?;
+            match node {
+                0 => state.root(&mut element)?,
+                1 => state.fill(&mut element)?,
+                line => state.line(line, &mut element)?,
             }
         }
         Ok(())
     }
     fn find_node_infos_by_text(
         &self,
-        _id: i64,
+        id: i64,
         text: &CStr,
         _request: i32,
         elements: &mut ElementInfoList<'_>,
     ) -> ohos_accessibility_binding::Result<()> {
         let state = self.snapshot.lock().map_err(|_| E::LockPoisoned)?;
+        // A search rooted at a geometry-only span cannot match its parent.
+        if !matches!(id, -1..=1) {
+            return Ok(());
+        }
         let query = text.to_str().map_err(|_| E::BadParameter)?;
         if state.label.contains(query) || state.document().is_some_and(|doc| doc.contains(query)) {
             state.fill(&mut elements.add()?)?;
@@ -466,7 +542,7 @@ impl ProviderCallbacks for Callbacks {
         _request: i32,
         element: &mut ElementInfo<'_>,
     ) -> ohos_accessibility_binding::Result<()> {
-        // This provider has one semantic leaf. A query from that leaf must
+        // This provider has one focusable element. A query from it must
         // leave the provider rather than cycle back to itself.
         if !matches!(id, -1 | 0) || direction == FocusMoveDirection::Invalid {
             return Err(E::Failed);
