@@ -258,16 +258,15 @@ impl Geometry {
         let frame = viewport.frame.get();
         let scale = viewport.scale.get();
         let origin = viewport.native.borrow().layout_position_in_screen().ok();
-        let sink = if parent.is_some() && origin.is_some() {
-            owner
-                .native
-                .borrow()
-                .layout_position_in_screen()
-                .ok()
-                .map(|pos| (pos.x, pos.y))
-        } else {
-            None
-        };
+        // A position-only update can run before ArkUI publishes the new
+        // screen position. Use the same local pixels as the layout pass.
+        let sink = parent.as_ref().and(origin.as_ref()).map(|pos| {
+            let offset = owner.pixel_bounds();
+            (
+                pos.x.saturating_add(offset.x),
+                pos.y.saturating_add(offset.y),
+            )
+        });
         let (left, top) = origin.map_or((0, 0), |pos| (pos.x, pos.y));
         Self {
             bounds: AccessibleRect {
@@ -302,13 +301,11 @@ impl Snapshot {
         let (Some(sink), Some(editor), Some(value)) = (sink, self.editor, &self.spec.value) else {
             return;
         };
-        if editor.selection.0 == editor.selection.1 {
-            return;
-        }
+        let caret = editor.selection.0 == editor.selection.1;
         let viewport = [bounds.left, bounds.top, bounds.right, bounds.bottom];
         for &line in value.text_selection_rects.iter() {
             if let Some([left, top, right, bottom]) =
-                super::selection::screen_line(line, sink, scale, viewport)
+                super::selection::screen_line(line, sink, scale, viewport, caret)
             {
                 self.lines.push(AccessibleRect {
                     left,
@@ -375,7 +372,7 @@ impl Snapshot {
         self.spec.value.as_ref()?.text.as_deref()
     }
     // Geometry only. The editor retains the document, UTF-16 offsets,
-    // focus and actions. Repeating text here would add speech stops.
+    // focus and actions. A caret is unselected and has no text of its own.
     fn line(
         &self,
         id: i32,
@@ -389,7 +386,7 @@ impl Snapshot {
             .set_screen_rect(*rect)?
             .set_visible(self.visible)?
             .set_enabled(!self.spec.state.disabled)?
-            .set_selected(true)?
+            .set_selected(self.editor.is_some_and(|e| e.selection.0 != e.selection.1))?
             .set_focusable(false)?
             .set_clickable(false)?
             .set_accessibility_level("no")?;

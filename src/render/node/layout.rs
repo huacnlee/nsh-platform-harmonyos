@@ -213,12 +213,16 @@ impl Node {
         {
             screen.sync_insets()?;
         }
+        // Scrolling an editor can move only its keyboard sink while the
+        // selection and its sink-relative rectangles stay unchanged.
+        #[cfg(feature = "api-23")]
+        if size_changed || (position_changed && self.kind == ViewKind::Input) {
+            self.accessibility_provider.bounds(self)?;
+        }
         if size_changed {
             if self.shaders.contains(self.id) || self.gpus.contains(self.id) {
                 self.animator.request_frame();
             }
-            #[cfg(feature = "api-23")]
-            self.accessibility_provider.bounds(self)?;
             if let Some(canvas) = self.canvas.borrow().as_ref() {
                 canvas.invalidate()?;
             }

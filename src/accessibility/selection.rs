@@ -1,5 +1,5 @@
 //! An accessibility provider has a structural root (0), a single focusable
-//! element (1), and optional geometry-only spans for the visible selection.
+//! element (1), and geometry-only spans for the visible selection or caret.
 use nsh_core::{Bounds, Points};
 
 /// The core reports line boxes in points relative to the keyboard sink.
@@ -9,6 +9,7 @@ pub(crate) fn screen_line(
     sink: (i32, i32),
     scale: f32,
     [left, top, right, bottom]: [i32; 4],
+    caret: bool,
 ) -> Option<[i32; 4]> {
     let x = |p: f32| sink.0.saturating_add((p * scale).round() as i32);
     let y = |p: f32| sink.1.saturating_add((p * scale).round() as i32);
@@ -19,8 +20,16 @@ pub(crate) fn screen_line(
     if ![x0, y0, x1, y1, scale].into_iter().all(f32::is_finite) || scale <= 0.0 {
         return None;
     }
-    let (left, top) = (left.max(x(x0)), top.max(y(y0)));
-    let (right, bottom) = (right.min(x(x1)), bottom.min(y(y1)));
+    // NSH represents an insertion point with zero width. Give only that
+    // caret one physical pixel before clipping to the visible viewport.
+    let start = x(x0);
+    let end = if caret && line.size.width.0 == 0.0 {
+        start.saturating_add(1)
+    } else {
+        x(x1)
+    };
+    let (left, top) = (left.max(start), top.max(y(y0)));
+    let (right, bottom) = (right.min(end), bottom.min(y(y1)));
     (left < right && top < bottom).then_some([left, top, right, bottom])
 }
 
@@ -72,12 +81,30 @@ mod tests {
 
     #[test]
     fn clips_sink_relative_lines_at_fractional_density() {
-        let map = |line| screen_line(line, (120, 230), 1.5, [100, 200, 180, 250]);
+        let map = |line| screen_line(line, (120, 230), 1.5, [100, 200, 180, 250], false);
         assert_eq!(map(line(-20., -30., 40., 25.)), Some([100, 200, 150, 222]));
         assert_eq!(map(line(-10., -5., 70., 25.)), Some([105, 222, 180, 250]));
         assert_eq!(map(line(0., 0., 0., 10.)), None);
         assert_eq!(map(line(0., 14., 10., 10.)), None);
         assert_eq!(map(line(f32::NAN, 0., 10., 10.)), None);
+    }
+
+    #[test]
+    fn clips_the_caret_without_promoting_empty_selection_lines() {
+        let map = |x, y| {
+            screen_line(
+                line(x, y, 0., 20.),
+                (100, 200),
+                2.,
+                [100, 200, 180, 250],
+                true,
+            )
+        };
+        assert_eq!(map(0., 0.), Some([100, 200, 101, 240]));
+        assert_eq!(map(39.5, -5.), Some([179, 200, 180, 230]));
+        assert_eq!(map(40., 0.), None);
+        assert_eq!(map(-1., 0.), None);
+        assert_eq!(map(0., 25.), None);
     }
 
     #[test]
