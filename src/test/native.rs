@@ -1030,13 +1030,23 @@ impl Native for HdcNative {
         }
         // System AlertDialog/ActionSheet content belongs to ArkUI, outside the
         // surface. Resolve its actual accessible button, then inject real input.
+        // Both uitest commands otherwise default to display 0, even if the
+        // test window (and its modal) opened on another display.
+        let display = dialog_display(self.checked_geometry()?.display_target())?;
+        let mut dump = vec!["uitest", "dumpLayout"];
+        if let Some(id) = &display {
+            dump.extend(["-d", id.as_str()]);
+        }
         let bytes = self
             .device
-            .artifact("json", &["uitest", "dumpLayout"])
+            .artifact("json", &dump)
             .map_err(|e| format!("{e:#}"))?;
         let tree = serde_json::from_slice(&bytes).map_err(|e| format!("invalid UI tree: {e}"))?;
         let [x, y] = dialog_button_point(&tree, button.unwrap())?;
-        self.shell(&["uitest", "uiInput", "click", &x.to_string(), &y.to_string()])
+        let (x, y) = (x.to_string(), y.to_string());
+        let mut click = vec!["uitest", "uiInput", "click", &x, &y];
+        click.extend(display.as_deref());
+        self.shell(&click)
     }
     fn did_settle(&self, elapsed: Duration) {
         let mut clock = self.click_clock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1422,6 +1432,15 @@ mod tests {
     }
 }
 
+fn dialog_display(target: DisplayTarget) -> Result<Option<String>, String> {
+    match target.display_id {
+        Some(0) if !target.is_multi_display() => Ok(None),
+        Some(id) => Ok(Some(id.to_string())),
+        None if target.is_multi_display() => Err("system dialog display ID is unresolved".into()),
+        None => Ok(None),
+    }
+}
+
 /// Only match interactive descendants of a system dialog, never same-named page text.
 fn dialog_button_point(tree: &serde_json::Value, label: &str) -> Result<[i32; 2], String> {
     fn has_label(node: &serde_json::Value, label: &str) -> bool {
@@ -1480,8 +1499,24 @@ fn dialog_button_point(tree: &serde_json::Value, label: &str) -> Result<[i32; 2]
 
 #[cfg(test)]
 mod dialog_tests {
-    use super::dialog_button_point;
+    use super::{DisplayTarget, dialog_button_point, dialog_display};
     use serde_json::{Value, json};
+
+    #[test]
+    fn system_dialog_uses_the_window_display() {
+        let mut target = DisplayTarget {
+            display_id: Some(0),
+            primary_display_id: Some(0),
+            display_count: 1,
+        };
+        assert_eq!(dialog_display(target).unwrap(), None);
+        target.display_count = 2;
+        assert_eq!(dialog_display(target).unwrap().as_deref(), Some("0"));
+        target.display_id = Some(11);
+        assert_eq!(dialog_display(target).unwrap().as_deref(), Some("11"));
+        target.display_id = None;
+        assert!(dialog_display(target).is_err());
+    }
 
     fn button(bounds: &str) -> Value {
         json!({"attributes": {"type": "Button", "clickable": "true", "bounds": bounds},
