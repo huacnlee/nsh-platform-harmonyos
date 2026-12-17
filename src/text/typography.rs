@@ -437,7 +437,7 @@ fn build_typography(
             unsafe {
                 OH_Drawing_TextStyleSetBaselineShift(
                     style.as_ptr().cast(),
-                    f64::from(span.style.baseline_shift.0),
+                    super::layout_geometry::oh_drawing_baseline_shift(span.style.baseline_shift),
                 );
             }
         }
@@ -973,6 +973,15 @@ impl TextEngine for OhosTextEngine {
             if let Some((min, max)) = decoration.vertical_bounds(paint_paragraph, scale) {
                 deco_top = deco_top.min(min);
                 deco_bottom = deco_bottom.max(max);
+            }
+        }
+        for span in &prepared.source.spans {
+            let shift = span.style.baseline_shift.0;
+            if shift > 0.0 {
+                deco_top = deco_top.min(-shift - span.style.font_size.0 * 0.25);
+            } else if shift < 0.0 {
+                deco_bottom = deco_bottom
+                    .max(paint_paragraph.height() as f32 - shift + span.style.font_size.0 * 0.25);
             }
         }
         let max_font_size = prepared

@@ -12,7 +12,8 @@ test("push and pop report ordered transition events on the detail page", async (
 test("UI zoom scales layout and keeps native presses aligned", async () => {
   const app = await open("./Navigation.tsx", { uiScale: 1.5 });
   await app.waitFor("id:open");
-  expect(app.layout("id:open")!.width).toBe(150);
+  // Mounted frames snap to whole physical pixels (e.g. 488 / 3.25 = 150.1538 on 3.25x displays).
+  expect(Math.abs(app.layout("id:open")!.width - 150)).toBeLessThanOrEqual(1);
   await app.press("id:open");
   await app.waitFor("id:close");
 });

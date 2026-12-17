@@ -1,6 +1,17 @@
 //! Pure-Rust text recording bounds, ink overflow, and end-ellipsis whitespace trimming.
 
-use nsh_core::{AttributedText, EllipsizeMode, TextSpan};
+use nsh_core::{AttributedText, EllipsizeMode, Points, TextSpan};
+
+/// Converts NSH's CSS-signed `baseline_shift` (positive = upward, negative = downward)
+/// to the value expected by HarmonyOS `OH_Drawing_TextStyleSetBaselineShift`.
+///
+/// Although the NDK header comment says positive shifts upward, HarmonyOS ArkGraphics
+/// applies `baselineShift` along screen Y-down coordinates (positive shifts downward,
+/// negative shifts upward). Negating keeps glyphs and native decorations aligned with
+/// `crate::text::decoration` and CSS `vertical-align`.
+pub(crate) fn oh_drawing_baseline_shift(shift: Points) -> f64 {
+    -f64::from(shift.0)
+}
 
 /// Pixel dimensions and clipping policy for one text paragraph's native `Recording`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -315,5 +326,12 @@ mod tests {
 
         // No space before cut: returns None.
         assert!(trim_end_ellipsis_source(&text, 0, 17).is_none());
+    }
+
+    #[test]
+    fn oh_drawing_baseline_shift_negates_css_sign_into_y_down_coords() {
+        assert_eq!(oh_drawing_baseline_shift(Points(10.0)), -10.0);
+        assert_eq!(oh_drawing_baseline_shift(Points(-6.0)), 6.0);
+        assert_eq!(oh_drawing_baseline_shift(Points::ZERO), 0.0);
     }
 }
