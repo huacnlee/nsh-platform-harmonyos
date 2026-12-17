@@ -40,7 +40,8 @@ nsh run --target harmonyos
 ```
 
 `nsh` builds the platform's `nsh-platform-harmonyos` program in the app's `.nsh/platforms/harmonyos` the first time.
-It needs Rust's OHOS target (`rustup target add aarch64-unknown-linux-ohos`) and:
+To install a prebuilt `nsh-platform-harmonyos` CLI onto `PATH` without compiling from source, run `cargo binstall nsh-platform-harmonyos` (or download an archive from [GitHub Releases](https://github.com/huacnlee/nsh-platform-harmonyos/releases)); when an app declares `nsh-platform-harmonyos` in `nsh.json`, `nsh` still prefers the app's platform nshm over `PATH`.
+Building apps also needs Rust's OHOS target (`rustup target add aarch64-unknown-linux-ohos`) and:
 
 - **The OpenHarmony NDK, API 20 or later**, found in DevEco Studio, or `OHOS_NDK_HOME` set to an SDK's `openharmony`
   directory (the one with `native/`). It builds the native library.

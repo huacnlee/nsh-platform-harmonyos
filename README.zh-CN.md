@@ -36,8 +36,9 @@ nsh add nsh-platform-harmonyos
 nsh run --target harmonyos
 ```
 
-第一次使用时，`nsh` 会在应用的 `.nsh/platforms/harmonyos` 里编译这个平台的 `nsh-platform-harmonyos` 程序。需要 Rust 的 OHOS
-target（`rustup target add aarch64-unknown-linux-ohos`），以及：
+第一次使用时，`nsh` 会在应用的 `.nsh/platforms/harmonyos` 里编译这个平台的 `nsh-platform-harmonyos` 程序。
+如果希望免去源码编译直接全局安装预编译的 `nsh-platform-harmonyos` 到 `PATH`，可执行 `cargo binstall nsh-platform-harmonyos`（或从 [GitHub Releases](https://github.com/huacnlee/nsh-platform-harmonyos/releases) 下载对应架构压缩包）；当应用在 `nsh.json` 中声明了 `nsh-platform-harmonyos` 依赖时，`nsh` 仍会优先使用应用内锁定的平台 nshm。
+同时还需要 Rust 的 OHOS target（`rustup target add aarch64-unknown-linux-ohos`），以及：
 
 - **OpenHarmony NDK，API 20 或以上**：可以用 DevEco Studio 自带的，也可以把 `OHOS_NDK_HOME` 设成某个 SDK 的
   `openharmony` 目录（里面有 `native/`）。它用来编译 native 库。
