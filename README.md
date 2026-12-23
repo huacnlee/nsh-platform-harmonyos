@@ -3,7 +3,7 @@
 [中文](README.zh-CN.md)
 
 Run [Native Shell](https://github.com/longbridge/nsh) (NSH) apps on **HarmonyOS** (鸿蒙) and **OpenHarmony**, with
-ArkUI's native views.
+ArkUI native views by default or GPUI via `gpui-ohos`.
 
 <p>
   <img src="docs/screenshots/home.jpeg" width="19%" alt="Gallery">
@@ -56,7 +56,8 @@ Building apps also needs Rust's OHOS target (`rustup target add aarch64-unknown-
 
 | Option | |
 |---|---|
-| `-o, --out DIR` | Where `package` writes the project (default `.nsh/out/harmonyos`) |
+| `--engine` or `--render` | Select `arkui` (default) or `gpui` |
+| `-o, --out DIR` | Override the `package` output directory shown below |
 | `--runtime-os harmonyos\|openharmony` | The OS the HAP is for: `harmonyos` (default) for Huawei's devices and AppGallery, `openharmony` for OpenHarmony devices |
 | `--api 20\|23\|26` | Minimum API level (`20` default; `23` enables `api-23` accessibility, `26` enables `api-26` named accessibility actions) |
 | `--arch arm64\|armv7a\|x86_64` | Native architecture to build (`package`: `arm64`; `run`/`dev`/`test`: the device's) |
@@ -69,9 +70,63 @@ In the app, the platform is `platform.name === "harmonyos"` (TSX) or `platform_n
 On phones and tablets, `platform.os` is `"android"` (a system back gesture and mobile idiom, so `android={{…}}` props
 and `platform.select({ android })` apply here too); on HarmonyOS `2in1`/PC desktop devices, `platform.os` is `"linux"`.
 
-## Device tests
+## Choosing a renderer
+
+`package`, `run`, `dev` and `test` use the same `--target harmonyos`. The CLI accepts `--render` as an alias
+for `--engine` and selects the device runner's Cargo features. Each HAP contains one renderer. Rebuild to switch.
+
+Try the local CLI and examples from the repository root with API 26.
 
 ```sh
+cargo build --locked --bin nsh-platform-harmonyos
+export PATH="${CARGO_TARGET_DIR:-$PWD/target}/debug:$PATH"
+
+nsh run examples/counter-tsx --target harmonyos --engine arkui --api 26
+nsh run examples/counter-tsx --target harmonyos --engine gpui --api 26
+nsh package examples/counter --target harmonyos --render gpui --api 26 --debug
+nsh dev examples/counter-tsx --target harmonyos --engine gpui --api 26
+nsh test examples/counter-tsx/App.test.tsx --target harmonyos --engine gpui --api 26
+```
+
+| Renderer | Device feature | Default `package` output | Signing project for `run`, `dev` and `test` |
+|---|---|---|---|
+| ArkUI | `arkui` (default) | `.nsh/out/harmonyos` | `.nsh/harmonyos/project` |
+| GPUI | `gpui` | `.nsh/out/harmonyos-gpui` | `.nsh/harmonyos/gpui/project` |
+
+The projects keep separate signing settings and dependencies. They share a bundle ID, so installing one replaces
+the other on the same device. GPUI uses `NativeAbility` and `DefaultXComponent` and requires `ohpm` to build a HAP.
+The first GPUI build fetches a pinned revision of `gpui-ohos`. Rust apps link the root directly. TSX apps use
+`gpui-backend`. TSX hot reload and device tests use `gpui-dev`.
+
+Both renderers share HAP resource loading, HTTP transport and the device test host. TSX apps use
+`bundle.nshc` if the build produced bytecode and `bundle.js` otherwise. Both support split modules.
+See [architecture](docs/architecture.md) for the implementation.
+
+On HarmonyOS desktop devices, GPUI supports `Window.open()`. Apps declaring `capabilities` must grant
+the required kinds in `windows.kinds`, such as `normal` in the [device example](examples/testing/nsh.json).
+Closing the last child window leaves the GPUI main surface running by default. Set `application.quitMode`
+to override this behavior.
+
+Both renderers share ArkWeb, ArkTS service providers and speech recognition sessions. GPUI mounts native
+web and video controls in the owning window and updates their clips as the layout scrolls. Use ArkUI for
+modules that depend on `NshSurface`. See the [embedding guide](docs/embedding.md) for custom Cargo builds.
+
+To enable HMS speech recognition, enable `speech` on the app's `nsh-extra` dependency and include
+`capabilities.speech` if the app declares a capability list. The CLI adds `speech` to the selected
+runner and declares the microphone permission. The system handles permission when recognition starts.
+OpenHarmony apps can supply a recognizer through `harmonyos.providers.speech`.
+
+## Device tests
+
+Both renderers support PNG screenshots of the main window and child windows. GPUI routes test input
+through its event handlers. The system input and UITest details below apply to ArkUI.
+
+```sh
+nsh test examples/testing/Editor.test.tsx --target harmonyos --engine arkui --api 26
+nsh test examples/testing/Editor.test.tsx --target harmonyos --engine gpui --api 26
+nsh test examples/testing/Window.test.tsx --target harmonyos --engine gpui --api 26
+nsh test examples/testing/Video.test.tsx --target harmonyos --engine gpui --api 26
+
 nsh test examples/counter-tsx --target harmonyos --device <ID>
 nsh test examples/counter --target harmonyos --device <ID>
 nsh test examples/testing --target harmonyos --device <ID> --junit .nsh/results.xml
@@ -85,20 +140,19 @@ devices). A test file or
 directory may be selected, including nested test directories. Given an app's
 entry, steps are read from standard input, with `app` and `expect` available.
 
-The CLI installs a `dev` host using the app's bundle ID. Use a test app ID to avoid replacing an existing
+The CLI installs a `dev` (ArkUI) or `gpui-dev` (GPUI) host using the app's bundle ID. Use a test app ID to avoid replacing an existing
 installation. Each `open` gets a fresh connection, storage, filesystem and cache. The test bundles and
 failure screenshots live under `.nsh/harmonyos/test/`. Configure Huawei device signing for the app ID in
-`.nsh/harmonyos/project/`. An OpenHarmony host can use the SDK's debug keys as above. Emulators that accept
+the signing project listed for the selected renderer above. An OpenHarmony host can use the SDK's debug keys as above. Emulators that accept
 unsigned HAPs do not need signing configuration.
 
-Tests require a foreground, unlocked device with `uitest`, `uinput`, and a
-configured input method with its first-run prompts completed. They use system
-input; one test run owns the selected device and one app can be open at a
-time. With multiple devices, `--device` is required. NSH's model resolves selectors
+Tests require a foreground, unlocked device. ArkUI uses system input with `uitest`, `uinput` and a
+configured input method with its first-run prompts completed. One test run owns the selected device
+and one app can be open at a time. With multiple devices, `--device` is required. NSH's model resolves selectors
 and assertions; UITest supplies the surface's screen rectangle and screenshots.
 Touches account for pixel density and the surface's screen offset. Input command
 errors and timeouts fail the test; interrupts stop the host and remove that
-session's reverse forward. On `2in1`/PC desktop devices, the test agent also
+session's reverse forward. On `2in1`/PC desktop devices, the ArkUI test agent also
 supports multi-window targeting and screenshots, window resizing (`setViewport`),
 mouse hover/right-click, drag-and-drop, hardware shortcuts, and held modifier
 keys; phone/tablet tests fill the device screen and reject `setViewport`. An
@@ -165,7 +219,9 @@ relying on it. A bundle packaged in the HAP is part of the app.
 ```
 your app (Rust or TSX)     components, layout, state
 nsh-engine                 one Engine per NshSurface (QuickJS for TSX), on threads of its own
-nsh-platform-harmonyos     one crate: its library (src/lib.rs) is the ArkUI backend on N-API:
+nsh-platform-harmonyos     src/lib.rs selects the renderer by feature
+  hap/                     Shared HAP entry, manifests, chunks and asset paths
+  gpui/                    GPUI components, drawing, input and OpenHarmony Ability lifecycle
   app/                     NshSurface: engine, sessions, loads, signed packages, the dev server
   render/                  mount batches → ArkUI custom nodes (OH_ArkUI_*), decoration, canvases, shaders, NativeVSync
   text/                    a TextEngine on OH_Drawing_Typography: laid out on the engine thread, drawn on the UI thread
@@ -178,7 +234,7 @@ arkts/                     @nsh/harmonyos: NshHost and the ArkTS side of editors
                            with the NDK into libnsh_platform_harmonyos.so, a DevEco project from template/, hvigor, hdc
 ```
 
-The project the CLI writes is a standard stage-model app: `EntryAbility` loads `pages/Index`, which places an
+The ArkUI project uses the Stage model. `EntryAbility` loads `pages/Index`, which places an
 `NshSurface`'s `content` in a `ContentSlot` that fills the window. An app written in Rust is linked into the library
 (`surface.runApp()`); a TSX app's bundle is a raw file of the HAP (`surface.loadResource("bundle.nshc")` or
 `"bundle.js"`). The same `@nsh/harmonyos` package embeds NSH apps in an existing HarmonyOS app: see
@@ -191,7 +247,7 @@ existing HarmonyOS project; [docs/architecture.md](docs/architecture.md) describ
 
 - Apps written in **Rust** (`nsh.json` `"rust"` and `"root"`), in **TSX**, and in TSX with Rust crates of their own
   (`"rust"` without `"root"`), whose components, modules and classes the runner links for the bundle to import.
-- The backend supports views and their decoration, text, images, canvases, shader views,
+- The ArkUI backend supports views and their decoration, text, images, canvases, shader views,
   scroll views and lists with pull to refresh, text inputs, gestures and the responder system, the native animation
   graph, navigation stacks with HarmonyOS's headers, modals and sheets, popups, video, web views, accessibility,
   signed packages, `nsh dev` (feature `dev`), plus desktop multi-window, menus and tray support on `2in1`/PC devices.

@@ -89,7 +89,9 @@ cargo test --workspace
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 # the backend itself, with the NDK's toolchain set up as in ci.yml
-cargo clippy -p nsh-platform-harmonyos --target aarch64-unknown-linux-ohos --lib --no-default-features -- -D warnings
+cargo clippy -p nsh-platform-harmonyos --target aarch64-unknown-linux-ohos --lib --no-default-features --features arkui -- -D warnings
+cargo clippy -p nsh-platform-harmonyos --target aarch64-unknown-linux-ohos --lib --no-default-features --features gpui -- -D warnings
+cargo clippy -p nsh-platform-harmonyos --target aarch64-unknown-linux-ohos --lib --no-default-features --features gpui-dev,api-26 -- -D warnings
 cargo clippy -p nsh-platform-harmonyos --target aarch64-unknown-linux-ohos --lib --features js -- -D warnings
 cargo clippy -p nsh-platform-harmonyos --target aarch64-unknown-linux-ohos --lib --features backend -- -D warnings
 cargo clippy -p nsh-platform-harmonyos --target aarch64-unknown-linux-ohos --lib --features "backend dev" -- -D warnings

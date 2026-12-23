@@ -16,12 +16,15 @@ async function expectCode(run: () => Promise<unknown>, expected: string, label: 
 function WebEvaluate() {
   const status = signal("loading");
   const pageHtml = signal(
-    "<!doctype html><html><head><title>Eval Probe</title></head><body>ok</body></html>",
+    "<!doctype html><html><head><title>Eval Probe</title></head><body>ok" +
+    "<script>window.addEventListener('message', e => window.nsh.postMessage(e.data));</script>" +
+    "</body></html>",
   );
   const jsEnabled = signal(true);
   let web!: WebViewRef;
   let disabledWeb!: WebViewRef;
   let toggleWeb!: WebViewRef;
+  let received = "";
   let webReady = false;
   let toggleReady = false;
   let started = false;
@@ -41,6 +44,7 @@ function WebEvaluate() {
         throw new Error("evaluateAvailable returned false");
       }
 
+      web.postMessage("Bridge ready");
       const title = await web.evaluate("document.title");
       if (title.value !== "Eval Probe") {
         throw new Error(`unexpected title: ${JSON.stringify(title.value)}`);
@@ -132,6 +136,9 @@ function WebEvaluate() {
       pageHtml.set("<!doctype html><html><head><title>Next</title></head><body>next</body></html>");
       await expectCode(() => sourceAbort, "ERR_NSH_WEBVIEW_ABORTED", "source abort");
 
+      if (received !== "Bridge ready") {
+        throw new Error("page did not echo the message");
+      }
       status.set("pass");
     } catch (error) {
       status.set(`fail: ${error instanceof Error ? error.message : String(error)}`);
@@ -146,6 +153,7 @@ function WebEvaluate() {
           web = node;
         }}
         html={pageHtml()}
+        onMessage={(event) => { received = event.data; }}
         onLoad={() => {
           webReady = true;
           const waiter = nextWebLoad;

@@ -18,3 +18,14 @@ test("the editor exposes the document across a multiline UTF-16 replacement", as
   await app.type("id:plain", "OK");
   expect(app.value("id:plain")).toBe("OK");
 });
+
+test("insertText updates the input and HarmonyOS renders a PNG", async () => {
+  const app = await open("./Editor.tsx");
+  await app.press("id:insert");
+  await app.waitUntil(() => app.value("id:plain") === "你好 NSH");
+  // The headless runner has no window to capture.
+  if (app.shows("id:harmonyos")) {
+    const png = await app.screenshot();
+    expect(Array.from(png.slice(0, 8))).toEqual([137, 80, 78, 71, 13, 10, 26, 10]);
+  }
+});

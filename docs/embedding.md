@@ -2,7 +2,32 @@
 
 An existing HarmonyOS or OpenHarmony app can show NSH apps inside its own UI, with ArkUI custom nodes and native typography, from API 20, on `arm64-v8a`. It embeds modules in an `NshSurface`, loads bundles or signed packages, and runs them with limits and capabilities of its own choosing. In the app, `platform.name` is `"harmonyos"`; `platform.os` is `"android"` on phones and tablets and `"linux"` on `2in1`/PC desktop devices (README, "Usage").
 
-## Get the library
+## Selecting the device library
+
+An OHOS build selects exactly one of `arkui` (default) and `gpui`. If your existing
+minimal ArkUI build uses `--no-default-features`, add `--features arkui`. ArkUI's `backend`
+and `dev` features also select that renderer.
+
+For GPUI, start with `nsh package <app> --target harmonyos --engine gpui --no-hap` and use the generated
+`EntryAbility`, `NativeHost`, `Index`, `nsh` service HAR, OHPM dependencies, native libraries and rawfile resources together. The GPUI
+runner in `.nsh/harmonyos/gpui/runner` shows how to register the Ability and retain the application
+handle. Use `gpui` for a Rust root, `gpui-backend` for TSX or `gpui-dev` for a development host.
+
+For a hand-written GPUI runner, disable the platform's default features on every dependency path.
+The generated runner supplies this patch automatically. If you maintain your own Cargo workspace,
+put the patch in its root manifest. The pinned revision provides the matching GPUI Fast and Ability APIs.
+
+```toml
+[dependencies]
+nsh-platform-harmonyos = { path = "../nsh-platform-harmonyos", default-features = false, features = ["gpui-backend"] }
+
+[patch.crates-io]
+gpui-ohos = { git = "https://github.com/ohos-rs/gpui-ohos", rev = "e175e52de691d6aa59c88191decb8405a752755e" }
+```
+
+The remaining sections cover ArkUI embedding with `NshSurface`.
+
+## Get the ArkUI library
 
 `nsh package <app> --target harmonyos --no-hap` writes a project whose `nsh/` directory is the `@nsh/harmonyos`
 package and whose `entry/libs/arm64-v8a/libnsh_platform_harmonyos.so` is the native library, linked with the app (an
@@ -21,8 +46,7 @@ app written in Rust) or ready for a TSX app's bundles. Copy both into your app:
 }
 ```
 
-The crate `nsh-platform-harmonyos` has an empty `default` feature set so CLI-generated runners can prune unused
-modules. For standalone embedding builds, enable `backend` (the full runtime), along with `dev` (connects to
+The CLI prunes unused ArkUI modules. For standalone embedding builds, enable `backend` (the full runtime), along with `dev` (connects to
 `nsh dev`), `api-23` and `api-26` (accessibility providers, reduced-motion observation and named accessibility
 actions on newer systems). Standalone CLI builds enable `api-23` or `api-26` — and raise the generated
 project's `compatibleSdkVersion` — via `--api 23` or `--api 26`.

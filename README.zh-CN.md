@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-在 **HarmonyOS**（鸿蒙）和 **OpenHarmony** 上运行 [Native Shell](https://github.com/longbridge/nsh)（NSH）应用，界面用 ArkUI 的原生视图绘制。
+在 **HarmonyOS**（鸿蒙）和 **OpenHarmony** 上运行 [Native Shell](https://github.com/longbridge/nsh)（NSH）应用，默认使用 ArkUI 原生视图，也可以通过 `gpui-ohos` 使用 GPUI。
 
 <p>
   <img src="docs/screenshots/home.jpeg" width="19%" alt="Gallery">
@@ -51,7 +51,8 @@ nsh run --target harmonyos
 
 | 选项 | |
 |---|---|
-| `-o, --out DIR` | `package` 写出工程的位置（默认 `.nsh/out/harmonyos`） |
+| `--engine` 或 `--render` | 选择 `arkui`（默认）或 `gpui` |
+| `-o, --out DIR` | `package` 工程目录，默认位置见下表 |
 | `--runtime-os harmonyos\|openharmony` | HAP 面向的系统：`harmonyos`（默认）用于华为设备和应用市场（AppGallery），`openharmony` 用于 OpenHarmony 设备 |
 | `--api 20\|23\|26` | 最低 API 版本（默认 `20`；`23` 启用 `api-23` 无障碍能力，`26` 启用 `api-26` 具名无障碍动作） |
 | `--arch arm64\|armv7a\|x86_64` | 要构建的原生架构（`package` 默认 `arm64`，`run`/`dev`/`test` 默认所连设备架构） |
@@ -64,9 +65,58 @@ nsh run --target harmonyos
 在手机和平板上，`platform.os` 是 `"android"`（系统返回手势、移动端形态，`android={{…}}` 属性和
 `platform.select({ android })` 在这里同样生效）；在鸿蒙 `2in1`/PC 桌面设备上，`platform.os` 是 `"linux"`。
 
-## 设备测试
+## 选择渲染引擎
+
+`package`、`run`、`dev`、`test` 共用 `--target harmonyos`。`--render` 是 `--engine` 的别名。
+CLI 会给设备端的 Rust 工程选择 Cargo feature，每个 HAP 只编入一种渲染引擎。切换时重新构建即可。
+
+在仓库根目录试用本地 CLI 和示例（以下命令使用 API 26）：
 
 ```sh
+cargo build --locked --bin nsh-platform-harmonyos
+export PATH="${CARGO_TARGET_DIR:-$PWD/target}/debug:$PATH"
+
+nsh run examples/counter-tsx --target harmonyos --engine arkui --api 26
+nsh run examples/counter-tsx --target harmonyos --engine gpui --api 26
+nsh package examples/counter --target harmonyos --render gpui --api 26 --debug
+nsh dev examples/counter-tsx --target harmonyos --engine gpui --api 26
+nsh test examples/counter-tsx/App.test.tsx --target harmonyos --engine gpui --api 26
+```
+
+| 引擎 | 设备端 feature | `package` 默认输出 | `run`、`dev`、`test` 的签名工程 |
+|---|---|---|---|
+| ArkUI | `arkui`（默认） | `.nsh/out/harmonyos` | `.nsh/harmonyos/project` |
+| GPUI | `gpui` | `.nsh/out/harmonyos-gpui` | `.nsh/harmonyos/gpui/project` |
+
+两套工程分别保存签名和依赖，应用包名相同，安装时会替换同一设备上的另一版本。
+GPUI 使用 `NativeAbility` 和 `DefaultXComponent`，构建 HAP 需要 `ohpm`。首次构建会拉取固定版本的
+`gpui-ohos`。Rust 应用直接链接根组件，TSX 应用使用 `gpui-backend`，热更新和设备测试使用 `gpui-dev`。
+
+两种引擎共用 HAP 资源加载、网络请求和设备测试流程。TSX 应用优先加载 `bundle.nshc`，构建产物中
+没有字节码时使用 `bundle.js`。两种引擎都能加载拆分模块。详见[架构说明](docs/architecture.md)。
+
+在鸿蒙桌面设备上，GPUI 可以通过 `Window.open()` 打开子窗口。如果应用声明了 `capabilities`，
+请在 `windows.kinds` 中授权所需的窗口类型，例如[测试示例](examples/testing/nsh.json)的 `normal`。
+GPUI 默认在最后一个子窗口关闭后继续运行主界面，应用可以通过 `application.quitMode` 覆盖此行为。
+两种引擎共用 ArkWeb、ArkTS 服务提供者和语音识别会话。GPUI 将原生网页和视频挂载到
+对应窗口的 ArkUI 节点上，随布局和滚动更新裁剪区域。需要直接使用 `NshSurface` 的模块仍选 ArkUI。
+自定义 Cargo 工程的 feature 和依赖固定方法见[嵌入指南](docs/embedding.md)。
+
+如需 HMS 语音识别，给应用的 `nsh-extra` 依赖启用 `speech`，并在使用权限白名单时声明
+`capabilities.speech`。CLI 会将 `speech` 加入所选引擎的 runner 并生成麦克风权限声明。
+首次启动识别时由系统处理麦克风授权。OpenHarmony 需要通过 `harmonyos.providers.speech` 提供实现。
+
+## 设备测试
+
+两个引擎均支持主窗口和子窗口的 PNG 截图。GPUI 测试代理通过 GPUI 输入处理器执行操作，
+下文的系统输入和 UITest 说明适用于 ArkUI。
+
+```sh
+nsh test examples/testing/Editor.test.tsx --target harmonyos --engine arkui --api 26
+nsh test examples/testing/Editor.test.tsx --target harmonyos --engine gpui --api 26
+nsh test examples/testing/Window.test.tsx --target harmonyos --engine gpui --api 26
+nsh test examples/testing/Video.test.tsx --target harmonyos --engine gpui --api 26
+
 nsh test examples/counter-tsx --target harmonyos --device <ID>
 nsh test examples/counter --target harmonyos --device <ID>
 nsh test examples/testing --target harmonyos --device <ID> --junit .nsh/results.xml
@@ -78,15 +128,15 @@ nsh test examples/testing --target harmonyos --device <ID> --junit .nsh/results.
 （默认 `auto`：单屏省略 `-D`，多屏自动探测设备能力）。指定应用入口时，从标准输入读取步骤，
 可直接使用 `app` 和 `expect`。
 
-CLI 构建启用 `dev` 特性的测试宿主，使用应用自身的包名。建议使用专用测试包名，以免覆盖已有安装。
+CLI 为 ArkUI 启用 `dev`，为 GPUI 启用 `gpui-dev`。测试宿主使用应用自身的包名。建议使用专用测试包名，以免覆盖已有安装。
 每个 `open` 都有独立连接、存储、文件目录和缓存。测试 bundle 和失败截图保存在应用的
-`.nsh/harmonyos/test/` 下。华为真机需要在 `.nsh/harmonyos/project/` 为该包名配置签名。
+`.nsh/harmonyos/test/` 下。华为真机需要在上表所列的对应引擎工程中为该包名配置签名。
 OpenHarmony 可使用前述 SDK 调试签名。允许安装未签名 HAP 的模拟器无需配置签名。
 
-测试需要解锁并保持前台的设备，设备应提供 `uitest` 和 `uinput`，并先完成输入法的首次启动提示。
+测试需要解锁并保持前台的设备。ArkUI 测试还需要 `uitest` 和 `uinput`，并应先完成输入法的首次启动提示。
 同一设备由一个测试进程独占，同一时间只允许打开一个应用。连接多台设备时必须指定 `--device`。选择器和断言使用 NSH 的模型，
-UITest 提供根视图屏幕位置和截图，输入坐标会换算密度及窗口偏移。输入命令失败或超时会使测试失败；
-中断时停止宿主并移除本次端口转发。在 `2in1`/PC 桌面设备上，测试代理还支持多窗口定位与截图、
+ArkUI 使用 UITest 获取根视图屏幕位置和截图，输入坐标会换算密度及窗口偏移。输入命令失败或超时会使测试失败；
+中断时停止宿主并移除本次端口转发。在 `2in1`/PC 桌面设备上，ArkUI 测试代理还支持多窗口定位与截图、
 窗口尺寸调整（`setViewport`）、鼠标悬停/右键、拖放、硬件快捷键及修饰键按住；手机和平板测试占满设备屏幕，不支持 `setViewport`。
 不带 `--target` 的 `nsh test` 仍运行无界面测试；设备命令执行 TypeScript 用例，Rust 单测继续在电脑上运行 `cargo test`。
 
@@ -145,7 +195,8 @@ OpenHarmony NDK 编出来的库，可以直接在华为手机上运行。API 20 
 ```
 应用（Rust 或 TSX）        组件、布局、状态
 nsh-engine                 每个 NshSurface 一个 Engine（TSX 用 QuickJS），运行在独立线程上
-nsh-platform-harmonyos     同一个 crate：库（src/lib.rs）是基于 N-API 的 ArkUI 后端：
+nsh-platform-harmonyos     src/lib.rs 按 feature 选择渲染引擎
+  gpui/                    GPUI 组件、绘制、输入和 OpenHarmony Ability 生命周期
   app/                     NshSurface：引擎、会话、加载、签名包、dev server
   render/                  mount batch → ArkUI 自定义节点（OH_ArkUI_*）、装饰、canvas、shader、NativeVSync
   text/                    基于 OH_Drawing_Typography 的 TextEngine：在引擎线程排版，在 UI 线程绘制
@@ -158,7 +209,7 @@ arkts/                     @nsh/harmonyos：NshHost，以及编辑器、菜单�
                            libnsh_platform_harmonyos.so；从 template/ 生成 DevEco 工程；调用 hvigor、hdc
 ```
 
-CLI 写出的是标准的 Stage 模型应用：`EntryAbility` 加载 `pages/Index`，页面里一个铺满窗口的 `ContentSlot` 放着 `NshSurface` 的
+ArkUI 模式下，CLI 写出标准的 Stage 模型应用，`EntryAbility` 加载 `pages/Index`，页面里一个铺满窗口的 `ContentSlot` 放着 `NshSurface` 的
 `content`。Rust 写的应用链接进库里，启动时调用 `surface.runApp()`；TSX 应用的 bundle 作为 HAP 的 raw file，用
 `surface.loadResource("bundle.nshc")`（或 `"bundle.js"`）加载。从空仓库创建或接入已有 OHOS 工程的完整步骤见
 [docs/development.zh-CN.md](docs/development.zh-CN.md)；同一个 `@nsh/harmonyos` 包嵌入已有鸿蒙应用的 API 见
@@ -168,7 +219,7 @@ CLI 写出的是标准的 Stage 模型应用：`EntryAbility` 加载 `pages/Inde
 
 - 支持 **Rust** 写的应用（`nsh.json` 里有 `"rust"` 和 `"root"`）、**TSX** 应用，以及带着自己 Rust crate 的 TSX 应用（有
   `"rust"` 没有 `"root"`）：runner 会链接这些 crate 导出的组件、模块和类，供 bundle 导入。
-- 后端支持视图和装饰、文字、图片、canvas、shader 视图、滚动视图和带下拉刷新的列表、文本输入、手势和 responder
+- ArkUI 后端支持视图和装饰、文字、图片、canvas、shader 视图、滚动视图和带下拉刷新的列表、文本输入、手势和 responder
   系统、原生动画图、带鸿蒙标题栏的导航栈、模态和 sheet、弹出层、视频、网页、无障碍、签名包，以及 `nsh dev`（特性 `dev`），并在 `2in1`/PC
   桌面设备上支持多窗口、应用菜单和状态栏托盘。
 - NSH `0.10.0` 已在 HarmonyOS API 26 的 `2in1` 真机和手机模拟器上回归。

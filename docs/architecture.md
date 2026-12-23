@@ -1,10 +1,86 @@
-# The HarmonyOS backend (ArkUI)
+# The HarmonyOS backends
+
+`nsh-platform-harmonyos` provides one host CLI and one device library. The CLI selects the device
+library features for each invocation of `package`, `run`, `dev` or `test`. Both renderers use the
+`harmonyos` target, `libnsh_platform_harmonyos.so`, the same `app!` macro and the same bundle ID.
+The generated runner and project live under `.nsh/harmonyos/` for ArkUI and `.nsh/harmonyos/gpui/`
+for GPUI. Each runner has its own Cargo workspace and lock file. Both go through the existing
+SDK discovery, crate metadata, permission, signing and deployment code.
+
+| Selected engine | Rust root | TSX | Development and test host |
+|---|---|---|---|
+| `arkui` (default) | `arkui` with app features | Selected ArkUI features or `backend` | `dev` |
+| `gpui` | `gpui` | `gpui-backend` | `gpui-dev` |
+
+## Shared code
+
+* The host CLI writes a common Stage project and links app UI sets through `src/linked.rs`. Renderer
+  selection affects the runner's Cargo features and its Ability template. Cargo unifies features across
+  dependencies, so a GPUI runner must disable the default `arkui` feature on every dependency path.
+* `src/hap/` handles trusted HAP bytecode or UTF-8 source, app metadata, capabilities, source maps,
+  static imports, dynamic chunks and asset path validation. Each renderer provides a rawfile reader.
+* `src/services/net/` uses the system HTTP proxy and the same streaming, cancellation and per-surface
+  request limits for both renderers. `src/services/executor.rs` bounds the connection and asset queues.
+* `src/test/host.rs` manages device sessions, builds, forwarding, test state and failure artifacts.
+  ArkUI uses hdc system input and UITest. GPUI uses its test agent and captures the selected window with
+  the WindowManager ID returned by the Ability window plugin.
+
+## GPUI
+
+`gpui-ohos` provides the GPUI platform, including windows, input and GPU presentation. The NSH
+renderer still needs to translate mount batches, shape text, paint the view tree, implement canvas
+and dispatch events. This code in `src/gpui/` is adapted from `nsh-platform-gpui` 0.10.0 (see
+[NOTICE](../NOTICE)). That release selects desktop Linux dependencies on OHOS because Rust reports
+`target_os = "linux"` and `target_env = "ohos"`. Its GPUI platform enables X11 and Wayland.
+A reusable upstream renderer would need to separate that platform selection from the NSH view and
+painting code. ArkUI owns a separate native node tree and uses OH_Drawing for text.
+
+
+The CLI applies the `template-gpui/` overrides to the common Stage project. `NativeAbility` loads
+the library and `DefaultXComponent` hosts the surface. The generated Ability entry installs the
+linked UI sets and retains the GPUI application handle. `src/gpui/ohos.rs` reads `nsh-launch.json`
+from rawfile resources, then starts a Rust root, a packaged JS bundle or a development connection.
+GPUI consumes NSH mount batches and handles layout, text, drawing and input in `src/gpui/`.
+For a device test, hdc forwards the packaged loopback port to each test server's ephemeral port.
+The GPUI test agent receives steps over that connection.
+
+The Ability hosts the inline root outside NSH's list of windows. On desktop devices `Window.open()`
+creates an additional OS window. The default quit mode for an inline Ability root is `explicit`
+so that closing the last child leaves the root alive. An explicit `application.quitMode` wins.
+The Ability plugin versions in `template-gpui/dependencies.json` include the subwindow bridge.
+For `app.window(id).screenshot()` the agent waits for the requested GPUI frame and matches its live
+native handle against the Ability windows. The window plugin supplies the WindowManager ID for capture.
+The [desktop example capture](screenshots/gpui-child-window.png) shows the child window and its title bar.
+
+`NativeHost.ets` is a session plugin on the generated Ability. It uses the main component root and
+the child window roots supplied by the Ability. GPUI sends document and clip rectangles in logical
+pixels. A clipped parent keeps the native node at full size while the viewport scrolls. These nodes
+sit above the GPUI surface. GPUI siblings cannot cover parts of a native control by paint order.
+
+* Both engines send the same WebView settings and input commands to `NativeWebViews`. They also
+  share evaluation, cancellation and Promise handling. GPUI checks top-level navigation and media
+  grants synchronously. The GPUI bridge does not provide the ArkUI download manager or custom
+  resource protocol handlers.
+* GPUI uses the system `Video` component for playback, pause, mute, seeking, repeat and controls.
+  The ArkUI renderer uses its AVPlayer worker. The GPUI player treats zero volume as mute.
+  It does not support fractional volume or report intrinsic video dimensions.
+* The service HAR selects share, trash, tray and speech providers at build time. The GPUI host
+  exposes sharing to Rust via `share(ShareRequest)`. The desktop commands use the same menu and
+  icon encoders as ArkUI. The speech registry associates callbacks with a host session and
+  retires outstanding requests on disconnect. OpenHarmony builds omit the HMS imports.
+
+```sh
+cargo check --locked --target aarch64-unknown-linux-ohos --lib --no-default-features --features gpui
+cargo check --locked --target aarch64-unknown-linux-ohos --lib --no-default-features --features gpui-dev,api-26
+```
+
+## ArkUI
 
 The library of this crate (`src/lib.rs`) renders NSH apps on HarmonyOS / OpenHarmony (API 20+, `arm64-v8a`) with ArkUI custom nodes
 and lays text out with native `OH_Drawing_Typography`. Each `NshSurface` owns one `NodeContent`, one engine thread and
 one QuickJS VM. How apps use it: [the README](../README.md), [embedding.md](embedding.md).
 
-## Building and checking
+## Building and checking ArkUI
 
 The backend builds for `aarch64-unknown-linux-ohos` with the OpenHarmony NDK (API 20+); off `target_env = "ohos"` the
 crate is empty. The environment cargo needs (the NDK's clang as `CC` and linker, its sysroot for bindgen, its
@@ -16,7 +92,7 @@ cargo check -p nsh-platform-harmonyos --target aarch64-unknown-linux-ohos --lib 
 ```
 
 Features:
-- Default (`[]`): minimal API 20 Rust-only baseline (`OH_ArkUI_*` custom nodes, `OH_Drawing_Typography`,
+- Default (`arkui`): minimal API 20 Rust-only baseline (`OH_ArkUI_*` custom nodes, `OH_Drawing_Typography`,
   `NativeVSync`, `AVPlayer`, system `TextInput` / `TextArea`, without QuickJS or optional capability modules);
   the CLI enables only the individual features an app uses (`js`, `clipboard`, `webview`, `shader`, `updater`,
   `speech`, `editor`, `rich-editor`, `plot`, `term`, `highlight`, `math`, `emoji-picker`, `zlib`, `crypto`,
@@ -26,7 +102,7 @@ Features:
 - `api-23`: native accessibility providers, state descriptions and reduced-motion observation.
 - `api-26`: includes `api-23` plus named custom accessibility actions.
 
-## On NSH's extension points
+## ArkUI on NSH's extension points
 
 - **The environment**: `Environment { os, platform: Some("harmonyos"), .. }` (`app/runtime.rs`, `services/desktop.rs`).
   HarmonyOS is not one of NSH's `Os` variants: phones and tablets report `Os::Android` (matching Android's mobile
@@ -46,7 +122,7 @@ Features:
 - **Streaming assets**: the video player and web views read large files through `services::assets::StreamAssets`,
   this backend's trait over `nsh_engine::Assets`.
 
-## Architecture
+## ArkUI architecture
 
 - **One `NshSurface` per embedded view** (`src/app/`): the host creates `new NshSurface(this.getUIContext())` and places
   `surface.content` (`NodeContent`) inside a standard ArkUI `ContentSlot`. `@nsh/harmonyos` binds each window session

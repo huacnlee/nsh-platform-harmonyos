@@ -3,6 +3,7 @@
   "id": "com.example.nsh.testing",
   "capabilities": {
     "network": { "hosts": ["api.test"] },
+    "windows": { "kinds": ["normal"] },
     "webview": { "hosts": ["example.test"] }
   }
 }
