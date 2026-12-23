@@ -1,4 +1,5 @@
 Copyright 2026 Jason Lee <huacnlee@gmail.com>
+Portions copyright 2026 richerfu (GPUI adaptation for OpenHarmony).
 Portions copyright 2026 Longbridge <https://longbridge.com>: the ArkUI backend
 (src/lib.rs and the modules it declares), from longbridge/nsh#475.
 

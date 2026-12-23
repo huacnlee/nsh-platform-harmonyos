@@ -1,0 +1,16 @@
+nsh-platform-harmonyos
+
+GPUI adaptation for OpenHarmony
+Copyright 2026 richerfu
+
+The renderer in src/gpui/ is adapted from nsh-platform-gpui 0.10.0
+(https://github.com/longbridge/nsh, 292a3489fbffc1002c8f6b70df44212d704f5316).
+Copyright 2026 Longbridge <https://longbridge.com>
+The platform dependencies, launch code, settings and window integration were
+adapted to use GPUI Fast through gpui-ohos.
+
+The GPUI Stage template and Ability integration are adapted from
+https://github.com/ohos-rs/gpui-ohos (e175e52de691d6aa59c88191decb8405a752755e).
+Copyright (c) 2025-present richerfu
+
+These sources are used under the Apache License, Version 2.0.
