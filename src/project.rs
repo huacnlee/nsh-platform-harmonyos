@@ -95,6 +95,10 @@ pub(crate) enum AppIcon {
 /// What the project takes from the app's `nsh.json`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct AppConfig {
+    /// Render host selected for this project.
+    pub(crate) engine: crate::Engine,
+    /// Loopback port of the development build. Never set for normal packages.
+    pub(crate) gpui_dev_port: Option<u16>,
     /// `"name"`: the app's label.
     pub(crate) name: String,
     /// `"id"`: the bundle name.
@@ -118,7 +122,7 @@ pub(crate) struct AppConfig {
     /// `"capabilities"`: explicit sandbox grants from `nsh.json` (or unrestricted if omitted).
     pub(crate) capabilities: DeclaredCapabilities,
     /// Standalone apps declaring WebView can initialize ArkWeb before accepting input.
-    webview: bool,
+    pub(crate) webview: bool,
     /// Web pages may use the microphone (`capabilities.webview.media`).
     web_microphone: bool,
     /// Web pages may use the camera (`capabilities.webview.media`).
@@ -490,6 +494,8 @@ impl AppConfig {
         let updater_json = build_updater_config_bytes(json, &id, &name, &version, build)?;
         let capabilities = DeclaredCapabilities::from_json(json);
         Ok(AppConfig {
+            engine: crate::Engine::Arkui,
+            gpui_dev_port: None,
             name,
             id,
             version,
@@ -1914,16 +1920,20 @@ fn ensure_har_module_files(
 fn stage_ohpm_dependencies(
     out: &Path,
     harmonyos: &HarmonyMeta,
+    engine: crate::Engine,
 ) -> anyhow::Result<(String, String)> {
-    let mut deps = Map::new();
-    deps.insert(
-        "libnsh_platform_harmonyos.so".to_owned(),
-        Value::String("file:../nsh/src/main/cpp/types/libnsh_platform_harmonyos".to_owned()),
-    );
-    deps.insert(
-        "@nsh/harmonyos".to_owned(),
-        Value::String("file:../nsh".to_owned()),
-    );
+    let mut deps: Map<String, Value> = Map::from_iter([
+        (
+            "libnsh_platform_harmonyos.so".to_owned(),
+            json!("file:../nsh/src/main/cpp/types/libnsh_platform_harmonyos"),
+        ),
+        ("@nsh/harmonyos".to_owned(), json!("file:../nsh")),
+    ]);
+    if engine == crate::Engine::Gpui {
+        let plugins: Map<String, Value> =
+            serde_json::from_str(include_str!("../template-gpui/dependencies.json"))?;
+        deps.extend(plugins);
+    }
     let mut extra_modules = String::new();
     let mut seen_module_names: BTreeMap<String, String> = BTreeMap::from([
         ("entry".to_owned(), "built-in module `entry`".to_owned()),
@@ -1933,6 +1943,9 @@ fn stage_ohpm_dependencies(
         ),
     ]);
     for (pkg, dep) in &harmonyos.dependencies {
+        if deps.contains_key(pkg) {
+            bail!("harmonyos.dependencies.{pkg} conflicts with a built-in engine dependency");
+        }
         let spec = match dep {
             OhpmDep::Version(version) => version.clone(),
             OhpmDep::LocalPath(src) => {
@@ -2062,8 +2075,9 @@ pub(crate) fn write(
             Ok((dest_rel.as_str(), bytes))
         })
         .collect::<anyhow::Result<_>>()?;
-    let uses_webview = config.webview && contents.host_features.webview;
-    let system_quit = contents.host_features.system_quit;
+    let gpui = config.engine == crate::Engine::Gpui;
+    let uses_webview = !gpui && config.webview && contents.host_features.webview;
+    let system_quit = !gpui && contents.host_features.system_quit;
     let (request_permissions, entry_strings, localized_entry_strings) =
         build_permissions_and_strings(
             &config.harmonyos,
@@ -2149,7 +2163,8 @@ pub(crate) fn write(
     )?;
 
     let module_extras = build_module_extras(&config.harmonyos, system_quit);
-    let (entry_dependencies, extra_modules) = stage_ohpm_dependencies(out, &config.harmonyos)?;
+    let (entry_dependencies, extra_modules) =
+        stage_ohpm_dependencies(out, &config.harmonyos, config.engine)?;
     reconcile_ohpm_state(
         out,
         &prev_managed.ohpm_dependencies,
@@ -2214,6 +2229,15 @@ pub(crate) fn write(
             continue;
         }
         let target = join_relative(out, path);
+        let bytes: &[u8] = match (config.engine, *path) {
+            (crate::Engine::Gpui, "entry/src/main/ets/entryability/EntryAbility.ets") => {
+                include_bytes!("../template-gpui/EntryAbility.ets")
+            }
+            (crate::Engine::Gpui, "entry/src/main/ets/pages/Index.ets") => {
+                include_bytes!("../template-gpui/Index.ets")
+            }
+            _ => bytes,
+        };
         let rendered = match std::str::from_utf8(bytes) {
             Ok(text) if text.contains("{{") => Some(render_template(text, &substitutions)),
             _ => None,
@@ -2318,9 +2342,19 @@ pub(crate) fn write(
         let target = join_all(out, ["AppScope", "resources", "base", "media", name]);
         write_file(&target, bytes)?;
     }
-    let nsh_dir = out.join("nsh");
-    write_arkts_package(&nsh_dir, contents.runtime_os, contents.host_features)?;
-
+    write_arkts_package(
+        &out.join("nsh"),
+        contents.runtime_os,
+        contents.host_features,
+        gpui,
+    )?;
+    let native_host = join_relative(out, "entry/src/main/ets/pages/NativeHost.ets");
+    let source = include_bytes!("../template-gpui/NativeHost.ets");
+    if gpui {
+        write_file(&native_host, source)?;
+    } else if fs::read(&native_host).is_ok_and(|content| content == source) {
+        fs::remove_file(native_host)?;
+    }
     let libs = join_all(out, ["entry", "libs", contents.arch.abi()]);
     fs::create_dir_all(&libs)?;
     fs::copy(contents.library, libs.join(crate::runner::LIBRARY))
@@ -2328,6 +2362,21 @@ pub(crate) fn write(
 
     let rawfile = join_all(out, ["entry", "src", "main", "resources", "rawfile"]);
     fs::create_dir_all(&rawfile)?;
+    if gpui {
+        let mut launch = json!({
+            "name": config.name,
+            "id": config.id,
+            "appearance": config.appearance,
+            "entry": bundle_resource,
+        });
+        if let Some(port) = config.gpui_dev_port {
+            launch["devUrl"] = json!(format!("ws://127.0.0.1:{port}/ws"));
+        }
+        write_file(
+            &rawfile.join("nsh-launch.json"),
+            &serde_json::to_vec(&launch)?,
+        )?;
+    }
     if let Some(utd_json) = file_artifacts.custom_utd_json {
         let utd_path = join_all(&rawfile, ["arkdata", "utd", "utd.json5"]);
         write_file(&utd_path, utd_json.as_bytes())?;
@@ -2751,10 +2800,43 @@ fn write_arkts_package(
     nsh_dir: &Path,
     runtime_os: RuntimeOs,
     host: HostFeatures,
+    gpui: bool,
 ) -> anyhow::Result<()> {
     let is_harmonyos = runtime_os == RuntimeOs::HarmonyOs;
     let clipboard = host.clipboard || host.editors;
     for (path, bytes) in crate::embedded::ARKTS {
+        // Keep the shared driver factories and providers, without NshSurface
+        // or the ArkUI entry points that GPUI does not export.
+        if gpui {
+            match *path {
+                "index.ets" => {
+                    write_file(
+                        &nsh_dir.join(path),
+                        include_bytes!("../template-gpui/services.ets"),
+                    )?;
+                    continue;
+                }
+                "src/main/cpp/types/libnsh_platform_harmonyos/Index.d.ts" => {
+                    write_file(
+                        &join_relative(nsh_dir, path),
+                        include_bytes!("../template-gpui/Index.d.ts"),
+                    )?;
+                    continue;
+                }
+                "src/main/ets/core/NshRuntimeTypes.ets"
+                | "src/main/ets/desktop/DesktopMenuUtils.ets"
+                | "src/main/ets/features/NativeWebViews.ets"
+                | "src/main/ets/features/NativeShare.ets"
+                | "src/main/ets/features/NativeSpeech.ets"
+                | "src/main/ets/features/NativeTray.ets" => {}
+                path if path.starts_with("src/main/ets/")
+                    && !path.starts_with("src/main/ets/providers/") =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
+        }
         let skip = match *path {
             "src/main/ets/features/NativeClipboard.ets" => !clipboard,
             "src/main/ets/features/NativeEditors.ets" => !host.editors,
@@ -3954,6 +4036,104 @@ mod tests {
         assert_eq!(mic["usedScene"]["when"], "always");
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn gpui_project_has_one_host_and_shares_the_hap_bundle() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("nsh-hm-gpui-{}", std::process::id()));
+        let build = dir.join("build");
+        let out = dir.join("project");
+        fs::create_dir_all(&build)?;
+        let library = dir.join("lib.so");
+        fs::write(&library, b"runner")?;
+        fs::write(build.join("app.json"), r#"{"window":{"title":"Hello"}}"#)?;
+        fs::write(build.join("capabilities.json"), r#"{"clipboard":true}"#)?;
+        fs::write(build.join("bundle.nshc"), "bytecode")?;
+        fs::write(build.join("bundle.js"), "source")?;
+        let mut config =
+            AppConfig::from_json(&dir, &json!({"id":"com.example.hello","name":"Hello"}))?;
+        let contents = Contents {
+            arch: Arch::Arm64,
+            library: &library,
+            build: &build,
+            release: false,
+            runtime_os: RuntimeOs::HarmonyOs,
+            min_api: ApiLevel::Api26,
+            compile_api: 26,
+            host_features: HostFeatures::none(),
+        };
+        config.engine = crate::Engine::Gpui;
+        config.gpui_dev_port = Some(8817);
+        write(&out, &config, &contents)?;
+        let entry = out.join("entry");
+        let main = entry.join("src/main");
+        let raw = main.join("resources/rawfile");
+        let js = raw.join("bundle.js");
+        let launch = raw.join("nsh-launch.json");
+        let profile = out.join("build-profile.json5");
+        let index = main.join("ets/pages/Index.ets");
+        let manifest = entry.join("oh-package.json5");
+        let info: Value = serde_json::from_slice(&fs::read(&launch)?)?;
+        assert_eq!(info["devUrl"], "ws://127.0.0.1:8817/ws");
+        assert_eq!(info["entry"], "bundle.nshc");
+        assert_eq!(
+            fs::read(raw.join("capabilities.json"))?,
+            fs::read(build.join("capabilities.json"))?
+        );
+        assert_eq!(
+            fs::read(raw.join("app.json"))?,
+            fs::read(build.join("app.json"))?
+        );
+        assert!(fs::read_to_string(&index)?.contains("DefaultXComponent"));
+        assert!(
+            fs::read_to_string(main.join("ets/entryability/EntryAbility.ets"))?
+                .contains("extends NativeAbility")
+        );
+        assert!(fs::read_to_string(&profile)?.contains("nsh_harmonyos"));
+        let deps = fs::read_to_string(&manifest)?;
+        assert!(deps.contains("@ohos-rs/ability"));
+        assert!(deps.contains("@nsh/harmonyos"));
+        assert!(main.join("ets/pages/NativeHost.ets").is_file());
+        assert!(!fs::read_to_string(out.join("nsh/index.ets"))?.contains("NshSurface"));
+        assert!(!out.join("nsh/src/main/ets/core/NshHost.ets").exists());
+        let ets = out.join("nsh/src/main/ets");
+        let web = ets.join("features/NativeWebViews.ets");
+        let speech = ets.join("features/NativeSpeech.ets");
+        let hms = ets.join("providers/HmsSpeechProvider.ets");
+        assert!(!web.exists() && !speech.exists() && !hms.exists());
+        assert!(!js.exists());
+        assert_eq!(fs::read_to_string(raw.join("bundle.nshc"))?, "bytecode");
+
+        config.gpui_dev_port = None;
+        let mut contents = contents;
+        contents.host_features.webview = true;
+        contents.host_features.speech = true;
+        write(&out, &config, &contents)?;
+        assert!(!fs::read_to_string(&launch)?.contains("devUrl"));
+        assert!(web.is_file() && speech.is_file() && hms.is_file());
+        assert!(
+            fs::read_to_string(ets.join("providers/PlatformProviders.ets"))?
+                .contains("new HmsSpeechProvider()")
+        );
+        contents.runtime_os = RuntimeOs::OpenHarmony;
+        write(&out, &config, &contents)?;
+        assert!(web.is_file() && speech.is_file() && !hms.exists());
+        assert!(
+            !fs::read_to_string(ets.join("providers/PlatformProviders.ets"))?
+                .contains("HmsSpeechProvider")
+        );
+        contents.runtime_os = RuntimeOs::HarmonyOs;
+        config.engine = crate::Engine::Arkui;
+        write(&out, &config, &contents)?;
+        assert!(fs::read_to_string(&index)?.contains("NshSurface"));
+        assert!(fs::read_to_string(&profile)?.contains("nsh_harmonyos"));
+        assert!(!fs::read_to_string(&manifest)?.contains("@ohos-rs/ability"));
+        assert!(!main.join("ets/pages/NativeHost.ets").exists());
+        assert!(!launch.exists());
+        assert!(!js.exists());
+        assert!(raw.join("bundle.nshc").is_file());
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

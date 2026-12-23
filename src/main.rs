@@ -47,22 +47,22 @@ const USAGE: &str = "\
 nsh-platform-harmonyos: run Native Shell apps on HarmonyOS and OpenHarmony
 
 Usage (through nsh, which finds this program on PATH):
-  nsh package [APP] --target harmonyos [--arch ARCH] [--api LEVEL] [--out DIR] [--runtime-os OS]
-  nsh run [APP] --target harmonyos [--arch ARCH] [--api LEVEL] [--device ID] [--release]
-  nsh dev [APP] --target harmonyos [--arch ARCH] [--api LEVEL] [--device ID] [--port PORT] [--release]
-  nsh test [PATH] --target harmonyos [--arch ARCH] [--api LEVEL] [--device ID] [--filter NAME] [--junit FILE] [--uinput-display MODE]
+  nsh package [APP] --target harmonyos [--engine ENGINE] [--arch ARCH] [--api LEVEL] [--out DIR] [--runtime-os OS]
+  nsh run [APP] --target harmonyos [--engine ENGINE] [--arch ARCH] [--api LEVEL] [--device ID] [--release]
+  nsh dev [APP] --target harmonyos [--engine ENGINE] [--arch ARCH] [--api LEVEL] [--device ID] [--port PORT] [--release]
+  nsh test [PATH] --target harmonyos [--engine ENGINE] [--arch ARCH] [--api LEVEL] [--device ID] [--filter NAME] [--junit FILE] [--uinput-display MODE]
 
 Commands:
-  package   Build the app into a DevEco Studio project (default: .nsh/out/harmonyos),
-            and its HAP when DevEco Studio's tools are installed
-  run       Build it into .nsh/harmonyos/project, install the HAP on a device
-            (hdc) and start it
+  package   Write a DevEco Studio project under .nsh/out/harmonyos (ArkUI) or
+            .nsh/out/harmonyos-gpui (GPUI) and build a HAP when the tools are installed
+  run       Build, install and start the selected HAP on an hdc device
   dev       Build it with the development client, install and start it on a device,
             forward the dev server port (`hdc rport`) and run `nsh dev --server-only`
-  test      Run the app's tests on an hdc device or emulator, using native input
+  test      Run the app's tests on an hdc device or emulator
 
 Options:
   -o, --out DIR          Where `package` writes the project
+      --engine ENGINE    arkui (default) or gpui (alias: --render)
       --runtime-os OS    harmonyos (default: Huawei's devices, AppGallery) or openharmony
       --api LEVEL        Minimum API level: 20 (default), 23 (enables api-23 accessibility),
                          or 26 (enables api-26 named accessibility actions)
@@ -70,7 +70,7 @@ Options:
                          armv7a or x86_64 (default for `run`, `dev` and `test`: the device's)
       --device ID        The device `hdc` installs on (hdc list targets)
       --port PORT        Dev server port for `dev` (default: first free from 8790)
-      --release          Build the native library optimized (`package` always does)
+      --release          Build the native library optimized (default for `package`)
       --debug            Build it unoptimized (faster to build)
       --no-hap           Write the project only, without building the HAP
       --filter NAME      Run only tests whose names contain NAME
@@ -91,10 +91,47 @@ Environment:
   NSH_HARMONYOS_UINPUT_DISPLAY
                          Default for `--uinput-display` (`auto`, `always`, or `never`)";
 
+/// This choice is made for the generated device runner, never the CLI binary.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Engine {
+    #[default]
+    Arkui,
+    Gpui,
+}
+
+impl Engine {
+    fn parse(value: &str) -> anyhow::Result<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "arkui" => Ok(Self::Arkui),
+            "gpui" => Ok(Self::Gpui),
+            _ => bail!("unknown rendering engine {value:?}. Use arkui or gpui"),
+        }
+    }
+
+    // Keep the original ArkUI paths and signing settings intact. The engines
+    // have distinct Ohpm dependency graphs, runner locks and native libraries.
+    fn work(self, app: &Path) -> PathBuf {
+        let root = join_all(app, [".nsh", "harmonyos"]);
+        match self {
+            Self::Arkui => root,
+            Self::Gpui => root.join("gpui"),
+        }
+    }
+
+    fn output(self, app: &Path) -> PathBuf {
+        let name = match self {
+            Self::Arkui => "harmonyos",
+            Self::Gpui => "harmonyos-gpui",
+        };
+        join_all(app, [".nsh", "out", name])
+    }
+}
+
 /// What a command was asked to do.
 #[derive(Debug, Default, PartialEq)]
 struct Options {
     command: String,
+    engine: Engine,
     app: Option<PathBuf>,
     out: Option<PathBuf>,
     runtime_os: project::RuntimeOs,
@@ -122,6 +159,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> anyhow::Result<Options> {
     };
     let mut args = args.into_iter();
     let mut end_of_options = false;
+    let mut requested_engine = None;
     while let Some(raw_arg) = args.next() {
         if !end_of_options && raw_arg == "--" {
             end_of_options = true;
@@ -171,6 +209,16 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> anyhow::Result<Options> {
             Some("--runtime-os") => {
                 options.runtime_os =
                     project::RuntimeOs::parse(&text_arg(value("--runtime-os")?, "--runtime-os")?)?;
+            }
+            Some(flag @ ("--engine" | "--render")) => {
+                let engine = Engine::parse(&text_arg(value(flag)?, flag)?)?;
+                if requested_engine
+                    .replace(engine)
+                    .is_some_and(|prev| prev != engine)
+                {
+                    bail!("conflicting engine choices. Specify only one of arkui or gpui");
+                }
+                options.engine = engine;
             }
             Some("--api") => {
                 options.api = sdk::ApiLevel::parse(&text_arg(value("--api")?, "--api")?)?;
@@ -243,7 +291,13 @@ fn main() -> ExitCode {
 }
 
 fn run(options: anyhow::Result<Options>) -> anyhow::Result<()> {
-    let options = options?;
+    let mut options = options?;
+    if options.engine == Engine::Gpui && matches!(options.command.as_str(), "dev" | "test") {
+        if options.port == Some(0) {
+            bail!("--port must be between 1 and 65535");
+        }
+        options.port.get_or_insert_with(free_dev_port);
+    }
     if options.command != "test"
         && options.command != "help"
         && options.test != test::Options::default()
@@ -257,7 +311,7 @@ fn run(options: anyhow::Result<Options>) -> anyhow::Result<()> {
             let app = app_dir(&options)?;
             let out = match &options.out {
                 Some(out) => out.clone(),
-                None => join_all(&app, [".nsh", "out", "harmonyos"]),
+                None => options.engine.output(&app),
             };
             let config = package(
                 &app,
@@ -272,7 +326,13 @@ fn run(options: anyhow::Result<Options>) -> anyhow::Result<()> {
             if options.hap {
                 match sdk::DevEco::find() {
                     Some(deveco) => {
-                        let built = hap(&deveco, &out, &config, &options, true)?;
+                        let built = hap(
+                            &deveco,
+                            &out,
+                            &config,
+                            &options,
+                            options.release.unwrap_or(true),
+                        )?;
                         println!("✓ built {}", built.path.display());
                         signed = built.signed;
                     }
@@ -295,7 +355,7 @@ fn run(options: anyhow::Result<Options>) -> anyhow::Result<()> {
                      Rust \"root\" has no bundle. Run it with nsh run --target harmonyos"
                 );
             }
-            let out = join_all(&app, [".nsh", "harmonyos", "project"]);
+            let out = options.engine.work(&app).join("project");
             let release = options.release.unwrap_or(false);
             let deveco = sdk::DevEco::find();
             let arch = options.arch.unwrap_or_else(|| {
@@ -314,11 +374,8 @@ fn run(options: anyhow::Result<Options>) -> anyhow::Result<()> {
             };
             let built = hap(&deveco, &out, &config, &options, release)?;
             if !built.signed {
-                bail!(
-                    "{} is not signed, and devices install signed HAPs only: open {} in DevEco \
-                     Studio, sign in and let File → Project Structure → Signing Configs generate \
-                     a signature, then run again (it is kept)",
-                    built.path.display(),
+                eprintln!(
+                    "  installing unsigned HAP. If this device requires a signature, configure Signing Configs in {} and rebuild.",
                     out.display()
                 );
             }
@@ -414,6 +471,10 @@ fn package(
     options: &Options,
 ) -> anyhow::Result<Packaged> {
     let mut config = project::AppConfig::read(app)?;
+    config.engine = options.engine;
+    if dev && options.engine == Engine::Gpui {
+        config.gpui_dev_port = Some(options.port.context("missing GPUI development port")?);
+    }
     let ndk = sdk::Ndk::find()?;
     ndk.check_api(options.api)?;
     let base_sdk = sdk::BaseSdk::find();
@@ -429,7 +490,7 @@ fn package(
             base.api,
         );
     }
-    let work = join_all(app, [".nsh", "harmonyos"]);
+    let work = options.engine.work(app);
     let build = work.join("build");
     let rust_root = is_rust_app(app);
     clear_build_dir(&build)?;
@@ -502,6 +563,7 @@ fn package(
             }
         }
     };
+    plan.engine = options.engine;
     runner::write(&runner, linked, &plan, dev, false, options.api)?;
     // Merge `[package.metadata.nsh.harmonyos]` (and active feature sections)
     // from every resolved crate before compiling the native library so clashes
@@ -529,6 +591,17 @@ fn package(
             options.api,
         )?;
     }
+    if options.engine == Engine::Gpui {
+        // The GPUI host mounts only native media and system services.
+        plan.host = prune::HostFeatures {
+            webview: plan.host.webview || config.webview,
+            speech: plan.host.speech,
+            share: plan.host.share,
+            trash: plan.host.trash,
+            tray: plan.host.tray,
+            ..prune::HostFeatures::none()
+        };
+    }
     let library = runner::build(&runner, &ndk, arch, release, options.verbose)?;
     let written = project::write(
         out,
@@ -547,6 +620,18 @@ fn package(
             host_features: plan.host,
         },
     )?;
+    if options.engine == Engine::Gpui {
+        let cpp = ndk
+            .native
+            .join("llvm/lib")
+            .join(arch.clang_target())
+            .join("libc++_shared.so");
+        fs::copy(
+            &cpp,
+            join_all(out, ["entry", "libs", arch.abi(), "libc++_shared.so"]),
+        )
+        .with_context(|| format!("copying {}", cpp.display()))?;
+    }
     Ok(Packaged {
         id: config.id,
         signed: written.signed,
@@ -631,11 +716,17 @@ fn hap(
         )?;
     }
     if deveco.ohpm.is_none() {
+        if options.engine == Engine::Gpui {
+            bail!("GPUI requires ohpm to install @ohos-rs/ability and its plugins");
+        }
         link_packages(project)?;
     } else if let Some(ohpm) = &deveco.ohpm {
         println!("• installing the project's ArkTS packages (ohpm install)");
         let mut cmd = deveco.command(ohpm);
         cmd.arg("install").current_dir(project);
+        if options.engine == Engine::Gpui {
+            cmd.arg("--all");
+        }
         quiet(&mut cmd);
         if !cmd.status().context("running ohpm")?.success() {
             bail!("ohpm install failed in {}", project.display());
@@ -1148,6 +1239,30 @@ mod tests {
         assert!(nshm::crates_of(&app, &json(r#"{"rust": 123}"#)["rust"]).is_err());
         assert!(nshm::crates_of(&app, &json(r#"{"rust": [1]}"#)["rust"]).is_err());
         fs::remove_dir_all(&app).unwrap();
+    }
+
+    #[test]
+    fn engine_selection_is_per_runner() {
+        assert_eq!(parse(args("run app")).unwrap().engine, Engine::Arkui);
+        for flag in ["--engine", "--render"] {
+            for action in ["package", "run", "dev", "test"] {
+                let opt = parse(args(&format!("{action} app {flag} gpui"))).unwrap();
+                assert_eq!(opt.engine, Engine::Gpui);
+                assert_eq!(opt.app.as_deref(), Some(Path::new("app")));
+            }
+            assert_eq!(
+                parse(args(&format!("package {flag}=arkui")))
+                    .unwrap()
+                    .engine,
+                Engine::Arkui
+            );
+        }
+        assert!(parse(args("package --engine")).is_err());
+        assert!(parse(args("package --render gpu")).is_err());
+        assert!(parse(args("dev --engine gpui --render arkui")).is_err());
+        let app = Path::new("counter");
+        assert_ne!(Engine::Gpui.work(app), Engine::Arkui.work(app));
+        assert_ne!(Engine::Gpui.output(app), Engine::Arkui.output(app));
     }
 
     #[test]

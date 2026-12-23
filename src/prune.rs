@@ -511,6 +511,8 @@ pub(crate) enum UiRegistration {
 /// for a runner and DevEco project build.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Plan {
+    /// The renderer for this runner. Only ArkUI uses the ArkTS host plan.
+    pub(crate) engine: crate::Engine,
     /// Whether the umbrella `"backend"` feature is used verbatim.
     pub(crate) full_backend: bool,
     /// Granular backend features when `full_backend` is `false`.
@@ -534,6 +536,7 @@ impl Plan {
     /// Unpruned full runtime (`features = ["backend", ...]`, full `nsh/base`).
     pub(crate) fn full() -> Self {
         Self {
+            engine: crate::Engine::Arkui,
             full_backend: true,
             features: BTreeSet::new(),
             ui: UiRegistration::Full,
@@ -579,6 +582,7 @@ impl Plan {
         }
         apply_direct_keep_features(&mut features, &mut host, keep);
         Self {
+            engine: crate::Engine::Arkui,
             full_backend: false,
             features,
             ui: UiRegistration::RustApp,
@@ -738,6 +742,7 @@ impl Plan {
             host.editors = true;
             host.clipboard = true;
             return Self {
+                engine: crate::Engine::Arkui,
                 full_backend: false,
                 features,
                 ui: UiRegistration::Full,
@@ -809,6 +814,7 @@ impl Plan {
             .collect();
 
         Self {
+            engine: crate::Engine::Arkui,
             full_backend: false,
             features,
             ui: UiRegistration::Parts(ordered_parts),

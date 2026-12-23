@@ -1,0 +1,19 @@
+
+use openharmony_ability::OpenHarmonyApp;
+use std::cell::RefCell;
+
+thread_local! {
+    static APPLICATION: RefCell<Option<backend::gpui::ApplicationHandle>> =
+        const { RefCell::new(None) };
+}
+
+#[openharmony_ability_derive::ability]
+fn openharmony_app(app: OpenHarmonyApp) {
+    backend::init_logging();
+    let linked = __nsh_platform_harmonyos_app();
+    backend::set_ui_sets((linked.ui_sets)());
+    match backend::launch(app, linked.root) {
+        Ok(handle) => APPLICATION.with(|slot| { slot.replace(Some(handle)); }),
+        Err(error) => log::error!("NSH launch failed: {error:#}"),
+    }
+}

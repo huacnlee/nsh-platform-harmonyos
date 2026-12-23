@@ -54,7 +54,7 @@ impl Arch {
     }
 
     /// Clang `--target` triple in the OpenHarmony NDK sysroot.
-    const fn clang_target(self) -> &'static str {
+    pub(crate) const fn clang_target(self) -> &'static str {
         match self {
             Arch::Arm64 => "aarch64-linux-ohos",
             Arch::Armv7a => "arm-linux-ohos",
@@ -417,6 +417,11 @@ impl DevEco {
             if let Some(value) = env::var_os(var) {
                 roots.push(value.into());
             }
+        }
+        if let Some(ndk) = env::var_os("OHOS_NDK_HOME")
+            && let Some(studio) = Path::new(&ndk).ancestors().nth(3)
+        {
+            roots.push(studio.to_path_buf());
         }
         if cfg!(target_os = "macos") {
             roots.push(join_all(

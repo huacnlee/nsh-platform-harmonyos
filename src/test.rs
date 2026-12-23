@@ -120,7 +120,7 @@ impl<'a> Runner<'a> {
             cancelled.clone(),
             uinput_display_mode,
         )?;
-        let project = join_all(&self.plan.app, [".nsh", "harmonyos", "project"]);
+        let project = self.options.engine.work(&self.plan.app).join("project");
         let release = self.options.release.unwrap_or(false);
         let arch = match self.options.arch {
             Some(arch) => arch,
@@ -153,6 +153,9 @@ impl<'a> Runner<'a> {
             self.plan.app.clone(),
             crate::is_rust_app(&self.plan.app),
             self.options.verbose,
+            (self.options.engine == crate::Engine::Gpui)
+                .then_some(self.options.port)
+                .flatten(),
         );
         let sets = vec![nsh_base::registry()];
         let mut target = HostTarget::default();

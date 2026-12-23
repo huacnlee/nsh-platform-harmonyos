@@ -50,6 +50,7 @@ pub(super) struct Hosts {
     pub(super) app: PathBuf,
     pub(super) rust_root: bool,
     pub(super) verbose: bool,
+    gpui_port: Option<u16>,
     active: Arc<AtomicBool>,
     built: Mutex<BTreeMap<PathBuf, Arc<Build>>>,
 }
@@ -62,6 +63,7 @@ impl Hosts {
         app: PathBuf,
         rust_root: bool,
         verbose: bool,
+        gpui_port: Option<u16>,
     ) -> Arc<Self> {
         Arc::new(Self {
             device,
@@ -70,6 +72,7 @@ impl Hosts {
             app,
             rust_root,
             verbose,
+            gpui_port,
             active: Arc::default(),
             built: Mutex::default(),
         })
@@ -108,8 +111,11 @@ impl Hosts {
         let (server, port, forward) = with_device_port(|| {
             let server = Arc::new(self.serve(entry, options)?);
             let port = server.local_addr().port();
-            let forward = Forward::new(self.device.clone(), port)?;
-            Ok((server, port, forward))
+            // GPUI reads the device port from its packaged dev configuration.
+            // Every test still uses a fresh, OS-assigned port on the host.
+            let device_port = self.gpui_port.unwrap_or(port);
+            let forward = Forward::new(self.device.clone(), device_port, port)?;
+            Ok((server, device_port, forward))
         })?;
         self.device.stop(&self.bundle);
         let running = Running {
@@ -130,6 +136,31 @@ impl Hosts {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        // GPUI already runs the NSH agent on the device. Both runners
+        // use the same session, failure artifacts and teardown.
+        let arkui = if self.gpui_port.is_some() {
+            None
+        } else {
+            Some(self.arkui_agent(&server, options, deadline)?)
+        };
+        Ok(DeviceHost {
+            arkui,
+            server,
+            screenshot: crate::paths::join_all(&self.work, ["artifacts", "last.png"]),
+            captured: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            _running: running,
+            _forward: forward,
+            _slot: slot,
+        })
+    }
+
+    fn arkui_agent(
+        &self,
+        server: &Arc<DevServer>,
+        options: &HostOptions,
+        deadline: Instant,
+    ) -> anyhow::Result<ArkUiAgent> {
         let native = HdcNative::new(self.device.clone(), server.clone());
         loop {
             match native.refresh() {
@@ -169,16 +200,9 @@ impl Hosts {
             server: server.clone(),
             cancelled: self.device.cancelled.clone(),
         });
-        Ok(DeviceHost {
+        Ok(ArkUiAgent {
             agent: Agent::new(scene, Box::new(native.clone())),
             native,
-            server,
-            screenshot: crate::paths::join_all(&self.work, ["artifacts", "last.png"]),
-            captured: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            _running: running,
-            _forward: forward,
-            _slot: slot,
         })
     }
 
@@ -561,9 +585,13 @@ impl Scene for HarmonyScene {
     }
 }
 
-struct DeviceHost {
+struct ArkUiAgent {
     agent: Agent,
     native: HdcNative,
+}
+
+struct DeviceHost {
+    arkui: Option<ArkUiAgent>,
     server: Arc<DevServer>,
     screenshot: PathBuf,
     captured: AtomicBool,
@@ -574,12 +602,29 @@ struct DeviceHost {
 }
 
 impl Host for DeviceHost {
-    fn step(&self, step: TestStep, _: Duration) -> Result<serde_json::Value, String> {
+    fn step(&self, step: TestStep, timeout: Duration) -> Result<serde_json::Value, String> {
         if matches!(step, TestStep::Quit) {
             let result = self.server.step(step, Duration::from_secs(12));
             self.closed.store(result.is_ok(), Ordering::Release);
             return result;
         }
+        let is_shot = matches!(
+            step,
+            TestStep::Screenshot | TestStep::WindowScreenshot { .. }
+        );
+        let result = match &self.arkui {
+            Some(host) => host.step(step),
+            None => self.server.step(step, timeout),
+        };
+        if result.is_err() && !is_shot {
+            self.capture();
+        }
+        result
+    }
+}
+
+impl ArkUiAgent {
+    fn step(&self, step: TestStep) -> Result<serde_json::Value, String> {
         let is_wait_for = matches!(step, TestStep::WaitFor { .. });
         let is_press = matches!(step, TestStep::Press { .. });
         if is_press {
@@ -597,23 +642,34 @@ impl Host for DeviceHost {
             }
         }
         if let Some(error) = self.native.take_error() {
-            self.capture();
             return Err(error);
         }
         match result {
             StepOutcome::Done { value } => Ok(value),
-            StepOutcome::Failed { message } => {
-                self.capture();
-                Err(message)
-            }
+            StepOutcome::Failed { message } => Err(message),
         }
     }
 }
 
 impl DeviceHost {
     fn capture(&self) {
-        if !self.captured.load(Ordering::Acquire)
-            && let Ok(bytes) = self.native.screenshot()
+        use base64::Engine as _;
+        if self.captured.load(Ordering::Acquire) {
+            return;
+        }
+        let bytes = match &self.arkui {
+            Some(host) => host.native.screenshot().ok(),
+            None => self
+                .server
+                .step(TestStep::Screenshot, ASK)
+                .ok()
+                .and_then(|value| {
+                    base64::engine::general_purpose::STANDARD
+                        .decode(value.as_str()?)
+                        .ok()
+                }),
+        };
+        if let Some(bytes) = bytes
             && std::fs::write(&self.screenshot, bytes).is_ok()
         {
             self.captured.store(true, Ordering::Release);

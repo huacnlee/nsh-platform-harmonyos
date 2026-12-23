@@ -54,7 +54,7 @@ pub(super) struct Device {
     _lock: File,
     pub(super) cancelled: Arc<AtomicBool>,
     artifacts: PathBuf,
-    forwards: Mutex<BTreeSet<String>>,
+    forwards: Mutex<BTreeSet<(String, String)>>,
     held_mouse: Mutex<Option<(Option<u64>, i32, i32)>>,
 }
 
@@ -322,14 +322,14 @@ impl Device {
         failure.map_or(Ok(()), Err)
     }
 
-    fn remove_forward(&self, node: &str) -> anyhow::Result<()> {
+    fn remove_forward(&self, (device, host): &(String, String)) -> anyhow::Result<()> {
         let mut rport = self.command();
-        rport.args(["rport", "rm", node, node]);
+        rport.args(["rport", "rm", device, host]);
         if Commands::output(rport, COMMAND_TIMEOUT, None).is_ok() {
             return Ok(());
         }
         let mut fport = self.command();
-        fport.args(["fport", "rm", node, node]);
+        fport.args(["fport", "rm", device, host]);
         Commands::output(fport, COMMAND_TIMEOUT, None)?;
         Ok(())
     }
@@ -380,19 +380,23 @@ fn release_mouse_uinput_args(display_id: Option<u64>, x: i32, y: i32) -> Vec<Str
 
 pub(super) struct Forward {
     device: Arc<Device>,
-    node: String,
+    node: (String, String),
 }
 
 impl Forward {
-    pub(super) fn new(device: Arc<Device>, port: u16) -> anyhow::Result<Self> {
-        let node = format!("tcp:{port}");
+    pub(super) fn new(
+        device: Arc<Device>,
+        device_port: u16,
+        host_port: u16,
+    ) -> anyhow::Result<Self> {
+        let node = (format!("tcp:{device_port}"), format!("tcp:{host_port}"));
         let mut forwards = device.forwards.lock().unwrap_or_else(|e| e.into_inner());
         if device.cancelled.load(Ordering::Acquire) {
             bail!("test run interrupted");
         }
         // Finish creating the mapping so an interrupt cannot lose its ownership.
         let mut command = device.command();
-        command.args(["rport", &node, &node]);
+        command.args(["rport", &node.0, &node.1]);
         Commands::output(command, COMMAND_TIMEOUT, None)?;
         forwards.insert(node.clone());
         drop(forwards);
@@ -412,7 +416,7 @@ impl Drop for Forward {
                 Ok(()) => {
                     forwards.remove(&self.node);
                 }
-                Err(error) => eprintln!("could not remove test forward {}: {error:#}", self.node),
+                Err(error) => eprintln!("could not remove test forward {:?}: {error:#}", self.node),
             }
         }
     }
