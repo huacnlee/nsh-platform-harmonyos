@@ -818,9 +818,7 @@ fn read_source_task(
         .media_url(source, None, Some(media_files))
         .ok_or_else(|| "video source is not granted by capabilities".to_owned())?;
     let source = resolved.as_ref();
-    if let Some(path) = nsh_core::access::file_url_path(source)
-        .or_else(|| (source.starts_with('/') && !source.starts_with("//")).then(|| source.into()))
-    {
+    if let Some(path) = super::source::local_path(source) {
         if !path.is_absolute() {
             return Err("local video URL must have an absolute path".into());
         }
@@ -836,10 +834,12 @@ fn read_source_task(
                 .map_err(|e| e.to_string());
         }
         let directory = host.video_cache_directory().map_err(|e| e.to_string())?;
-        let reader = assets.reader(source)?;
+        let reader = assets
+            .reader(source)
+            .map_err(|e| format!("Reading video asset: {e}"))?;
         return SourceFile::copy(&directory, reader, &is_live)
             .map(|file| (Some(file), None))
-            .map_err(|e| e.to_string());
+            .map_err(|e| format!("Caching video asset: {e}"));
     }
     if !source.starts_with("https://") && !source.starts_with("http://") {
         return Err("videos require asset:/, file:// or HTTP(S) URLs".into());

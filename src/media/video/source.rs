@@ -9,6 +9,36 @@ use std::{
 
 const CREATE_ATTEMPTS: usize = 8;
 
+/// URL path conversion also accepts hostless asset URLs and localhost HTTP
+/// URLs. Only explicit file URLs and absolute paths refer to local files.
+pub(super) fn local_path(source: &str) -> Option<PathBuf> {
+    if source.starts_with('/') && !source.starts_with("//") {
+        return Some(source.into());
+    }
+    if source
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+    {
+        return nsh_core::access::file_url_path(source);
+    }
+    None
+}
+
+#[test]
+fn video_assets_and_localhost_urls_do_not_resolve_to_files() {
+    assert_eq!(local_path("asset:/clip.mp4"), None);
+    assert_eq!(local_path("http://localhost/clip.mp4"), None);
+    assert_eq!(local_path("//host/video"), None);
+    assert_eq!(
+        local_path("file:///cache/clip.mp4"),
+        Some("/cache/clip.mp4".into())
+    );
+    assert_eq!(
+        local_path("/cache/clip.mp4"),
+        Some("/cache/clip.mp4".into())
+    );
+}
+
 pub(super) struct SourceFile {
     file: Option<File>,
     path: PathBuf,
