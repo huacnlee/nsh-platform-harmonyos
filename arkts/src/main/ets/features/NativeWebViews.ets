@@ -4,7 +4,7 @@ import { BuilderNode } from "@ohos.arkui.node";
 import picker from "@ohos.file.picker";
 import webview from "@ohos.web.webview";
 import {
-  NshRuntimeContext,
+  NshWebContext,
   supportsFolderSelection,
   WebCommand,
   WebHeader,
@@ -220,13 +220,30 @@ class WebMountFrame extends FrameCallback {
   }
 }
 
+// The GPUI host has no NDK Web controller. ArkUI continues to install its
+// own proxy through webControllerAttached.
+class WebMessagePort {
+  private context: NshWebContext;
+  private id: number;
+  constructor(context: NshWebContext, id: number) {
+    this.context = context;
+    this.id = id;
+  }
+  evalResult(key: string, text: string): void {
+    this.context.webEvaluation?.(this.id, key, text);
+  }
+  postMessage(data: string): void {
+    this.context.webMessage?.(this.id, data);
+  }
+}
+
 class WebEntry {
   readonly nativeTag: string = `nsh.web.${nextWebNativeTagId++}`;
   readonly controller: webview.WebviewController = new webview.WebviewController(this.nativeTag);
   readonly node: BuilderNode<[WebContentParams]>;
   readonly viewState: WebViewState = new WebViewState();
   settings: WebSettings;
-  private context: NshRuntimeContext;
+  private context: NshWebContext;
   private attached: boolean = false;
   private wasWarmMount: boolean = false;
   private controllerObserved: boolean = false;
@@ -260,14 +277,14 @@ class WebEntry {
   private disposed: boolean = false;
   private holdsIncognito: boolean = false;
 
-  constructor(settings: WebSettings, context: NshRuntimeContext) {
+  constructor(settings: WebSettings, context: NshWebContext) {
     this.settings = settings;
     this.context = context;
     this.viewState.zoomable = settings.zoomable;
     this.node = new BuilderNode<[WebContentParams]>(this.webUIContext());
   }
 
-  belongsTo(context: NshRuntimeContext): boolean {
+  belongsTo(context: NshWebContext): boolean {
     return this.context === context;
   }
 
@@ -411,6 +428,11 @@ class WebEntry {
     try {
       this.controller.setScrollable(this.settings.scrollEnabled);
       this.controller.setCustomUserAgent(this.settings.userAgent ?? "");
+      if (this.context.webMessage) {
+        this.controller.registerJavaScriptProxy(
+          new WebMessagePort(this.context, this.settings.targetId), "__nshNative", ["postMessage", "evalResult"],
+        );
+      }
       if (!this.context.webControllerAttached(this.settings.targetId, this.nativeTag)) {
         throw new Error("Native WebView controller attachment was rejected");
       }
@@ -1152,7 +1174,22 @@ class WebEntry {
       return;
     }
     try {
-      if (command.kind === "download-start") {
+      if (command.kind === "evaluate" && this.context.webScriptResult) {
+        const request = Number(command.requestId ?? 0);
+        const done = (result?: string): void => {
+          if (!this.closed && request > 0) {
+            this.context.webScriptResult?.(this.settings.targetId, request, result);
+          }
+        };
+        try {
+          this.controller.runJavaScript(command.script ?? "").then(
+            (result: string): void => done(result),
+            (): void => done(),
+          );
+        } catch {
+          done();
+        }
+      } else if (command.kind === "download-start") {
         const requestId = command.requestId ?? "";
         const downloadId = command.downloadId ?? "";
         const targetPath = command.path ?? "";
@@ -1267,7 +1304,7 @@ class WebEntry {
     }
   }
 
-  dispose(cleanup: NshRuntimeContext = this.context): void {
+  dispose(cleanup: NshWebContext = this.context): void {
     if (this.fullScreenHandler !== undefined) {
       try {
         this.fullScreenHandler.exitFullScreen();
@@ -1347,7 +1384,7 @@ class WebEntry {
 export class NativeWebViews implements WebViewsDriver {
   private entries: Map<number, WebEntry> = new Map();
 
-  private retryQuarantined(context: NshRuntimeContext): void {
+  private retryQuarantined(context: NshWebContext): void {
     for (const entry of Array.from(quarantinedWebs)) {
       if (entry.isDisposed()) {
         quarantinedWebs.delete(entry);
@@ -1362,7 +1399,7 @@ export class NativeWebViews implements WebViewsDriver {
     }
   }
 
-  remove(ids: number[], context: NshRuntimeContext): void {
+  remove(ids: number[], context: NshWebContext): void {
     this.retryQuarantined(context);
     for (const id of ids) {
       this.entries.get(id)?.dispose(context);
@@ -1370,7 +1407,7 @@ export class NativeWebViews implements WebViewsDriver {
     }
   }
 
-  update(states: WebSettings[], commands: WebCommand[], context: NshRuntimeContext): void {
+  update(states: WebSettings[], commands: WebCommand[], context: NshWebContext): void {
     this.retryQuarantined(context);
     for (const state of states) {
       if (!context.isActive()) {
@@ -1390,7 +1427,7 @@ export class NativeWebViews implements WebViewsDriver {
     }
   }
 
-  dispose(context: NshRuntimeContext): void {
+  dispose(context: NshWebContext): void {
     let failure: Error | undefined;
     for (const id of Array.from(this.entries.keys())) {
       const entry = this.entries.get(id)!;

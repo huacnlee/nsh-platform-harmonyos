@@ -10,7 +10,7 @@ import {
   SystemReply,
   SystemRequest,
 } from "./NshRuntimeTypes";
-import { getPlatformProviders } from "../providers/PlatformProviders";
+import { moveToTrash } from "../providers/NativeTrash";
 
 export { SystemReply, SystemRequest };
 
@@ -141,15 +141,7 @@ export class NativeSystem {
         });
         reply({} as SystemReply);
       } else if (request.op === "file-move-to-trash") {
-        const path = request.uri ?? "";
-        const uri = path.includes("://") ? path : fileUri.getUriFromPath(path);
-        const trashedUri = await getPlatformProviders().trash.moveToTrash(this.context, uri, path);
-        let trashedPath = trashedUri ?? "";
-        if (trashedPath.startsWith("file://")) {
-          try {
-            trashedPath = new fileUri.FileUri(trashedPath).path;
-          } catch {}
-        }
+        const trashedPath = await moveToTrash(this.context, request.uri ?? "");
         reply({
           files: trashedPath.length > 0 ? JSON.stringify([trashedPath]) : undefined,
         } as SystemReply);

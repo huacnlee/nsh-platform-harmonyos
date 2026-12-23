@@ -67,8 +67,8 @@ mod shadow_geometry;
 #[path = "../../src/render/frame_clock.rs"]
 mod frame_clock;
 
-#[path = "../../src/app/chunks/preload.rs"]
-mod chunks;
+#[path = "../../src/hap/mod.rs"]
+mod hap;
 
 #[path = "../../src/app/preboot.rs"]
 #[allow(dead_code)]

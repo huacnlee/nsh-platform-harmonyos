@@ -9,6 +9,7 @@ use std::{
     },
 };
 
+use crate::web_wire::{WebCommand, WebHeader, WebSettings};
 use nsh_core::{Command, EventKind, EventPayload, PayloadValue, WebProps, WebSource};
 use nsh_engine::{Access, EngineControl};
 use ohos_arkui_binding::{
@@ -33,10 +34,7 @@ use super::{
 };
 use crate::{
     app::{runtime::Dispatcher, session::Services},
-    interop::{
-        attachment::NativeAttachment,
-        sdk::{WebCommand, WebEvent, WebHeader, WebSettings},
-    },
+    interop::{attachment::NativeAttachment, sdk::WebEvent},
     render::{
         geometry::Size,
         node::{Error, NativeNode, Node, Result},
@@ -45,7 +43,6 @@ use crate::{
 };
 
 const SCHEME: &str = "nsh-asset";
-const BRIDGE: &str = "window.nsh = window.nsh || { postMessage: function (data) { window.__nshNative.postMessage(String(data)); } };";
 
 static SCHEME_REGISTERED: OnceLock<()> = OnceLock::new();
 static ARKWEB_INITIALIZED: AtomicBool = AtomicBool::new(false);
@@ -655,10 +652,7 @@ impl WebView {
                 return Ok(());
             }
             Command::PostMessage(data) => {
-                let literal = serde_json::to_string(&data).expect("string literal");
-                route.run_detached(&format!(
-                    "window.dispatchEvent(new MessageEvent('message',{{data:{literal}}}));document.dispatchEvent(new MessageEvent('message',{{data:{literal}}}));"
-                ));
+                route.run_detached(&WebCommand::post_message_script(&data));
                 return Ok(());
             }
             Command::Load(load) => {
@@ -718,37 +712,7 @@ impl WebView {
                 }
             }
             Command::SendInput(input) => {
-                use nsh_core::{WebInput, WebKey};
-                let mut command = WebCommand {
-                    target_id,
-                    ..Default::default()
-                };
-                match input {
-                    WebInput::Click { x, y } => {
-                        command.kind = "input-click".into();
-                        command.x = Some(f64::from(x.0));
-                        command.y = Some(f64::from(y.0));
-                    }
-                    WebInput::Text(text) => {
-                        command.kind = "input-text".into();
-                        command.script = Some(text);
-                    }
-                    WebInput::Key(key) => {
-                        command.kind = "input-key".into();
-                        command.script = Some(
-                            match key {
-                                WebKey::Enter => "Enter",
-                                WebKey::Tab => "Tab",
-                                WebKey::Escape => "Escape",
-                                WebKey::Backspace => "Backspace",
-                                _ => return Err(Error::Unsupported("WebView input key")),
-                            }
-                            .into(),
-                        );
-                    }
-                    _ => return Err(Error::Unsupported("WebView input")),
-                }
-                command
+                WebCommand::input(target_id, input).ok_or(Error::Unsupported("WebView input"))?
             }
             _ => return Err(Error::Unsupported("WebView command")),
         };
@@ -941,40 +905,14 @@ impl WebView {
             self.load_generation
                 .set(self.load_generation.get().wrapping_add(1).max(1));
         }
-        let (url, html, html_base_url) = match &props.source {
-            WebSource::None => (Some("about:blank".into()), None, None),
-            WebSource::Uri(uri) => (Some(asset_url(uri)), None, None),
-            WebSource::Html { html, base_url } => (
-                None,
-                Some(html.to_string()),
-                base_url.as_deref().map(asset_url),
-            ),
-        };
-        let document_start_script = props
-            .injected_js_before
-            .as_ref()
-            .map_or_else(|| BRIDGE.to_owned(), |script| format!("{BRIDGE}\n{script}"));
-        let settings = WebSettings {
+        let settings = WebSettings::from_props(
+            &props,
             target_id,
             window_id,
-            shared_cookies,
-            clear_cookies: !shared_cookies && (first_document || new_document),
-            url,
-            html,
-            html_base_url,
-            load_generation: self.load_generation.get().max(1),
-            java_script_enabled: props.javascript_enabled,
-            scroll_enabled: props.scrollable,
-            zoomable: props.zoomable,
-            user_agent: props.user_agent.as_deref().map(str::to_owned),
-            injected_javascript: props.injected_js.as_deref().map(str::to_owned),
-            document_start_script,
-            url_schemes: props
-                .url_schemes
-                .iter()
-                .map(|s| s.scheme().to_owned())
-                .collect(),
-        };
+            self.load_generation.get(),
+            first_document || new_document,
+            asset_url,
+        );
         if self.arkts_mounted.get() {
             node.web_update(settings);
         } else {

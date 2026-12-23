@@ -1722,12 +1722,7 @@ fn pointer_style_for_cursor(
 }
 
 pub(crate) fn resource_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || name.contains(['\0', '\\'])
-        || name
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
-    {
+    if !crate::hap::valid_path(name) {
         return Err(Error::from_reason(
             "resource path must contain relative normal components",
         ));

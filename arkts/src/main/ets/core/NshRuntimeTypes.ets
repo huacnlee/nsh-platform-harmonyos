@@ -290,17 +290,28 @@ export interface NativeTrayHost {
   emit: (kind: string, payload: string) => void;
 }
 
-export interface NshRuntimeContext {
+export interface NshWebContext {
   isActive(): boolean;
   getUIContext(): UIContext;
   getUIContextFor?(componentId: string): UIContext;
   getWindowUIContext?(windowId: number): UIContext | undefined;
+  attachNativeNode(targetId: number, content: FrameNode | null): boolean;
+  retireNativeNode(targetId: number): boolean;
+  webControllerAttached(targetId: number, nativeTag: string): boolean;
+  webNavigate(targetId: number, url: string): boolean;
+  webDownloadAllowed(targetId: number, url: string): boolean;
+  webMediaAllowed?(targetId: number, kind: string): boolean;
+  webEvent(event: WebEventPayload): boolean;
+  webScriptResult?(targetId: number, request: number, text?: string): void;
+  webEvaluation?(targetId: number, key: string, text: string): void;
+  webMessage?(targetId: number, data: string): void;
+}
+
+export interface NshRuntimeContext extends NshWebContext {
   queryWindowDisplayId?(platformWindowId: number): number | undefined;
   requestFocus?(componentId: string): boolean;
   colorMode?(): ThemeColorMode;
-  attachNativeNode(targetId: number, content: FrameNode | null): boolean;
   attachNativeSubtree(targetId: number, content: FrameNode | null, slot: NodeContent): boolean;
-  retireNativeNode(targetId: number): boolean;
   editorEvent(targetId: number, event: EditorEventPayload): EditorReceipt;
   editorKeyEvent?(targetId: number, event: EditorKeyEventPayload): boolean;
   editorPlanEdit?(
@@ -317,11 +328,6 @@ export interface NshRuntimeContext {
     candidate: string,
   ): EditorPlannedEdit;
   viewAction(action: MenuActionPayload): boolean;
-  webControllerAttached(targetId: number, nativeTag: string): boolean;
-  webNavigate(targetId: number, url: string): boolean;
-  webDownloadAllowed(targetId: number, url: string): boolean;
-  webMediaAllowed?(targetId: number, kind: string): boolean;
-  webEvent(event: WebEventPayload): boolean;
 }
 
 export interface EditorsDriver {
@@ -331,9 +337,9 @@ export interface EditorsDriver {
 }
 
 export interface WebViewsDriver {
-  remove(ids: number[], context: NshRuntimeContext): void;
-  update(states: WebSettings[], commands: WebCommand[], context: NshRuntimeContext): void;
-  dispose(context: NshRuntimeContext): void;
+  remove(ids: number[], context: NshWebContext): void;
+  update(states: WebSettings[], commands: WebCommand[], context: NshWebContext): void;
+  dispose(context: NshWebContext): void;
 }
 
 export interface ClipboardDriver {

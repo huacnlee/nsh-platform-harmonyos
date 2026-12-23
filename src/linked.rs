@@ -14,22 +14,26 @@ pub struct LinkedApp {
     pub root: Option<fn() -> Root>,
 }
 
+#[cfg(feature = "arkui")]
 unsafe extern "Rust" {
     /// Defined by the runner, through [`crate::app!`].
     safe fn __nsh_platform_harmonyos_app() -> LinkedApp;
 }
 
 /// The UI sets of the linked app.
+#[cfg(feature = "arkui")]
 pub(crate) fn ui_sets() -> Vec<Registry> {
     (__nsh_platform_harmonyos_app().ui_sets)()
 }
 
 /// Whether the linked app is written in Rust.
+#[cfg(feature = "arkui")]
 pub(crate) fn has_root() -> bool {
     __nsh_platform_harmonyos_app().root.is_some()
 }
 
 /// The root of the linked app written in Rust, if it is one.
+#[cfg(feature = "arkui")]
 pub(crate) fn root() -> Option<Root> {
     __nsh_platform_harmonyos_app().root.map(|root| root())
 }

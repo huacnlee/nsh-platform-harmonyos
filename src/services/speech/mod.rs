@@ -28,9 +28,27 @@ pub(crate) fn on_session_closed(host_session_id: u32) {
     let _ = host_session_id;
 }
 
+#[cfg(all(not(feature = "arkui"), feature = "gpui", feature = "speech"))]
+pub(crate) fn from_gpui(key: u32, data: serde_json::Value) {
+    extra::handle_event(
+        key,
+        data["phase"].as_str(),
+        data["text"].as_str().map(str::to_owned),
+        data["final"].as_bool(),
+        data["error"].as_str(),
+    );
+}
+
+#[cfg(feature = "arkui")]
 pub(crate) fn handle_event(key: u32, event: crate::services::system::SystemEvent) {
     #[cfg(feature = "speech")]
-    extra::handle_event(key, event);
+    extra::handle_event(
+        key,
+        event.phase.as_deref(),
+        event.text,
+        event.is_final,
+        event.error.as_deref(),
+    );
     #[cfg(not(feature = "speech"))]
     let _ = (key, event);
 }
@@ -47,10 +65,36 @@ mod extra {
         SPEECH_AVAILABLE,
         registry::{SpeechErrorKind, SpeechRegistry, SpeechSinkAdapter, SpeechWireEvent},
     };
-    use crate::{
-        app::session::{self, HostCommand, Services},
-        services::system::SystemEvent,
-    };
+    #[cfg(feature = "arkui")]
+    use crate::app::session::{HostCommand, Services, any_active_session};
+    #[cfg(not(feature = "arkui"))]
+    use crate::bridge::Host as Services;
+
+    #[cfg(not(feature = "arkui"))]
+    fn any_active_session(_: bool) -> Result<Arc<Services>, ()> {
+        crate::bridge::host().filter(|host| host.speech).ok_or(())
+    }
+
+    fn send(
+        host: &Services,
+        kind: &str,
+        key: u32,
+        lang: Option<String>,
+        interim: Option<bool>,
+    ) -> bool {
+        #[cfg(feature = "arkui")]
+        return host
+            .send_host_command(HostCommand {
+                kind: kind.into(),
+                open_id: Some(key),
+                text: lang,
+                enabled: interim,
+                ..Default::default()
+            })
+            .is_ok();
+        #[cfg(not(feature = "arkui"))]
+        host.send(serde_json::json!({"kind":kind,"target":key,"text":lang,"interim":interim}))
+    }
 
     static REGISTER: Once = Once::new();
     static REGISTRY: LazyLock<Mutex<SpeechRegistry<SpeechSink>>> = LazyLock::new(Mutex::default);
@@ -101,11 +145,7 @@ mod extra {
             }
             self.stopped = true;
             if let Some(host) = self.host.upgrade() {
-                let _ = host.send_host_command(HostCommand {
-                    kind: "speech-stop".into(),
-                    open_id: Some(self.key),
-                    ..Default::default()
-                });
+                send(&host, "speech-stop", self.key, None, None);
             }
         }
 
@@ -119,11 +159,7 @@ mod extra {
                 .unwrap_or_else(|e| e.into_inner())
                 .abort(self.key);
             if was_active && let Some(host) = self.host.upgrade() {
-                let _ = host.send_host_command(HostCommand {
-                    kind: "speech-abort".into(),
-                    open_id: Some(self.key),
-                    ..Default::default()
-                });
+                send(&host, "speech-abort", self.key, None, None);
             }
         }
     }
@@ -132,7 +168,7 @@ mod extra {
 
     impl SpeechBackend for HarmonySpeechBackend {
         fn available(&self) -> bool {
-            SPEECH_AVAILABLE.load(Ordering::Acquire) && session::any_active_session(false).is_ok()
+            SPEECH_AVAILABLE.load(Ordering::Acquire) && any_active_session(false).is_ok()
         }
 
         fn start(&self, request: SpeechRequest, events: SpeechSink) -> Box<dyn SpeechControl> {
@@ -140,7 +176,7 @@ mod extra {
                 events.end(Some(SpeechError::Unavailable));
                 return Box::new(NoopControl);
             }
-            let host = match session::any_active_session(true) {
+            let host = match any_active_session(true) {
                 Ok(host) => host,
                 Err(_) => {
                     events.end(Some(SpeechError::Unavailable));
@@ -151,14 +187,13 @@ mod extra {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(host.session_id(), events);
-            let send_result = host.send_host_command(HostCommand {
-                kind: "speech-start".into(),
-                open_id: Some(key),
-                text: request.lang,
-                enabled: Some(request.interim),
-                ..Default::default()
-            });
-            if send_result.is_err() {
+            if !send(
+                &host,
+                "speech-start",
+                key,
+                request.lang,
+                Some(request.interim),
+            ) {
                 REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).deliver(
                     key,
                     SpeechWireEvent::End {
@@ -189,13 +224,14 @@ mod extra {
             .close_host_session(host_session_id);
     }
 
-    pub(super) fn handle_event(key: u32, event: SystemEvent) {
-        let Some(wire) = SpeechWireEvent::from_parts(
-            event.phase.as_deref(),
-            event.text,
-            event.is_final,
-            event.error.as_deref(),
-        ) else {
+    pub(super) fn handle_event(
+        key: u32,
+        phase: Option<&str>,
+        text: Option<String>,
+        is_final: Option<bool>,
+        error: Option<&str>,
+    ) {
+        let Some(wire) = SpeechWireEvent::from_parts(phase, text, is_final, error) else {
             return;
         };
         REGISTRY

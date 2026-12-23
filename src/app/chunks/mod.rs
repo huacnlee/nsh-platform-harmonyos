@@ -4,9 +4,7 @@ use std::sync::{Arc, Weak};
 
 use nsh_engine::Bundle;
 
-mod preload;
-
-use preload::{preload_entry, valid_chunk_name};
+use crate::hap;
 
 use crate::{
     app::{
@@ -33,27 +31,12 @@ impl ResourceChunks {
         })
     }
     pub(crate) fn read_chunk(&self, id: &str) -> Result<nsh_engine::Chunk, String> {
-        if !valid_chunk_name(id) {
-            return Err("expected a chunk file name".into());
-        }
-        let name = format!("{}{id}", self.prefix);
-        let bytes = self.host.resource(&name).map_err(|e| e.to_string())?;
-        let code = String::from_utf8(bytes).map_err(|_| "chunk source must be UTF-8")?;
-        let mut chunk = nsh_engine::Chunk::source(id.to_owned(), code);
-        if let Ok(bytes) = self.host.resource(&format!("{name}.map"))
-            && let Ok(map) = String::from_utf8(bytes)
-            && !map.is_empty()
-        {
-            chunk.source_map = Some(map.into());
-        }
-        Ok(chunk)
+        hap::read_chunk(id, |name| self.read(name))
     }
-    pub(crate) fn preload(&self, bundle: &mut Bundle) -> Result<(), String> {
-        preload_entry(bundle, &self.entry_file, |name| {
-            self.host
-                .resource(&format!("{}{name}", self.prefix))
-                .map_err(|e| e.to_string())
-        })
+    fn read(&self, name: &str) -> Result<Vec<u8>, String> {
+        self.host
+            .resource(&format!("{}{name}", self.prefix))
+            .map_err(|e| e.to_string())
     }
     pub(crate) fn read_optional(&self, name: &str) -> Option<Vec<u8>> {
         self.host.resource(&format!("{}{name}", self.prefix)).ok()
@@ -144,18 +127,8 @@ pub(crate) fn load_resource_bundle(
     if !is_live() {
         return Err(cancelled());
     }
-    let mut bundle = if crate::services::assets::is_bytecode(&bytes) {
-        // SAFETY: HAP raw resources are supplied by the embedding host,
-        // with the same trusted-bytecode contract as its executable code.
-        unsafe { Bundle::bytecode(bytes) }
-    } else {
-        Bundle::source(
-            String::from_utf8(bytes)
-                .map_err(|_| napi_ohos::Error::from_reason("source resource must be UTF-8"))?,
-        )
-    };
-    chunks
-        .preload(&mut bundle)
+    // SAFETY: the host provides its own trusted HAP rawfile resources.
+    let mut bundle = unsafe { hap::entry(bytes, &chunks.entry_file, |name| chunks.read(name)) }
         .map_err(napi_ohos::Error::from_reason)?;
     bundle.policy.granted = granted;
     let updater = chunks.read_optional("assets/nsh-updater.json");

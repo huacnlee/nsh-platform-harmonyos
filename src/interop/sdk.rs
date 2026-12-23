@@ -197,47 +197,7 @@ pub(crate) struct ViewOptions {
     pub menu: Option<Menu>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-#[napi(object)]
-pub(crate) struct WebSettings {
-    pub shared_cookies: bool,
-    pub clear_cookies: bool,
-    pub target_id: u32,
-    pub window_id: Option<u32>,
-    pub url: Option<String>,
-    pub html: Option<String>,
-    pub html_base_url: Option<String>,
-    pub load_generation: u32,
-    pub java_script_enabled: bool,
-    pub scroll_enabled: bool,
-    pub zoomable: bool,
-    pub user_agent: Option<String>,
-    pub injected_javascript: Option<String>,
-    pub document_start_script: String,
-    pub url_schemes: Vec<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-#[napi(object)]
-pub(crate) struct WebHeader {
-    pub header_key: String,
-    pub header_value: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-#[napi(object)]
-pub(crate) struct WebCommand {
-    pub target_id: u32,
-    pub kind: String,
-    pub url: Option<String>,
-    pub headers: Option<Vec<WebHeader>>,
-    pub script: Option<String>,
-    pub x: Option<f64>,
-    pub y: Option<f64>,
-    pub request_id: Option<String>,
-    pub download_id: Option<String>,
-    pub path: Option<String>,
-}
+pub(crate) use crate::web_wire::{WebCommand, WebSettings};
 
 #[napi(object)]
 pub(crate) struct WebEvent {

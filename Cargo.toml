@@ -23,7 +23,7 @@ pkg-fmt = "zip"
 [lints]
 workspace = true
 
-# The ArkUI backend (`src/lib.rs`), built for OHOS into the app's
+# The device backend (`src/lib.rs`), built for OHOS into the app's
 # `libnsh_platform_harmonyos.so` by the runner; empty on other targets.
 [lib]
 path = "src/lib.rs"
@@ -34,12 +34,64 @@ name = "nsh-platform-harmonyos"
 path = "src/main.rs"
 
 [features]
-# None by default: the CLI builds for the computer without them, and the
-# runner it writes enables only the parts the app uses (or `backend` + `dev`
-# in development/testing).
-default = []
-# Full runtime feature set, for embedders and fallback/development runners.
+# Select exactly one renderer when building a device library. The host CLI
+# generates the features of each runner independently of its own build.
+default = ["arkui"]
+arkui = [
+  "dep:getrandom",
+  "dep:napi-ohos",
+  "dep:napi-derive-ohos",
+  "dep:tokio",
+  "dep:ohos-arkui-binding",
+  "dep:ohos-accessibility-binding",
+  "dep:ohos-device-binding",
+  "dep:ohos-display-binding",
+  "dep:ohos-drawing-binding",
+  "dep:ohos-native-image-binding",
+  "dep:ohos-resource-manager-binding",
+  "dep:ohos-vsync-binding",
+  "dep:ohos-window-manager-binding",
+  "dep:ohos-image-native-binding",
+  "dep:ohos-udmf-binding",
+  "dep:ohos-native-window-binding",
+  "dep:ohos-xcomponent-binding",
+  "dep:ohos-avplayer-binding",
+  "dep:ohos-audio-binding",
+  "dep:ohos-multi-modal-input-binding",
+  "dep:glow",
+  "dep:khronos-egl",
+  "dep:ohos-vibrator-binding",
+  "dep:thiserror",
+  "dep:serde",
+  "dep:percent-encoding",
+  "dep:unicode-segmentation",
+]
+gpui = [
+  "dep:gpui",
+  "dep:percent-encoding",
+  "dep:serde",
+  "dep:napi-ohos", "dep:napi-derive-ohos", "dep:raw-window-handle",
+  "dep:openharmony-ability",
+  "dep:crossbeam-channel",
+  "dep:fontdb",
+  "dep:futures-channel",
+  "dep:futures-util",
+  "dep:image",
+  "dep:tiny-skia",
+  "dep:ttf-parser",
+  "dep:unicode-bidi",
+  "dep:unicode-linebreak",
+  "nsh-core/animation", "nsh-core/loader", "ohos-hilog-binding/log",
+]
+native-vsync = ["gpui", "gpui/native-vsync"]
+gpui-backend = [
+  "gpui", "js", "nsh-engine/shader", "editor", "emoji-picker", "highlight",
+  "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater",
+]
+gpui-dev = ["gpui-backend", "dep:openharmony-ability-plugin-window", "dep:nsh-dev", "dep:nsh-testing"]
+# Full ArkUI runtime for embedders and fallback/development runners.
 backend = [
+  "arkui",
   "js",
   "clipboard",
   "webview",
@@ -57,18 +109,18 @@ backend = [
   "websocket",
 ]
 # Native system clipboard (`ohos-pasteboard-binding`, `libpasteboard.so`).
-clipboard = ["dep:ohos-pasteboard-binding"]
+clipboard = ["arkui", "dep:ohos-pasteboard-binding"]
 # Embedded ArkWeb views (`ohos-web-binding`, `libohweb.so`).
-webview = ["dep:ohos-web-binding"]
+webview = ["arkui", "dep:ohos-web-binding"]
 # JS apps (bundles, bytecode, signed packages); without it, a Rust app links
 # no QuickJS, `nsh-js`, or `nsh-package`.
 js = ["nsh-engine/js-core", "dep:nsh-package"]
 dev = ["backend", "dep:nsh-dev", "dep:nsh-testing", "dep:url"]
 # Shaders (`Shader`, `ShaderEffect`, `ShaderTransition`, page/dialog shader
 # transitions), translated from WGSL to GLSL ES 3.00 via `naga`.
-shader = ["nsh-core/shader", "nsh-core/glsl"]
+shader = ["arkui", "nsh-core/shader", "nsh-core/glsl"]
 # GPU views (`MountItem::GpuView` / `nsh-gpu` / `wgpu` on Vulkan or OpenGL ES).
-gpu = ["dep:nsh-gpu", "dep:ash"]
+gpu = ["arkui", "dep:nsh-gpu", "dep:ash"]
 # Signed OTA package updates (`nsh/updater`).
 updater = ["nsh-engine/updater"]
 # Registers the HarmonyOS HMS speech recognizer with `nsh-extra`'s `speech`
@@ -101,25 +153,26 @@ crypto = ["js", "nsh-engine/crypto"]
 websocket = ["nsh-engine/websocket"]
 # Linked enhancements raise the minimum supported runtime API.
 api-23 = [
-  "ohos-arkui-binding/accessibility",
-  "ohos-arkui-binding/api-23",
-  "dep:ohos-accessibility-binding",
-  "ohos-accessibility-binding/api-23",
-  "ohos-audio-binding/api-23",
-  "ohos-avplayer-binding/api-23",
-  "ohos-multi-modal-input-binding/api-23",
+  "ohos-arkui-binding?/accessibility",
+  "ohos-arkui-binding?/api-23",
+  "ohos-accessibility-binding?/api-23",
+  "ohos-audio-binding?/api-23",
+  "ohos-avplayer-binding?/api-23",
+  "ohos-multi-modal-input-binding?/api-23",
 ]
 api-26 = [
   "api-23",
-  "ohos-arkui-binding/api-26",
-  "ohos-audio-binding/api-26",
-  "ohos-avplayer-binding/api-26",
-  "ohos-multi-modal-input-binding/api-26",
+  "gpui?/api-26",
+  "ohos-arkui-binding?/api-26",
+  "ohos-audio-binding?/api-26",
+  "ohos-avplayer-binding?/api-26",
+  "ohos-multi-modal-input-binding?/api-26",
 ]
 
 # The CLI, on the computer.
 [target.'cfg(not(target_env = "ohos"))'.dependencies]
 anyhow.workspace = true
+base64.workspace = true
 json5.workspace = true
 percent-encoding.workspace = true
 quick-xml.workspace = true
@@ -147,7 +200,7 @@ ctrlc.workspace = true
 # The backend, on the device.
 [target.'cfg(target_env = "ohos")'.dependencies]
 nsh-core = { workspace = true, features = ["svg"] }
-getrandom = { workspace = true, features = ["std"] }
+getrandom = { workspace = true, features = ["std"], optional = true }
 nsh-package = { workspace = true, optional = true }
 nsh-dev = { workspace = true, features = ["client"], optional = true }
 nsh-testing = { workspace = true, features = ["agent"], optional = true }
@@ -157,47 +210,61 @@ ash = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 nsh-engine.workspace = true
 nsh-base.workspace = true
-napi-ohos.workspace = true
-napi-derive-ohos.workspace = true
-tokio = { workspace = true, features = ["rt", "time"] }
-ohos-arkui-binding = { workspace = true, features = ["image", "udmf"] }
+napi-ohos = { workspace = true, optional = true }
+napi-derive-ohos = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["rt", "time"], optional = true }
+ohos-arkui-binding = { workspace = true, features = ["image", "udmf"], optional = true }
 ohos-accessibility-binding = { workspace = true, optional = true }
-ohos-device-binding.workspace = true
-ohos-display-binding.workspace = true
-ohos-drawing-binding.workspace = true
-ohos-native-image-binding.workspace = true
-ohos-resource-manager-binding.workspace = true
-ohos-vsync-binding.workspace = true
+ohos-device-binding = { workspace = true, optional = true }
+ohos-display-binding = { workspace = true, optional = true }
+ohos-drawing-binding = { workspace = true, optional = true }
+ohos-native-image-binding = { workspace = true, optional = true }
+ohos-resource-manager-binding = { workspace = true, optional = true }
+ohos-vsync-binding = { workspace = true, optional = true }
 ohos-web-binding = { workspace = true, optional = true }
-ohos-window-manager-binding.workspace = true
-ohos-image-native-binding.workspace = true
+ohos-window-manager-binding = { workspace = true, optional = true }
+ohos-image-native-binding = { workspace = true, optional = true }
 ohos-pasteboard-binding = { workspace = true, optional = true }
-ohos-udmf-binding.workspace = true
-ohos-native-window-binding.workspace = true
-ohos-xcomponent-binding.workspace = true
-ohos-avplayer-binding.workspace = true
-ohos-audio-binding.workspace = true
-ohos-multi-modal-input-binding.workspace = true
-glow.workspace = true
-khronos-egl.workspace = true
+ohos-udmf-binding = { workspace = true, optional = true }
+ohos-native-window-binding = { workspace = true, optional = true }
+ohos-xcomponent-binding = { workspace = true, optional = true }
+ohos-avplayer-binding = { workspace = true, optional = true }
+ohos-audio-binding = { workspace = true, optional = true }
+ohos-multi-modal-input-binding = { workspace = true, optional = true }
+glow = { workspace = true, optional = true }
+khronos-egl = { workspace = true, optional = true }
 ohos-hilog-binding.workspace = true
 ohos-net-connection-binding.workspace = true
-ohos-vibrator-binding.workspace = true
+ohos-vibrator-binding = { workspace = true, optional = true }
 log.workspace = true
-thiserror.workspace = true
-serde.workspace = true
+thiserror = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 serde_json.workspace = true
 ureq.workspace = true
 base64.workspace = true
-percent-encoding.workspace = true
-unicode-segmentation.workspace = true
+percent-encoding = { workspace = true, optional = true }
+unicode-segmentation = { workspace = true, optional = true }
 rustc-hash.workspace = true
+
+raw-window-handle = { version = "0.6", optional = true }
+gpui = { package = "gpui-ohos", version = "=0.0.1-beta.3", features = ["fast", "api-19"], optional = true }
+openharmony-ability-plugin-window = { version = "1.0.0-beta.8", optional = true }
+openharmony-ability = { version = "=1.0.0-beta.8", optional = true }
+crossbeam-channel = { version = "0.5", optional = true }
+fontdb = { version = "0.23", optional = true }
+futures-channel = { version = "0.3", optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "gif", "webp", "jpeg", "bmp", "ico", "tiff"], optional = true }
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"], optional = true }
+ttf-parser = { version = "0.25", features = ["gvar-alloc"], optional = true }
+unicode-bidi = { version = "0.3.18", optional = true }
+unicode-linebreak = { version = "0.1.5", optional = true }
+anyhow.workspace = true
 
 [build-dependencies]
 napi-build-ohos.workspace = true
 
 [dev-dependencies]
-base64.workspace = true
 percent-encoding.workspace = true
 rustc-hash.workspace = true
 getrandom = { workspace = true, features = ["std"] }
@@ -293,3 +360,9 @@ codegen-units = 1
 opt-level = 3
 [profile.dev.package.taffy]
 opt-level = 3
+
+# This revision provides GPUI Fast 0.1.23 and the Ability beta.8 bridge.
+# Keep it in a patch so Cargo can package the crate. build.rs also makes
+# this line available to standalone GPUI runners (each is a workspace).
+[patch.crates-io]
+gpui-ohos = { git = "https://github.com/ohos-rs/gpui-ohos", rev = "e175e52de691d6aa59c88191decb8405a752755e" }

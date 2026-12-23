@@ -22,25 +22,6 @@ pub(crate) trait StreamAssets: nsh_engine::Assets {
     }
 }
 
-/// Whether `bytes` are QuickJS bytecode (NSH's compiled bundles) rather than
-/// source: bytecode starts with its format's version byte, which
-/// `nsh_engine::BYTECODE_VERSION` names (`…/bc<N>/…`); source text never
-/// starts with a control character.
-pub(crate) fn is_bytecode(bytes: &[u8]) -> bool {
-    #[cfg(feature = "js")]
-    {
-        let version = nsh_engine::BYTECODE_VERSION
-            .split('/')
-            .find_map(|part| part.strip_prefix("bc")?.parse::<u8>().ok());
-        version.is_some_and(|version| bytes.first() == Some(&version))
-    }
-    #[cfg(not(feature = "js"))]
-    {
-        let _ = bytes;
-        false
-    }
-}
-
 pub(crate) struct HostAssets {
     host: std::sync::Arc<crate::app::session::Services>,
     directory: Option<AssetDirectory>,
@@ -66,9 +47,7 @@ impl StreamAssets for HostAssets {
         if let Some(file) = self.open_file(uri) {
             return file.map(|file| Box::new(file) as Box<dyn Read>);
         }
-        let name = uri
-            .strip_prefix("asset:/")
-            .ok_or("expected an asset:/ URI")?;
+        let name = crate::hap::asset_path(uri).ok_or("invalid asset:/ URI")?;
         self.host
             .resource_reader(&format!("assets/{name}"))
             .map_err(|e| e.to_string())
@@ -81,10 +60,7 @@ impl nsh_engine::Assets for HostAssets {
         if let Some(directory) = &self.directory {
             return directory.read(uri);
         }
-        let name = uri
-            .strip_prefix("asset:/")
-            .ok_or("expected an asset:/ URI")?;
-        crate::app::session::resource_name(name).map_err(|error| error.to_string())?;
+        let name = crate::hap::asset_path(uri).ok_or("invalid asset:/ URI")?;
         self.host
             .resource(&format!("assets/{name}"))
             .map_err(|error| error.to_string())

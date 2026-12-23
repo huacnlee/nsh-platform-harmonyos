@@ -102,7 +102,12 @@ fn main() {
         // The backend: the OHOS N-API linker setup. khronos-egl with
         // no-pkg-config leaves the platform library to its host.
         napi_build_ohos::setup();
-        println!("cargo:rustc-link-lib=EGL");
+        if env::var_os("CARGO_FEATURE_ARKUI").is_some() {
+            println!("cargo:rustc-link-lib=EGL");
+        }
+        if env::var_os("CARGO_FEATURE_GPUI").is_some() {
+            println!("cargo:rustc-link-lib=dylib=c++_shared");
+        }
         return;
     }
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -127,7 +132,16 @@ fn main() {
     }
     // NSH's crates as this repository pins them: the runner of a TSX app,
     // which has no generated workspace of NSH's, takes them from here.
-    let workspace = fs::read_to_string(repo.join("Cargo.toml")).unwrap();
+    // Cargo omits [patch] tables when normalizing a packaged manifest.
+    let manifest = repo.join("Cargo.toml");
+    let original = repo.join("Cargo.toml.orig");
+    let workspace = fs::read_to_string(if original.is_file() {
+        &original
+    } else {
+        &manifest
+    })
+    .unwrap();
+    let mut gpui_patch = None;
     let lockfile = fs::read_to_string(repo.join("Cargo.lock")).unwrap_or_default();
     println!(
         "cargo:rerun-if-changed={}",
@@ -144,6 +158,10 @@ fn main() {
             inside = line.starts_with("[patch");
         }
         if inside {
+            if line.starts_with("gpui-ohos = ") {
+                gpui_patch = Some(line);
+                continue;
+            }
             // A path is relative to this repository: make it absolute.
             let line = match line.split_once("path = \"") {
                 Some((head, rest)) => {
@@ -158,6 +176,14 @@ fn main() {
             patch.push('\n');
         }
     }
+    // Avoid emitting an empty [patch.crates-io] for the default ArkUI host.
+    if patch.trim() == "[patch.crates-io]" {
+        patch.clear();
+    }
+    let gpui_patch = gpui_patch.expect("missing [patch.crates-io] pin for gpui-ohos");
+    code.push_str(&format!(
+        "pub(crate) const GPUI_PATCH: &str = {gpui_patch:?};\n"
+    ));
     code.push_str(&format!("pub(crate) const NSH_PATCH: &str = {patch:?};\n"));
     fs::write(
         PathBuf::from(env::var("OUT_DIR").unwrap()).join("embedded.rs"),

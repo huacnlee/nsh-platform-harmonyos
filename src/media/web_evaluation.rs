@@ -368,6 +368,7 @@ fn push_start_script(source: &str, key: &str) -> String {
     )
 }
 
+#[cfg(feature = "arkui")]
 pub(crate) fn abort_payload(request: u32) -> EventPayload {
     evaluation_payload(
         request,
