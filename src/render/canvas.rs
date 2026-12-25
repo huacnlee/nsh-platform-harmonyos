@@ -358,16 +358,18 @@ impl Affine {
     fn inverse(self) -> Option<Self> {
         let [a, b, c, d, e, f] = self.0;
         let det = a * d - b * c;
-        (det.abs() > 1e-12).then(|| {
-            Self([
+        if det.abs() > 1e-12 {
+            Some(Self([
                 d / det,
                 -b / det,
                 -c / det,
                 a / det,
                 (c * f - d * e) / det,
                 (b * e - a * f) / det,
-            ])
-        })
+            ]))
+        } else {
+            None
+        }
     }
     fn native(self) -> Matrix {
         let [a, b, c, d, e, f] = self.0;
@@ -1222,7 +1224,7 @@ impl Geometry {
         let p = inv.point(current[0], current[1]);
         let norm = |x: f32, y: f32| {
             let n = x.hypot(y);
-            (n > 1e-6).then(|| [x / n, y / n])
+            if n > 1e-6 { Some([x / n, y / n]) } else { None }
         };
         let (Some(u), Some(v)) = (norm(p[0] - x1, p[1] - y1), norm(x2 - x1, y2 - y1)) else {
             self.line_to(m.point(x1, y1));
