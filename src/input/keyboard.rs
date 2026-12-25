@@ -329,23 +329,6 @@ impl KeyboardWindow {
         } else if held.last_editor_key.take() == Some((input.timestamp, action, code)) {
             return false;
         }
-        if action == 1
-            && !matches!(
-                code,
-                N::ShiftLeft
-                    | N::ShiftRight
-                    | N::CtrlLeft
-                    | N::CtrlRight
-                    | N::AltLeft
-                    | N::AltRight
-                    | N::MetaLeft
-                    | N::MetaRight
-            )
-        {
-            owner
-                .control
-                .set_input_modality(nsh_core::platform::InputModality::Keyboard);
-        }
         // Focus may have entered while modifiers were held in the host. Sync from
         // the event's pressed set or modifier state instead of relying solely on
         // prior keydowns inside our tree.
@@ -366,6 +349,26 @@ impl KeyboardWindow {
         }
         let held_before = held.keys.iter().any(|(old, _)| *old == code);
         let modifiers = held.modifiers();
+        // Use the modifiers from this event. A shortcut such as Ctrl+C
+        // leaves focus-visible as the previous pointer or key decided.
+        if action == 1
+            && !modifiers.holds_shortcut()
+            && !matches!(
+                code,
+                N::ShiftLeft
+                    | N::ShiftRight
+                    | N::CtrlLeft
+                    | N::CtrlRight
+                    | N::AltLeft
+                    | N::AltRight
+                    | N::MetaLeft
+                    | N::MetaRight
+            )
+        {
+            owner
+                .control
+                .set_input_modality(nsh_core::platform::InputModality::Keyboard);
+        }
         let stroke = key(code).map(|key| Keystroke { key, modifiers });
         let repeat = action == 1 && held_before;
         let kind = if action == 1 {
