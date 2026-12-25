@@ -18,8 +18,8 @@ This guide covers developing [Native Shell](https://github.com/longbridge/nsh) (
    # rustup target add armv7-unknown-linux-ohos x86_64-unknown-linux-ohos
    ```
 
-2. **The `nsh` CLI (`0.10`) and the HarmonyOS platform nshm**:
-   The platform follows NSH's releases (`0.10`), so install the stable [`nsh`](https://nsh.dev/docs/installation) CLI (or run `nsh update`):
+2. **The `nsh` CLI (`0.11`) and the HarmonyOS platform nshm**:
+   The platform follows NSH's releases (`0.11`), so install the stable [`nsh`](https://nsh.dev/docs/installation) CLI (or run `nsh update`):
    ```sh
    curl -fsSL https://nsh.dev/install.sh | sh
    ```
@@ -63,7 +63,7 @@ my-app/
   "version": "1.0.0",
   "build": 1,
   "dependencies": {
-    "nsh-platform-harmonyos": "0.10"
+    "nsh-platform-harmonyos": "0.11"
   }
 }
 ```
@@ -121,7 +121,7 @@ my-rust-app/
   "rust": ".",
   "root": "App",
   "dependencies": {
-    "nsh-platform-harmonyos": "0.10"
+    "nsh-platform-harmonyos": "0.11"
   }
 }
 ```
@@ -140,8 +140,8 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
-nsh-core = "0.10"
-nsh-base = "0.10"
+nsh-core = "0.11"
+nsh-base = "0.11"
 ```
 
 **`src/lib.rs`**:
@@ -188,7 +188,7 @@ If your app is written in TSX but includes custom Rust components, modules, or c
   "build": 1,
   "rust": ["./crates/native"],
   "dependencies": {
-    "nsh-platform-harmonyos": "0.10"
+    "nsh-platform-harmonyos": "0.11"
   }
 }
 ```

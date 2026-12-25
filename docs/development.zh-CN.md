@@ -18,8 +18,8 @@
    # rustup target add armv7-unknown-linux-ohos x86_64-unknown-linux-ohos
    ```
 
-2. **安装正式版 `nsh` CLI（`0.10`），添加鸿蒙平台 nshm**：
-   这个平台跟随 NSH 的正式发布版本（`0.10`），直接安装[正式版](https://nsh.dev/docs/installation) `nsh`（或执行 `nsh update`）：
+2. **安装正式版 `nsh` CLI（`0.11`），添加鸿蒙平台 nshm**：
+   这个平台跟随 NSH 的正式发布版本（`0.11`），直接安装[正式版](https://nsh.dev/docs/installation) `nsh`（或执行 `nsh update`）：
    ```sh
    curl -fsSL https://nsh.dev/install.sh | sh
    ```
@@ -63,7 +63,7 @@ my-app/
   "version": "1.0.0",
   "build": 1,
   "dependencies": {
-    "nsh-platform-harmonyos": "0.10"
+    "nsh-platform-harmonyos": "0.11"
   }
 }
 ```
@@ -121,7 +121,7 @@ my-rust-app/
   "rust": ".",
   "root": "App",
   "dependencies": {
-    "nsh-platform-harmonyos": "0.10"
+    "nsh-platform-harmonyos": "0.11"
   }
 }
 ```
@@ -140,8 +140,8 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
-nsh-core = "0.10"
-nsh-base = "0.10"
+nsh-core = "0.11"
+nsh-base = "0.11"
 ```
 
 **`src/lib.rs`**：
@@ -188,7 +188,7 @@ pub fn App() -> impl IntoElement {
   "build": 1,
   "rust": ["./crates/native"],
   "dependencies": {
-    "nsh-platform-harmonyos": "0.10"
+    "nsh-platform-harmonyos": "0.11"
   }
 }
 ```
