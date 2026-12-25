@@ -197,7 +197,12 @@ existing HarmonyOS project; [docs/architecture.md](docs/architecture.md) describ
   scroll views and lists with pull to refresh, text inputs, gestures and the responder system, the native animation
   graph, navigation stacks with HarmonyOS's headers, modals and sheets, popups, video, web views, accessibility,
   signed packages, `nsh dev` (feature `dev`), plus desktop multi-window, menus and tray support on `2in1`/PC devices.
-- All 19 tests in `examples/testing` passed with NSH `0.11.0` on a `2in1` emulator and a physical Mate 60 Pro, both running HarmonyOS API 26.
+- All 21 tests in `examples/testing` passed with NSH `0.11.0` on HarmonyOS API 26 (`2in1` device, plus phone compatibility mode verification).
+
+### Platform limitations
+
+- **IME composition on custom views**: Text composed with an input method (e.g., CJK Pinyin, dead keys, or soft keyboard composition) does not reach `onTextInput` on a focused custom `View`, unlike on Linux and macOS. Direct hardware keystrokes reach `onTextInput`; use `<Input>` or `<RichEditor>` when input-method composition is needed.
+- **Hardware surfaces inside texture exports**: Embedded separate hardware surfaces (`Video` / `ArkWeb` `XComponent`s) inside GPU texture exports or `Scene` captures depend on system surface composition support.
 
 ## Following NSH
 

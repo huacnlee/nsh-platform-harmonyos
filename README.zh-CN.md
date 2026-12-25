@@ -173,7 +173,12 @@ CLI 写出的是标准的 Stage 模型应用：`EntryAbility` 加载 `pages/Inde
 - 后端支持视图和装饰、文字、图片、canvas、shader 视图、滚动视图和带下拉刷新的列表、文本输入、手势和 responder
   系统、原生动画图、带鸿蒙标题栏的导航栈、模态和 sheet、弹出层、视频、网页、无障碍、签名包，以及 `nsh dev`（特性 `dev`），并在 `2in1`/PC
   桌面设备上支持多窗口、应用菜单和状态栏托盘。
-- NSH `0.11.0` 已在 HarmonyOS API 26 的 `2in1` 模拟器和 Mate 60 Pro 真机上通过 `examples/testing` 的 19 项回归测试。
+- NSH `0.11.0` 已在 HarmonyOS API 26 上通过 `examples/testing` 的全部 21 项回归测试（`2in1` 真机及 Phone 兼容模式验证）。
+
+### 平台限制
+
+- **自定义视图的输入法组合输入**：与 Linux 和 macOS 不同，通过输入法组合产生的文本（如中文拼音、死键、软键盘组合输入）不会投递到获得焦点的自定义 `View` 的 `onTextInput` 回调中。自定义 `View` 的 `onTextInput` 仅接收直接硬件按键字符；需要输入法组合输入时请使用 `<Input>` 或 `<RichEditor>`。
+- **纹理导出中的独立硬件 Surface**：GPU 纹理导出或 `Scene` 合成中嵌套独立硬件 Surface（`Video` / `ArkWeb` 的 `XComponent`）的表现取决于系统层 Surface 合成支持。
 
 ## 跟进 NSH
 
