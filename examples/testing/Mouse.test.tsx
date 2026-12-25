@@ -13,3 +13,15 @@ test("primary taps and desktop auxiliary clicks are distinct", async () => {
   }
   expect(app.shows("text:/unexpected/")).toBe(false);
 });
+
+test("shortcuts preserve pointer focus until a navigation key", async () => {
+  const app = await open("./Mouse.tsx");
+  await app.press("id:aux");
+  await app.waitFor("Modality: pointer");
+  await app.keyboard.press("ctrl+c");
+  await app.keyboard.press("ctrl+k");
+  await app.waitFor("text:/shortcut/");
+  expect(app.shows("Modality: pointer")).toBe(true);
+  await app.keyboard.press("shift+right");
+  await app.waitFor("Modality: keyboard");
+});

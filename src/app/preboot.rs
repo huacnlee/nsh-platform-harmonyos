@@ -572,7 +572,7 @@ mod tests {
         let notify = Arc::new(Notify(Mutex::new(false), Condvar::new()));
         let waker = Waker::from(notify.clone());
         let mut cx = Context::from_waker(&waker);
-        let mut future = Box::pin(future);
+        let mut future = std::pin::pin!(future);
         loop {
             match future.as_mut().poll(&mut cx) {
                 Poll::Ready(val) => return val,

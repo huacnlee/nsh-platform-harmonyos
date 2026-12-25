@@ -1,11 +1,13 @@
-import { mount, platform, signal, Text, View } from "nsh";
+import { inputModality, keymap, mount, platform, signal, Text, View } from "nsh";
 
 function App() {
   const events = signal<string[]>([]);
   const record = (event: string) => events.update((log) => [...log, event]);
+  keymap.bind("ctrl+k", () => record("shortcut"));
   return (
     <View style={{ flex: 1, paddingTop: 64 }} testID={platform.os === "linux" ? "desktop" : "mobile"}>
       <Text>{`Result: ${events().join(",")}`}</Text>
+      <Text>{`Modality: ${inputModality() ?? "none"}`}</Text>
       <View testID="aux" style={{ height: 60 }}
         onPress={() => record("press")}
         onMouseUp={(e) => record(`up-${e.button}`)}
