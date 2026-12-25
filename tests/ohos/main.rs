@@ -936,6 +936,184 @@ function sliceBetween(src, from, until) {
     }
 
     #[test]
+    fn arkts_native_ime_custom_view_contracts() {
+        run_node_script(
+            "ArkTS NativeIme custom-view IME contracts",
+            r#"
+const fs = require('node:fs');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+const { stripTypeScriptTypes } = require('node:module');
+
+const src = fs
+  .readFileSync(path.join(process.cwd(), 'arkts/src/main/ets/core/NativeIme.ets'), 'utf8')
+  .replace(/^import .*$/gm, '')
+  .replace(/\bexport\s+/g, '');
+
+const inputMethodMock = {
+  TextInputType: { TEXT: 0 },
+  EnterKeyType: { UNSPECIFIED: 0 },
+  getController: () => { throw new Error('expected injected controller'); },
+};
+
+const { CustomImeController } = new Function(
+  'inputMethod',
+  stripTypeScriptTypes(src) + '\nreturn { CustomImeController };',
+)(inputMethodMock);
+
+(async () => {
+  const listeners = new Map();
+  let attached = false;
+  let attachCalls = [];
+  let detachCalls = 0;
+  let showCalls = 0;
+  let cursorCalls = [];
+  let pendingAttachResolve = null;
+
+  const ctrl = {
+    on(type, cb) {
+      // HarmonyOS throws 12800009 if post-attach callbacks are registered before attach().
+      if (!attached && type !== 'setPreviewText' && type !== 'finishTextPreview') {
+        const err = new Error('input method client detached');
+        err.code = 12800009;
+        throw err;
+      }
+      listeners.set(type, cb);
+    },
+    off(type, cb) {
+      if (cb === undefined || listeners.get(type) === cb) {
+        listeners.delete(type);
+      }
+    },
+    attach(showKeyboard, config) {
+      attachCalls.push({ showKeyboard, config });
+      return new Promise((resolve) => {
+        pendingAttachResolve = () => {
+          attached = true;
+          resolve();
+        };
+      });
+    },
+    detach() {
+      detachCalls += 1;
+      attached = false;
+      return Promise.resolve();
+    },
+    updateCursor(cursor) {
+      cursorCalls.push(cursor);
+      return Promise.resolve();
+    },
+    showTextInput() {
+      showCalls += 1;
+      return Promise.resolve();
+    },
+  };
+
+  const emitted = [];
+  const ime = new CustomImeController((nodeId, kind, text, count) => {
+    emitted.push([nodeId, kind, text, count]);
+  }, ctrl);
+
+  // 1. Preview listeners bind BEFORE attach(); post-attach listeners bind AFTER attach() resolves.
+  ime.execute(JSON.stringify({
+    op: 'attach', nodeId: 42, windowId: 700, showKeyboard: false,
+    left: 100, top: 200, width: 300, height: 40,
+  }));
+  assert.equal(attachCalls.length, 1);
+  assert.equal(attachCalls[0].showKeyboard, false);
+  assert.equal(attachCalls[0].config.windowId, 700);
+  assert.ok(listeners.has('setPreviewText'));
+  assert.ok(listeners.has('finishTextPreview'));
+  assert.equal(listeners.has('insertText'), false);
+
+  pendingAttachResolve();
+  await Promise.resolve();
+  assert.ok(listeners.has('insertText'));
+  assert.ok(listeners.has('deleteLeft'));
+  assert.ok(listeners.has('sendFunctionKey'));
+
+  // 2. Preview -> insert -> finish-preview & editing keys route to the focused custom node.
+  listeners.get('setPreviewText')('ni', { start: 0, end: 2 });
+  listeners.get('insertText')('你');
+  listeners.get('finishTextPreview')();
+  listeners.get('deleteLeft')(1);
+  listeners.get('deleteRight')(2);
+  listeners.get('sendFunctionKey')({ enterKeyType: 0 });
+  listeners.get('moveCursor')(3);
+  assert.deepEqual(emitted, [
+    [42, 'preview', 'ni', 0],
+    [42, 'insert', '你', 0],
+    [42, 'finish-preview', '', 0],
+    [42, 'delete-left', '', 1],
+    [42, 'delete-right', '', 2],
+    [42, 'enter', '', 0],
+    [42, 'move-cursor', '', 3],
+  ]);
+
+  // 3. Re-attaching same node/window only updates cursor when coordinates change.
+  ime.execute(JSON.stringify({
+    op: 'attach', nodeId: 42, windowId: 700, showKeyboard: false,
+    left: 100, top: 200, width: 300, height: 40,
+  }));
+  assert.equal(attachCalls.length, 1);
+  assert.equal(cursorCalls.length, 0);
+  ime.execute(JSON.stringify({
+    op: 'cursor', nodeId: 42, left: 120, top: 240, width: 300, height: 40,
+  }));
+  assert.equal(cursorCalls.length, 1);
+  assert.deepEqual(cursorCalls[0], { left: 120, top: 240, width: 300, height: 40 });
+  ime.execute(JSON.stringify({ op: 'show', nodeId: 42 }));
+  assert.equal(showCalls, 1);
+  ime.execute(JSON.stringify({ op: 'show', nodeId: 99 }));
+  assert.equal(showCalls, 1);
+
+  // 4. Native editor or native input alert yields IMF without calling controller.detach().
+  ime.setAlertInputActive(true);
+  assert.equal(detachCalls, 0);
+  assert.equal(listeners.size, 0);
+  ime.execute(JSON.stringify({ op: 'attach', nodeId: 42, windowId: 700, showKeyboard: true }));
+  assert.equal(attachCalls.length, 1);
+  ime.setAlertInputActive(false);
+
+  ime.execute(JSON.stringify({
+    op: 'attach', nodeId: 42, windowId: 700, showKeyboard: false,
+    left: 100, top: 200, width: 300, height: 40,
+  }));
+  pendingAttachResolve();
+  await Promise.resolve();
+  assert.equal(attachCalls.length, 2);
+
+  ime.setNativeEditorFocused(true);
+  assert.equal(detachCalls, 0);
+  assert.equal(listeners.size, 0);
+  // Queued blur detach after native editor focused also must not detach native editor's IME.
+  ime.execute(JSON.stringify({ op: 'detach', abandon: false }));
+  assert.equal(detachCalls, 0);
+
+  // 5. Re-attaching after native editor blurs, then detaching while attach() is in flight,
+  //    releases the newly attached IMF session cleanly once the promise resolves.
+  ime.setNativeEditorFocused(false);
+  ime.execute(JSON.stringify({
+    op: 'attach', nodeId: 99, windowId: 700, showKeyboard: true,
+    left: 10, top: 20, width: 100, height: 30,
+  }));
+  assert.equal(attachCalls.length, 3);
+  assert.equal(attachCalls[2].showKeyboard, true);
+  ime.execute(JSON.stringify({ op: 'detach', abandon: false }));
+  assert.equal(detachCalls, 1);
+  pendingAttachResolve();
+  await Promise.resolve();
+  assert.equal(detachCalls, 2);
+  assert.equal(listeners.size, 0);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#,
+        );
+    }
+
+    #[test]
     fn arkts_native_alerts_nsh_spec_contracts() {
         run_node_script(
             "ArkTS NativeAlerts NSH spec contracts",

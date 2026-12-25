@@ -127,6 +127,22 @@ pub(crate) struct HostCommand {
 pub(crate) type HostCommandCallback =
     ThreadsafeFunction<HostCommand, (), HostCommand, Status, false>;
 
+#[derive(Clone, Debug)]
+pub(crate) struct CustomImeEvent {
+    pub(crate) node_id: nsh_core::NodeId,
+    pub(crate) kind: String,
+    pub(crate) text: String,
+    pub(crate) count: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CustomImeAttachment {
+    node_id: nsh_core::NodeId,
+    window_id: i32,
+    show_keyboard: bool,
+    rect: [i32; 4],
+}
+
 pub(crate) fn get(session_id: u32) -> Result<Arc<Services>> {
     let services = {
         let mut sessions = SESSIONS.lock().unwrap();
@@ -266,6 +282,7 @@ pub(crate) struct Services {
     overlays: Mutex<Vec<(u64, Weak<Dispatcher>)>>,
     next_overlay: AtomicU64,
     keyboard: Mutex<Option<crate::input::keyboard::KeyboardWindow>>,
+    custom_ime: Mutex<Option<CustomImeAttachment>>,
     #[cfg(feature = "dev")]
     test_modifiers: Mutex<nsh_core::keymap::Modifiers>,
     window_id: AtomicU32,
@@ -674,6 +691,151 @@ impl Services {
                 .unwrap()
                 .as_ref()
                 .is_some_and(|keyboard| keyboard.editor_event(event, route, owner))
+    }
+
+    pub(crate) fn ime_synthetic_key(
+        &self,
+        code: ohos_arkui_binding::event::KeyCode,
+        route: &Dispatcher,
+        owner: &std::rc::Rc<crate::render::node::Node>,
+    ) -> bool {
+        self.is_foreground()
+            && self
+                .keyboard
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|keyboard| keyboard.synthetic_key(code, route, owner))
+    }
+
+    pub(crate) fn platform_window_id_for(&self, window: nsh_core::NodeId) -> i32 {
+        if window != nsh_core::ROOT_ID
+            && let Some(id) = self
+                .sub_window_platform_ids
+                .lock()
+                .unwrap()
+                .get(&window)
+                .copied()
+                .filter(|&id| id > 0)
+        {
+            return id;
+        }
+        self.window_id()
+            .and_then(|id| i32::try_from(id).ok())
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn sync_custom_ime_attach(
+        &self,
+        node_id: nsh_core::NodeId,
+        window_id: i32,
+        show_keyboard: bool,
+        rect: [i32; 4],
+    ) {
+        if self.check().is_err() || !self.is_foreground() {
+            return;
+        }
+        let next = CustomImeAttachment {
+            node_id,
+            window_id,
+            show_keyboard,
+            rect,
+        };
+        let prev = {
+            let mut slot = self.custom_ime.lock().unwrap();
+            if *slot == Some(next) {
+                return;
+            }
+            slot.replace(next)
+        };
+        let payload = if prev.is_some_and(|old| {
+            old.node_id == next.node_id
+                && old.window_id == next.window_id
+                && old.show_keyboard == next.show_keyboard
+        }) {
+            serde_json::json!({
+                "op": "cursor",
+                "nodeId": next.node_id,
+                "left": next.rect[0],
+                "top": next.rect[1],
+                "width": next.rect[2],
+                "height": next.rect[3],
+            })
+        } else {
+            serde_json::json!({
+                "op": "attach",
+                "nodeId": next.node_id,
+                "windowId": next.window_id,
+                "showKeyboard": next.show_keyboard,
+                "left": next.rect[0],
+                "top": next.rect[1],
+                "width": next.rect[2],
+                "height": next.rect[3],
+            })
+        };
+        let _ = self.send_host_command(HostCommand {
+            kind: "custom-ime".into(),
+            text: Some(payload.to_string()),
+            ..Default::default()
+        });
+    }
+
+    pub(crate) fn show_custom_ime_keyboard(&self, node_id: nsh_core::NodeId) {
+        if self.check().is_err() || !self.is_foreground() {
+            return;
+        }
+        let attached = self
+            .custom_ime
+            .lock()
+            .unwrap()
+            .is_some_and(|cur| cur.node_id == node_id && cur.show_keyboard);
+        if !attached {
+            return;
+        }
+        let payload = serde_json::json!({
+            "op": "show",
+            "nodeId": node_id,
+        });
+        let _ = self.send_host_command(HostCommand {
+            kind: "custom-ime".into(),
+            text: Some(payload.to_string()),
+            ..Default::default()
+        });
+    }
+
+    pub(crate) fn sync_custom_ime_detach(&self, abandon: bool) {
+        let had = self.custom_ime.lock().unwrap().take().is_some();
+        if !had || self.check().is_err() {
+            return;
+        }
+        let payload = serde_json::json!({
+            "op": "detach",
+            "abandon": abandon,
+        });
+        let _ = self.send_host_command(HostCommand {
+            kind: "custom-ime".into(),
+            text: Some(payload.to_string()),
+            ..Default::default()
+        });
+    }
+
+    pub(crate) fn handle_custom_ime_event(
+        &self,
+        node_id: nsh_core::NodeId,
+        kind: String,
+        text: String,
+        count: i32,
+    ) {
+        if self.check().is_err() {
+            return;
+        }
+        let event = CustomImeEvent {
+            node_id,
+            kind,
+            text,
+            count,
+        };
+        self.broadcast(|| Message::CustomIme(event.clone()));
     }
 
     pub(crate) fn modifiers(&self) -> nsh_core::keymap::Modifiers {
@@ -1151,6 +1313,7 @@ impl Services {
             overlays: Mutex::default(),
             next_overlay: AtomicU64::new(1),
             keyboard: Mutex::default(),
+            custom_ime: Mutex::default(),
             #[cfg(feature = "dev")]
             test_modifiers: Mutex::default(),
             window_id: AtomicU32::new(platform_window_id as u32),
@@ -1358,6 +1521,7 @@ impl Services {
                 let _ = ohos_multi_modal_input_binding::set_pointer_visible(true);
             }
             self.keyboard.lock().unwrap().take();
+            self.custom_ime.lock().unwrap().take();
             #[cfg(feature = "dev")]
             self.test_clear_modifiers();
             self.open_urls.lock().unwrap().clear();

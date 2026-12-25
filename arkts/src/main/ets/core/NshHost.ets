@@ -37,6 +37,7 @@ import { MobileMenuHost, NativeContextMenu, NativeMenuButton } from "./NativeMob
 import { createFrameSource, FrameCallbacks, FrameRequest } from "./NativeFrames";
 
 import { NativeAlertKeyboardMetrics, NativeAlertOptions, showNativeAlert } from "./NativeAlerts";
+import { CustomImeController } from "./NativeIme";
 import { isDesktopDevice, NativeDesktop } from "../desktop/NativeDesktop";
 import { createPicker, createSpeech } from "./NshFeatures";
 import { getPlatformProviders } from "../providers/PlatformProviders";
@@ -150,6 +151,13 @@ interface NshNativeModule {
   nshServiceEvent(sessionId: number, key: number, event: SystemReply): void;
   nshSpeechEvent(sessionId: number, key: number, event: SpeechReply): void;
   nshDesktopEvent(sessionId: number, kind: string, payload: string): void;
+  nshCustomImeEvent(
+    sessionId: number,
+    nodeId: number,
+    kind: string,
+    text: string,
+    count: number,
+  ): void;
   nshAttachSubWindow(
     sessionId: number,
     windowId: number,
@@ -325,6 +333,7 @@ class ComponentRuntimeContext implements NshRuntimeContext {
   private active: boolean = true;
   private themeColorMode: ThemeColorMode = ThemeColorMode.SYSTEM;
   private focusHandler?: (componentId: string) => boolean;
+  private editorFocusHandler?: (focused: boolean) => void;
   private uiContextResolver?: (componentId: string) => UIContext | undefined;
   private windowUIContextResolver?: (windowId: number) => UIContext | undefined;
   private windowDisplayIdResolver?: (platformWindowId: number) => number | undefined;
@@ -344,6 +353,10 @@ class ComponentRuntimeContext implements NshRuntimeContext {
 
   setFocusHandler(handler?: (componentId: string) => boolean): void {
     this.focusHandler = handler;
+  }
+
+  setEditorFocusHandler(handler?: (focused: boolean) => void): void {
+    this.editorFocusHandler = handler;
   }
 
   setUIContextResolver(resolver?: (componentId: string) => UIContext | undefined): void {
@@ -434,6 +447,11 @@ class ComponentRuntimeContext implements NshRuntimeContext {
     if (!this.active) {
       closeHostPastedFilesFds(event.pastedFiles);
       return { accepted: false, count: 0 };
+    }
+    if (event.kind === "focus") {
+      this.editorFocusHandler?.(true);
+    } else if (event.kind === "blur") {
+      this.editorFocusHandler?.(false);
     }
     try {
       return this.mod.nshEditorEvent(targetId, event);
@@ -613,6 +631,7 @@ class HostSession {
   private readonly speech?: SpeechDriver;
   private readonly picker?: PickerDriver;
   private readonly desktop?: NativeDesktop;
+  private readonly customIme: CustomImeController;
   private readonly isDesktop: boolean;
   private readonly plugin: NshPlugin = new NshPlugin();
   private closed: boolean = false;
@@ -673,6 +692,14 @@ class HostSession {
       options.watchKeyboard = (
         onChange: (metrics: NativeAlertKeyboardMetrics) => void,
       ): (() => void) => session.watchAlertKeyboard(onChange);
+    }
+    if (session !== undefined && options.input !== undefined) {
+      session.customIme.setAlertInputActive(true);
+      const originalOnDidDisappear = options.onDidDisappear;
+      options.onDidDisappear = (): void => {
+        session.customIme.setAlertInputActive(false);
+        originalOnDidDisappear();
+      };
     }
     return options;
   }
@@ -940,6 +967,18 @@ class HostSession {
       this.speech = createSpeech(abilityContext);
       this.picker = createPicker();
       this.isDesktop = isDesktopDevice(deviceInfo.deviceType);
+      this.customIme = new CustomImeController(
+        (nodeId: number, kind: string, text: string, count: number): void => {
+          if (!this.closed) {
+            try {
+              this.mod.nshCustomImeEvent(this.sessionId, nodeId, kind, text, count);
+            } catch {}
+          }
+        },
+      );
+      this.runtimeContext.setEditorFocusHandler((focused: boolean): void => {
+        this.customIme.setNativeEditorFocused(focused);
+      });
       if (this.isDesktop) {
         this.desktop = new NativeDesktop(
           uiContext,
@@ -1066,6 +1105,9 @@ class HostSession {
   onLifecycleChanged(lifecycle: string): void {
     if (this.closed) {
       return;
+    }
+    if (lifecycle === "background") {
+      this.customIme.detach(false);
     }
     try {
       this.mod.nshSetLifecycle(this.sessionId, lifecycle);
@@ -1207,6 +1249,9 @@ class HostSession {
       this.reduceMotionHandler = undefined;
     }
 
+    try {
+      this.customIme.close();
+    } catch {}
     try {
       this.plugin.dispose(this.runtimeContext);
     } catch {}
@@ -1628,6 +1673,10 @@ class HostSession {
     }
     if (command.kind === "desktop") {
       this.desktop?.execute(command.text ?? "{}");
+      return;
+    }
+    if (command.kind === "custom-ime") {
+      this.customIme.execute(command.text ?? "{}");
       return;
     }
     if (command.kind === "cursor") {

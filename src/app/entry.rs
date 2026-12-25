@@ -358,6 +358,19 @@ pub(crate) fn nsh_desktop_event(session_id: u32, kind: String, payload: String) 
 }
 
 #[napi]
+pub(crate) fn nsh_custom_ime_event(
+    session_id: u32,
+    node_id: u32,
+    kind: String,
+    text: String,
+    count: i32,
+) {
+    if let Ok(host) = crate::app::session::get(session_id) {
+        host.handle_custom_ime_event(node_id, kind, text, count);
+    }
+}
+
+#[napi]
 pub(crate) fn nsh_attach_sub_window(
     env: Env,
     session_id: u32,

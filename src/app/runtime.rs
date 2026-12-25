@@ -114,6 +114,7 @@ pub(crate) enum Message {
     KeyboardSettled(u64),
     KeyboardBlurSettled(u64),
     InputFocusChanged,
+    CustomIme(crate::app::session::CustomImeEvent),
     ReconcileNavigation,
     FlushScrollLayout(nsh_core::NodeId),
     InputPaste {
@@ -596,6 +597,10 @@ impl State {
                 self.mounter.as_ref().unwrap().keyboard_focus_changed()?;
                 self.request_frame()?;
             }
+            Message::CustomIme(event) => {
+                self.mounter.as_ref().unwrap().handle_custom_ime(event);
+                self.request_frame()?;
+            }
             Message::FlushScrollLayout(id) => {
                 self.mounter.as_ref().unwrap().flush_scroll_layout(id)?
             }
@@ -996,6 +1001,13 @@ impl State {
             }
             if lifecycle_changed && environment.lifecycle != nsh_engine::Lifecycle::Active {
                 updated = updated.and(mounter.cancel_input());
+            }
+            if lifecycle_changed {
+                if environment.lifecycle == nsh_engine::Lifecycle::Background {
+                    mounter.host.sync_custom_ime_detach(false);
+                } else if environment.lifecycle == nsh_engine::Lifecycle::Active {
+                    mounter.sync_custom_ime();
+                }
             }
             // Lifecycle metadata must reach the compositor even if stopping
             // an independent input/scroll owner failed.

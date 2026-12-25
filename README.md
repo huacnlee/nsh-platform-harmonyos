@@ -201,7 +201,6 @@ existing HarmonyOS project; [docs/architecture.md](docs/architecture.md) describ
 
 ### Platform limitations
 
-- **IME composition on custom views**: Text composed with an input method (e.g., CJK Pinyin, dead keys, or soft keyboard composition) does not reach `onTextInput` on a focused custom `View`, unlike on Linux and macOS. Direct hardware keystrokes reach `onTextInput`; use `<Input>` or `<RichEditor>` when input-method composition is needed.
 - **Hardware surfaces inside texture exports**: Embedded separate hardware surfaces (`Video` / `ArkWeb` `XComponent`s) inside GPU texture exports or `Scene` captures depend on system surface composition support.
 
 ## Following NSH

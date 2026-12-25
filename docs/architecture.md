@@ -126,8 +126,9 @@ Features:
 - **Controls and media** (`src/input/`, `src/scroll/`, `src/media/`, `src/interop/`): `Input` uses the system
   `TextInput` / `TextArea` BuilderNode; `Scroll` and `List` use native ArkUI `Scroll` (with on-demand `Refresh`);
   `WebView` uses `ArkWeb`; `Video` uses a C `XComponent` surface and an `AVPlayer` worker. Focused non-native custom
-  views receive `onTextInput` from direct hardware key events (`onKeyEvent`), while input-method (IME) composition is
-  owned by native `TextInput` / `TextArea` editors.
+  views that listen with `onTextInput` attach an OpenHarmony InputMethodFramework (`@ohos.inputMethod`, `NativeIme.ets`)
+  session on focus so IME-composed text (`onCompositionChange` / `onTextInput`) and soft-keyboard editing keys work
+  alongside direct hardware keystrokes, yielding IMF ownership automatically when focus moves to a native `Input`.
 - **Alerts and action sheets** (`src/services/dialogs.rs`, `src/services/dialog_policy.rs`, `arkts/.../NativeAlerts.ets`):
   Rust presents alerts through `UIContext.getPromptAction().openCustomDialog` (`AlertDialogV2` / `CustomContentDialogV2`,
   with a scrollable fallback above 4 buttons) and action sheets through `UIContext.openBindSheet` (`showClose: false`,
@@ -154,10 +155,6 @@ Features:
 
 ## Platform limitations
 
-- **IME composition on custom views**: Text composed with an input method (such as CJK Pinyin, dead keys, or soft
-  keyboard composition) does not reach `onTextInput` on a focused custom `View`, unlike on Linux and macOS. ArkUI
-  custom nodes do not attach an IMF input-method session; direct hardware keystrokes reach `onTextInput`, while
-  IME-composed text requires `<Input>` or `<RichEditor>`.
 - **Hardware surfaces inside texture exports**: Embedded separate hardware surfaces (`Video` / `ArkWeb`
   `XComponent`s) inside GPU texture exports or `Scene` captures depend on system surface composition support and
   must be checked on the target OS.

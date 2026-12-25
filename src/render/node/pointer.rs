@@ -110,6 +110,7 @@ impl Node {
                         event == EventKind::Focus,
                     )
                 });
+                self.sync_custom_ime();
             }
             self.control.dispatch_event(self.id, event, payload);
         }

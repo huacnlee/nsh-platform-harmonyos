@@ -566,6 +566,16 @@ impl Mounter {
     pub(crate) fn dismiss_keyboard(&self) -> Result<()> {
         self.node(nsh_core::ROOT_ID)?.dismiss_keyboard()
     }
+    pub(crate) fn sync_custom_ime(&self) {
+        if let Ok(root) = self.node(nsh_core::ROOT_ID) {
+            root.sync_custom_ime();
+        }
+    }
+    pub(crate) fn handle_custom_ime(&self, event: crate::app::session::CustomImeEvent) {
+        if let Ok(root) = self.node(nsh_core::ROOT_ID) {
+            root.handle_custom_ime(event);
+        }
+    }
     fn back_fallback(&mut self) -> Result<()> {
         self.route_back(false)
     }
@@ -3789,8 +3799,11 @@ impl Mounter {
                                 input.focus(!matches!(command, Command::Blur))?;
                             } else {
                                 let node = self.node(id)?.clone();
-                                node.interaction
-                                    .command_focus(&node, !matches!(command, Command::Blur))?;
+                                let want_focus = !matches!(command, Command::Blur);
+                                node.interaction.command_focus(&node, want_focus)?;
+                                if want_focus {
+                                    node.request_custom_ime_keyboard();
+                                }
                             }
                         }
                         // TextInputController cannot hit-test a point. Keep the
@@ -4089,6 +4102,7 @@ impl Mounter {
             }
         }
         Self::attribute(self.after_mount_batch_keyboard());
+        self.sync_custom_ime();
         Self::attribute(self.shaders.frame().map(|_| ()));
         Self::attribute(self.gpus.frame().map(|_| ()));
         let selected = self

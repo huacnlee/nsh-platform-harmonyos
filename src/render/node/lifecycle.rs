@@ -433,6 +433,7 @@ impl Node {
             .is_some_and(|node| node.id == self.id)
         {
             *self.key_focus.borrow_mut() = Weak::new();
+            self.sync_custom_ime();
         }
         if let Some(route) = self.dispatcher.upgrade() {
             let input_cleared = {

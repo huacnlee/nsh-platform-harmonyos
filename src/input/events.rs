@@ -381,6 +381,9 @@ impl Interaction {
             input.update();
         }
         self.sync_key_focus(owner)?;
+        if old.contains(EventKind::TextInput) != events.contains(EventKind::TextInput) {
+            owner.sync_custom_ime();
+        }
         if let Some(scroll) = owner.scroll.borrow().as_ref() {
             scroll.refreshable(events.contains(EventKind::Refresh))?;
         }

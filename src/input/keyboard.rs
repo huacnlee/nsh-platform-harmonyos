@@ -19,6 +19,15 @@ impl crate::render::node::Node {
             .upgrade()
             .and_then(|route| route.keyboard.lock().unwrap().input)
         else {
+            if self.key_focus.borrow().upgrade().is_some_and(|node| {
+                !native_owns(&node)
+                    && node
+                        .interaction
+                        .mask()
+                        .contains(nsh_core::EventKind::TextInput)
+            }) {
+                self.host.sync_custom_ime_detach(false);
+            }
             return Ok(());
         };
         let mut root = self.parent_node.borrow().upgrade();
@@ -116,6 +125,7 @@ pub(crate) struct Snapshot {
     pub(crate) selection: Option<NodeId>,
     pub(crate) hosted_main_window: Option<NodeId>,
     pub(crate) composing: bool,
+    pub(crate) custom_ime_composing: Option<NodeId>,
 }
 impl Snapshot {
     pub(crate) fn keymap_window(&self, window: NodeId) -> NodeId {
@@ -142,6 +152,7 @@ impl Default for Snapshot {
             selection: None,
             hosted_main_window: None,
             composing: false,
+            custom_ime_composing: None,
         }
     }
 }
@@ -279,6 +290,45 @@ impl KeyboardWindow {
             .lock()
             .unwrap()
             .sync_modifiers(N::Unknown, Modifiers::default());
+        down
+    }
+
+    pub(crate) fn synthetic_key(
+        &self,
+        code: N,
+        route: &crate::app::runtime::Dispatcher,
+        owner: &std::rc::Rc<crate::render::node::Node>,
+    ) -> bool {
+        let down = self.dispatch(
+            KeyInput {
+                action: 1,
+                code,
+                unicode: 0,
+                caps_lock: None,
+                key_text: "",
+                pressed_keys: None,
+                explicit_modifiers: None,
+                timestamp: 0,
+                from_editor: false,
+            },
+            route,
+            owner,
+        );
+        let _ = self.dispatch(
+            KeyInput {
+                action: 2,
+                code,
+                unicode: 0,
+                caps_lock: None,
+                key_text: "",
+                pressed_keys: None,
+                explicit_modifiers: None,
+                timestamp: 0,
+                from_editor: false,
+            },
+            route,
+            owner,
+        );
         down
     }
 
@@ -1062,6 +1112,208 @@ fn native_owns(node: &crate::render::node::Node) -> bool {
             | nsh_core::ViewKind::Native
             | nsh_core::ViewKind::Video
     )
+}
+
+fn is_custom_text_input_target(
+    root: &crate::render::node::Node,
+    node: &crate::render::node::Node,
+) -> bool {
+    if !node.visible_in_tree()
+        || native_owns(node)
+        || node.accessibility_state.spec.borrow().state.disabled
+        || !node
+            .interaction
+            .mask()
+            .contains(nsh_core::EventKind::TextInput)
+    {
+        return false;
+    }
+    let window = node.key_window_id();
+    !root
+        .focus_scope_modal(window)
+        .is_some_and(|modal| !node.is_descendant_of(modal.id))
+}
+
+fn end_custom_ime_composition(
+    root: &crate::render::node::Node,
+    route: &crate::app::runtime::Dispatcher,
+    expected: Option<NodeId>,
+) {
+    let ended = {
+        let mut keyboard = route.keyboard.lock().unwrap();
+        let matches = match (keyboard.custom_ime_composing, expected) {
+            (Some(id), None) => Some(id),
+            (Some(id), Some(want)) if id == want => Some(id),
+            _ => None,
+        };
+        if matches.is_some() {
+            keyboard.custom_ime_composing = None;
+            if keyboard.input.is_none() {
+                keyboard.composing = false;
+            }
+        }
+        matches
+    };
+    if let Some(id) = ended {
+        root.control.dispatch_event(
+            id,
+            nsh_core::EventKind::CompositionChange,
+            nsh_core::EventPayload::Map(vec![
+                ("composing", nsh_core::PayloadValue::Bool(false)),
+                ("text", nsh_core::PayloadValue::Str(String::new())),
+            ]),
+        );
+    }
+}
+
+impl crate::render::node::Node {
+    pub(crate) fn sync_custom_ime(&self) {
+        let mut root_rc = self.parent_node.borrow().upgrade();
+        while let Some(parent) = root_rc
+            .as_ref()
+            .and_then(|node| node.parent_node.borrow().upgrade())
+        {
+            root_rc = Some(parent);
+        }
+        let root = root_rc.as_deref().unwrap_or(self);
+        let focused = root.key_focus.borrow().upgrade();
+        if let Some(node) = focused.as_ref()
+            && is_custom_text_input_target(root, node)
+        {
+            if let Some(route) = root.dispatcher.upgrade() {
+                let stale = route
+                    .keyboard
+                    .lock()
+                    .unwrap()
+                    .custom_ime_composing
+                    .filter(|&id| id != node.id);
+                if let Some(old_id) = stale {
+                    end_custom_ime_composition(root, &route, Some(old_id));
+                }
+            }
+            let bounds = node.pixel_bounds();
+            let (left, top) = node
+                .mounted()
+                .borrow()
+                .layout_position_in_screen()
+                .ok()
+                .map_or((0, 0), |origin| (origin.x, origin.y));
+            let width = bounds.width.max(1);
+            let height = bounds.height.max(1);
+            let window_id = root.host.platform_window_id_for(node.key_window_id());
+            let show_keyboard = !root.platform.get().os.is_desktop();
+            root.host.sync_custom_ime_attach(
+                node.id,
+                window_id,
+                show_keyboard,
+                [left, top, width, height],
+            );
+        } else {
+            if let Some(route) = root.dispatcher.upgrade() {
+                end_custom_ime_composition(root, &route, None);
+            }
+            let abandon = focused.as_ref().is_some_and(|node| native_owns(node));
+            root.host.sync_custom_ime_detach(abandon);
+        }
+    }
+
+    pub(crate) fn request_custom_ime_keyboard(&self) {
+        let mut root_rc = self.parent_node.borrow().upgrade();
+        while let Some(parent) = root_rc
+            .as_ref()
+            .and_then(|node| node.parent_node.borrow().upgrade())
+        {
+            root_rc = Some(parent);
+        }
+        let root = root_rc.as_deref().unwrap_or(self);
+        if root.platform.get().os.is_desktop() {
+            return;
+        }
+        if root.key_focus.borrow().upgrade().is_some_and(|focused| {
+            focused.id == self.id && is_custom_text_input_target(root, &focused)
+        }) {
+            root.host.show_custom_ime_keyboard(self.id);
+        }
+    }
+
+    pub(crate) fn handle_custom_ime(
+        self: &std::rc::Rc<Self>,
+        event: crate::app::session::CustomImeEvent,
+    ) {
+        let Some(route) = self.dispatcher.upgrade() else {
+            return;
+        };
+        if event.kind == "finish-preview" {
+            end_custom_ime_composition(self, &route, Some(event.node_id));
+            return;
+        }
+        let Some(focused) = self.key_focus.borrow().upgrade() else {
+            return;
+        };
+        if focused.id != event.node_id || !is_custom_text_input_target(self, &focused) {
+            return;
+        }
+        match event.kind.as_str() {
+            "insert" if !event.text.is_empty() => {
+                self.control
+                    .set_input_modality(nsh_core::platform::InputModality::Keyboard);
+                focused.control.dispatch_event(
+                    focused.id,
+                    nsh_core::EventKind::TextInput,
+                    nsh_core::EventPayload::Map(vec![(
+                        "text",
+                        nsh_core::PayloadValue::Str(event.text),
+                    )]),
+                );
+            }
+            "preview" => {
+                let composing = !event.text.is_empty();
+                {
+                    let mut keyboard = route.keyboard.lock().unwrap();
+                    keyboard.composing = composing;
+                    keyboard.custom_ime_composing = composing.then_some(focused.id);
+                }
+                if composing {
+                    self.control
+                        .set_input_modality(nsh_core::platform::InputModality::Keyboard);
+                }
+                focused.control.dispatch_event(
+                    focused.id,
+                    nsh_core::EventKind::CompositionChange,
+                    nsh_core::EventPayload::Map(vec![
+                        ("composing", nsh_core::PayloadValue::Bool(composing)),
+                        ("text", nsh_core::PayloadValue::Str(event.text)),
+                    ]),
+                );
+            }
+            "delete-left" => {
+                for _ in 0..event.count.clamp(1, 32) {
+                    self.host.ime_synthetic_key(N::Del, &route, self);
+                }
+            }
+            "delete-right" => {
+                for _ in 0..event.count.clamp(1, 32) {
+                    self.host.ime_synthetic_key(N::ForwardDel, &route, self);
+                }
+            }
+            "enter" => {
+                self.host.ime_synthetic_key(N::Enter, &route, self);
+            }
+            "move-cursor" => {
+                let code = match event.count {
+                    1 => Some(N::DpadUp),
+                    2 => Some(N::DpadDown),
+                    3 => Some(N::DpadLeft),
+                    4 => Some(N::DpadRight),
+                    _ => None,
+                };
+                if let Some(code) = code {
+                    self.host.ime_synthetic_key(code, &route, self);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn key_start(

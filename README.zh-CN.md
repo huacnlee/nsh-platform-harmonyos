@@ -177,7 +177,6 @@ CLI 写出的是标准的 Stage 模型应用：`EntryAbility` 加载 `pages/Inde
 
 ### 平台限制
 
-- **自定义视图的输入法组合输入**：与 Linux 和 macOS 不同，通过输入法组合产生的文本（如中文拼音、死键、软键盘组合输入）不会投递到获得焦点的自定义 `View` 的 `onTextInput` 回调中。自定义 `View` 的 `onTextInput` 仅接收直接硬件按键字符；需要输入法组合输入时请使用 `<Input>` 或 `<RichEditor>`。
 - **纹理导出中的独立硬件 Surface**：GPU 纹理导出或 `Scene` 合成中嵌套独立硬件 Surface（`Video` / `ArkWeb` 的 `XComponent`）的表现取决于系统层 Surface 合成支持。
 
 ## 跟进 NSH
