@@ -1512,14 +1512,14 @@ function sliceBetween(src, from, until) {
     assert.equal(pickerApi.activeBatchDirs.size, 0);
     assert.equal(openFds.size, 0);
 
-    // (g) Mobile files/both mode: never uses MIXED, returns own sandbox directly, stages external
+    // (g) Mobile files mode: uses FILE selectMode, returns own sandbox directly, stages external
     //     and cross-app URIs into sandbox cache without leaking own sandbox path for other bundle.
     selectedUris = [
       'file://com.example.app' + ownFile,
       'file://docs/storage/Users/currentUser/Music/MyAlbum/01%20song.mp3',
       'file://com.other.app' + ownFile,
     ];
-    const mobileFiles = await pickerApi.openFileDialog(ctx, undefined, 'both', ['Audio|.mp3']);
+    const mobileFiles = await pickerApi.openFileDialog(ctx, 500, 'files', ['Audio|.mp3']);
     assert.equal(lastSelectOptions.selectMode, 0);
     assert.equal(lastSelectOptions.maxSelectNumber, 500);
     assert.deepEqual(lastSelectOptions.fileSuffixFilters, ['Audio|.mp3']);
@@ -1549,13 +1549,13 @@ function sliceBetween(src, from, until) {
       'file://docs' + extTrack1,
       'file://media/Audio/42/virtual.flac',
     ];
-    const desktopMixed = await pickerApi.openFileDialog(ctx, 10, 'both', ['.mp3,.flac']);
-    assert.equal(lastSelectOptions.selectMode, 2);
+    const desktopFiles = await pickerApi.openFileDialog(ctx, 10, 'files', ['.mp3,.flac']);
+    assert.equal(lastSelectOptions.selectMode, 0);
     assert.equal(lastSelectOptions.maxSelectNumber, 10);
-    assert.equal(desktopMixed.length, 2);
-    assert.equal(desktopMixed[0], extTrack1);
-    assert.ok(desktopMixed[1].startsWith(path.join(sandboxCache, 'nsh-picked')));
-    assert.equal(fs.readFileSync(desktopMixed[1], 'utf8'), 'track-two-bytes');
+    assert.equal(desktopFiles.length, 2);
+    assert.equal(desktopFiles[0], extTrack1);
+    assert.ok(desktopFiles[1].startsWith(path.join(sandboxCache, 'nsh-picked')));
+    assert.equal(fs.readFileSync(desktopFiles[1], 'utf8'), 'track-two-bytes');
     assert.equal(openFds.size, 0);
 
     // Unreadable desktop URI must throw instead of returning an unusable decodedPath.
