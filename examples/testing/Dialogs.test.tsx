@@ -35,3 +35,10 @@ test("system dialogs advance the queue after disappearing", async () => {
   await app.waitFor("Second: close");
   expect(titles).toEqual(["First", "Second"]);
 });
+
+test("system alert with input preserves its default value on confirm", async () => {
+  const app = await open("./Dialogs.tsx");
+  app.onDialog(() => "重命名");
+  await app.press("Rename dialog");
+  await app.waitFor("Rename: rename:Trip");
+});

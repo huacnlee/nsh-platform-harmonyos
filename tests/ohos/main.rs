@@ -52,6 +52,10 @@ mod editor_state;
 #[allow(dead_code)]
 mod input_intercept;
 
+#[path = "../../src/services/dialog_policy.rs"]
+#[allow(dead_code)]
+mod dialog_policy;
+
 #[path = "../../src/services/executor.rs"]
 mod executor;
 
@@ -926,6 +930,163 @@ function sliceBetween(src, from, until) {
 })().catch((err) => {
   console.error(err);
   process.exit(1);
+});
+"#,
+        );
+    }
+
+    #[test]
+    fn arkts_native_alerts_nsh_spec_contracts() {
+        run_node_script(
+            "ArkTS NativeAlerts NSH spec contracts",
+            r#"
+const fs = require('node:fs');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+const { stripTypeScriptTypes } = require('node:module');
+
+const src = fs.readFileSync(path.join(process.cwd(), 'arkts/src/main/ets/core/NativeAlerts.ets'), 'utf8');
+const sliceBetween = (from, until) => {
+  const a = src.indexOf(from);
+  const b = src.indexOf(until, a + from.length);
+  assert.ok(a >= 0 && b > a, 'Missing marker: ' + from + ' .. ' + until);
+  return src.slice(a, b);
+};
+
+// Strip ArkUI V2 decorators (`@ObservedV2`, `@Trace`) so Node executes the real AlertContent logic.
+const code = sliceBetween('interface NativeAlertButton', '@ComponentV2\nstruct MultiButtonAlert')
+  .replace(/^\s*@ObservedV2\s*$/gm, '')
+  .replace(/^\s*@Trace\s+/gm, '  ')
+  .replace(/\bexport\s+/g, '');
+
+const mod = new Function(
+  'ThemeColorMode',
+  'ButtonRole',
+  'AdvancedDialogV2Button',
+  'ColorMetrics',
+  '$r',
+  stripTypeScriptTypes(code) +
+    '\nreturn { AlertContent, resolveDefaultButtonIndex, resolveFocusButtonIndex, resolveSheetBackground };',
+)(
+  { SYSTEM: 0, LIGHT: 1, DARK: 2 },
+  { NORMAL: 0, ERROR: 1 },
+  class AdvancedDialogV2Button {
+    constructor(opts) { Object.assign(this, opts); }
+  },
+  { numeric: (v) => ({ numeric: v }) },
+  (name) => ({ resource: name }),
+);
+
+// 1. Default button picks LAST "default" action, never destructive or cancel;
+//    initial focus falls back to cancel, never destructive.
+assert.equal(
+  mod.resolveDefaultButtonIndex([
+    { style: 'cancel' },
+    { style: 'default' },
+    { style: 'default' },
+  ]),
+  2,
+);
+assert.equal(
+  mod.resolveDefaultButtonIndex([
+    { style: 'cancel' },
+    { style: 'destructive', destructive: true },
+  ]),
+  -1,
+);
+assert.equal(
+  mod.resolveFocusButtonIndex(
+    [
+      { style: 'cancel' },
+      { style: 'destructive', destructive: true },
+    ],
+    -1,
+  ),
+  0,
+);
+assert.equal(
+  mod.resolveFocusButtonIndex([{ style: 'destructive', destructive: true }], -1),
+  -1,
+);
+
+// 2. AlertContent with required empty input disables non-cancel buttons, blocks
+//    direct action invocation and Return (calling keepEditableState), then enables
+//    and submits the LAST default button once text is entered.
+let picked = [];
+let closed = 0;
+let observedText = [];
+let keptOpen = 0;
+const alert = new mod.AlertContent(
+  {
+    ui: {},
+    title: 'Rename',
+    message: '',
+    autoCancel: false,
+    sheet: false,
+    appearance: 'dark',
+    input: {
+      text: '',
+      placeholder: 'Name',
+      selectAll: true,
+      required: true,
+      onChange: (v) => observedText.push(v),
+    },
+    buttons: [
+      { value: 'Cancel', style: 'cancel', action: () => picked.push('cancel') },
+      { value: 'Draft', style: 'default', action: () => picked.push('draft') },
+      { value: 'Save', style: 'default', action: () => picked.push('save') },
+    ],
+    onDidDisappear: () => {},
+  },
+  () => { closed += 1; },
+);
+assert.equal(alert.buttons[0].enabled, true);
+assert.equal(alert.buttons[1].enabled, false);
+assert.equal(alert.buttons[2].enabled, false);
+assert.equal(alert.buttons[2].defaultFocus, false);
+
+// Direct invocation and Return while empty must do nothing and keep editor open.
+alert.buttons[2].action();
+alert.submitInput({ keepEditableState: () => { keptOpen += 1; } });
+assert.deepEqual(picked, []);
+assert.equal(closed, 0);
+assert.equal(keptOpen, 1);
+
+// Typing re-enables non-cancel buttons, forwards value to onChange, and Return chooses LAST default ("Save").
+alert.updateInput('Beach');
+assert.deepEqual(observedText, ['Beach']);
+assert.equal(alert.buttons[1].enabled, true);
+assert.equal(alert.buttons[2].enabled, true);
+assert.equal(alert.buttonStates[2].enabled, true);
+alert.submitInput({ keepEditableState: () => { keptOpen += 1; } });
+assert.deepEqual(picked, ['save']);
+assert.equal(closed, 1);
+assert.equal(keptOpen, 1);
+
+// 3. Alert without input gives defaultFocus to Cancel when only destructive + cancel exist.
+const confirmDelete = new mod.AlertContent(
+  {
+    ui: {},
+    title: 'Delete?',
+    message: 'Cannot undo',
+    autoCancel: true,
+    sheet: false,
+    buttons: [
+      { value: 'Cancel', style: 'cancel', action: () => {} },
+      { value: 'Delete', style: 'destructive', destructive: true, action: () => {} },
+    ],
+    onDidDisappear: () => {},
+  },
+  () => {},
+);
+assert.equal(confirmDelete.buttons[0].defaultFocus, true);
+assert.equal(confirmDelete.buttons[1].defaultFocus, false);
+
+// 4. ActionSheet container background respects forced appearance instead of leaking system color.
+assert.equal(mod.resolveSheetBackground({ appearance: 'dark', sheet: true }), '#ff141418');
+assert.equal(mod.resolveSheetBackground({ appearance: 'light', sheet: true }), '#fff1f3f5');
+assert.deepEqual(mod.resolveSheetBackground({ appearance: 'system', sheet: true }), {
+  resource: 'sys.color.background_secondary',
 });
 "#,
         );

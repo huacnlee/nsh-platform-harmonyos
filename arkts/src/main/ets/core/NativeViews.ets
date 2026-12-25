@@ -62,6 +62,7 @@ interface ViewParameters {
 interface MenuParameters {
   entry: ViewEntry;
   menu: ViewMenu;
+  colorMode: ThemeColorMode;
 }
 interface MenuLease {
   ui: UIContext;
@@ -186,23 +187,65 @@ class ViewModifier implements AttributeModifier<StackAttribute> {
 struct ViewMenuContent {
   entry!: ViewEntry;
   @Prop menu!: ViewMenu;
+  @Prop colorMode: ThemeColorMode = ThemeColorMode.SYSTEM;
+
   build() {
-    Menu() {
-      ForEach(
-        this.menu.items,
-        (item: NativeMenuItem) => {
-          MenuItem({ content: item.label }).onClick((): void => {
-            this.entry.action(item.name, "menu", this.menu.generation);
-          });
-        },
-        (item: NativeMenuItem): string => item.name,
-      )
-    }.padding(4);
+    WithTheme({ colorMode: this.colorMode }) {
+      if (this.menu.items.length <= 4) {
+        Row() {
+          ForEach(
+            this.menu.items,
+            (item: NativeMenuItem, index: number) => {
+              if (index > 0) {
+                Divider()
+                  .vertical(true)
+                  .height(16)
+                  .color($r("sys.color.comp_divider"))
+                  .strokeWidth("1px");
+              }
+              Row() {
+                Text(item.label)
+                  .fontSize($r("sys.float.Body_M"))
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r("sys.color.font_primary"))
+                  .maxLines(1);
+              }
+              .height(36)
+              .padding({
+                left: $r("sys.float.padding_level6"),
+                right: $r("sys.float.padding_level6"),
+              })
+              .alignItems(VerticalAlign.Center)
+              .focusable(false)
+              .onClick((): void => {
+                this.entry.action(item.name, "menu", this.menu.generation);
+              });
+            },
+            (item: NativeMenuItem): string => item.name,
+          );
+        }
+        .height(38)
+        .alignItems(VerticalAlign.Center)
+        .padding({ left: 4, right: 4 });
+      } else {
+        Menu() {
+          ForEach(
+            this.menu.items,
+            (item: NativeMenuItem) => {
+              MenuItem({ content: item.label }).onClick((): void => {
+                this.entry.action(item.name, "menu", this.menu.generation);
+              });
+            },
+            (item: NativeMenuItem): string => item.name,
+          );
+        }.padding(4);
+      }
+    };
   }
 }
 @Builder
 function menuContent(params: MenuParameters) {
-  ViewMenuContent({ entry: params.entry, menu: params.menu });
+  ViewMenuContent({ entry: params.entry, menu: params.menu, colorMode: params.colorMode });
 }
 @Builder
 function nativeView(params: ViewParameters) {
@@ -631,8 +674,9 @@ class ViewEntry {
       }
       return;
     }
+    const colorMode = this.context.colorMode ? this.context.colorMode() : ThemeColorMode.SYSTEM;
     if (previous?.generation === menu.generation) {
-      previous.content.update({ entry: this, menu: menu });
+      previous.content.update({ entry: this, menu: menu, colorMode });
       return;
     }
     if (previous) {
@@ -650,7 +694,7 @@ class ViewEntry {
     const content = new ComponentContent<MenuParameters>(
       ui,
       wrapBuilder(menuContent),
-      { entry: this, menu: menu },
+      { entry: this, menu: menu, colorMode },
       { nestingBuilderSupported: true },
     );
     const lease: MenuLease = {
@@ -664,7 +708,7 @@ class ViewEntry {
     this.menuLease = lease;
     lease.opening = ui
       .getPromptAction()
-      .openMenu(content, { id: frame.getUniqueId() }, this.menuOptions(lease));
+      .openMenu(content, { id: frame.getUniqueId() }, this.menuOptions(lease, colorMode));
     lease.opening.catch((error: Error): void => {
       lease.disappeared = true;
       console.error(`[NSH] native menu open failed: ${String(error)}`);
@@ -691,12 +735,13 @@ class ViewEntry {
     );
   }
 
-  menuOptions(lease: MenuLease): MenuOptions {
+  menuOptions(lease: MenuLease, colorMode: ThemeColorMode): MenuOptions {
     const menu = this.settings.menu;
     return {
       placement: Placement.TopLeft,
       offset: { x: menu?.x ?? 0, y: menu?.y ?? 0 },
       showInSubWindow: false,
+      backgroundBlurStyleOptions: { colorMode },
       onDisappear: (): void => {
         lease.disappeared = true;
         // Every popup retains its own generation, including during replacement.
