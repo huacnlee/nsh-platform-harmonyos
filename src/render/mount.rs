@@ -2760,8 +2760,12 @@ impl Mounter {
                 .borrow()
                 .as_ref()
                 .is_some_and(|scene| scene.is_ancestor_of_active_root(node));
+        let was_scaled = node.parent_content_scale().is_some();
         node.parent.set(None);
         *node.parent_node.borrow_mut() = std::rc::Weak::new();
+        if was_scaled && !retain {
+            Self::attribute(node.refresh_content_transform());
+        }
         self.shaders.invalidate_visibility();
         if scene_affected {
             node.invalidate_scene();
@@ -2939,6 +2943,7 @@ impl Mounter {
     fn deferred_node(item: &MountItem) -> Option<NodeId> {
         match item {
             MountItem::ViewStyle { id, .. }
+            | MountItem::FrameContent { id, .. }
             | MountItem::Frame { id, .. }
             | MountItem::Text { id, .. }
             | MountItem::ScreenConfig { id, .. }
@@ -3059,6 +3064,7 @@ impl Mounter {
         }
         // Each frame uses the most recent marker. Batch-local state also keeps
         // an unclosed scope from leaking into a later commit or deferred replay.
+        let mut frame_content = None;
         let mut nav_shader_configured = false;
         let mut batch_created_ids: Vec<NodeId> = Vec::new();
         let mut stale_values: Vec<NodeId> = Vec::new();
@@ -3264,6 +3270,9 @@ impl Mounter {
                         parent.accessibility_state.changed(parent);
                         node.parent.set(Some(parent.id));
                         *node.parent_node.borrow_mut() = Rc::downgrade(parent);
+                        if node.parent_content_scale().is_some() {
+                            Self::attribute(node.refresh_content_transform());
+                        }
                         Self::attribute(node.sync_culled_subtree(parent.in_culled_subtree.get()));
                         node.invalidate_composites();
                         if parent.scene_active()
@@ -3357,14 +3366,23 @@ impl Mounter {
                             self.delete(id, &preserved)?;
                         }
                     }
+                    MountItem::FrameContent { id, resize, size } => {
+                        frame_content = Some((id, (resize, size)));
+                    }
                     MountItem::Frame { id, frame } => {
+                        let content = frame_content
+                            .take_if(|(owner, _)| *owner == id)
+                            .map(|(_, content)| content);
                         if motion.is_created_in_batch(id) || !self.frozen(id) {
                             let mut rect: Rect = frame.into();
                             if id == nsh_core::ROOT_ID {
                                 rect.y += self.desktop.menu_bar_inset.get();
                             }
-                            self.node(id)?
-                                .animated_frame(rect, motion.frame_animation(id))?;
+                            self.node(id)?.animated_frame(
+                                rect,
+                                motion.frame_animation(id),
+                                content,
+                            )?;
                         }
                     }
                     MountItem::LayoutAnimation(animation) => motion.set_layout(animation),
@@ -3476,9 +3494,13 @@ impl Mounter {
                             self.shaders.set(self.node(id)?, layer)?;
                         }
                     }
-                    MountItem::ShaderTransition { id, duration } => {
+                    MountItem::ShaderTransition {
+                        id,
+                        duration,
+                        reverse,
+                    } => {
                         if motion.is_created_in_batch(id) || !self.frozen(id) {
-                            self.shaders.transition(id, duration);
+                            self.shaders.transition(id, duration, reverse);
                         }
                     }
                     // Core content changes invalidate enclosing shader pictures.
@@ -3759,17 +3781,20 @@ impl Mounter {
                                 focused.interaction.command_focus(&focused, false)?;
                             }
                         }
-                        Command::Focus | Command::Blur => {
+                        Command::Focus | Command::FocusInPlace | Command::Blur => {
                             if let Some(web) = self.node(id)?.web.borrow().as_ref() {
                                 web.command(command)?;
                             } else if let Some(input) = self.node(id)?.input.borrow().as_ref() {
-                                input.focus(matches!(command, Command::Focus))?;
+                                input.focus(!matches!(command, Command::Blur))?;
                             } else {
                                 let node = self.node(id)?.clone();
                                 node.interaction
-                                    .command_focus(&node, matches!(command, Command::Focus))?;
+                                    .command_focus(&node, !matches!(command, Command::Blur))?;
                             }
                         }
+                        // TextInputController cannot hit-test a point. Keep the
+                        // native caret placed by the preceding focus, as NSH allows.
+                        Command::SetSelectionAt(_) => {}
                         Command::SetSelection { start, end } => {
                             if !stale_values.contains(&id)
                                 && let Some(input) = self.node(id)?.input.borrow().as_ref()
@@ -3938,7 +3963,10 @@ impl Mounter {
                                 route.send(crate::app::runtime::Message::PerfMonitor(monitor));
                             }
                         }
-                        Command::ScrollToIndex { .. }
+                        // MediaSession is gated by Environment::media_session.
+                        Command::MediaSession(_) => {}
+                        Command::ScrollBy { .. }
+                        | Command::ScrollToIndex { .. }
                         | Command::ScrollToEnd { .. }
                         | Command::Reveal(_)
                         | Command::MeasureScrollPosition { .. }

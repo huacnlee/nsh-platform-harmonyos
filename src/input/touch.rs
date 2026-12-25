@@ -1538,7 +1538,7 @@ pub(crate) fn pointer_rects(root: &Rc<Node>) -> Result<Vec<crate::services::desk
                 nsh_core::Points(frame.width),
                 nsh_core::Points(frame.height),
             );
-            let b = clip.resolve(size).0;
+            let b = clip.bounds(size);
             let Some(mapped) = mapped_rect(world, Rect::from(b)) else {
                 return Ok(());
             };

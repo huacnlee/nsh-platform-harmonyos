@@ -1,6 +1,8 @@
 //! Maps native VSync timestamps into the animator's elapsed-time domain. The
 //! first frame anchors the domains; callback delivery latency cannot stretch
 //! subsequent animation frames. Input between frames uses the elapsed clock.
+use std::time::Duration;
+
 #[derive(Default)]
 pub(crate) struct FrameClock {
     anchor: Option<(u64, f64)>,
@@ -48,6 +50,60 @@ impl GraphClock {
     }
     pub(crate) fn release(&mut self) {
         self.holds = self.holds.saturating_sub(1);
+    }
+}
+
+/// A shader run anchors on its first display frame. Reversing keeps its
+/// current position and traverses only the remaining fraction of the run.
+#[derive(Clone, Copy)]
+pub(crate) struct ShaderRun {
+    start: Option<Duration>,
+    duration: Duration,
+    position: f32,
+    pub(crate) backwards: bool,
+}
+
+impl ShaderRun {
+    pub(crate) fn new(duration: Duration, backwards: bool) -> Self {
+        Self {
+            start: None,
+            duration,
+            position: if backwards { 1.0 } else { 0.0 },
+            backwards,
+        }
+    }
+
+    pub(crate) fn anchor(&mut self, now: Duration) {
+        self.start.get_or_insert(now);
+    }
+
+    pub(crate) fn reverse(&mut self, now: Duration, duration: Duration) {
+        self.position = self.progress(now);
+        self.start = Some(now);
+        self.duration = duration;
+        self.backwards = !self.backwards;
+    }
+
+    pub(crate) fn progress(self, now: Duration) -> f32 {
+        let delta = if self.duration.is_zero() {
+            1.0
+        } else {
+            now.saturating_sub(self.start.unwrap_or(now)).as_secs_f32()
+                / self.duration.as_secs_f32()
+        };
+        if self.backwards {
+            (self.position - delta).max(0.0)
+        } else {
+            (self.position + delta).min(1.0)
+        }
+    }
+
+    pub(crate) fn finished(self, progress: f32) -> bool {
+        if self.backwards {
+            progress <= 0.0
+        } else {
+            progress >= 1.0
+        }
     }
 }
 
@@ -113,6 +169,22 @@ impl<T> Active<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shader_reverses_at_the_displayed_fraction_without_restarting() {
+        let ms = Duration::from_millis;
+        let mut run = ShaderRun::new(ms(200), false);
+        assert_eq!(run.progress(ms(500)), 0.0);
+        run.anchor(ms(500));
+        run.reverse(ms(550), ms(200));
+        assert_eq!(run.progress(ms(550)), 0.25);
+        assert_eq!(run.progress(ms(575)), 0.125);
+        assert!(run.finished(run.progress(ms(600))));
+        run.reverse(ms(575), ms(200));
+        assert_eq!(run.progress(ms(600)), 0.25);
+        assert!(run.finished(run.progress(ms(750))));
+        assert_eq!(ShaderRun::new(ms(0), true).progress(ms(0)), 0.0);
+    }
     #[test]
     fn a_root_handoff_resumes_from_the_last_visible_animation_frame() {
         let mut clock = GraphClock::default();

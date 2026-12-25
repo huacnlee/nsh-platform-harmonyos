@@ -8,7 +8,8 @@ use anyhow::{Context, bail};
 use nsh_dev::{
     AppInfo, ClientEvent, DevServer,
     protocol::{
-        AccessibilityNode, PickTarget, SpanStyle, StepOutcome, TestStep, ViewLayout, ViewStyle,
+        AccessibilityNode, LayoutNode, PickTarget, SpanStyle, StepOutcome, TestStep, ViewLayout,
+        ViewStyle,
     },
 };
 use nsh_testing::{
@@ -428,8 +429,11 @@ impl Scene for HarmonyScene {
     fn horizontal(&self, id: nsh_core::NodeId) -> Result<bool, String> {
         self.inner.horizontal(id)
     }
-    fn texts(&self) -> Result<Vec<String>, String> {
-        self.inner.texts()
+    fn texts(&self, selector: Option<&str>) -> Result<Vec<String>, String> {
+        self.inner.texts(selector)
+    }
+    fn layout_nodes(&self) -> Result<Vec<LayoutNode>, String> {
+        self.inner.layout_nodes()
     }
     fn count(&self, selector: &str) -> Result<usize, String> {
         self.inner.count(selector)

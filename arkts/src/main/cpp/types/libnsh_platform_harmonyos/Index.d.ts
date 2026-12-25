@@ -561,8 +561,6 @@ export declare function nshMemoryPressure(sessionId: number, level: number): voi
 
 export declare function nshOpenUrlResult(sessionId: number, openId: number, opened: boolean): void
 
-export declare function nshPickFolderResult(sessionId: number, pickId: number, path?: string | undefined | null): void
-
 export declare function nshPickImagesResult(sessionId: number, pickId: number, files: Array<PickedDescriptor>): void
 
 export declare function nshRegisterSessionBinder(sdkApiVersion: number, binder: (uiContext: object) => number, alerts?: (options: object) => () => void): void

@@ -3,16 +3,11 @@
 
 use std::fmt::Write as _;
 
-use nsh_core::{BlendMode, ClipInset, Filter, ViewStyle, geometry::size, shape::Segment};
+use nsh_core::{BlendMode, ClipPath, Filter, ViewStyle, geometry::size, shape::Segment};
 
 /// Formats `clip` as an SVG path string in physical pixels for ArkUI's
-/// `NODE_CLIP_SHAPE` (`ARKUI_CLIP_TYPE_PATH`), matching [`ClipInset::outline`].
-pub(crate) fn clip_inset_svg_path(
-    clip: &ClipInset,
-    width_vp: f32,
-    height_vp: f32,
-    scale: f32,
-) -> String {
+/// `NODE_CLIP_SHAPE` (`ARKUI_CLIP_TYPE_PATH`), matching [`ClipPath::outline`].
+pub(crate) fn clip_svg_path(clip: &ClipPath, width_vp: f32, height_vp: f32, scale: f32) -> String {
     let px = |v: f32| {
         let scaled = v * scale;
         if scaled == 0.0 { 0.0 } else { scaled }
@@ -570,18 +565,38 @@ mod tests {
     }
 
     #[test]
-    fn clip_inset_svg_path_scales_to_pixels_and_closes() {
-        let clip = ClipInset::new()
+    fn polygon_clip_uses_resolved_vertices_for_ink_and_hits() {
+        use nsh_core::{Points, Style, StyleValue, geometry::point};
+        let mut style = Style::default();
+        style
+            .set(
+                "clipPath",
+                StyleValue::Str("polygon(25% 0, 100% 0, 25% calc(100% - 5px))"),
+            )
+            .unwrap();
+        let clip = style.view.clip_path().unwrap();
+        assert_eq!(
+            clip_svg_path(clip, 80.0, 40.0, 2.0),
+            "M 40 0 L 160 0 L 40 70 Z"
+        );
+        let size = size(Points(80.0), Points(40.0));
+        assert!(clip.contains(size, point(Points(25.0), Points(5.0))));
+        assert!(!clip.contains(size, point(Points(70.0), Points(30.0))));
+    }
+
+    #[test]
+    fn clip_svg_path_scales_to_pixels_and_closes() {
+        let clip = nsh_core::ClipInset::new()
             .inset(nsh_core::Points(4.0))
             .rounded(nsh_core::Points(8.0));
-        let path = clip_inset_svg_path(&clip, 100.0, 60.0, 2.0);
+        let path = clip_svg_path(&clip.into(), 100.0, 60.0, 2.0);
         assert!(path.starts_with("M "));
         assert!(path.ends_with(" Z"));
         // Left edge at 4vp * 2 = 8px, plus 8vp * 2 = 16px corner radius => M 24 8.
         assert!(path.starts_with("M 24 8 L 176 8 "));
         // Percentage inset resolves against box dimensions before pixel scaling.
-        let half = ClipInset::new().left(nsh_core::geometry::Percentage(0.5));
-        let half_path = clip_inset_svg_path(&half, 100.0, 40.0, 3.0);
+        let half = nsh_core::ClipInset::new().left(nsh_core::geometry::Percentage(0.5));
+        let half_path = clip_svg_path(&half.into(), 100.0, 40.0, 3.0);
         assert!(half_path.starts_with("M 150 0 L 300 0 "));
     }
 }

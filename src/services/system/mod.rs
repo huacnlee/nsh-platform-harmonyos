@@ -14,8 +14,8 @@ use nsh_core::{Command, EventKind, EventPayload, PayloadValue};
 
 #[allow(unused_imports)]
 pub(crate) use self::core::{
-    Picked, PickedHandle, format_ohos_open_filters, format_ohos_save_choices,
-    parse_file_request_paths, validate_existing_file_request_path,
+    PickedHandle, format_ohos_open_filters, format_ohos_save_choices, parse_file_request_paths,
+    validate_existing_file_request_path,
 };
 use self::core::{Request, insert_request};
 use crate::app::{
@@ -238,7 +238,6 @@ impl System {
             F::OpenDialog(dialog) => {
                 let mode = match dialog.kind {
                     nsh_core::file_dialog::OpenDialogKind::Folders => "folders",
-                    nsh_core::file_dialog::OpenDialogKind::FilesAndFolders => "both",
                     _ => "files",
                 };
                 let filters = format_ohos_open_filters(&dialog.filters);
@@ -635,7 +634,7 @@ impl PickedDescriptor {
 }
 
 pub(crate) fn read_picked(
-    picked: Picked,
+    picked: Vec<PickedHandle>,
     request: &nsh_core::picker::Pick,
 ) -> Vec<nsh_core::picker::PickedFile> {
     core::read_picked_with(picked, request, crate::extensions::prepare_image_owned)

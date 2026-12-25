@@ -317,24 +317,8 @@ pub(crate) fn retain_picked_fd(fd: i32, name: String) -> std::io::Result<PickedH
 }
 
 #[cfg(unix)]
-pub(crate) enum Picked {
-    Files(Vec<PickedHandle>),
-    Folder(Option<std::path::PathBuf>),
-}
-
-#[cfg(unix)]
-impl Picked {
-    pub(crate) fn is_empty(&self) -> bool {
-        match self {
-            Self::Files(handles) => handles.is_empty(),
-            Self::Folder(path) => path.is_none(),
-        }
-    }
-}
-
-#[cfg(unix)]
 pub(crate) fn read_picked_with(
-    picked: Picked,
+    handles: Vec<PickedHandle>,
     request: &nsh_core::picker::Pick,
     prepare: impl Fn(
         Vec<u8>,
@@ -343,13 +327,9 @@ pub(crate) fn read_picked_with(
     ) -> Option<nsh_core::picker::PickedFile>,
 ) -> Vec<nsh_core::picker::PickedFile> {
     use nsh_core::picker::Pick;
-    match (picked, request) {
-        (Picked::Files(handles), Pick::Images(r)) => read_picked_images_with(handles, r, prepare),
-        (Picked::Files(handles), Pick::Files(r)) if !r.folder => read_picked_files(handles, r),
-        (Picked::Folder(Some(path)), Pick::Files(r)) if r.folder && path.is_absolute() => {
-            nsh_core::picker::read_picked_files(&[path], r)
-        }
-        _ => Vec::new(),
+    match request {
+        Pick::Images(r) => read_picked_images_with(handles, r, prepare),
+        Pick::Files(r) => read_picked_files(handles, r),
     }
 }
 
@@ -493,36 +473,9 @@ mod tests {
         handles: Vec<PickedHandle>,
         request: &nsh_core::picker::Pick,
     ) -> Vec<nsh_core::picker::PickedFile> {
-        read_picked_with(Picked::Files(handles), request, |bytes, name, _| {
+        read_picked_with(handles, request, |bytes, name, _| {
             Some(nsh_core::picker::PickedFile::new(name, "", bytes.into()))
         })
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn picked_folder_uses_relative_paths_and_respects_request_limits() {
-        use nsh_core::picker::{FilePickRequest, Pick, PickedStatus};
-        let dir = std::env::temp_dir().join(format!("nsh-picked-folder-{}", std::process::id()));
-        let root = dir.join("project");
-        std::fs::create_dir_all(root.join("sub")).unwrap();
-        std::fs::write(root.join("sub/a.txt"), b"text").unwrap();
-        std::fs::write(root.join("sub/b.txt"), b"large").unwrap();
-        let read = |path, request| {
-            read_picked_with(
-                Picked::Folder(path),
-                &Pick::Files(request),
-                |_, _, _| unreachable!(),
-            )
-        };
-        let request = FilePickRequest::folder(1).max_size(3);
-        let files = read(Some(root.clone()), request.clone());
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].relative_path, "project/sub/a.txt");
-        assert_eq!(files[0].status, PickedStatus::TooLarge);
-        assert!(read(Some(root), FilePickRequest::default()).is_empty());
-        assert!(Picked::Folder(None).is_empty());
-        assert!(read(None, request).is_empty());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

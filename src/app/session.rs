@@ -239,7 +239,7 @@ enum Operation {
         route: Weak<Dispatcher>,
         id: u32,
         request: nsh_core::picker::Pick,
-        files: crate::services::system::Picked,
+        files: Vec<crate::services::system::PickedHandle>,
     },
     Stop,
 }
@@ -1518,11 +1518,6 @@ impl Services {
                 limit: Some(r.limit),
                 ..Default::default()
             },
-            nsh_core::picker::Pick::Files(r) if r.folder => HostCommand {
-                kind: "pick-folder".into(),
-                open_id: Some(pick_id),
-                ..Default::default()
-            },
             nsh_core::picker::Pick::Files(r) => {
                 let filters = crate::services::system::format_ohos_open_filters(&r.filters);
                 HostCommand {
@@ -1554,7 +1549,11 @@ impl Services {
         Ok(())
     }
 
-    pub(crate) fn complete_pick(&self, pick_id: u32, files: crate::services::system::Picked) {
+    pub(crate) fn complete_pick(
+        &self,
+        pick_id: u32,
+        files: Vec<crate::services::system::PickedHandle>,
+    ) {
         if self.check().is_err() {
             return;
         }

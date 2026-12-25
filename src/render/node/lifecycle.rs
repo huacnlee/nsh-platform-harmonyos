@@ -77,10 +77,12 @@ impl Node {
             interaction: Interaction::default(),
             style: RefCell::new(Box::default()),
             animated_opacity: Cell::new(None),
+            applied_clip_path: RefCell::default(),
             applied: Cell::new(AppliedStyle {
                 visual_ptr,
                 ..AppliedStyle::default()
             }),
+            frame_content: Cell::new(None),
             styled: Cell::new(false),
             live: RefCell::default(),
             leaving: Cell::new(false),

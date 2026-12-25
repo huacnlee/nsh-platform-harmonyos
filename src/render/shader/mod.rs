@@ -231,8 +231,8 @@ impl Shaders {
     pub(crate) fn root(&self, root: &Rc<Node>) {
         self.effects.root(root);
     }
-    pub(crate) fn transition(&self, id: NodeId, duration: Duration) {
-        self.effects.transition(id, duration);
+    pub(crate) fn transition(&self, id: NodeId, duration: Duration, reverse: bool) {
+        self.effects.transition(id, duration, reverse);
     }
     pub(crate) fn begin_navigation(
         &self,

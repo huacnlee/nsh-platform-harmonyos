@@ -240,7 +240,7 @@ pub(crate) fn response_region_percent(
     frame_width: f32,
     frame_height: f32,
     slop: nsh_core::EdgeInsets,
-    clip_path: Option<nsh_core::ClipInset>,
+    clip_path: Option<&nsh_core::ClipPath>,
 ) -> Option<[f32; 4]> {
     let has_area = frame_width > 0.0 && frame_height > 0.0;
     if !has_area {
@@ -254,7 +254,7 @@ pub(crate) fn response_region_percent(
     let mut x1 = frame_width + slop.right.0;
     let mut y1 = frame_height + slop.bottom.0;
     if let Some(clip) = clip_path {
-        let (rect, _) = clip.resolve(nsh_core::geometry::size(
+        let rect = clip.bounds(nsh_core::geometry::size(
             nsh_core::Points(frame_width),
             nsh_core::Points(frame_height),
         ));
@@ -606,7 +606,8 @@ mod tests {
         assert!((slop_region[3] - 140.0).abs() < 1e-3);
         let right_only = ClipInset::new().left(Percentage(0.65));
         let region =
-            response_region_percent(260.0, 68.0, EdgeInsets::default(), Some(right_only)).unwrap();
+            response_region_percent(260.0, 68.0, EdgeInsets::default(), Some(&right_only.into()))
+                .unwrap();
         assert!((region[0] - 169.0).abs() < 1e-3);
         assert!((region[1] - 0.0).abs() < 1e-3);
         assert!((region[2] - 35.0).abs() < 1e-3);
@@ -618,16 +619,22 @@ mod tests {
             .bottom(Points(24.0))
             .left(Points(40.0));
         assert_eq!(
-            response_region_percent(200.0, 100.0, EdgeInsets::all(Points(12.0)), Some(inset_box)),
+            response_region_percent(
+                200.0,
+                100.0,
+                EdgeInsets::all(Points(12.0)),
+                Some(&inset_box.into())
+            ),
             Some([40.0, 24.0, 60.0, 52.0])
         );
 
         let collapsed = ClipInset::new().left(Percentage(1.0));
         let empty =
-            response_region_percent(200.0, 100.0, EdgeInsets::default(), Some(collapsed)).unwrap();
+            response_region_percent(200.0, 100.0, EdgeInsets::default(), Some(&collapsed.into()))
+                .unwrap();
         assert_eq!(empty[2], 0.0);
         assert_eq!(
-            response_region_percent(0.0, 0.0, EdgeInsets::default(), Some(inset_box)),
+            response_region_percent(0.0, 0.0, EdgeInsets::default(), Some(&inset_box.into())),
             Some([0.0, 0.0, 0.0, 0.0])
         );
     }

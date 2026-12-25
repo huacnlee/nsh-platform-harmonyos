@@ -1,7 +1,7 @@
 //! Worker-owned native paint planes, ordered backdrop roots and group effects.
 use std::sync::Arc;
 
-use nsh_core::{BlendMode, ClipInset, Matrix as Transform, ViewStyle, shape::Segment};
+use nsh_core::{BlendMode, ClipPath, Matrix as Transform, ViewStyle, shape::Segment};
 use ohos_drawing_binding::{Bitmap, BitmapFormat, Brush, Canvas, ClipOperation, Matrix, Path};
 
 use crate::render::{
@@ -137,7 +137,7 @@ impl<S: Sources> Renderer<'_, S> {
         destination.save();
         destination.concat(&pixel_matrix(node.transform, self.scale));
         if let Some(clip_path) = node.style.clip_path() {
-            let path = clip_inset_drawing_path(clip_path, node.size.into(), self.scale);
+            let path = clip_drawing_path(clip_path, node.size.into(), self.scale);
             destination.clip_path(&path, ClipOperation::Intersect, true);
         }
         let effects = node.style.effects.as_ref();
@@ -379,12 +379,11 @@ fn pixel_matrix(matrix: Transform, scale: f32) -> Matrix {
     ])
 }
 
-fn clip_inset_drawing_path(
-    clip: &ClipInset,
-    size: nsh_core::Size<nsh_core::Points>,
-    scale: f32,
-) -> Path {
+fn clip_drawing_path(clip: &ClipPath, size: nsh_core::Size<nsh_core::Points>, scale: f32) -> Path {
     let mut path = Path::new();
+    if clip.fill_rule() == nsh_core::canvas::FillRule::EvenOdd {
+        path.set_fill_type(ohos_drawing_binding::PathFillType::EvenOdd);
+    }
     clip.outline(size, &mut |segment| match segment {
         Segment::Move(p) => path.move_to(p.x.0 * scale, p.y.0 * scale),
         Segment::Line(p) => path.line_to(p.x.0 * scale, p.y.0 * scale),

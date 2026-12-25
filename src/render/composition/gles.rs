@@ -17,6 +17,7 @@ use super::{
     geometry::{Coverage, normalized_render_scale, target_size},
     readback::{RgbaFrame, TextureContext, Window},
 };
+use crate::render::frame_clock::ShaderRun;
 
 pub(super) type Picture = (glow::Texture, u32, u32);
 type Result<T> = std::result::Result<T, Error>;
@@ -722,7 +723,7 @@ struct Effect {
     clock: Option<Duration>,
     elapsed: Duration,
     dirty: bool,
-    transition: Option<(Option<Duration>, Duration, bool)>,
+    transition: Option<ShaderRun>,
     pending: Option<(Duration, bool)>,
     navigation: bool,
     reverse_inputs: bool,
@@ -789,8 +790,8 @@ impl Effects {
         self.time = self.time.max(time);
         for view in &mut self.views {
             view.clock.get_or_insert(self.time);
-            if let Some((start, _, _)) = &mut view.transition {
-                start.get_or_insert(self.time);
+            if let Some(run) = &mut view.transition {
+                run.anchor(self.time);
             }
         }
     }
@@ -917,8 +918,27 @@ impl Effects {
             view.dirty = true;
         }
     }
-    pub(super) fn transition(&mut self, id: NodeId, duration: Duration) -> Result<()> {
+    pub(super) fn transition(
+        &mut self,
+        id: NodeId,
+        duration: Duration,
+        reverse: bool,
+    ) -> Result<()> {
         if let Some(view) = self.views.iter_mut().find(|v| v.id == id) {
+            if reverse && !view.navigation {
+                // No frame reached the display between the two requests.
+                if view.pending.take().is_some() {
+                    view.from = None;
+                    view.transition = None;
+                    view.dirty = true;
+                    return Ok(());
+                }
+                if let Some(run) = &mut view.transition {
+                    run.reverse(self.time, duration);
+                    view.dirty = true;
+                    return Ok(());
+                }
+            }
             let source = if view.transition.is_some() {
                 view.output.as_ref()
             } else {
@@ -1066,44 +1086,22 @@ impl Effects {
                 // The first usable input may arrive on a texture notification.
                 // Draw its initial state now and anchor it on the next display
                 // frame instead of starting from a stale pre-idle timestamp.
-                view.transition = Some((None, duration, backwards));
+                view.transition = Some(ShaderRun::new(duration, backwards));
             }
             let progress = view
                 .transition
-                .map_or(view.progress, |(start, duration, backwards)| {
-                    let p = if duration.is_zero() {
-                        1.0
-                    } else {
-                        (start
-                            .map_or(Duration::ZERO, |start| now.saturating_sub(start))
-                            .as_secs_f32()
-                            / duration.as_secs_f32())
-                        .clamp(0.0, 1.0)
-                    };
-                    if backwards { 1.0 - p } else { p }
-                });
+                .map_or(view.progress, |run| run.progress(now));
+            let finished = view.transition.is_some_and(|run| run.finished(progress));
+            // When the value goes back, the live children already show the
+            // original content. Keep sampling the last forward input as "to".
+            let reversing = !view.navigation && view.transition.is_some_and(|run| run.backwards);
             let transitioning = view.transition.is_some();
             let replaces = matches!(
                 view.layer.role,
                 ShaderRole::Fill | ShaderRole::Effect | ShaderRole::Screen
             ) || transitioning
                 || view.navigation;
-            if changed
-                && !view.navigation
-                && matches!(
-                    view.layer.role,
-                    ShaderRole::Transition | ShaderRole::ScreenTransition
-                )
-            {
-                if view
-                    .input
-                    .as_ref()
-                    .is_none_or(|target| (target.width, target.height) != layer_size)
-                {
-                    view.input = Some(Target::new(&self.gpu, layer_size.0, layer_size.1)?);
-                }
-                view.input.as_ref().unwrap().blit(current)?;
-            }
+            let remember_input = if reversing { finished } else { changed };
             if replaces
                 && (changed
                     || view.dirty
@@ -1149,6 +1147,11 @@ impl Effects {
                 let in_transition = transitioning || view.navigation;
                 let (from_pic, to_pic) = if !in_transition {
                     (None, None)
+                } else if reversing {
+                    (
+                        view.from.as_ref().map(Target::picture),
+                        Some(view.input.as_ref().map_or(current, Target::picture)),
+                    )
                 } else if view.reverse_inputs {
                     (Some(current), view.from.as_ref().map(Target::picture))
                 } else {
@@ -1179,15 +1182,28 @@ impl Effects {
                 }
                 changed = true;
             }
+            if remember_input
+                && !view.navigation
+                && matches!(
+                    view.layer.role,
+                    ShaderRole::Transition | ShaderRole::ScreenTransition
+                )
+            {
+                if view
+                    .input
+                    .as_ref()
+                    .is_none_or(|target| (target.width, target.height) != layer_size)
+                {
+                    view.input = Some(Target::new(&self.gpu, layer_size.0, layer_size.1)?);
+                }
+                view.input.as_ref().unwrap().blit(current)?;
+            }
             if replaces && let Some(output) = &view.output {
                 picture = output.picture();
                 current_coverage = layer_coverage;
                 shown = Some(index);
             }
-            if view.transition.is_some_and(|(start, duration, _)| {
-                duration.is_zero()
-                    || start.is_some_and(|start| now.saturating_sub(start) >= duration)
-            }) {
+            if finished {
                 view.progress = progress;
                 view.transition = None;
                 if !view.navigation {

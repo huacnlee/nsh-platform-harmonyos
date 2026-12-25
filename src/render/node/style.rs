@@ -46,7 +46,8 @@ impl Node {
         self.applied.get().border_radius
     }
     pub(crate) fn clips_children(&self) -> bool {
-        self.style.borrow().overflow_hidden
+        self.frame_content.get().is_some()
+            || self.style.borrow().overflow_hidden
             || matches!(
                 self.kind,
                 ViewKind::Scroll | ViewKind::Image | ViewKind::Stack | ViewKind::Input
@@ -184,6 +185,9 @@ impl Node {
                 self.animator.track(self);
             }
         }
+        if self.frame_content.get().is_some() {
+            self.sync_frame_content()?;
+        }
         let (paint_dirty, had_effects, hidden_changed) = {
             let prev = self.style.borrow();
             let dirty = prev.effects != target.effects
@@ -255,7 +259,7 @@ impl Node {
         let mut applied = self.applied.get();
         if applied.visual_ptr != ptr {
             applied.visual_ptr = ptr;
-            applied.clip_path = None;
+            self.applied_clip_path.take();
             applied.visibility = 0;
             applied.transform = None;
             applied.transform_center = [f32::NAN; 3];
@@ -755,7 +759,7 @@ impl Node {
                 self.invalidate_paint()?;
             }
         }
-        let next_clip_path = self.style.borrow().clip_path().copied().map(|clip_path| {
+        let next_clip_path = self.style.borrow().clip_path().cloned().map(|clip_path| {
             let frame = self.frame.get();
             (
                 frame.width.max(0.0),
@@ -764,11 +768,10 @@ impl Node {
                 clip_path,
             )
         });
-        if applied.clip_path != next_clip_path {
+        if *self.applied_clip_path.borrow() != next_clip_path {
             let native = visual.borrow();
             if let Some((width, height, scale, ref clip_path)) = next_clip_path {
-                let svg =
-                    crate::render::effects::clip_inset_svg_path(clip_path, width, height, scale);
+                let svg = crate::render::effects::clip_svg_path(clip_path, width, height, scale);
                 native.set_clip_shape(ArkUINodeAttributeItem::Composite(
                     ArkUINodeCompositeAttributeItem::new()
                         .with_number_values(vec![
@@ -782,8 +785,7 @@ impl Node {
                 native.reset_attribute(Attribute::ClipShape)?;
             }
             drop(native);
-            applied.clip_path = next_clip_path;
-            self.applied.set(applied);
+            self.applied_clip_path.replace(next_clip_path);
             self.interaction.hit_region(self)?;
             self.interaction.sync_clip_intercept(self)?;
         }

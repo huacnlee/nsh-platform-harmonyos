@@ -635,7 +635,7 @@ impl WebView {
                 script: None,
                 ..Default::default()
             },
-            Command::Focus => WebCommand {
+            Command::Focus | Command::FocusInPlace => WebCommand {
                 target_id,
                 kind: "focus".into(),
                 script: None,

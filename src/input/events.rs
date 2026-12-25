@@ -141,17 +141,17 @@ impl Interaction {
     pub(crate) fn hit_region(&self, owner: &Node) -> Result<()> {
         let frame = owner.frame.get();
         let slop = self.props.borrow().hit_slop;
-        let clip_path = owner.style.borrow().clip_path().copied();
+        let clip_path = owner.style.borrow().clip_path().cloned();
         let region = crate::input::intercept::response_region_percent(
             frame.width,
             frame.height,
             slop,
-            clip_path,
+            clip_path.as_ref(),
         );
         // ArkUI visits the children of an unclipped node even outside its own
         // response region. Extending the parent to their bounding box lets a
         // decorative sibling intercept clicks in empty space between children.
-        // Conversely, shrinking `ResponseRegion` to `clipPath`'s resolved inset
+        // Conversely, shrinking `ResponseRegion` to `clipPath`'s bounding
         // rect lets touch, click, hover, and wheel events pass through clipped
         // margins directly to underlying siblings.
         if let Some(region) = region {
