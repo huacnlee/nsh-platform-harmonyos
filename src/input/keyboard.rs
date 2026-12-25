@@ -348,28 +348,44 @@ impl KeyboardWindow {
             held.sync_modifiers(code, modifiers);
         }
         let held_before = held.keys.iter().any(|(old, _)| *old == code);
-        let modifiers = held.modifiers();
-        // Use the modifiers from this event. A shortcut such as Ctrl+C
-        // leaves focus-visible as the previous pointer or key decided.
-        if action == 1
-            && !modifiers.holds_shortcut()
-            && !matches!(
-                code,
-                N::ShiftLeft
-                    | N::ShiftRight
-                    | N::CtrlLeft
-                    | N::CtrlRight
-                    | N::AltLeft
-                    | N::AltRight
-                    | N::MetaLeft
-                    | N::MetaRight
-            )
-        {
+        let mapped_key = key(code);
+        let mut modifiers = held.modifiers();
+        if action == 1 {
+            modifiers.alt_graph = input
+                .explicit_modifiers
+                .is_some_and(|explicit| explicit.alt_graph)
+                || crate::input::intercept::resolve_alt_graph(
+                    mapped_key,
+                    input.unicode,
+                    (!input.key_text.is_empty()).then_some(input.key_text),
+                    modifiers,
+                    held.has_key(N::AltRight),
+                );
+        }
+        let is_modifier_key = matches!(
+            code,
+            N::ShiftLeft
+                | N::ShiftRight
+                | N::CtrlLeft
+                | N::CtrlRight
+                | N::AltLeft
+                | N::AltRight
+                | N::MetaLeft
+                | N::MetaRight
+        );
+        // Use the synced modifiers from this event. A shortcut such as Ctrl+C
+        // preserves the previous focus modality, while AltGr text entry
+        // (`modifiers.alt_graph`) switches to keyboard modality.
+        if crate::input::intercept::switches_to_keyboard_modality(
+            action,
+            is_modifier_key,
+            modifiers,
+        ) {
             owner
                 .control
                 .set_input_modality(nsh_core::platform::InputModality::Keyboard);
         }
-        let stroke = key(code).map(|key| Keystroke { key, modifiers });
+        let stroke = mapped_key.map(|key| Keystroke { key, modifiers });
         let repeat = action == 1 && held_before;
         let kind = if action == 1 {
             nsh_core::EventKind::KeyDown
@@ -1414,6 +1430,9 @@ impl Held {
         self.keys
             .iter()
             .any(|(code, _)| *code == left || *code == right)
+    }
+    fn has_key(&self, target: N) -> bool {
+        self.keys.iter().any(|(code, _)| *code == target)
     }
 }
 fn logical_key(

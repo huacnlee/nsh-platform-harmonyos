@@ -157,6 +157,76 @@ fn shift_us_ascii_symbol(ch: char) -> char {
     }
 }
 
+fn reported_printable_char(unicode: u32, key_text: Option<&str>) -> Option<char> {
+    if unicode != 0
+        && let Some(ch) = char::from_u32(unicode)
+        && !ch.is_control()
+    {
+        return Some(ch);
+    }
+    if let Some(text) = key_text
+        && !text.is_empty()
+        && !text.starts_with("KEYCODE_")
+        && !text.chars().any(char::is_control)
+    {
+        let mut chars = text.chars();
+        if let Some(ch) = chars.next()
+            && chars.next().is_none()
+        {
+            return Some(ch);
+        }
+    }
+    None
+}
+
+/// Returns whether a key press produced a character from the keyboard layout's
+/// AltGr (level-3) layer rather than invoking a shortcut chord.
+///
+/// HarmonyOS maps both Alt keys into `alt`, and PC keyboard layouts may report
+/// AltGr as either Right Alt (`AltRight`) or `Ctrl+Alt`. To remain
+/// layout-aware (so Right Alt shortcuts on layouts without an AltGr mapping on
+/// that key still count as shortcuts), AltGr is set only when `cmd` is not
+/// held, either Right Alt or `Ctrl+Alt` is active, the key is not a named
+/// navigation/function key, and the OS reports a printable non-control
+/// character that differs from the key's own unmodified (or Shift-level)
+/// character.
+pub(crate) fn resolve_alt_graph(
+    mapped: Option<nsh_core::keymap::Key>,
+    unicode: u32,
+    key_text: Option<&str>,
+    modifiers: nsh_core::keymap::Modifiers,
+    alt_right: bool,
+) -> bool {
+    if modifiers.cmd || !(alt_right || (modifiers.ctrl && modifiers.alt)) {
+        return false;
+    }
+    let base = match mapped {
+        Some(nsh_core::keymap::Key::Char(ch)) => Some(ch),
+        None => None,
+        Some(_) => return false,
+    };
+    let Some(ch) = reported_printable_char(unicode, key_text) else {
+        return false;
+    };
+    match base {
+        Some(own) if own.is_ascii_alphabetic() => !ch.eq_ignore_ascii_case(&own),
+        Some(own) => ch != own && !(modifiers.shift && ch == shift_us_ascii_symbol(own)),
+        None => true,
+    }
+}
+
+/// Returns whether a key event switches focus modality to keyboard.
+///
+/// Modifier-only presses and shortcut chords (`Modifiers::holds_shortcut()`,
+/// which excludes AltGr text entry) preserve the current focus modality.
+pub(crate) fn switches_to_keyboard_modality(
+    action: i32,
+    is_modifier_key: bool,
+    modifiers: nsh_core::keymap::Modifiers,
+) -> bool {
+    action == 1 && !is_modifier_key && !modifiers.holds_shortcut()
+}
+
 fn printable_key_text(
     key: Option<nsh_core::keymap::Key>,
     unicode: u32,
@@ -165,7 +235,7 @@ fn printable_key_text(
     key_text: Option<&str>,
     allow_space: bool,
 ) -> Option<String> {
-    if modifiers.ctrl || modifiers.alt || modifiers.cmd {
+    if modifiers.cmd || modifiers.holds_shortcut() {
         return None;
     }
     match key {
@@ -379,6 +449,37 @@ mod tests {
             )
             .as_deref(),
             Some("A")
+        );
+        assert_eq!(
+            typing_text(
+                Some(Key::Char('q')),
+                '@' as u32,
+                Modifiers {
+                    alt: true,
+                    alt_graph: true,
+                    ..Modifiers::default()
+                },
+                Some(false),
+                Some("KEYCODE_Q")
+            )
+            .as_deref(),
+            Some("@")
+        );
+        assert_eq!(
+            typing_text(
+                Some(Key::Char('q')),
+                '@' as u32,
+                Modifiers {
+                    ctrl: true,
+                    alt: true,
+                    alt_graph: true,
+                    ..Modifiers::default()
+                },
+                Some(false),
+                Some("KEYCODE_Q")
+            )
+            .as_deref(),
+            Some("@")
         );
         assert_eq!(
             typing_text(
@@ -845,5 +946,194 @@ mod tests {
         assert!(!same_mouse_press_time(0, 100_000_000));
         assert!(!same_mouse_press_time(100_000_000, 0));
         assert!(!same_mouse_press_time(0, 0));
+    }
+
+    #[test]
+    fn alt_graph_distinguishes_level3_typing_from_shortcuts() {
+        use super::{resolve_alt_graph, switches_to_keyboard_modality, text_input_for_key};
+        use nsh_core::keymap::{Key, Modifiers};
+
+        let right_alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let ctrl_alt = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+        let ctrl_only = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+
+        // German AltGr+Q -> '@' via Right Alt or Ctrl+Alt switches modality to keyboard.
+        assert!(resolve_alt_graph(
+            Some(Key::Char('q')),
+            '@' as u32,
+            Some("KEYCODE_Q"),
+            right_alt,
+            true
+        ));
+        assert!(resolve_alt_graph(
+            Some(Key::Char('q')),
+            0,
+            Some("@"),
+            right_alt,
+            true
+        ));
+        assert!(resolve_alt_graph(
+            Some(Key::Char('q')),
+            '@' as u32,
+            Some("KEYCODE_Q"),
+            ctrl_alt,
+            false
+        ));
+        // German AltGr+E -> '€', AltGr+7 -> '{', AltGr+Minus -> '\\', ISO key -> '|'.
+        assert!(resolve_alt_graph(
+            Some(Key::Char('e')),
+            '€' as u32,
+            None,
+            right_alt,
+            true
+        ));
+        assert!(resolve_alt_graph(
+            Some(Key::Char('7')),
+            '{' as u32,
+            None,
+            right_alt,
+            true
+        ));
+        assert!(resolve_alt_graph(
+            Some(Key::Char('-')),
+            '\\' as u32,
+            None,
+            right_alt,
+            true
+        ));
+        assert!(resolve_alt_graph(None, '|' as u32, None, right_alt, true));
+
+        let altgr_mods = Modifiers {
+            alt: true,
+            alt_graph: true,
+            ..Default::default()
+        };
+        assert!(!altgr_mods.holds_shortcut());
+        assert!(switches_to_keyboard_modality(1, false, altgr_mods));
+        assert_eq!(
+            text_input_for_key(
+                Some(Key::Char('q')),
+                '@' as u32,
+                altgr_mods,
+                Some(false),
+                Some("KEYCODE_Q")
+            )
+            .as_deref(),
+            Some("@")
+        );
+
+        // Right Alt shortcuts on US layout (same letter or no printable output) stay shortcuts.
+        assert!(!resolve_alt_graph(
+            Some(Key::Char('k')),
+            'K' as u32,
+            Some("KEYCODE_K"),
+            right_alt,
+            true
+        ));
+        assert!(!resolve_alt_graph(
+            Some(Key::Char('k')),
+            0,
+            Some("K"),
+            right_alt,
+            true
+        ));
+        assert!(!resolve_alt_graph(
+            Some(Key::Char('k')),
+            0,
+            Some("KEYCODE_K"),
+            right_alt,
+            true
+        ));
+        assert!(!resolve_alt_graph(
+            Some(Key::Left),
+            0,
+            Some("KEYCODE_DPAD_LEFT"),
+            right_alt,
+            true
+        ));
+        // US Shift+RightAlt+2 ('@' is the US shifted symbol of '2') stays a shortcut.
+        assert!(!resolve_alt_graph(
+            Some(Key::Char('2')),
+            '@' as u32,
+            None,
+            Modifiers {
+                alt: true,
+                shift: true,
+                ..Default::default()
+            },
+            true
+        ));
+        // German AltGr+2 -> '²' (unshifted) is AltGr.
+        assert!(resolve_alt_graph(
+            Some(Key::Char('2')),
+            '²' as u32,
+            None,
+            right_alt,
+            true
+        ));
+
+        // Left Alt alone, Ctrl alone, or Meta chords are never AltGr.
+        assert!(!resolve_alt_graph(
+            Some(Key::Char('q')),
+            '@' as u32,
+            None,
+            right_alt,
+            false
+        ));
+        assert!(!resolve_alt_graph(
+            Some(Key::Char('c')),
+            0x03,
+            Some("KEYCODE_C"),
+            ctrl_only,
+            false
+        ));
+        assert!(!resolve_alt_graph(
+            Some(Key::Char('q')),
+            '@' as u32,
+            None,
+            Modifiers {
+                alt: true,
+                cmd: true,
+                ..Default::default()
+            },
+            true
+        ));
+
+        // Genuine shortcuts preserve pointer modality; plain keys and Shift+arrows switch.
+        assert!(!switches_to_keyboard_modality(1, false, ctrl_only));
+        assert!(!switches_to_keyboard_modality(1, false, right_alt));
+        assert!(!switches_to_keyboard_modality(
+            1,
+            true,
+            Modifiers::default()
+        ));
+        assert!(!switches_to_keyboard_modality(
+            2,
+            false,
+            Modifiers::default()
+        ));
+        assert!(switches_to_keyboard_modality(
+            1,
+            false,
+            Modifiers::default()
+        ));
+        assert!(switches_to_keyboard_modality(
+            1,
+            false,
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            }
+        ));
     }
 }

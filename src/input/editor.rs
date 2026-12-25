@@ -566,6 +566,9 @@ impl Input {
                     || event.text == "Enter"
                     || event.text.chars().count() == 1 =>
             {
+                owner
+                    .control
+                    .set_input_modality(nsh_core::platform::InputModality::Keyboard);
                 self.key(&owner, &event.text)
             }
             "delete-to-doc-start" => {
