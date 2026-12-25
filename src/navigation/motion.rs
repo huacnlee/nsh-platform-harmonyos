@@ -2,6 +2,28 @@
 
 use std::cell::Cell;
 
+pub(crate) fn screen_motion(
+    animation: nsh_core::ScreenAnimation,
+    desktop: bool,
+    reduce_motion: bool,
+) -> Option<(std::time::Duration, bool)> {
+    if desktop {
+        return nsh_core::navigation::screen_motion(animation, reduce_motion);
+    }
+    match animation {
+        nsh_core::ScreenAnimation::None => None,
+        nsh_core::ScreenAnimation::Fade | nsh_core::ScreenAnimation::Shared => {
+            Some((nsh_core::navigation::FADE, true))
+        }
+        nsh_core::ScreenAnimation::Default | nsh_core::ScreenAnimation::Slide if reduce_motion => {
+            Some((nsh_core::navigation::FADE, true))
+        }
+        nsh_core::ScreenAnimation::Default | nsh_core::ScreenAnimation::Slide => {
+            Some((nsh_core::navigation::SLIDE, false))
+        }
+    }
+}
+
 pub(crate) struct Motion {
     start: Cell<Option<f64>>,
     duration: f64,
@@ -112,6 +134,42 @@ mod tests {
         let middle = cancel.step(160.0);
         assert!(middle.0 > 0.0 && middle.0 < 0.4 && !middle.1);
         assert_eq!(cancel.step(220.0), (0.0, true, 0.0));
+    }
+    #[test]
+    fn screen_motion_matches_desktop_and_mobile_defaults() {
+        use nsh_core::{
+            ScreenAnimation,
+            navigation::{FADE, SLIDE},
+        };
+        assert_eq!(screen_motion(ScreenAnimation::Default, true, false), None);
+        assert_eq!(screen_motion(ScreenAnimation::Default, true, true), None);
+        assert_eq!(
+            screen_motion(ScreenAnimation::Default, false, false),
+            Some((SLIDE, false))
+        );
+        assert_eq!(
+            screen_motion(ScreenAnimation::Default, false, true),
+            Some((FADE, true))
+        );
+        for desktop in [false, true] {
+            assert_eq!(screen_motion(ScreenAnimation::None, desktop, false), None);
+            assert_eq!(
+                screen_motion(ScreenAnimation::Fade, desktop, false),
+                Some((FADE, true))
+            );
+            assert_eq!(
+                screen_motion(ScreenAnimation::Shared, desktop, false),
+                Some((FADE, true))
+            );
+            assert_eq!(
+                screen_motion(ScreenAnimation::Slide, desktop, false),
+                Some((SLIDE, false))
+            );
+            assert_eq!(
+                screen_motion(ScreenAnimation::Slide, desktop, true),
+                Some((FADE, true))
+            );
+        }
     }
     #[test]
     fn fade_and_reduced_motion_use_core_durations() {
