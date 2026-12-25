@@ -953,6 +953,8 @@ pub(crate) enum WireCommand {
         backdrop: Option<&'static str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         shadow: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        capture: Option<bool>,
     },
     #[serde(rename_all = "camelCase")]
     CloseSubWindow {
@@ -1004,6 +1006,8 @@ pub(crate) enum WireCommand {
         backdrop: Option<&'static str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         shadow: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        capture: Option<bool>,
     },
     #[serde(rename_all = "camelCase")]
     Request {
@@ -1219,6 +1223,7 @@ pub(crate) fn wire_attributes_for(window_id: Option<u32>, attrs: &WindowAttribut
         transparent: attrs.transparent,
         backdrop: attrs.backdrop.map(backdrop_name),
         shadow: attrs.shadow,
+        capture: attrs.capture,
     }
 }
 
@@ -1326,6 +1331,7 @@ pub(crate) fn wire_open_sub_window_for(
         transparent: attrs.transparent,
         backdrop: attrs.backdrop.map(backdrop_name),
         shadow: attrs.shadow,
+        capture: attrs.capture,
     }
 }
 
@@ -3954,5 +3960,22 @@ mod tests {
             resolve_test_window_display_id(false, Some(None), None, |_| None),
             Ok(None)
         );
+    }
+
+    #[test]
+    fn wire_attributes_and_sub_window_serialize_capture_flag() {
+        let mut attrs = WindowAttributes::default();
+        let default_json = serde_json::to_value(wire_attributes(&attrs)).unwrap();
+        assert!(default_json.get("capture").is_none());
+
+        attrs.capture = Some(false);
+        let private_json = serde_json::to_value(wire_attributes(&attrs)).unwrap();
+        assert_eq!(private_json["capture"], false);
+
+        let mut open = OpenWindow::default();
+        open.options.attributes.capture = Some(false);
+        let open_json =
+            serde_json::to_value(wire_open_sub_window(42, &open, (640.0, 480.0))).unwrap();
+        assert_eq!(open_json["capture"], false);
     }
 }
