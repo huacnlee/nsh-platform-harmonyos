@@ -36,7 +36,7 @@ import { NativeTabBar, TabBarContext } from "./NativeTabBar";
 import { MobileMenuHost, NativeContextMenu, NativeMenuButton } from "./NativeMobileMenus";
 import { createFrameSource, FrameCallbacks, FrameRequest } from "./NativeFrames";
 
-import { NativeAlertOptions, showNativeAlert } from "./NativeAlerts";
+import { NativeAlertKeyboardMetrics, NativeAlertOptions, showNativeAlert } from "./NativeAlerts";
 import { isDesktopDevice, NativeDesktop } from "../desktop/NativeDesktop";
 import { createPicker, createSpeech } from "./NshFeatures";
 import { getPlatformProviders } from "../providers/PlatformProviders";
@@ -669,8 +669,58 @@ class HostSession {
     const subUi = session?.desktop?.getFocusedSubWindowUIContext();
     if (subUi !== undefined) {
       options.ui = subUi;
+    } else if (session !== undefined && !options.sheet) {
+      options.watchKeyboard = (
+        onChange: (metrics: NativeAlertKeyboardMetrics) => void,
+      ): (() => void) => session.watchAlertKeyboard(onChange);
     }
     return options;
+  }
+
+  private watchAlertKeyboard(
+    onChange: (metrics: NativeAlertKeyboardMetrics) => void,
+  ): () => void {
+    let lastKeyboardPx = Math.max(
+      0,
+      safeAvoidArea(this.mainWindow, window.AvoidAreaType.TYPE_KEYBOARD).bottomRect.height,
+    );
+    const emit = (keyboardHeightPx: number): void => {
+      if (this.closed) {
+        return;
+      }
+      lastKeyboardPx = Math.max(0, keyboardHeightPx);
+      const size = readWindowSize(this.mainWindow);
+      const topInsetPx = Math.max(
+        0,
+        safeAvoidArea(this.mainWindow, window.AvoidAreaType.TYPE_SYSTEM).topRect.height,
+      );
+      onChange({
+        keyboardHeightPx: lastKeyboardPx,
+        windowHeightPx: size.height,
+        topInsetPx,
+      });
+    };
+    const onKeyboard = (heightPx: number): void => {
+      emit(heightPx);
+    };
+    const onResize = (_size: window.Size): void => {
+      emit(lastKeyboardPx);
+    };
+    emit(lastKeyboardPx);
+    try {
+      this.mainWindow.on("keyboardHeightChange", onKeyboard);
+    } catch {}
+    try {
+      this.mainWindow.on("windowSizeChange", onResize);
+    } catch {}
+    return (): void => {
+      try {
+        this.mainWindow.off("keyboardHeightChange", onKeyboard);
+      } catch {}
+      try {
+        this.mainWindow.off("windowSizeChange", onResize);
+      } catch {}
+    };
   }
 
   private readonly onWindowStageEvent = (event: window.WindowStageEventType): void => {

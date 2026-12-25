@@ -1088,6 +1088,32 @@ assert.equal(mod.resolveSheetBackground({ appearance: 'light', sheet: true }), '
 assert.deepEqual(mod.resolveSheetBackground({ appearance: 'system', sheet: true }), {
   resource: 'sys.color.background_secondary',
 });
+
+// 5. Alert keyboard avoidance centers the dialog above the soft keyboard and caps card height.
+const kbAlert = new mod.AlertContent(
+  {
+    ui: { px2vp: (px) => px / 3.25 },
+    title: 'Rename',
+    message: 'Enter a name',
+    autoCancel: true,
+    sheet: false,
+    buttons: [
+      { value: 'Cancel', style: 'cancel', action: () => {} },
+      { value: 'Draft', style: 'default', action: () => {} },
+      { value: 'Save', style: 'default', action: () => {} },
+    ],
+    onDidDisappear: () => {},
+  },
+  () => {},
+);
+assert.equal(kbAlert.keyboard.insetVp, 0);
+assert.equal(kbAlert.keyboard.maxCardHeightVp, 0);
+kbAlert.updateKeyboard({ keyboardHeightPx: 1044, windowHeightPx: 2720, topInsetPx: 124 });
+assert.ok(Math.abs(kbAlert.keyboard.insetVp - 1044 / 3.25) < 0.01);
+assert.ok(Math.abs(kbAlert.keyboard.maxCardHeightVp - ((2720 - 124 - 1044) / 3.25 - 24)) < 0.01);
+kbAlert.updateKeyboard({ keyboardHeightPx: 0, windowHeightPx: 2720, topInsetPx: 124 });
+assert.equal(kbAlert.keyboard.insetVp, 0);
+assert.equal(kbAlert.keyboard.maxCardHeightVp, 0);
 "#,
         );
     }

@@ -31,6 +31,12 @@ export interface NativeAlertTheme {
   destructiveColor?: number;
 }
 
+export interface NativeAlertKeyboardMetrics {
+  keyboardHeightPx: number;
+  windowHeightPx: number;
+  topInsetPx: number;
+}
+
 export interface NativeAlertOptions {
   ui: UIContext;
   title?: string;
@@ -47,6 +53,7 @@ export interface NativeAlertOptions {
   buttons?: NativeAlertButton[];
   sheets?: NativeAlertButton[];
   confirm?: NativeAlertButton;
+  watchKeyboard?: (onChange: (metrics: NativeAlertKeyboardMetrics) => void) => () => void;
   onDidAppear?: () => void;
   onWillDisappear?: () => void;
   onDidDisappear: () => void;
@@ -117,6 +124,38 @@ function resolveSheetBackground(options: NativeAlertOptions): ResourceColor {
 }
 
 @ObservedV2
+class AlertKeyboardState {
+  @Trace insetVp: number = 0;
+  @Trace maxCardHeightVp: number = 0;
+
+  update(ui: UIContext, metrics: NativeAlertKeyboardMetrics): void {
+    const kbPx = Math.max(0, metrics.keyboardHeightPx);
+    if (kbPx <= 0) {
+      this.insetVp = 0;
+      this.maxCardHeightVp = 0;
+      return;
+    }
+    const px2vp = (px: number): number => {
+      try {
+        const value = ui.px2vp(px);
+        return Number.isFinite(value) && value >= 0 ? value : 0;
+      } catch {
+        return 0;
+      }
+    };
+    const kbVp = px2vp(kbPx);
+    this.insetVp = kbVp;
+    if (metrics.windowHeightPx > 0) {
+      const availPx = Math.max(0, metrics.windowHeightPx - Math.max(0, metrics.topInsetPx) - kbPx);
+      const availVp = px2vp(availPx) - 24;
+      this.maxCardHeightVp = Math.max(180, availVp);
+    } else {
+      this.maxCardHeightVp = 0;
+    }
+  }
+}
+
+@ObservedV2
 class AlertButtonState {
   readonly label: string;
   readonly destructive: boolean;
@@ -156,9 +195,11 @@ class AlertContent {
   defaultButtonIndex: number;
   focusButtonIndex: number;
   inputValue: string;
+  readonly keyboard: AlertKeyboardState = new AlertKeyboardState();
   select: (button: NativeAlertButton) => void;
   updateInput: (value: string) => void;
   submitInput: (event?: SubmitEvent) => void;
+  updateKeyboard: (metrics: NativeAlertKeyboardMetrics) => void;
 
   constructor(options: NativeAlertOptions, close: () => void) {
     this.options = options;
@@ -256,6 +297,9 @@ class AlertContent {
       }
       target.action();
       close();
+    };
+    this.updateKeyboard = (metrics: NativeAlertKeyboardMetrics): void => {
+      this.keyboard.update(this.options.ui, metrics);
     };
   }
 }
@@ -472,6 +516,71 @@ struct MultiButtonAlert {
   }
 }
 
+@ComponentV2
+struct AlertDialogCard {
+  @Require @Param content: AlertContent;
+
+  private cardConstraint(): ConstraintSizeOptions {
+    if (this.content.keyboard.maxCardHeightVp > 0) {
+      return { maxHeight: this.content.keyboard.maxCardHeightVp };
+    }
+    return {};
+  }
+
+  build() {
+    Column() {
+      Column() {
+        if (
+          this.content.options.input === undefined &&
+          this.content.options.theme === undefined &&
+          this.content.buttons.length <= 2 &&
+          this.content.hasMessage
+        ) {
+          AlertDialogV2({
+            primaryTitle: this.content.hasTitle ? this.content.options.title : undefined,
+            content: this.content.options.message,
+            primaryButton: this.content.buttons[0],
+            secondaryButton: this.content.buttons[1],
+          });
+        } else {
+          MultiButtonAlert({
+            title: this.content.hasTitle ? this.content.options.title : undefined,
+            message: this.content.options.message,
+            buttons: this.content.buttons,
+            buttonStates: this.content.buttonStates,
+            theme: this.content.options.theme,
+            input: this.content.options.input,
+            ui: this.content.options.ui,
+            onInputChange: this.content.updateInput,
+            onInputSubmit: this.content.submitInput,
+          });
+        }
+      }
+      .width("100%")
+      .constraintSize(this.cardConstraint())
+      .borderRadius($r("sys.float.ohos_id_corner_radius_dialog"))
+      .backgroundColor(
+        this.content.options.theme?.surface !== undefined
+          ? argbHex(this.content.options.theme.surface)
+          : Color.Transparent,
+      )
+      .backgroundBlurStyle(
+        this.content.options.theme?.surface !== undefined
+          ? BlurStyle.NONE
+          : BlurStyle.COMPONENT_ULTRA_THICK,
+        { colorMode: this.content.colorMode },
+      )
+      .shadow(ShadowStyle.OUTER_DEFAULT_MD)
+      .clip(true);
+    }
+    .width("82%")
+    .constraintSize({ minWidth: 280, maxWidth: 360 })
+    .padding({ bottom: this.content.keyboard.insetVp })
+    .animation({ duration: 200, curve: Curve.EaseOut })
+    .hitTestBehavior(HitTestMode.Transparent);
+  }
+}
+
 @Builder
 function nativeAlert(content: AlertContent) {
   WithTheme({ colorMode: content.colorMode }) {
@@ -584,49 +693,7 @@ function nativeAlert(content: AlertContent) {
         bottom: $r("sys.float.padding_level8"),
       });
     } else {
-      Column() {
-        if (
-          content.options.input === undefined &&
-          content.options.theme === undefined &&
-          content.buttons.length <= 2 &&
-          content.hasMessage
-        ) {
-          AlertDialogV2({
-            primaryTitle: content.hasTitle ? content.options.title : undefined,
-            content: content.options.message,
-            primaryButton: content.buttons[0],
-            secondaryButton: content.buttons[1],
-          });
-        } else {
-          MultiButtonAlert({
-            title: content.hasTitle ? content.options.title : undefined,
-            message: content.options.message,
-            buttons: content.buttons,
-            buttonStates: content.buttonStates,
-            theme: content.options.theme,
-            input: content.options.input,
-            ui: content.options.ui,
-            onInputChange: content.updateInput,
-            onInputSubmit: content.submitInput,
-          });
-        }
-      }
-      .width("82%")
-      .constraintSize({ minWidth: 280, maxWidth: 360 })
-      .borderRadius($r("sys.float.ohos_id_corner_radius_dialog"))
-      .backgroundColor(
-        content.options.theme?.surface !== undefined
-          ? argbHex(content.options.theme.surface)
-          : Color.Transparent,
-      )
-      .backgroundBlurStyle(
-        content.options.theme?.surface !== undefined
-          ? BlurStyle.NONE
-          : BlurStyle.COMPONENT_ULTRA_THICK,
-        { colorMode: content.colorMode },
-      )
-      .shadow(ShadowStyle.OUTER_DEFAULT_MD)
-      .clip(true);
+      AlertDialogCard({ content: content });
     }
   };
 }
@@ -639,11 +706,16 @@ export function showNativeAlert(options: NativeAlertOptions): () => void {
   let closing = false;
   let finished = false;
   let view: ComponentContent<AlertContent> | undefined;
+  let unwatchKeyboard: (() => void) | undefined;
   const finish = (): void => {
     if (finished) {
       return;
     }
     finished = true;
+    try {
+      unwatchKeyboard?.();
+    } catch {}
+    unwatchKeyboard = undefined;
     view?.dispose();
     options.onDidDisappear();
   };
@@ -665,10 +737,20 @@ export function showNativeAlert(options: NativeAlertOptions): () => void {
       }
     }
   };
+  const content = new AlertContent(options, close);
+  if (!options.sheet && options.watchKeyboard !== undefined) {
+    try {
+      unwatchKeyboard = options.watchKeyboard((metrics: NativeAlertKeyboardMetrics): void => {
+        if (!finished) {
+          content.updateKeyboard(metrics);
+        }
+      });
+    } catch {}
+  }
   view = new ComponentContent(
     options.ui,
     wrapBuilder(nativeAlert),
-    new AlertContent(options, close),
+    content,
   );
   const allowDismiss = (): boolean => closing || options.autoCancel;
   const sheetOptions: SheetOptions = {
@@ -690,7 +772,8 @@ export function showNativeAlert(options: NativeAlertOptions): () => void {
       ? options.ui.openBindSheet(view, sheetOptions)
       : prompt.openCustomDialog(view, {
           autoCancel: options.autoCancel,
-          keyboardAvoidMode: KeyboardAvoidMode.DEFAULT,
+          keyboardAvoidMode:
+            unwatchKeyboard !== undefined ? KeyboardAvoidMode.NONE : KeyboardAvoidMode.DEFAULT,
           maskColor: options.desktop === true ? Color.Transparent : undefined,
           onWillDismiss: (event: DismissDialogAction): void => {
             if (allowDismiss()) {
