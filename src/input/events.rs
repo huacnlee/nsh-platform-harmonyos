@@ -131,6 +131,12 @@ impl Interaction {
     pub(crate) fn continues_text(&self) -> bool {
         self.props.borrow().continues_text
     }
+    pub(crate) fn selection_document(&self) -> Option<nsh_core::selection::SelectionDocument> {
+        self.props.borrow().selection_document.clone()
+    }
+    pub(crate) fn document_line(&self) -> Option<u32> {
+        self.props.borrow().document_line
+    }
     pub(crate) fn test_id(&self) -> Option<String> {
         self.props.borrow().test_id.as_deref().map(str::to_owned)
     }
@@ -882,6 +888,8 @@ impl Interaction {
     pub(crate) fn props(&self, owner: &Rc<Node>, props: ViewProps) -> Result<()> {
         let old_props = self.props.borrow().clone();
         let selection_changed = old_props.selectable_view != props.selectable_view;
+        let selection_doc_changed = old_props.selection_document != props.selection_document
+            || old_props.document_line != props.document_line;
         let pointer_changed = old_props.pointer_events != props.pointer_events;
         let window_control_changed = old_props.window_control != props.window_control;
         let focusable_changed = old_props.focusable != props.focusable
@@ -958,6 +966,8 @@ impl Interaction {
         }
         if selection_changed {
             owner.selection_configure()?;
+        } else if selection_doc_changed && owner.has_selection() {
+            owner.selection_refresh()?;
         }
         self.sync_key_focus(owner)
     }

@@ -2177,7 +2177,8 @@ impl Mounter {
                                             | ViewKind::WebView
                                             | ViewKind::Native
                                             | ViewKind::Video
-                                    )
+                                    ) || (!node.accessibility_state.spec.borrow().state.disabled
+                                        && node.interaction.mask().contains(EventKind::TextInput))
                                 }));
                         let control = !editing
                             && !covered

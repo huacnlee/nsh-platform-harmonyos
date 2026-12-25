@@ -408,6 +408,20 @@ impl KeyboardWindow {
                     .is_some_and(|editor| editor.passes_key(stroke.as_ref()))
             });
         let native_owned = editing && !passes_key;
+        let text_input_target = (!native_owned && !covered)
+            .then(|| {
+                focus.as_ref().filter(|node| {
+                    !native_owns(node)
+                        && !node.accessibility_state.spec.borrow().state.disabled
+                        && node
+                            .interaction
+                            .mask()
+                            .contains(nsh_core::EventKind::TextInput)
+                })
+            })
+            .flatten()
+            .cloned();
+        let text_editing = text_input_target.is_some();
         let focused_control = (!native_owned && !covered)
             .then(|| {
                 focus.as_ref().filter(|node| {
@@ -419,7 +433,7 @@ impl KeyboardWindow {
             .flatten()
             .cloned();
         let mut key_focus = nsh_core::keymap::KeyFocus::default();
-        key_focus.editing = editing;
+        key_focus.editing = editing || text_editing;
         key_focus.control = focused_control.is_some();
         key_focus.covered = covered;
 
@@ -558,7 +572,7 @@ impl KeyboardWindow {
                         crate::services::desktop::MenuBarKeyAction::ToggleF10,
                     ));
                     consumed = true;
-                } else if !editing
+                } else if !(editing || text_editing)
                     && !covered
                     && let Some(id) = snapshot.selection
                 {
@@ -671,6 +685,42 @@ impl KeyboardWindow {
                 }
             }
 
+            let is_modifier_or_lock = matches!(
+                code,
+                N::ShiftLeft
+                    | N::ShiftRight
+                    | N::CtrlLeft
+                    | N::CtrlRight
+                    | N::AltLeft
+                    | N::AltRight
+                    | N::MetaLeft
+                    | N::MetaRight
+                    | N::CapsLock
+                    | N::NumLock
+                    | N::ScrollLock
+            );
+
+            // 2.5. `onTextInput` on a focused non-native view (after keymap &
+            // `captureKeys`, before Space activates a control or scrolls).
+            if !consumed
+                && !is_modifier_or_lock
+                && let Some(target) = &text_input_target
+                && let Some(text) = crate::input::intercept::text_input_for_key(
+                    stroke.as_ref().map(|s| s.key),
+                    input.unicode,
+                    modifiers,
+                    input.caps_lock,
+                    (!input.key_text.is_empty()).then_some(input.key_text),
+                )
+            {
+                target.control.dispatch_event(
+                    target.id,
+                    nsh_core::EventKind::TextInput,
+                    nsh_core::EventPayload::Map(vec![("text", nsh_core::PayloadValue::Str(text))]),
+                );
+                consumed = true;
+            }
+
             // 3. Return/Space press on a focused control, or Shift+F10 / Menu key
             // for its context menu (once keymap & captureKeys passed).
             if !consumed
@@ -715,7 +765,7 @@ impl KeyboardWindow {
                         crate::services::desktop::shortcut_from_keystroke(stroke)
                     && let Some(action) =
                         nsh_core::desktop::MenuItem::find_shortcut(menu, &shortcut)
-                    && (!editing || action.fires_while_editing())
+                    && (!(editing || text_editing) || action.fires_while_editing())
                 {
                     route.send(crate::app::runtime::Message::DesktopMenuAction {
                         id: action.id,
@@ -726,7 +776,7 @@ impl KeyboardWindow {
                     && snapshot.desktop
                     && snapshot.menu_bar_available
                     && window == nsh_core::ROOT_ID
-                    && !editing
+                    && !(editing || text_editing)
                     && stroke.modifiers
                         == (Modifiers {
                             alt: true,
@@ -761,7 +811,7 @@ impl KeyboardWindow {
                     consumed = true;
                 } else if !repeat
                     && snapshot.desktop
-                    && !editing
+                    && !(editing || text_editing)
                     && stroke.key == Key::Char('w')
                     && stroke.modifiers
                         == (Modifiers {
@@ -786,7 +836,7 @@ impl KeyboardWindow {
                         consumed = back(route);
                     }
                 } else if !repeat
-                    && !editing
+                    && !(editing || text_editing)
                     && ((stroke.key == Key::Left
                         && stroke.modifiers
                             == Modifiers {
@@ -820,7 +870,7 @@ impl KeyboardWindow {
                     consumed =
                         advance_tab_focus(tab_root, current.as_ref(), stroke.modifiers.shift);
                 } else if snapshot.desktop
-                    && !editing
+                    && !(editing || text_editing)
                     && !covered
                     && snapshot.selection.is_none()
                     && allow_key_scroll
@@ -866,20 +916,6 @@ impl KeyboardWindow {
             }
 
             // 5. `captureKeys="text"` typing redirect into the first enabled Input.
-            let is_modifier_or_lock = matches!(
-                code,
-                N::ShiftLeft
-                    | N::ShiftRight
-                    | N::CtrlLeft
-                    | N::CtrlRight
-                    | N::AltLeft
-                    | N::AltRight
-                    | N::MetaLeft
-                    | N::MetaRight
-                    | N::CapsLock
-                    | N::NumLock
-                    | N::ScrollLock
-            );
             if !consumed
                 && !is_modifier_or_lock
                 && let Some(target) = &raw_target

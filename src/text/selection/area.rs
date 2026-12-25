@@ -28,8 +28,9 @@ struct Item {
     content: Rect,
     continues: bool,
     marker: Option<String>,
+    document_line: Option<u32>,
 }
-pub(crate) struct Texts(Vec<Item>);
+pub(crate) struct Texts(Vec<Item>, Option<nsh_core::selection::SelectionDocument>);
 type HandleEdge = (nsh_core::selection::Handle, (f32, f32, f32));
 impl SelectionTexts for Texts {
     fn len(&self) -> usize {
@@ -55,6 +56,12 @@ impl SelectionTexts for Texts {
     }
     fn marker(&self, i: usize) -> Option<&str> {
         self.0[i].marker.as_deref()
+    }
+    fn document(&self) -> Option<nsh_core::selection::SelectionDocument> {
+        self.1.clone()
+    }
+    fn document_line(&self, i: usize) -> Option<u32> {
+        self.0[i].document_line
     }
     fn range_bounds(&self, i: usize, range: std::ops::Range<u32>) -> Option<Bounds<Points>> {
         let item = &self.0[i];
@@ -140,6 +147,7 @@ impl Texts {
                         content,
                         continues: node.interaction.continues_text(),
                         marker: marker_of(chrome.take().as_ref(), frame),
+                        document_line: node.interaction.document_line(),
                     });
                 }
             }
@@ -158,7 +166,7 @@ impl Texts {
         }
         let mut items = Vec::new();
         walk(area, Matrix::IDENTITY, &mut items, &mut None)?;
-        Ok(Self(items))
+        Ok(Self(items, area.interaction.selection_document()))
     }
 }
 

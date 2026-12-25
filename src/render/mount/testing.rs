@@ -30,6 +30,24 @@ impl Mounter {
         if let Some((input, _)) = self.focused_input() {
             input.test_type(text);
             self.flush_arkui().map_err(|e| e.to_string())?;
+        } else if let Some(focused) = self.key_focus.borrow().upgrade()
+            && focused.visible_in_tree()
+            && !focused.accessibility_state.spec.borrow().state.disabled
+            && focused
+                .interaction
+                .mask()
+                .contains(nsh_core::EventKind::TextInput)
+            && !text.is_empty()
+        {
+            self.control.dispatch_event(
+                focused.id,
+                nsh_core::EventKind::TextInput,
+                nsh_core::EventPayload::Map(vec![(
+                    "text",
+                    nsh_core::PayloadValue::Str(text.to_owned()),
+                )]),
+            );
+            self.flush_arkui().map_err(|e| e.to_string())?;
         }
         Ok(())
     }

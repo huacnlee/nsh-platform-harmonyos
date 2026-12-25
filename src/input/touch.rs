@@ -884,6 +884,23 @@ impl Touches {
         }
         Ok(blocked)
     }
+    fn keeps_selection_target(target: &Rc<Node>, root: &Rc<Node>) -> bool {
+        let mut chain = Vec::new();
+        let mut current = Some(target.clone());
+        while let Some(node) = current {
+            chain.push((
+                node.kind,
+                node.interaction.mask(),
+                node.interaction.focusable_prop(),
+            ));
+            if node.id == root.id {
+                break;
+            }
+            current = node.parent_node.borrow().upgrade();
+        }
+        nsh_core::input::keeps_selection(chain)
+    }
+
     fn start_desktop_selection(
         &mut self,
         root: &Rc<Node>,
@@ -895,7 +912,8 @@ impl Touches {
         if let Some(old) = self.selection.take() {
             old.unblock()?;
         }
-        if let Some(target) = hit(root, local, &nsh_core::Matrix::IDENTITY)?
+        let target = hit(root, local, &nsh_core::Matrix::IDENTITY)?;
+        if let Some(target) = target.as_ref()
             && target.selectable()
             && let Some(point) = target
                 .input_in_root(root)?
@@ -908,7 +926,7 @@ impl Touches {
                     .borrow()
                     .as_ref()
                     .and_then(Weak::upgrade);
-                let owner = owner.unwrap_or(target);
+                let owner = owner.unwrap_or_else(|| target.clone());
                 let immediate = clicks >= 2 || extend;
                 let blocked = if immediate {
                     self.claim_selection(&owner)?
@@ -937,7 +955,12 @@ impl Touches {
                 return Ok(false);
             }
         }
-        root.clear_text_selection()?;
+        if !target
+            .as_ref()
+            .is_some_and(|node| Self::keeps_selection_target(node, root))
+        {
+            root.clear_text_selection()?;
+        }
         Ok(false)
     }
     fn finish_selection_drag(&mut self, drag: SelectionDrag, cancelled: bool) -> Result<bool> {
@@ -1078,35 +1101,42 @@ impl Touches {
                     .and_then(|m| crate::render::geometry::local_point(&m.0, local));
                 if owner.visible_in_tree()
                     && let Some(point) = point
+                    && owner.selection_handle(point)?
                 {
-                    if owner.selection_handle(point)? {
-                        let blocked = self.claim_selection(&owner)?;
-                        owner.selection_set_dragging(true)?;
-                        owner.selection_menu_show(false)?;
-                        self.selection = Some(SelectionDrag {
-                            owner: Rc::downgrade(&owner),
-                            root_id: root.id,
-                            finger,
-                            start: point,
-                            moved: true,
-                            desktop: false,
-                            mouse_driven: false,
-                            pointer: Some(local),
-                            frame_time: owner.animator.now(),
-                            blocked,
-                        });
-                        owner.animator.track_selection(root);
-                        return Ok(true);
-                    }
-                    if let Some(hit) = hit(root, local, &nsh_core::Matrix::IDENTITY)?
-                        && hit.selection.range.get().is_some()
-                    {
-                        self.suppressed_presses.push(hit.id);
-                        owner.selection_menu_show(!owner.selection.menu.get())?;
-                        return Ok(true);
-                    }
+                    let blocked = self.claim_selection(&owner)?;
+                    owner.selection_set_dragging(true)?;
+                    owner.selection_menu_show(false)?;
+                    self.selection = Some(SelectionDrag {
+                        owner: Rc::downgrade(&owner),
+                        root_id: root.id,
+                        finger,
+                        start: point,
+                        moved: true,
+                        desktop: false,
+                        mouse_driven: false,
+                        pointer: Some(local),
+                        frame_time: owner.animator.now(),
+                        blocked,
+                    });
+                    owner.animator.track_selection(root);
+                    return Ok(true);
                 }
-                root.clear_text_selection()?;
+                let target = hit(root, local, &nsh_core::Matrix::IDENTITY)?;
+                if owner.visible_in_tree()
+                    && point.is_some()
+                    && let Some(hit) = target.as_ref()
+                    && hit.selection.range.get().is_some()
+                {
+                    self.suppressed_presses.push(hit.id);
+                    owner.selection_menu_show(!owner.selection.menu.get())?;
+                    return Ok(true);
+                }
+                if !target
+                    .as_ref()
+                    .is_some_and(|node| Self::keeps_selection_target(node, root))
+                {
+                    root.clear_text_selection()?;
+                }
             }
         }
         let Some(mut drag) = self.selection.take() else {

@@ -115,18 +115,68 @@ pub(crate) fn typing_text(
     caps_lock: Option<bool>,
     key_text: Option<&str>,
 ) -> Option<String> {
+    printable_key_text(key, unicode, modifiers, caps_lock, key_text, false)
+}
+
+/// Resolves printable text for `EventKind::TextInput` on a focused non-native
+/// view. Unlike `typing_text` (`captureKeys="text"`), Space produces `" "`.
+pub(crate) fn text_input_for_key(
+    key: Option<nsh_core::keymap::Key>,
+    unicode: u32,
+    modifiers: nsh_core::keymap::Modifiers,
+    caps_lock: Option<bool>,
+    key_text: Option<&str>,
+) -> Option<String> {
+    printable_key_text(key, unicode, modifiers, caps_lock, key_text, true)
+}
+
+fn shift_us_ascii_symbol(ch: char) -> char {
+    match ch {
+        '1' => '!',
+        '2' => '@',
+        '3' => '#',
+        '4' => '$',
+        '5' => '%',
+        '6' => '^',
+        '7' => '&',
+        '8' => '*',
+        '9' => '(',
+        '0' => ')',
+        '-' => '_',
+        '=' => '+',
+        '[' => '{',
+        ']' => '}',
+        '\\' => '|',
+        ';' => ':',
+        '\'' => '"',
+        ',' => '<',
+        '.' => '>',
+        '/' => '?',
+        '`' => '~',
+        other => other,
+    }
+}
+
+fn printable_key_text(
+    key: Option<nsh_core::keymap::Key>,
+    unicode: u32,
+    modifiers: nsh_core::keymap::Modifiers,
+    caps_lock: Option<bool>,
+    key_text: Option<&str>,
+    allow_space: bool,
+) -> Option<String> {
     if modifiers.ctrl || modifiers.alt || modifiers.cmd {
         return None;
     }
     match key {
-        Some(nsh_core::keymap::Key::Char(' ')) => return None,
+        Some(nsh_core::keymap::Key::Char(' ')) if !allow_space => return None,
         Some(nsh_core::keymap::Key::Char(_)) | None => {}
         Some(_) => return None,
     }
     if unicode != 0
         && let Some(ch) = char::from_u32(unicode)
         && !ch.is_control()
-        && ch != ' '
+        && (allow_space || ch != ' ')
     {
         // ArkUI's `OH_ArkUI_KeyEvent_GetUnicode` reports uppercase ASCII
         // letters ('A'..'Z') for letter keycodes even when Shift and CapsLock
@@ -150,7 +200,7 @@ pub(crate) fn typing_text(
     if let Some(text) = key_text
         && !text.is_empty()
         && !text.starts_with("KEYCODE_")
-        && text != " "
+        && (allow_space || text != " ")
         && !text.chars().any(char::is_control)
         && (!text.is_ascii() || text.len() == 1)
     {
@@ -170,7 +220,7 @@ pub(crate) fn typing_text(
     }
     if let Some(nsh_core::keymap::Key::Char(ch)) = key
         && !ch.is_control()
-        && ch != ' '
+        && (allow_space || ch != ' ')
     {
         let ch = if ch.is_ascii_alphabetic() {
             if uppercase {
@@ -178,6 +228,8 @@ pub(crate) fn typing_text(
             } else {
                 ch.to_ascii_lowercase()
             }
+        } else if modifiers.shift {
+            shift_us_ascii_symbol(ch)
         } else {
             ch
         };
@@ -740,6 +792,46 @@ mod tests {
         assert!(!desktop_press_preserves_focus(
             false, false, false, false, None, false, false
         ));
+    }
+
+    #[test]
+    fn text_input_for_key_accepts_space_and_shifted_symbols_unlike_typing_text() {
+        use super::{text_input_for_key, typing_text};
+        use nsh_core::keymap::{Key, Modifiers};
+        let none = Modifiers::default();
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        assert_eq!(typing_text(Some(Key::Char(' ')), 0, none, None, None), None);
+        assert_eq!(
+            text_input_for_key(Some(Key::Char(' ')), 0, none, None, None).as_deref(),
+            Some(" ")
+        );
+        assert_eq!(
+            text_input_for_key(Some(Key::Char('a')), 0, none, None, None).as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            text_input_for_key(Some(Key::Char('a')), 0, shift, None, None).as_deref(),
+            Some("A")
+        );
+        assert_eq!(
+            text_input_for_key(Some(Key::Char('1')), 0, shift, None, None).as_deref(),
+            Some("!")
+        );
+        assert_eq!(
+            text_input_for_key(Some(Key::Char('a')), 0, ctrl, None, None),
+            None
+        );
+        assert_eq!(
+            text_input_for_key(Some(Key::Enter), 0, none, None, None),
+            None
+        );
     }
 
     #[test]
