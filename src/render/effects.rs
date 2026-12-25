@@ -245,6 +245,9 @@ impl EffectsPlan {
         let filters = effects.map_or(&[][..], |e| e.filters.as_slice());
         let backdrop_filters = effects.map_or(&[][..], |e| e.backdrop_filters.as_slice());
         let has_masks = effects.is_some_and(|e| !e.mask_images.is_empty());
+        let has_evenodd_clip = style
+            .clip_path()
+            .is_some_and(|clip| clip.fill_rule() == nsh_core::canvas::FillRule::EvenOdd);
 
         let classified = classify_native_filters(filters, ctx.supports_image_color_filter);
         let non_native_filter = !classified.can_run_natively;
@@ -254,10 +257,13 @@ impl EffectsPlan {
 
         // A sampled subtree is rendered in isolation. Compose its backdrop in
         // Scene so the picture does not depend on the live window behind it.
+        // ArkUI's `NODE_CLIP_SHAPE` always uses non-zero winding, so `evenodd`
+        // polygon clips also compose through `Scene`, which applies `PathFillType::EvenOdd`.
         let own_texture = non_native_filter || ctx.has_shaders || ctx.navigation_capture;
         let requires_scene = style.blend_mode == BlendMode::PlusDarker
             || ctx.shader_samples_backdrop
             || has_masks
+            || has_evenodd_clip
             || active_backdrops > 1
             || non_blur_backdrop
             || (active_backdrops > 0 && (own_texture || non_blur_filter));
@@ -582,6 +588,16 @@ mod tests {
         let size = size(Points(80.0), Points(40.0));
         assert!(clip.contains(size, point(Points(25.0), Points(5.0))));
         assert!(!clip.contains(size, point(Points(70.0), Points(30.0))));
+        assert!(!EffectsPlan::compute(&style.view, EffectsContext::default()).requires_scene);
+
+        let mut evenodd = Style::default();
+        evenodd
+            .set(
+                "clipPath",
+                StyleValue::Str("polygon(evenodd, 50% 0%, 20% 100%, 100% 38%, 0% 38%, 80% 100%)"),
+            )
+            .unwrap();
+        assert!(EffectsPlan::compute(&evenodd.view, EffectsContext::default()).requires_scene);
     }
 
     #[test]
