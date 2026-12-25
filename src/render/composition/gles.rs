@@ -17,7 +17,7 @@ use super::{
     geometry::{Coverage, normalized_render_scale, target_size},
     readback::{RgbaFrame, TextureContext, Window},
 };
-use crate::render::frame_clock::ShaderRun;
+use crate::render::frame_clock::{ShaderCadence, ShaderRun};
 
 pub(super) type Picture = (glow::Texture, u32, u32);
 type Result<T> = std::result::Result<T, Error>;
@@ -722,6 +722,7 @@ struct Effect {
     progress: f32,
     clock: Option<Duration>,
     elapsed: Duration,
+    cadence: ShaderCadence,
     dirty: bool,
     transition: Option<ShaderRun>,
     pending: Option<(Duration, bool)>,
@@ -867,6 +868,7 @@ impl Effects {
                     if !same || layer.progress_slot().is_none() {
                         view.progress = layer.progress.0;
                     }
+                    view.cadence.reset();
                     view.dirty = true;
                 }
             } else {
@@ -887,6 +889,7 @@ impl Effects {
                         progress: layer.progress.0,
                         clock: None,
                         elapsed: Duration::ZERO,
+                        cadence: ShaderCadence::default(),
                         dirty: true,
                         transition: None,
                         pending: None,
@@ -1101,8 +1104,22 @@ impl Effects {
                 ShaderRole::Fill | ShaderRole::Effect | ShaderRole::Screen
             ) || transitioning
                 || view.navigation;
+            let time = view.elapsed
+                + if view.layer.paused {
+                    Duration::ZERO
+                } else {
+                    view.clock
+                        .map_or(Duration::ZERO, |clock| now.saturating_sub(clock))
+                };
+            let rate_limited = !changed
+                && !view.dirty
+                && !transitioning
+                && !view.navigation
+                && view.layer.frame_rate.is_some()
+                && !view.cadence.due(time);
             let remember_input = if reversing { finished } else { changed };
             if replaces
+                && !rate_limited
                 && (changed
                     || view.dirty
                     || transitioning
@@ -1123,13 +1140,6 @@ impl Effects {
                         None => Target::new(&self.gpu, layer_size.0, layer_size.1)?,
                     });
                 }
-                let time = view.elapsed
-                    + if view.layer.paused {
-                        Duration::ZERO
-                    } else {
-                        view.clock
-                            .map_or(Duration::ZERO, |clock| now.saturating_sub(clock))
-                    };
                 let output = view.output.as_ref().unwrap();
                 if let Some(backdrop) = backdrop {
                     if view
@@ -1172,6 +1182,9 @@ impl Effects {
                     to_pic,
                     backdrop.and_then(|_| view.backdrop.as_ref().map(Target::picture)),
                 )?;
+                if let Some(hz) = view.layer.frame_rate {
+                    view.cadence.submitted(time, hz, changed || view.dirty);
+                }
                 if matches!(view.layer.role, ShaderRole::Fill | ShaderRole::Effect)
                     && view.layer.source_revision != 0
                     && view.reported_first_frame != view.layer.source_revision

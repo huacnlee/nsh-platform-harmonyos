@@ -53,6 +53,38 @@ impl GraphClock {
     }
 }
 
+/// Drift-free frame-rate limiter for time-driven shaders (`ShaderLayer::frame_rate`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ShaderCadence {
+    next: f64,
+}
+
+impl ShaderCadence {
+    pub(crate) fn due(&self, elapsed: Duration) -> bool {
+        // Display timestamps round fractional periods to whole nanoseconds.
+        elapsed.as_secs_f64() + 1e-9 >= self.next
+    }
+
+    pub(crate) fn submitted(&mut self, elapsed: Duration, hz: f32, changed: bool) {
+        if !hz.is_finite() || hz <= 0.0 {
+            return;
+        }
+        // Advance from the deadline so 60 Hz on a 144 Hz display alternates
+        // two and three ticks. Rebase after a change or a missed interval so
+        // stalled frames never trigger a catch-up burst.
+        let time = elapsed.as_secs_f64();
+        let step = f64::from(hz).recip();
+        if changed || time >= self.next + step {
+            self.next = time;
+        }
+        self.next += step;
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.next = 0.0;
+    }
+}
+
 /// A shader run anchors on its first display frame. Reversing keeps its
 /// current position and traverses only the remaining fraction of the run.
 #[derive(Clone, Copy)]
@@ -170,6 +202,28 @@ impl<T> Active<T> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn shader_cadence_paces_without_drift_or_catchup_burst() {
+        let mut cadence = ShaderCadence::default();
+        let ms = Duration::from_millis;
+        // First frame at t=0 is immediately due.
+        assert!(cadence.due(ms(0)));
+        cadence.submitted(ms(0), 10.0, true);
+        // 10 Hz => 100 ms interval.
+        assert!(!cadence.due(ms(50)));
+        assert!(!cadence.due(ms(99)));
+        assert!(cadence.due(ms(100)));
+        cadence.submitted(ms(100), 10.0, false);
+        assert!(!cadence.due(ms(199)));
+        assert!(cadence.due(ms(200)));
+        // After a long stall (1000 ms), rebase instead of bursting catch-up frames.
+        cadence.submitted(ms(1000), 10.0, false);
+        assert!(!cadence.due(ms(1050)));
+        assert!(cadence.due(ms(1100)));
+        // Reset makes the next frame immediately due.
+        cadence.reset();
+        assert!(cadence.due(ms(0)));
+    }
     #[test]
     fn shader_reverses_at_the_displayed_fraction_without_restarting() {
         let ms = Duration::from_millis;

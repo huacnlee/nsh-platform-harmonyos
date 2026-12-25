@@ -1168,7 +1168,20 @@ impl Effects {
         {
             #[cfg(feature = "dev")]
             if !duration.is_zero() {
-                state.transition_until.set(Some(Instant::now() + duration));
+                if reverse {
+                    let now = Instant::now();
+                    let remaining = state
+                        .transition_until
+                        .get()
+                        .map(|until| until.saturating_duration_since(now))
+                        .unwrap_or(Duration::ZERO);
+                    let next = duration.saturating_sub(remaining);
+                    state
+                        .transition_until
+                        .set((!next.is_zero()).then_some(now + next));
+                } else {
+                    state.transition_until.set(Some(Instant::now() + duration));
+                }
             }
             composite.shader_transition(id, duration, reverse);
             for modal in self.modals.borrow().iter().filter_map(Weak::upgrade) {
