@@ -14,30 +14,30 @@ const KEY_SCROLL_LINE_STEP_VP: f32 = 40.0;
 
 impl crate::render::node::Node {
     pub(crate) fn dismiss_keyboard(&self) -> crate::render::node::Result<()> {
-        let Some(id) = self
-            .dispatcher
-            .upgrade()
-            .and_then(|route| route.keyboard.lock().unwrap().input)
-        else {
-            if self.key_focus.borrow().upgrade().is_some_and(|node| {
-                !native_owns(&node)
-                    && node
-                        .interaction
-                        .mask()
-                        .contains(nsh_core::EventKind::TextInput)
-            }) {
-                self.host.sync_custom_ime_detach(false);
-            }
-            return Ok(());
-        };
-        let mut root = self.parent_node.borrow().upgrade();
-        while let Some(parent) = root
+        let mut root_rc = self.parent_node.borrow().upgrade();
+        while let Some(parent) = root_rc
             .as_ref()
             .and_then(|node| node.parent_node.borrow().upgrade())
         {
-            root = Some(parent);
+            root_rc = Some(parent);
         }
-        let input = root.as_deref().unwrap_or(self).find_input(id);
+        let root = root_rc.as_deref().unwrap_or(self);
+        let Some(route) = root.dispatcher.upgrade() else {
+            return Ok(());
+        };
+        let Some(id) = route.keyboard.lock().unwrap().input else {
+            if let Some(focused) = root.key_focus.borrow().upgrade()
+                && is_custom_text_input_target(root, &route, &focused)
+            {
+                let surface_id = crate::app::session::dispatcher_surface_id(&route);
+                root.custom_ime_delete.borrow_mut().cancel();
+                end_custom_ime_composition(root, &route, None);
+                route.keyboard.lock().unwrap().custom_ime_dismissed = Some(focused.id);
+                root.host.sync_custom_ime_detach(surface_id, false);
+            }
+            return Ok(());
+        };
+        let input = root.find_input(id);
         if let Some(input) = input {
             input.focus(false)?;
         }
@@ -123,9 +123,15 @@ pub(crate) struct Snapshot {
     pub(crate) focused: Option<NodeId>,
     pub(crate) input: Option<NodeId>,
     pub(crate) selection: Option<NodeId>,
+    pub(crate) selection_anchor: Option<NodeId>,
     pub(crate) hosted_main_window: Option<NodeId>,
     pub(crate) composing: bool,
+    pub(crate) native_composing: Option<NodeId>,
     pub(crate) custom_ime_composing: Option<NodeId>,
+    pub(crate) custom_ime_composing_token: u64,
+    pub(crate) custom_ime_preview: String,
+    pub(crate) custom_ime_dismissed: Option<NodeId>,
+    pub(crate) sink_queue: crate::input::editor_state::PendingSinkQueue,
 }
 impl Snapshot {
     pub(crate) fn keymap_window(&self, window: NodeId) -> NodeId {
@@ -134,6 +140,18 @@ impl Snapshot {
         } else {
             window
         }
+    }
+    pub(crate) fn sync_composing(&mut self) {
+        self.composing = self.native_composing.is_some() || self.custom_ime_composing.is_some();
+    }
+    pub(crate) fn set_native_composing(&mut self, node_id: NodeId, active: bool) -> bool {
+        crate::input::custom_ime::set_native_composing(
+            &mut self.native_composing,
+            self.custom_ime_composing,
+            &mut self.composing,
+            node_id,
+            active,
+        )
     }
 }
 
@@ -150,9 +168,15 @@ impl Default for Snapshot {
             focused: None,
             input: None,
             selection: None,
+            selection_anchor: None,
             hosted_main_window: None,
             composing: false,
+            native_composing: None,
             custom_ime_composing: None,
+            custom_ime_composing_token: 0,
+            custom_ime_preview: String::new(),
+            custom_ime_dismissed: None,
+            sink_queue: Default::default(),
         }
     }
 }
@@ -161,6 +185,7 @@ struct Held {
     keys: Vec<(N, bool)>,
     last_editor_key: Option<(i64, i32, N)>,
     alt_armed: bool,
+    alt_synthesized: bool,
 }
 
 struct KeyInput<'a> {
@@ -173,6 +198,7 @@ struct KeyInput<'a> {
     explicit_modifiers: Option<Modifiers>,
     timestamp: i64,
     from_editor: bool,
+    from_ime: bool,
 }
 
 /// Per-window modifier bookkeeping, with no window-global native registration.
@@ -189,6 +215,7 @@ impl KeyboardWindow {
         held.keys.clear();
         held.last_editor_key = None;
         held.alt_armed = false;
+        held.alt_synthesized = false;
     }
     pub(crate) fn modifiers(&self) -> Modifiers {
         self.held.lock().unwrap().modifiers()
@@ -228,6 +255,7 @@ impl KeyboardWindow {
                 explicit_modifiers: None,
                 timestamp: event.event_time(),
                 from_editor: false,
+                from_ime: false,
             },
             route,
             owner,
@@ -267,6 +295,7 @@ impl KeyboardWindow {
                 explicit_modifiers: Some(modifiers),
                 timestamp: 0,
                 from_editor,
+                from_ime: false,
             },
             route,
             owner,
@@ -282,6 +311,7 @@ impl KeyboardWindow {
                 explicit_modifiers: Some(up_modifiers),
                 timestamp: 1_000_000,
                 from_editor,
+                from_ime: false,
             },
             route,
             owner,
@@ -299,7 +329,7 @@ impl KeyboardWindow {
         route: &crate::app::runtime::Dispatcher,
         owner: &std::rc::Rc<crate::render::node::Node>,
     ) -> bool {
-        let down = self.dispatch(
+        let (_, down_handled) = self.dispatch_with_interest(
             KeyInput {
                 action: 1,
                 code,
@@ -310,11 +340,12 @@ impl KeyboardWindow {
                 explicit_modifiers: None,
                 timestamp: 0,
                 from_editor: false,
+                from_ime: true,
             },
             route,
             owner,
         );
-        let _ = self.dispatch(
+        let (_, up_handled) = self.dispatch_with_interest(
             KeyInput {
                 action: 2,
                 code,
@@ -325,11 +356,12 @@ impl KeyboardWindow {
                 explicit_modifiers: None,
                 timestamp: 0,
                 from_editor: false,
+                from_ime: true,
             },
             route,
             owner,
         );
-        down
+        down_handled || up_handled
     }
 
     pub(crate) fn editor_event(
@@ -359,6 +391,7 @@ impl KeyboardWindow {
                 }),
                 timestamp: event.timestamp,
                 from_editor: true,
+                from_ime: false,
             },
             route,
             owner,
@@ -371,29 +404,31 @@ impl KeyboardWindow {
         route: &crate::app::runtime::Dispatcher,
         owner: &std::rc::Rc<crate::render::node::Node>,
     ) -> bool {
+        self.dispatch_with_interest(input, route, owner).0
+    }
+
+    fn dispatch_with_interest(
+        &self,
+        input: KeyInput<'_>,
+        route: &crate::app::runtime::Dispatcher,
+        owner: &std::rc::Rc<crate::render::node::Node>,
+    ) -> (bool, bool) {
         let action = input.action;
         let code = input.code;
         let mut held = self.held.lock().unwrap();
         if input.from_editor {
             held.last_editor_key = Some((input.timestamp, action, code));
         } else if held.last_editor_key.take() == Some((input.timestamp, action, code)) {
-            return false;
+            if let Some(keys) = input.pressed_keys {
+                held.sync_pressed_keys(code, keys);
+            }
+            return (false, false);
         }
         // Focus may have entered while modifiers were held in the host. Sync from
         // the event's pressed set or modifier state instead of relying solely on
         // prior keydowns inside our tree.
         if let Some(keys) = input.pressed_keys {
-            held.keys.retain(|(key, _)| {
-                *key == code || keys.iter().any(|raw| N::try_from_raw(*raw) == Some(*key))
-            });
-            for raw in keys {
-                if let Some(key) = N::try_from_raw(*raw)
-                    && key != code
-                    && !held.keys.iter().any(|(old, _)| *old == key)
-                {
-                    held.keys.push((key, false));
-                }
-            }
+            held.sync_pressed_keys(code, keys);
         } else if let Some(modifiers) = input.explicit_modifiers {
             held.sync_modifiers(code, modifiers);
         }
@@ -409,8 +444,17 @@ impl KeyboardWindow {
                     input.unicode,
                     (!input.key_text.is_empty()).then_some(input.key_text),
                     modifiers,
-                    held.has_key(N::AltRight),
+                    held.has_key(N::AltRight) || (input.from_editor && held.alt_synthesized),
                 );
+        }
+        if action == 1
+            && !input.from_ime
+            && !input.from_editor
+            && let Some(route_arc) = owner.dispatcher.upgrade()
+            && is_surface_custom_ime_active(owner, &route_arc)
+        {
+            let surface_id = crate::app::session::dispatcher_surface_id(&route_arc);
+            owner.host.claim_custom_ime_surface(surface_id, &route_arc);
         }
         let is_modifier_key = matches!(
             code,
@@ -425,12 +469,15 @@ impl KeyboardWindow {
         );
         // Use the synced modifiers from this event. A shortcut such as Ctrl+C
         // preserves the previous focus modality, while AltGr text entry
-        // (`modifiers.alt_graph`) switches to keyboard modality.
-        if crate::input::intercept::switches_to_keyboard_modality(
-            action,
-            is_modifier_key,
-            modifiers,
-        ) {
+        // (`modifiers.alt_graph`) switches to keyboard modality. Software IMF
+        // editing keys on touch devices do not switch to keyboard modality.
+        if (!input.from_ime || owner.platform.get().os.is_desktop())
+            && crate::input::intercept::switches_to_keyboard_modality(
+                action,
+                is_modifier_key,
+                modifiers,
+            )
+        {
             owner
                 .control
                 .set_input_modality(nsh_core::platform::InputModality::Keyboard);
@@ -454,14 +501,38 @@ impl KeyboardWindow {
                 .as_ref()
                 .is_some_and(|node| !node.is_descendant_of(modal.id))
         });
-        let (composing, snapshot_editing) = {
+        let (composing, snapshot_editing, active_sink_id) = {
             let snapshot = route.keyboard.lock().unwrap();
             let editing_in_window = snapshot.focused.is_some_and(|id| {
                 owner
                     .node_by_id(id)
                     .is_none_or(|node| node.key_window_id() == window)
             });
-            (snapshot.composing, editing_in_window)
+            let sink_id = focus
+                .as_ref()
+                .map(|n| n.id)
+                .or(snapshot.input)
+                .or(snapshot.focused)
+                .filter(|&id| {
+                    owner.node_by_id(id).is_some_and(|node| {
+                        node.visible_in_tree()
+                            && node.key_window_id() == window
+                            && node
+                                .input
+                                .borrow()
+                                .as_ref()
+                                .is_some_and(|i| i.is_ime_cursor_sink())
+                    })
+                });
+            let composing = if let Some(sink_id) = sink_id {
+                snapshot
+                    .sink_queue
+                    .effective_composing(sink_id, snapshot.native_composing == Some(sink_id))
+                    || snapshot.custom_ime_composing.is_some()
+            } else {
+                snapshot.composing
+            };
+            (composing, editing_in_window, sink_id)
         };
         let editing = input.from_editor
             || (!covered
@@ -567,6 +638,23 @@ impl KeyboardWindow {
         let alt_released_alone = held.track_alt_alone(action, code, held_before);
 
         if action == 2 {
+            let mut released_down_consumed: Option<bool> = None;
+            if !covered
+                && !composing
+                && raw_target.is_none()
+                && let Some(sink_id) = active_sink_id
+                && {
+                    let snapshot = route.keyboard.lock().unwrap();
+                    snapshot.sink_queue.has_pending(sink_id)
+                        || snapshot.sink_queue.is_awaiting_keymap(sink_id)
+                }
+            {
+                let down_consumed = held.release(code);
+                if down_consumed {
+                    return (true, true);
+                }
+                released_down_consumed = Some(false);
+            }
             let (mut observes, mut captures) = (false, false);
             if !composing && let Some(target) = &raw_target {
                 walk_keyboard_ancestors(
@@ -591,7 +679,7 @@ impl KeyboardWindow {
                     captures = false;
                 }
             }
-            let down_consumed = held.release(code);
+            let down_consumed = released_down_consumed.unwrap_or_else(|| held.release(code));
             if alt_released_alone && !captures && window == nsh_core::ROOT_ID {
                 let snapshot = route.keyboard.lock().unwrap();
                 if snapshot.desktop
@@ -603,20 +691,91 @@ impl KeyboardWindow {
                     route.send(crate::app::runtime::Message::DesktopMenuBar(
                         crate::services::desktop::MenuBarKeyAction::ToggleAlt,
                     ));
-                    return true;
+                    return (true, true);
                 }
             }
-            return down_consumed || captures;
+            return (
+                down_consumed || captures,
+                down_consumed || captures || observes,
+            );
         }
 
         let mut consumed = false;
+        let mut handled = false;
         let mut observes = false;
         let mut captures = false;
 
         if !composing {
+            let is_modifier_or_lock = matches!(
+                code,
+                N::ShiftLeft
+                    | N::ShiftRight
+                    | N::CtrlLeft
+                    | N::CtrlRight
+                    | N::AltLeft
+                    | N::AltRight
+                    | N::MetaLeft
+                    | N::MetaRight
+                    | N::CapsLock
+                    | N::NumLock
+                    | N::ScrollLock
+            );
+
+            // 0. Queue hardware keystrokes targeting a focused hidden sink behind any
+            //    pending sink ops or post-composition keymap fence so they cannot overtake
+            //    `AppendAfterRefill` / `Backspace` / async paste or fire underlying app shortcuts.
+            let mut queued_on_sink = false;
+            if !covered
+                && !is_modifier_or_lock
+                && let Some(sink_id) = active_sink_id
+            {
+                let mut snapshot = route.keyboard.lock().unwrap();
+                let keymap_window = snapshot.keymap_window(window);
+                let awaiting = snapshot.sink_queue.is_awaiting_keymap(sink_id);
+                let pending = snapshot.sink_queue.has_pending(sink_id);
+                if let Some(consume_native) = crate::input::intercept::decide_sink_keystroke(
+                    &snapshot.map,
+                    keymap_window,
+                    stroke,
+                    modifiers,
+                    input.unicode,
+                    input.caps_lock,
+                    (!input.key_text.is_empty()).then_some(input.key_text),
+                    key_focus,
+                    repeat,
+                    awaiting,
+                    pending,
+                ) {
+                    snapshot.sink_queue.push(
+                        crate::input::editor_state::PendingSinkOp::Keystroke {
+                            node: sink_id,
+                            window,
+                            stroke,
+                            modifiers,
+                            unicode: input.unicode,
+                            caps_lock: input.caps_lock,
+                            key_text: input.key_text.to_owned(),
+                            key_focus,
+                            repeat,
+                        },
+                    );
+                    queued_on_sink = true;
+                    handled = true;
+                    consumed = consume_native;
+                }
+            }
+
             // 1. App/system bindings (`Keymap::find_with`, menu bar toggles, text selection).
-            if let Some(stroke) = stroke {
+            let mut keystroke_match = nsh_core::keymap::KeyMatch::None;
+            let mut fired_key_command: Option<u32> = None;
+            if !queued_on_sink && let Some(stroke) = stroke {
                 let snapshot = route.keyboard.lock().unwrap();
+                let (window_selection, window_selection_anchor) =
+                    selection_for_window(snapshot.selection, snapshot.selection_anchor, |id| {
+                        owner.node_by_id(id).is_some_and(|node| {
+                            node.visible_in_tree() && node.key_window_id() == window
+                        })
+                    });
                 if !repeat
                     && snapshot.desktop
                     && window == nsh_core::ROOT_ID
@@ -643,13 +802,13 @@ impl KeyboardWindow {
                     consumed = true;
                 } else if !(editing || text_editing)
                     && !covered
-                    && let Some(id) = snapshot.selection
+                    && (window_selection.is_some() || window_selection_anchor.is_some())
                 {
                     use crate::text::selection::controller::Command;
                     use nsh_core::selection::{Direction, Movement};
-                    let (command, repeatable) = match stroke.key {
+                    let (target_id, command, repeatable) = match stroke.key {
                         Key::Escape if stroke.modifiers == Modifiers::default() => {
-                            (Some(Command::Clear), false)
+                            (window_selection, Some(Command::Clear), false)
                         }
                         Key::Char('c') | Key::Insert
                             if stroke.modifiers.ctrl
@@ -657,7 +816,7 @@ impl KeyboardWindow {
                                 && !stroke.modifiers.shift
                                 && !stroke.modifiers.cmd =>
                         {
-                            (Some(Command::Copy), false)
+                            (window_selection, Some(Command::Copy), false)
                         }
                         Key::Char('a')
                             if stroke.modifiers.ctrl
@@ -665,7 +824,11 @@ impl KeyboardWindow {
                                 && !stroke.modifiers.shift
                                 && !stroke.modifiers.cmd =>
                         {
-                            (Some(Command::SelectAll), false)
+                            (
+                                window_selection.or(window_selection_anchor),
+                                Some(Command::SelectAll),
+                                false,
+                            )
                         }
                         key if stroke.modifiers.shift
                             && !stroke.modifiers.alt
@@ -696,11 +859,15 @@ impl KeyboardWindow {
                                 }
                                 _ => None,
                             };
-                            (ext.map(|(m, d)| Command::Extend(m, d)), true)
+                            (
+                                window_selection.or(window_selection_anchor),
+                                ext.map(|(m, d)| Command::Extend(m, d)),
+                                true,
+                            )
                         }
-                        _ => (None, false),
+                        _ => (None, None, false),
                     };
-                    if let Some(command) = command {
+                    if let (Some(id), Some(command)) = (target_id, command) {
                         if !repeat || repeatable {
                             route.send(crate::app::runtime::Message::TextSelection(id, command));
                         }
@@ -712,13 +879,49 @@ impl KeyboardWindow {
                     let matched = snapshot
                         .map
                         .find_with(keymap_window, stroke, key_focus, repeat);
+                    keystroke_match = matched;
                     if let Some(id) = matched.fired() {
-                        route.send(crate::app::runtime::Message::HostEvent(
+                        handled = true;
+                        fired_key_command = Some(id);
+                    }
+                    if matched.consumed() {
+                        consumed = true;
+                    }
+                }
+            }
+            if let Some(id) = fired_key_command {
+                owner.control.dispatch_event(
+                    nsh_core::ROOT_ID,
+                    nsh_core::EventKind::KeyCommand,
+                    nsh_core::EventPayload::Value(nsh_core::PayloadValue::Number(id as f64)),
+                );
+            }
+
+            if !queued_on_sink && !consumed && !is_modifier_or_lock {
+                let typed = {
+                    let snapshot = route.keyboard.lock().unwrap();
+                    let keymap_window = snapshot.keymap_window(window);
+                    crate::input::intercept::match_typed_keymap(
+                        &snapshot.map,
+                        keystroke_match,
+                        keymap_window,
+                        stroke.map(|s| s.key),
+                        input.unicode,
+                        modifiers,
+                        input.caps_lock,
+                        (!input.key_text.is_empty()).then_some(input.key_text),
+                        key_focus,
+                        repeat,
+                    )
+                };
+                if let Some((matched, text)) = typed {
+                    if let Some(id) = matched.fired() {
+                        handled = true;
+                        owner.control.dispatch_event(
+                            nsh_core::ROOT_ID,
                             nsh_core::EventKind::KeyCommand,
-                            nsh_core::EventPayload::Value(nsh_core::PayloadValue::Number(
-                                id as f64,
-                            )),
-                        ));
+                            nsh_core::keymap::typed_payload(id, &text),
+                        );
                     }
                     if matched.consumed() {
                         consumed = true;
@@ -753,21 +956,6 @@ impl KeyboardWindow {
                     consumed = true;
                 }
             }
-
-            let is_modifier_or_lock = matches!(
-                code,
-                N::ShiftLeft
-                    | N::ShiftRight
-                    | N::CtrlLeft
-                    | N::CtrlRight
-                    | N::AltLeft
-                    | N::AltRight
-                    | N::MetaLeft
-                    | N::MetaRight
-                    | N::CapsLock
-                    | N::NumLock
-                    | N::ScrollLock
-            );
 
             // 2.5. `onTextInput` on a focused non-native view (after keymap &
             // `captureKeys`, before Space activates a control or scrolls).
@@ -941,7 +1129,13 @@ impl KeyboardWindow {
                 } else if snapshot.desktop
                     && !(editing || text_editing)
                     && !covered
-                    && snapshot.selection.is_none()
+                    && selection_for_window(snapshot.selection, None, |id| {
+                        owner.node_by_id(id).is_some_and(|node| {
+                            node.visible_in_tree() && node.key_window_id() == window
+                        })
+                    })
+                    .0
+                    .is_none()
                     && allow_key_scroll
                 {
                     use nsh_core::scroll::KeyMove;
@@ -1005,7 +1199,8 @@ impl KeyboardWindow {
         }
 
         held.record_down(code, consumed);
-        consumed
+        handled |= consumed || observes || captures;
+        (consumed, handled)
     }
 }
 
@@ -1116,6 +1311,7 @@ fn native_owns(node: &crate::render::node::Node) -> bool {
 
 fn is_custom_text_input_target(
     root: &crate::render::node::Node,
+    route: &crate::app::runtime::Dispatcher,
     node: &crate::render::node::Node,
 ) -> bool {
     if !node.visible_in_tree()
@@ -1129,6 +1325,24 @@ fn is_custom_text_input_target(
         return false;
     }
     let window = node.key_window_id();
+    if window == nsh_core::ROOT_ID {
+        if !route
+            .main_surface_visible
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return false;
+        }
+    } else if !root.node_by_id(window).is_some_and(|w| {
+        w.modal.borrow().as_ref().is_some_and(|m| {
+            if m.is_desktop_window() {
+                m.is_desktop_visible()
+            } else {
+                m.is_visible() && !m.closing()
+            }
+        })
+    }) {
+        return false;
+    }
     !root
         .focus_scope_modal(window)
         .is_some_and(|modal| !node.is_descendant_of(modal.id))
@@ -1141,18 +1355,16 @@ fn end_custom_ime_composition(
 ) {
     let ended = {
         let mut keyboard = route.keyboard.lock().unwrap();
-        let matches = match (keyboard.custom_ime_composing, expected) {
-            (Some(id), None) => Some(id),
-            (Some(id), Some(want)) if id == want => Some(id),
-            _ => None,
-        };
-        if matches.is_some() {
-            keyboard.custom_ime_composing = None;
-            if keyboard.input.is_none() {
-                keyboard.composing = false;
-            }
-        }
-        matches
+        let native = keyboard.native_composing;
+        let kb = &mut *keyboard;
+        crate::input::custom_ime::end_composition(
+            native,
+            &mut kb.composing,
+            &mut kb.custom_ime_composing,
+            &mut kb.custom_ime_composing_token,
+            &mut kb.custom_ime_preview,
+            expected,
+        )
     };
     if let Some(id) = ended {
         root.control.dispatch_event(
@@ -1166,6 +1378,16 @@ fn end_custom_ime_composition(
     }
 }
 
+pub(crate) fn is_surface_custom_ime_active(
+    root: &crate::render::node::Node,
+    route: &crate::app::runtime::Dispatcher,
+) -> bool {
+    root.platform.get().lifecycle == nsh_engine::Lifecycle::Active
+        && route
+            .custom_ime_eligible
+            .load(std::sync::atomic::Ordering::Acquire)
+}
+
 impl crate::render::node::Node {
     pub(crate) fn sync_custom_ime(&self) {
         let mut root_rc = self.parent_node.borrow().upgrade();
@@ -1176,44 +1398,94 @@ impl crate::render::node::Node {
             root_rc = Some(parent);
         }
         let root = root_rc.as_deref().unwrap_or(self);
+        let Some(route) = root.dispatcher.upgrade() else {
+            return;
+        };
+        let surface_id = crate::app::session::dispatcher_surface_id(&route);
+        if !is_surface_custom_ime_active(root, &route) {
+            root.custom_ime_delete.borrow_mut().cancel();
+            end_custom_ime_composition(root, &route, None);
+            root.host.sync_custom_ime_detach(surface_id, false);
+            return;
+        }
         let focused = root.key_focus.borrow().upgrade();
+        crate::input::custom_ime::sync_dismissed(
+            &mut route.keyboard.lock().unwrap().custom_ime_dismissed,
+            focused.as_ref().map(|node| node.id),
+        );
         if let Some(node) = focused.as_ref()
-            && is_custom_text_input_target(root, node)
+            && is_custom_text_input_target(root, &route, node)
         {
-            if let Some(route) = root.dispatcher.upgrade() {
-                let stale = route
-                    .keyboard
-                    .lock()
-                    .unwrap()
-                    .custom_ime_composing
-                    .filter(|&id| id != node.id);
-                if let Some(old_id) = stale {
-                    end_custom_ime_composition(root, &route, Some(old_id));
-                }
+            let suppressed = crate::input::custom_ime::is_dismissed_suppressed(
+                root.platform.get().os.is_desktop(),
+                route.keyboard.lock().unwrap().custom_ime_dismissed,
+                node.id,
+            );
+            if suppressed {
+                root.custom_ime_delete.borrow_mut().cancel();
+                end_custom_ime_composition(root, &route, None);
+                root.host.sync_custom_ime_detach(surface_id, false);
+                return;
             }
-            let bounds = node.pixel_bounds();
+            let stale = route
+                .keyboard
+                .lock()
+                .unwrap()
+                .custom_ime_composing
+                .filter(|&id| id != node.id);
+            if let Some(old_id) = stale {
+                end_custom_ime_composition(root, &route, Some(old_id));
+            }
             let (left, top) = node
                 .mounted()
                 .borrow()
                 .layout_position_in_screen()
                 .ok()
                 .map_or((0, 0), |origin| (origin.x, origin.y));
-            let width = bounds.width.max(1);
-            let height = bounds.height.max(1);
             let window_id = root.host.platform_window_id_for(node.key_window_id());
             let show_keyboard = !root.platform.get().os.is_desktop();
-            root.host.sync_custom_ime_attach(
+            if let Some(new_token) = root.host.sync_custom_ime_attach(
+                surface_id,
+                &route,
                 node.id,
                 window_id,
                 show_keyboard,
-                [left, top, width, height],
-            );
-        } else {
-            if let Some(route) = root.dispatcher.upgrade() {
-                end_custom_ime_composition(root, &route, None);
+                [left, top, 1, 1],
+            ) {
+                root.custom_ime_delete
+                    .borrow_mut()
+                    .cancel_unless_token(new_token);
+                let stale_token = {
+                    let keyboard = route.keyboard.lock().unwrap();
+                    keyboard.custom_ime_composing.is_some()
+                        && keyboard.custom_ime_composing_token != new_token
+                };
+                if stale_token {
+                    end_custom_ime_composition(root, &route, None);
+                }
             }
+        } else {
+            root.custom_ime_delete.borrow_mut().cancel();
+            end_custom_ime_composition(root, &route, None);
             let abandon = focused.as_ref().is_some_and(|node| native_owns(node));
-            root.host.sync_custom_ime_detach(abandon);
+            root.host.sync_custom_ime_detach(surface_id, abandon);
+        }
+    }
+
+    pub(crate) fn cancel_custom_ime(&self) {
+        let mut root_rc = self.parent_node.borrow().upgrade();
+        while let Some(parent) = root_rc
+            .as_ref()
+            .and_then(|node| node.parent_node.borrow().upgrade())
+        {
+            root_rc = Some(parent);
+        }
+        let root = root_rc.as_deref().unwrap_or(self);
+        root.custom_ime_delete.borrow_mut().cancel();
+        if let Some(route) = root.dispatcher.upgrade() {
+            let surface_id = crate::app::session::dispatcher_surface_id(&route);
+            end_custom_ime_composition(root, &route, None);
+            root.host.sync_custom_ime_detach(surface_id, false);
         }
     }
 
@@ -1226,14 +1498,95 @@ impl crate::render::node::Node {
             root_rc = Some(parent);
         }
         let root = root_rc.as_deref().unwrap_or(self);
-        if root.platform.get().os.is_desktop() {
+        let Some(route) = root.dispatcher.upgrade() else {
+            return;
+        };
+        if !is_surface_custom_ime_active(root, &route) {
             return;
         }
-        if root.key_focus.borrow().upgrade().is_some_and(|focused| {
-            focused.id == self.id && is_custom_text_input_target(root, &focused)
-        }) {
-            root.host.show_custom_ime_keyboard(self.id);
+        let is_focused_target = root.key_focus.borrow().upgrade().is_some_and(|focused| {
+            focused.id == self.id && is_custom_text_input_target(root, &route, &focused)
+        });
+        if !is_focused_target {
+            return;
         }
+        {
+            let mut keyboard = route.keyboard.lock().unwrap();
+            if keyboard.custom_ime_dismissed == Some(self.id) {
+                keyboard.custom_ime_dismissed = None;
+            }
+        }
+        let surface_id = crate::app::session::dispatcher_surface_id(&route);
+        let was_attached = root.host.is_custom_ime_attached(surface_id, self.id);
+        root.host.claim_custom_ime_surface(surface_id, &route);
+        root.sync_custom_ime();
+        if !root.platform.get().os.is_desktop() && was_attached {
+            root.host.show_custom_ime_keyboard(surface_id, self.id);
+        }
+    }
+
+    /// Dispatches up to `count` synthetic Backspace (`!forward`) or ForwardDel
+    /// (`forward`) keys for an active custom-IME attachment. Returns `None` if
+    /// the surface, attachment token, or focus target is no longer valid, or
+    /// `Some((dispatched, stopped_early))` otherwise.
+    pub(crate) fn dispatch_custom_ime_delete_chunk(
+        self: &std::rc::Rc<Self>,
+        token: u64,
+        node_id: NodeId,
+        forward: bool,
+        count: i32,
+    ) -> Option<(i32, bool)> {
+        if count <= 0 {
+            return Some((0, false));
+        }
+        let route = self.dispatcher.upgrade()?;
+        let surface_id = crate::app::session::dispatcher_surface_id(&route);
+        if !is_surface_custom_ime_active(self, &route)
+            || !self
+                .host
+                .is_custom_ime_token_active(surface_id, token, node_id)
+        {
+            return None;
+        }
+        if crate::input::custom_ime::is_dismissed_suppressed(
+            self.platform.get().os.is_desktop(),
+            route.keyboard.lock().unwrap().custom_ime_dismissed,
+            node_id,
+        ) {
+            return None;
+        }
+        let focused = self.key_focus.borrow().upgrade()?;
+        if focused.id != node_id || !is_custom_text_input_target(self, &route, &focused) {
+            return None;
+        }
+        let window_id = focused.key_window_id();
+        let key_owner = if window_id == nsh_core::ROOT_ID {
+            self.clone()
+        } else {
+            self.node_by_id(window_id).unwrap_or_else(|| self.clone())
+        };
+        let code = if forward { N::ForwardDel } else { N::Del };
+        let mut dispatched = 0;
+        for _ in 0..count {
+            if self
+                .key_focus
+                .borrow()
+                .upgrade()
+                .is_none_or(|n| n.id != focused.id)
+                || !is_surface_custom_ime_active(self, &route)
+                || !self
+                    .host
+                    .is_custom_ime_token_active(surface_id, token, node_id)
+            {
+                return Some((dispatched, true));
+            }
+            let handled = self.host.ime_synthetic_key(code, &route, &key_owner);
+            dispatched += 1;
+            if !handled {
+                return Some((dispatched, true));
+            }
+        }
+        Some((dispatched, false))
     }
 
     pub(crate) fn handle_custom_ime(
@@ -1243,20 +1596,54 @@ impl crate::render::node::Node {
         let Some(route) = self.dispatcher.upgrade() else {
             return;
         };
+        let surface_id = crate::app::session::dispatcher_surface_id(&route);
+        if event.kind == "attach-failed" {
+            self.custom_ime_delete
+                .borrow_mut()
+                .cancel_for_token(event.token);
+            let cleared_slot =
+                self.host
+                    .clear_custom_ime_if_token_matches(surface_id, event.token, event.node_id);
+            let matches_composing = {
+                let keyboard = route.keyboard.lock().unwrap();
+                keyboard.custom_ime_composing == Some(event.node_id)
+                    && keyboard.custom_ime_composing_token == event.token
+            };
+            if cleared_slot || matches_composing {
+                end_custom_ime_composition(self, &route, Some(event.node_id));
+            }
+            return;
+        }
+        if !is_surface_custom_ime_active(self, &route) {
+            self.custom_ime_delete.borrow_mut().cancel();
+            end_custom_ime_composition(self, &route, None);
+            return;
+        }
+        if !self
+            .host
+            .is_custom_ime_token_active(surface_id, event.token, event.node_id)
+        {
+            return;
+        }
+        let suppressed = crate::input::custom_ime::is_dismissed_suppressed(
+            self.platform.get().os.is_desktop(),
+            route.keyboard.lock().unwrap().custom_ime_dismissed,
+            event.node_id,
+        );
+        if suppressed {
+            return;
+        }
         if event.kind == "finish-preview" {
-            end_custom_ime_composition(self, &route, Some(event.node_id));
-            return;
-        }
-        let Some(focused) = self.key_focus.borrow().upgrade() else {
-            return;
-        };
-        if focused.id != event.node_id || !is_custom_text_input_target(self, &focused) {
-            return;
-        }
-        match event.kind.as_str() {
-            "insert" if !event.text.is_empty() => {
-                self.control
-                    .set_input_modality(nsh_core::platform::InputModality::Keyboard);
+            route.keyboard.lock().unwrap().custom_ime_preview.clear();
+            if !event.text.is_empty()
+                && let Some(focused) = self.key_focus.borrow().upgrade()
+                && focused.id == event.node_id
+                && is_custom_text_input_target(self, &route, &focused)
+            {
+                if self.platform.get().os.is_desktop() {
+                    self.control
+                        .set_input_modality(nsh_core::platform::InputModality::Keyboard);
+                }
                 focused.control.dispatch_event(
                     focused.id,
                     nsh_core::EventKind::TextInput,
@@ -1266,49 +1653,89 @@ impl crate::render::node::Node {
                     )]),
                 );
             }
+            end_custom_ime_composition(self, &route, Some(event.node_id));
+            return;
+        }
+        let Some(focused) = self.key_focus.borrow().upgrade() else {
+            return;
+        };
+        if focused.id != event.node_id || !is_custom_text_input_target(self, &route, &focused) {
+            return;
+        }
+        match event.kind.as_str() {
+            "insert" => {
+                route.keyboard.lock().unwrap().custom_ime_preview.clear();
+                if !event.text.is_empty() {
+                    if self.platform.get().os.is_desktop() {
+                        self.control
+                            .set_input_modality(nsh_core::platform::InputModality::Keyboard);
+                    }
+                    focused.control.dispatch_event(
+                        focused.id,
+                        nsh_core::EventKind::TextInput,
+                        nsh_core::EventPayload::Map(vec![(
+                            "text",
+                            nsh_core::PayloadValue::Str(event.text),
+                        )]),
+                    );
+                }
+                end_custom_ime_composition(self, &route, Some(focused.id));
+            }
             "preview" => {
-                let composing = !event.text.is_empty();
-                {
+                let change = {
                     let mut keyboard = route.keyboard.lock().unwrap();
-                    keyboard.composing = composing;
-                    keyboard.custom_ime_composing = composing.then_some(focused.id);
-                }
-                if composing {
-                    self.control
-                        .set_input_modality(nsh_core::platform::InputModality::Keyboard);
-                }
-                focused.control.dispatch_event(
-                    focused.id,
-                    nsh_core::EventKind::CompositionChange,
-                    nsh_core::EventPayload::Map(vec![
-                        ("composing", nsh_core::PayloadValue::Bool(composing)),
-                        ("text", nsh_core::PayloadValue::Str(event.text)),
-                    ]),
-                );
-            }
-            "delete-left" => {
-                for _ in 0..event.count.clamp(1, 32) {
-                    self.host.ime_synthetic_key(N::Del, &route, self);
-                }
-            }
-            "delete-right" => {
-                for _ in 0..event.count.clamp(1, 32) {
-                    self.host.ime_synthetic_key(N::ForwardDel, &route, self);
-                }
-            }
-            "enter" => {
-                self.host.ime_synthetic_key(N::Enter, &route, self);
-            }
-            "move-cursor" => {
-                let code = match event.count {
-                    1 => Some(N::DpadUp),
-                    2 => Some(N::DpadDown),
-                    3 => Some(N::DpadLeft),
-                    4 => Some(N::DpadRight),
-                    _ => None,
+                    let native = keyboard.native_composing;
+                    let kb = &mut *keyboard;
+                    crate::input::custom_ime::apply_preview(
+                        native,
+                        &mut kb.composing,
+                        &mut kb.custom_ime_composing,
+                        &mut kb.custom_ime_composing_token,
+                        &mut kb.custom_ime_preview,
+                        event.token,
+                        focused.id,
+                        &event.text,
+                    )
                 };
-                if let Some(code) = code {
-                    self.host.ime_synthetic_key(code, &route, self);
+                if let Some(composing) = change {
+                    if composing && self.platform.get().os.is_desktop() {
+                        self.control
+                            .set_input_modality(nsh_core::platform::InputModality::Keyboard);
+                    }
+                    focused.control.dispatch_event(
+                        focused.id,
+                        nsh_core::EventKind::CompositionChange,
+                        nsh_core::EventPayload::Map(vec![
+                            ("composing", nsh_core::PayloadValue::Bool(composing)),
+                            ("text", nsh_core::PayloadValue::Str(event.text)),
+                        ]),
+                    );
+                }
+            }
+            "enter" | "move-cursor" => {
+                let window_id = focused.key_window_id();
+                let key_owner = if window_id == nsh_core::ROOT_ID {
+                    self.clone()
+                } else {
+                    self.node_by_id(window_id).unwrap_or_else(|| self.clone())
+                };
+                match event.kind.as_str() {
+                    "enter" => {
+                        self.host.ime_synthetic_key(N::Enter, &route, &key_owner);
+                    }
+                    "move-cursor" => {
+                        let code = match event.count {
+                            1 => Some(N::DpadUp),
+                            2 => Some(N::DpadDown),
+                            3 => Some(N::DpadLeft),
+                            4 => Some(N::DpadRight),
+                            _ => None,
+                        };
+                        if let Some(code) = code {
+                            self.host.ime_synthetic_key(code, &route, &key_owner);
+                        }
+                    }
+                    _ => unreachable!(),
                 }
             }
             _ => {}
@@ -1560,23 +1987,58 @@ fn test_key_up_modifiers(code: N, mut modifiers: Modifiers) -> Modifiers {
     modifiers
 }
 
+fn selection_for_window(
+    selection: Option<NodeId>,
+    selection_anchor: Option<NodeId>,
+    in_window: impl Fn(NodeId) -> bool,
+) -> (Option<NodeId>, Option<NodeId>) {
+    (
+        selection.filter(|&id| in_window(id)),
+        selection_anchor.filter(|&id| in_window(id)),
+    )
+}
+
 impl Held {
+    fn sync_pressed_keys(&mut self, code: N, keys: &[i32]) {
+        self.keys.retain(|(key, _)| {
+            *key == code || keys.iter().any(|raw| N::try_from_raw(*raw) == Some(*key))
+        });
+        for raw in keys {
+            if let Some(key) = N::try_from_raw(*raw)
+                && key != code
+                && !self.keys.iter().any(|(old, _)| *old == key)
+            {
+                self.keys.push((key, false));
+            }
+        }
+        self.alt_synthesized = false;
+    }
     fn sync_modifiers(&mut self, code: N, modifiers: Modifiers) {
-        let mut sync = |left: N, right: N, active: bool| {
+        if matches!(code, N::AltLeft | N::AltRight) {
+            self.alt_synthesized = false;
+        }
+        let mut sync = |left: N, right: N, active: bool| -> bool {
             if active {
                 if code != left && code != right && !self.has(left, right) {
                     self.keys.push((left, false));
+                    return true;
                 }
             } else {
                 self.keys.retain(|(held_code, _)| {
                     *held_code == code || (*held_code != left && *held_code != right)
                 });
             }
+            false
         };
         sync(N::CtrlLeft, N::CtrlRight, modifiers.ctrl);
-        sync(N::AltLeft, N::AltRight, modifiers.alt);
+        let alt_pushed = sync(N::AltLeft, N::AltRight, modifiers.alt);
         sync(N::ShiftLeft, N::ShiftRight, modifiers.shift);
         sync(N::MetaLeft, N::MetaRight, modifiers.cmd);
+        if alt_pushed {
+            self.alt_synthesized = true;
+        } else if !modifiers.alt {
+            self.alt_synthesized = false;
+        }
     }
     fn modifiers(&self) -> Modifiers {
         Modifiers {
@@ -1593,6 +2055,7 @@ impl Held {
             self.keys.clear();
             self.last_editor_key = None;
             self.alt_armed = false;
+            self.alt_synthesized = false;
             true
         } else {
             false
@@ -1635,6 +2098,9 @@ impl Held {
         }
     }
     fn record_down(&mut self, code: N, consumed: bool) {
+        if matches!(code, N::AltLeft | N::AltRight) {
+            self.alt_synthesized = false;
+        }
         if let Some(index) = self
             .keys
             .iter()
@@ -1646,6 +2112,9 @@ impl Held {
         }
     }
     fn release(&mut self, code: N) -> bool {
+        if matches!(code, N::AltLeft | N::AltRight) {
+            self.alt_synthesized = false;
+        }
         self.keys
             .iter()
             .position(|(held_code, _)| *held_code == code)
@@ -2233,5 +2702,95 @@ mod tests {
             test_key_up_modifiers(N::MetaRight, all),
             Modifiers { cmd: false, ..all }
         );
+    }
+
+    #[test]
+    fn selection_commands_and_scroll_gating_are_scoped_to_active_window() {
+        // Window A owns selection 10 and collapsed anchor 11; Window B must see neither.
+        let win_a = |id: NodeId| matches!(id, 10 | 11);
+        let win_b = |id: NodeId| matches!(id, 20 | 21);
+
+        assert_eq!(
+            selection_for_window(Some(10), Some(11), win_a),
+            (Some(10), Some(11))
+        );
+        assert_eq!(
+            selection_for_window(Some(10), Some(11), win_b),
+            (None, None)
+        );
+        assert_eq!(selection_for_window(None, Some(11), win_b), (None, None));
+        assert_eq!(
+            selection_for_window(Some(20), Some(11), win_b),
+            (Some(20), None)
+        );
+    }
+
+    #[test]
+    fn native_editor_altgr_across_focus_entry_distinguishes_altgr_from_left_alt() {
+        let mut held = Held::default();
+        // Focus enters `<TextInput>` while AltRight was already held in the OS:
+        // editor_event only reports `alt: true`, synthesizing AltLeft with alt_synthesized=true.
+        held.sync_modifiers(
+            N::Q,
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+        );
+        assert!(held.alt_synthesized);
+        let mods = held.modifiers();
+        assert!(crate::input::intercept::resolve_alt_graph(
+            key(N::Q),
+            '@' as u32,
+            Some("KEYCODE_Q"),
+            mods,
+            held.has_key(N::AltRight) || held.alt_synthesized,
+        ));
+        // AltLeft+Q reporting 'Q'/'q'/0 still keeps alt_graph = false.
+        assert!(!crate::input::intercept::resolve_alt_graph(
+            key(N::Q),
+            'Q' as u32,
+            Some("KEYCODE_Q"),
+            mods,
+            held.has_key(N::AltRight) || held.alt_synthesized,
+        ));
+        assert!(!crate::input::intercept::resolve_alt_graph(
+            key(N::Q),
+            0,
+            Some("KEYCODE_Q"),
+            mods,
+            held.has_key(N::AltRight) || held.alt_synthesized,
+        ));
+
+        // Paired root key_event dedup updates held keys from pressed_keys and clears alt_synthesized.
+        held.sync_pressed_keys(N::Q, &[i32::from(N::AltRight), i32::from(N::Q)]);
+        assert!(!held.alt_synthesized);
+        assert!(held.has_key(N::AltRight));
+        assert!(!held.has_key(N::AltLeft));
+
+        // Real AltLeft key press clears alt_synthesized so AltLeft+Q never impersonates AltGr.
+        held.sync_pressed_keys(N::Q, &[i32::from(N::AltLeft), i32::from(N::Q)]);
+        assert!(!held.alt_synthesized);
+        assert!(!held.has_key(N::AltRight));
+        assert!(!crate::input::intercept::resolve_alt_graph(
+            key(N::Q),
+            '@' as u32,
+            Some("KEYCODE_Q"),
+            held.modifiers(),
+            held.has_key(N::AltRight) || held.alt_synthesized,
+        ));
+
+        // Releasing Alt clears alt_synthesized.
+        let mut held2 = Held::default();
+        held2.sync_modifiers(
+            N::Q,
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+        );
+        assert!(held2.alt_synthesized);
+        held2.sync_modifiers(N::Q, Modifiers::default());
+        assert!(!held2.alt_synthesized);
     }
 }

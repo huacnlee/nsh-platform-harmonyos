@@ -13,6 +13,7 @@ use crate::{interop::attachment::NativeAttachment, render::node::Node};
 #[napi(object)]
 pub(crate) struct EditorSettings {
     pub below_viewport: bool,
+    pub desktop: bool,
     pub target_id: u32,
     pub window_id: Option<u32>,
     pub multiline: bool,

@@ -318,7 +318,7 @@ impl Interaction {
     pub(crate) fn focus_command(&self) -> (u32, bool) {
         (self.focus_command_gen.get(), self.focus_command_focus.get())
     }
-    pub(crate) fn command_focus(&self, owner: &Rc<Node>, focused: bool) -> Result<()> {
+    pub(crate) fn command_focus(&self, owner: &Rc<Node>, focused: bool) -> Result<bool> {
         if matches!(
             owner.kind,
             nsh_core::ViewKind::Input
@@ -327,24 +327,28 @@ impl Interaction {
                 | nsh_core::ViewKind::Modal
         ) || owner.id == nsh_core::ROOT_ID
         {
-            return Ok(());
+            return Ok(false);
         }
         if focused {
+            if !owner.visible_in_tree() {
+                return Ok(false);
+            }
             let props = self.props.borrow();
             if props.focusable == Some(false) || props.accessibility.state.disabled {
-                return Ok(());
+                return Ok(false);
             }
             drop(props);
             self.focus_wrapped.set(true);
         }
         if !focused && !self.needs_focus_wrapper(owner) && owner.wrapper.borrow().is_none() {
-            return Ok(());
+            return Ok(false);
         }
         let next = self.focus_command_gen.get().wrapping_add(1).max(1);
         self.focus_command_gen.set(next);
         self.focus_command_focus.set(focused);
         owner.ensure_wrapper()?;
-        owner.update_wrapper()
+        owner.update_wrapper()?;
+        Ok(true)
     }
     fn sync_key_focus(&self, owner: &Rc<Node>) -> Result<()> {
         if matches!(
@@ -659,6 +663,22 @@ impl Interaction {
                                     }
                                 }
                                 UIMouseEventAction::Press => {
+                                    if let Some(route) = owner.dispatcher.upgrade()
+                                        && crate::input::keyboard::is_surface_custom_ime_active(
+                                            &owner, &route,
+                                        )
+                                    {
+                                        let surface_id =
+                                            crate::app::session::dispatcher_surface_id(&route);
+                                        owner.host.claim_custom_ime_surface(surface_id, &route);
+                                        if let Some(focused) = owner.key_focus.borrow().upgrade()
+                                            && !owner
+                                                .host
+                                                .is_custom_ime_attached(surface_id, focused.id)
+                                        {
+                                            owner.sync_custom_ime();
+                                        }
+                                    }
                                     owner.control.set_input_modality(
                                         nsh_core::platform::InputModality::Pointer,
                                     );
@@ -946,9 +966,22 @@ impl Interaction {
             &old_props.accessibility,
             &props.accessibility,
         )?;
+        let value_text_changed = old_props
+            .accessibility
+            .value
+            .as_ref()
+            .and_then(|v| v.text.as_deref())
+            != props
+                .accessibility
+                .value
+                .as_ref()
+                .and_then(|v| v.text.as_deref());
         let disabled = props.accessibility.state.disabled;
         let native_id = props.native_id.clone();
         *self.props.borrow_mut() = props;
+        if value_text_changed {
+            owner.note_custom_ime_subtree_content_change();
+        }
         if let Some(scroll) = owner.scroll.borrow().as_ref() {
             owner
                 .scroll_watchers

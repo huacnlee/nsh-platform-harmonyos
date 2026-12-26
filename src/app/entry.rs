@@ -360,13 +360,16 @@ pub(crate) fn nsh_desktop_event(session_id: u32, kind: String, payload: String) 
 #[napi]
 pub(crate) fn nsh_custom_ime_event(
     session_id: u32,
+    token: f64,
     node_id: u32,
     kind: String,
     text: String,
     count: i32,
 ) {
-    if let Ok(host) = crate::app::session::get(session_id) {
-        host.handle_custom_ime_event(node_id, kind, text, count);
+    if let Some(token) = crate::input::custom_ime::decode_js_token(token)
+        && let Ok(host) = crate::app::session::get(session_id)
+    {
+        host.handle_custom_ime_event(token, node_id, kind, text, count);
     }
 }
 

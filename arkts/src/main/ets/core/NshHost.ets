@@ -153,6 +153,7 @@ interface NshNativeModule {
   nshDesktopEvent(sessionId: number, kind: string, payload: string): void;
   nshCustomImeEvent(
     sessionId: number,
+    token: number,
     nodeId: number,
     kind: string,
     text: string,
@@ -331,9 +332,11 @@ class ComponentRuntimeContext implements NshRuntimeContext {
   private readonly ui: UIContext;
   private readonly mod: NshNativeModule;
   private active: boolean = true;
+  private desktopMode: boolean = false;
   private themeColorMode: ThemeColorMode = ThemeColorMode.SYSTEM;
   private focusHandler?: (componentId: string) => boolean;
   private editorFocusHandler?: (focused: boolean) => void;
+  private readonly focusedEditorIds: Set<number> = new Set();
   private uiContextResolver?: (componentId: string) => UIContext | undefined;
   private windowUIContextResolver?: (windowId: number) => UIContext | undefined;
   private windowDisplayIdResolver?: (platformWindowId: number) => number | undefined;
@@ -349,6 +352,14 @@ class ComponentRuntimeContext implements NshRuntimeContext {
 
   setColorMode(colorMode: ThemeColorMode): void {
     this.themeColorMode = colorMode;
+  }
+
+  isDesktop(): boolean {
+    return this.desktopMode;
+  }
+
+  setDesktop(desktop: boolean): void {
+    this.desktopMode = desktop;
   }
 
   setFocusHandler(handler?: (componentId: string) => boolean): void {
@@ -395,8 +406,23 @@ class ComponentRuntimeContext implements NshRuntimeContext {
     }
   }
 
+  private updateEditorFocused(targetId: number, focused: boolean): void {
+    const wasActive = this.focusedEditorIds.size > 0;
+    if (focused) {
+      this.focusedEditorIds.add(targetId);
+    } else {
+      this.focusedEditorIds.delete(targetId);
+    }
+    const nowActive = this.focusedEditorIds.size > 0;
+    if (wasActive !== nowActive) {
+      this.editorFocusHandler?.(nowActive);
+    }
+  }
+
   deactivate(): void {
     this.active = false;
+    this.focusedEditorIds.clear();
+    this.editorFocusHandler?.(false);
   }
 
   isActive(): boolean {
@@ -434,6 +460,7 @@ class ComponentRuntimeContext implements NshRuntimeContext {
   }
 
   retireNativeNode(targetId: number): boolean {
+    this.updateEditorFocused(targetId, false);
     try {
       this.mod.nshRetireNativeNode(targetId);
       return true;
@@ -449,9 +476,9 @@ class ComponentRuntimeContext implements NshRuntimeContext {
       return { accepted: false, count: 0 };
     }
     if (event.kind === "focus") {
-      this.editorFocusHandler?.(true);
+      this.updateEditorFocused(targetId, true);
     } else if (event.kind === "blur") {
-      this.editorFocusHandler?.(false);
+      this.updateEditorFocused(targetId, false);
     }
     try {
       return this.mod.nshEditorEvent(targetId, event);
@@ -691,22 +718,20 @@ class HostSession {
     } else if (session !== undefined && !options.sheet) {
       options.watchKeyboard = (
         onChange: (metrics: NativeAlertKeyboardMetrics) => void,
-      ): (() => void) => session.watchAlertKeyboard(onChange);
+      ): (() => void) | undefined => session.watchAlertKeyboard(onChange);
     }
     if (session !== undefined && options.input !== undefined) {
-      session.customIme.setAlertInputActive(true);
-      const originalOnDidDisappear = options.onDidDisappear;
-      options.onDidDisappear = (): void => {
-        session.customIme.setAlertInputActive(false);
-        originalOnDidDisappear();
-      };
+      options.acquireInputAlert = (): (() => void) => session.customIme.acquireAlertInput();
     }
     return options;
   }
 
   private watchAlertKeyboard(
     onChange: (metrics: NativeAlertKeyboardMetrics) => void,
-  ): () => void {
+  ): (() => void) | undefined {
+    if (this.closed) {
+      return undefined;
+    }
     let lastKeyboardPx = Math.max(
       0,
       safeAvoidArea(this.mainWindow, window.AvoidAreaType.TYPE_KEYBOARD).bottomRect.height,
@@ -733,13 +758,15 @@ class HostSession {
     const onResize = (_size: window.Size): void => {
       emit(lastKeyboardPx);
     };
-    emit(lastKeyboardPx);
     try {
       this.mainWindow.on("keyboardHeightChange", onKeyboard);
-    } catch {}
+    } catch {
+      return undefined;
+    }
     try {
       this.mainWindow.on("windowSizeChange", onResize);
     } catch {}
+    emit(lastKeyboardPx);
     return (): void => {
       try {
         this.mainWindow.off("keyboardHeightChange", onKeyboard);
@@ -968,14 +995,16 @@ class HostSession {
       this.picker = createPicker();
       this.isDesktop = isDesktopDevice(deviceInfo.deviceType);
       this.customIme = new CustomImeController(
-        (nodeId: number, kind: string, text: string, count: number): void => {
+        (token: number, nodeId: number, kind: string, text: string, count: number): void => {
           if (!this.closed) {
             try {
-              this.mod.nshCustomImeEvent(this.sessionId, nodeId, kind, text, count);
+              this.mod.nshCustomImeEvent(this.sessionId, token, nodeId, kind, text, count);
             } catch {}
           }
         },
       );
+      this.customIme.setHostActive(lifecycle === "active");
+      this.runtimeContext.setDesktop(this.isDesktop);
       this.runtimeContext.setEditorFocusHandler((focused: boolean): void => {
         this.customIme.setNativeEditorFocused(focused);
       });
@@ -1106,7 +1135,8 @@ class HostSession {
     if (this.closed) {
       return;
     }
-    if (lifecycle === "background") {
+    this.customIme.setHostActive(lifecycle === "active");
+    if (lifecycle !== "active") {
       this.customIme.detach(false);
     }
     try {

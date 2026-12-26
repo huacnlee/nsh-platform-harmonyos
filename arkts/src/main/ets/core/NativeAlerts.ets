@@ -53,7 +53,10 @@ export interface NativeAlertOptions {
   buttons?: NativeAlertButton[];
   sheets?: NativeAlertButton[];
   confirm?: NativeAlertButton;
-  watchKeyboard?: (onChange: (metrics: NativeAlertKeyboardMetrics) => void) => () => void;
+  watchKeyboard?: (
+    onChange: (metrics: NativeAlertKeyboardMetrics) => void,
+  ) => (() => void) | undefined;
+  acquireInputAlert?: () => () => void;
   onDidAppear?: () => void;
   onWillDisappear?: () => void;
   onDidDisappear: () => void;
@@ -201,7 +204,7 @@ class AlertContent {
   submitInput: (event?: SubmitEvent) => void;
   updateKeyboard: (metrics: NativeAlertKeyboardMetrics) => void;
 
-  constructor(options: NativeAlertOptions, close: () => void) {
+  constructor(options: NativeAlertOptions, chooseAction: (action: () => void) => void) {
     this.options = options;
     this.colorMode = parseColorMode(options.appearance);
     this.rawButtons = options.buttons ?? [];
@@ -233,8 +236,7 @@ class AlertContent {
       if (!canInvoke(item)) {
         return;
       }
-      item.action();
-      close();
+      chooseAction(item.action);
     };
 
     this.buttons = this.rawButtons.map((item: NativeAlertButton, index: number): AdvancedDialogV2Button => {
@@ -265,8 +267,7 @@ class AlertContent {
     this.actions = (options.sheets ?? []).slice();
     this.cancel = options.confirm;
     this.select = (item: NativeAlertButton): void => {
-      item.action();
-      close();
+      chooseAction(item.action);
     };
     this.updateInput = (value: string): void => {
       this.inputValue = value;
@@ -295,8 +296,7 @@ class AlertContent {
         event?.keepEditableState();
         return;
       }
-      target.action();
-      close();
+      chooseAction(target.action);
     };
     this.updateKeyboard = (metrics: NativeAlertKeyboardMetrics): void => {
       this.keyboard.update(this.options.ui, metrics);
@@ -701,73 +701,128 @@ function nativeAlert(content: AlertContent) {
 // Return a closer immediately. Close requests during native presentation take
 // effect as soon as the same dialog is attached to this window.
 export function showNativeAlert(options: NativeAlertOptions): () => void {
-  const prompt = options.ui.getPromptAction();
   let mounted = false;
   let closing = false;
+  let externalClosing = false;
+  let userDismissed = false;
+  let actionChosen = false;
+  let dismissing = false;
   let finished = false;
   let view: ComponentContent<AlertContent> | undefined;
   let unwatchKeyboard: (() => void) | undefined;
+  let releaseInputAlert: (() => void) | undefined;
+  let pendingAction: (() => void) | undefined;
   const finish = (): void => {
     if (finished) {
       return;
     }
     finished = true;
-    try {
-      unwatchKeyboard?.();
-    } catch {}
+    const unwatch = unwatchKeyboard;
     unwatchKeyboard = undefined;
-    view?.dispose();
+    try {
+      unwatch?.();
+    } catch {}
+    const release = releaseInputAlert;
+    releaseInputAlert = undefined;
+    try {
+      release?.();
+    } catch {}
+    const currentView = view;
+    view = undefined;
+    try {
+      currentView?.dispose();
+    } catch {}
+    const act = pendingAction;
+    pendingAction = undefined;
+    try {
+      act?.();
+    } catch {}
     options.onDidDisappear();
   };
-  const close = (): void => {
+  const closeInternal = (): void => {
     closing = true;
-    if (mounted && view && !finished) {
+    if (mounted && view && !finished && !dismissing) {
       mounted = false;
       try {
         const dismissal = options.sheet
           ? options.ui.closeBindSheet(view)
-          : prompt.closeCustomDialog(view);
+          : options.ui.getPromptAction().closeCustomDialog(view);
         dismissal.catch((error: Error) => {
           console.error("NSH dialog close", error.message);
-          mounted = !finished;
+          if (!finished && !dismissing) {
+            mounted = true;
+            closing = false;
+            if (!externalClosing) {
+              actionChosen = false;
+              pendingAction = undefined;
+            }
+          }
         });
       } catch (error) {
         console.error("NSH dialog close", (error as Error).message);
-        mounted = !finished;
+        if (!finished && !dismissing) {
+          mounted = true;
+          closing = false;
+          if (!externalClosing) {
+            actionChosen = false;
+            pendingAction = undefined;
+          }
+        }
       }
     }
   };
-  const content = new AlertContent(options, close);
-  if (!options.sheet && options.watchKeyboard !== undefined) {
-    try {
-      unwatchKeyboard = options.watchKeyboard((metrics: NativeAlertKeyboardMetrics): void => {
-        if (!finished) {
-          content.updateKeyboard(metrics);
-        }
-      });
-    } catch {}
-  }
-  view = new ComponentContent(
-    options.ui,
-    wrapBuilder(nativeAlert),
-    content,
-  );
-  const allowDismiss = (): boolean => closing || options.autoCancel;
-  const sheetOptions: SheetOptions = {
-    height: SheetSize.FIT_CONTENT,
-    dragBar: false,
-    backgroundColor: resolveSheetBackground(options),
-    showClose: false,
-    onWillDismiss: (event: DismissSheetAction): void => {
-      if (allowDismiss()) {
-        event.dismiss();
-      }
-    },
-    onAppear: options.onDidAppear,
-    onWillDisappear: options.onWillDisappear,
-    onDisappear: finish,
+  const chooseAction = (action: () => void): void => {
+    if (finished || externalClosing || userDismissed || actionChosen) {
+      return;
+    }
+    actionChosen = true;
+    pendingAction = action;
+    closeInternal();
+  };
+  const handleWillDisappear = (): void => {
+    dismissing = true;
+    options.onWillDisappear?.();
   };
   try {
+    const prompt = options.ui.getPromptAction();
+    const content = new AlertContent(options, chooseAction);
+    if (!options.sheet && options.watchKeyboard !== undefined) {
+      try {
+        unwatchKeyboard = options.watchKeyboard((metrics: NativeAlertKeyboardMetrics): void => {
+          if (!finished) {
+            content.updateKeyboard(metrics);
+          }
+        });
+      } catch {
+        unwatchKeyboard = undefined;
+      }
+    }
+    view = new ComponentContent(
+      options.ui,
+      wrapBuilder(nativeAlert),
+      content,
+    );
+    releaseInputAlert =
+      options.input !== undefined ? options.acquireInputAlert?.() : undefined;
+    const allowDismiss = (): boolean => !finished && !dismissing && (closing || options.autoCancel);
+    const sheetOptions: SheetOptions = {
+      height: SheetSize.FIT_CONTENT,
+      dragBar: false,
+      backgroundColor: resolveSheetBackground(options),
+      showClose: false,
+      onWillDismiss: (event: DismissSheetAction): void => {
+        if (allowDismiss()) {
+          if (!closing && !actionChosen) {
+            userDismissed = true;
+          }
+          dismissing = true;
+          event.dismiss();
+        }
+      },
+      onAppear: options.onDidAppear,
+      onWillDisappear: handleWillDisappear,
+      onDisappear: finish,
+    };
     const presentation = options.sheet
       ? options.ui.openBindSheet(view, sheetOptions)
       : prompt.openCustomDialog(view, {
@@ -777,18 +832,22 @@ export function showNativeAlert(options: NativeAlertOptions): () => void {
           maskColor: options.desktop === true ? Color.Transparent : undefined,
           onWillDismiss: (event: DismissDialogAction): void => {
             if (allowDismiss()) {
+              if (!closing && !actionChosen) {
+                userDismissed = true;
+              }
+              dismissing = true;
               event.dismiss();
             }
           },
           onDidAppear: options.onDidAppear,
-          onWillDisappear: options.onWillDisappear,
+          onWillDisappear: handleWillDisappear,
           onDidDisappear: finish,
         });
     presentation
       .then((): void => {
         mounted = !finished;
         if (closing) {
-          close();
+          closeInternal();
         }
       })
       .catch((error: Error) => {
@@ -799,5 +858,9 @@ export function showNativeAlert(options: NativeAlertOptions): () => void {
     console.error("NSH dialog open", (error as Error).message);
     finish();
   }
-  return close;
+  return (): void => {
+    externalClosing = true;
+    pendingAction = undefined;
+    closeInternal();
+  };
 }

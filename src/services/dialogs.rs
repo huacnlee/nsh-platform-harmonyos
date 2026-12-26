@@ -261,7 +261,7 @@ impl Dialogs {
                 option.set(
                     "action",
                     env.create_function_from_closure::<(), (), _>("nshDialogAction", move |_| {
-                        if active.get() && selected.get().is_none() {
+                        if active.get() {
                             selected.set(Some(index as i32));
                         }
                         Ok(())

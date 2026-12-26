@@ -335,6 +335,17 @@ impl Touches {
         self.record_down(root.key_window_id(), input);
         self.timestamp = event_time_ns as f64 / 1_000_000.0;
         if phase == TouchPhase::Start {
+            if let Some(route) = root.dispatcher.upgrade()
+                && crate::input::keyboard::is_surface_custom_ime_active(root, &route)
+            {
+                let surface_id = crate::app::session::dispatcher_surface_id(&route);
+                root.host.claim_custom_ime_surface(surface_id, &route);
+                if let Some(focused) = root.key_focus.borrow().upgrade()
+                    && !root.host.is_custom_ime_attached(surface_id, focused.id)
+                {
+                    root.sync_custom_ime();
+                }
+            }
             self.modifiers = root.host.modifiers();
             self.keyboard_tap = None;
             if count == 1 {
@@ -809,6 +820,39 @@ impl Touches {
     pub(crate) fn take_mouse_up_targets(&mut self) -> Vec<Weak<Node>> {
         std::mem::take(&mut self.mouse_up_targets)
     }
+    pub(crate) fn has_selection_gesture_for(&self, owner_id: nsh_core::NodeId) -> bool {
+        self.selection.as_ref().is_some_and(|drag| {
+            drag.owner
+                .upgrade()
+                .is_some_and(|owner| owner.id == owner_id)
+        })
+    }
+    pub(crate) fn retarget_selection_owner(
+        &mut self,
+        from_id: nsh_core::NodeId,
+        to_owner: &Rc<Node>,
+    ) {
+        let Some(drag) = self.selection.as_mut() else {
+            return;
+        };
+        if !drag
+            .owner
+            .upgrade()
+            .is_some_and(|owner| owner.id == from_id)
+        {
+            return;
+        }
+        drag.owner = Rc::downgrade(to_owner);
+        if let Some(local) = drag.pointer
+            && let Some(root) = to_owner.node_by_id(drag.root_id)
+            && let Ok(Some(matrix)) = to_owner.input_in_root(&root)
+            && let Some(point) = crate::render::geometry::local_point(&matrix.0, local)
+        {
+            drag.start = point;
+        } else if !drag.moved {
+            drag.moved = true;
+        }
+    }
     pub(crate) fn selection_started(&mut self, owner: &Rc<Node>, point: (f32, f32)) -> Result<()> {
         let Some(finger) = self.primary else {
             return Ok(());
@@ -971,9 +1015,7 @@ impl Touches {
             if cancelled {
                 owner.selection_clear()?;
             } else if drag.desktop {
-                if !owner.has_selection() {
-                    owner.selection_clear()?;
-                } else {
+                if owner.selection_area.borrow().is_some() {
                     owner.selection_set_dragging(false)?;
                 }
             } else {
@@ -1201,7 +1243,8 @@ impl Touches {
             self.selection = None;
             return Ok(false);
         };
-        if !owner.visible_in_tree() || !owner.has_selection() {
+        if !owner.visible_in_tree() || owner.selection_area.borrow().is_none() {
+            let _ = owner.selection_set_dragging(false);
             drag.unblock()?;
             self.selection = None;
             return Ok(false);

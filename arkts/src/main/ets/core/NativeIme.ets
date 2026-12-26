@@ -2,6 +2,7 @@ import inputMethod from "@ohos.inputMethod";
 
 export interface CustomImeWireCommand {
   op: string;
+  token?: number;
   nodeId?: number;
   windowId?: number;
   showKeyboard?: boolean;
@@ -13,6 +14,7 @@ export interface CustomImeWireCommand {
 }
 
 export type CustomImeEventCallback = (
+  token: number,
   nodeId: number,
   kind: string,
   text: string,
@@ -31,59 +33,29 @@ export class CustomImeController {
   private readonly controller: inputMethod.InputMethodController;
   private readonly emit: CustomImeEventCallback;
   private generation: number = 0;
+  private activeToken: number = 0;
   private activeNodeId: number = 0;
   private activeWindowId: number = 0;
   private attached: boolean = false;
   private attaching: boolean = false;
+  private nativeSessionActive: boolean = false;
+  private nativeSessionSeq: number = 0;
+  private hostActive: boolean = true;
   private nativeEditorFocused: boolean = false;
-  private alertInputActive: boolean = false;
-  private previewBound: boolean = false;
+  private activeAlertInputCount: number = 0;
+  private previewText: string = "";
   private listenersBound: boolean = false;
   private lastCursorKey: string = "";
   private lastCursor?: inputMethod.CursorInfo = undefined;
   private closed: boolean = false;
 
-  private readonly onSetPreviewText = (text: string, _range: inputMethod.Range): void => {
-    if (!this.closed && (this.attached || this.attaching) && this.activeNodeId > 0) {
-      this.emit(this.activeNodeId, "preview", text, 0);
-    }
-  };
-
-  private readonly onFinishTextPreview = (): void => {
-    if (!this.closed && (this.attached || this.attaching) && this.activeNodeId > 0) {
-      this.emit(this.activeNodeId, "finish-preview", "", 0);
-    }
-  };
-
-  private readonly onInsertText = (text: string): void => {
-    if (!this.closed && this.attached && this.activeNodeId > 0 && text.length > 0) {
-      this.emit(this.activeNodeId, "insert", text, 0);
-    }
-  };
-
-  private readonly onDeleteLeft = (length: number): void => {
-    if (!this.closed && this.attached && this.activeNodeId > 0) {
-      this.emit(this.activeNodeId, "delete-left", "", Math.max(1, Math.trunc(length)));
-    }
-  };
-
-  private readonly onDeleteRight = (length: number): void => {
-    if (!this.closed && this.attached && this.activeNodeId > 0) {
-      this.emit(this.activeNodeId, "delete-right", "", Math.max(1, Math.trunc(length)));
-    }
-  };
-
-  private readonly onSendFunctionKey = (key: inputMethod.FunctionKey): void => {
-    if (!this.closed && this.attached && this.activeNodeId > 0) {
-      this.emit(this.activeNodeId, "enter", "", key.enterKeyType);
-    }
-  };
-
-  private readonly onMoveCursor = (direction: inputMethod.Direction): void => {
-    if (!this.closed && this.attached && this.activeNodeId > 0) {
-      this.emit(this.activeNodeId, "move-cursor", "", direction);
-    }
-  };
+  private boundSetPreview?: (text: string, range: inputMethod.Range) => void = undefined;
+  private boundFinishPreview?: () => void = undefined;
+  private boundInsertText?: (text: string) => void = undefined;
+  private boundDeleteLeft?: (length: number) => void = undefined;
+  private boundDeleteRight?: (length: number) => void = undefined;
+  private boundSendFunctionKey?: (key: inputMethod.FunctionKey) => void = undefined;
+  private boundMoveCursor?: (direction: inputMethod.Direction) => void = undefined;
 
   private readonly onGetLeftText = (_length: number): string => "";
   private readonly onGetRightText = (_length: number): string => "";
@@ -94,8 +66,24 @@ export class CustomImeController {
     this.controller = controller ?? inputMethod.getController();
   }
 
+  private isHostActive(): boolean {
+    return this.hostActive;
+  }
+
+  setHostActive(active: boolean): void {
+    this.hostActive = active;
+  }
+
+  private parseToken(raw?: number): number {
+    if (raw === undefined || !Number.isFinite(raw)) {
+      return 0;
+    }
+    const token = Math.trunc(raw);
+    return token > 0 && token <= Number.MAX_SAFE_INTEGER ? token : 0;
+  }
+
   private isNativeTextOwnerActive(): boolean {
-    return this.nativeEditorFocused || this.alertInputActive;
+    return this.nativeEditorFocused || this.activeAlertInputCount > 0;
   }
 
   setNativeEditorFocused(focused: boolean): void {
@@ -103,17 +91,22 @@ export class CustomImeController {
     if (focused) {
       // Yield IMF ownership immediately without calling controller.detach(),
       // so ArkUI's native TextInput / TextArea keeps its own IME session intact.
-      this.detach(true);
+      this.detach(true, true);
     }
   }
 
-  setAlertInputActive(active: boolean): void {
-    this.alertInputActive = active;
-    if (active) {
-      // Yield IMF ownership before a native input alert opens so its TextInput
-      // receives focus and keyboard presentation without racing detach().
-      this.detach(true);
-    }
+  acquireAlertInput(): () => void {
+    this.activeAlertInputCount += 1;
+    // Yield IMF ownership before a native input alert opens so its TextInput
+    // receives focus and keyboard presentation without racing detach().
+    this.detach(true, true);
+    let released = false;
+    return (): void => {
+      if (!released) {
+        released = true;
+        this.activeAlertInputCount = Math.max(0, this.activeAlertInputCount - 1);
+      }
+    };
   }
 
   execute(payload: string): void {
@@ -150,45 +143,154 @@ export class CustomImeController {
     return `${cursor.left},${cursor.top},${cursor.width},${cursor.height}`;
   }
 
-  private bindPreviewListeners(): void {
-    if (this.previewBound) {
-      return;
-    }
+  private bindPreviewListeners(gen: number, token: number, nodeId: number): boolean {
+    this.unbindPreviewListeners();
+    const capturedGen = gen;
+    const capturedToken = token;
+    const capturedNodeId = nodeId;
+    const onSetPreview = (text: string, range: inputMethod.Range): void => {
+      if (
+        this.closed ||
+        !this.isHostActive() ||
+        this.generation !== capturedGen ||
+        (!this.attached && !this.attaching) ||
+        capturedToken <= 0 ||
+        capturedNodeId <= 0
+      ) {
+        return;
+      }
+      if (
+        this.previewText.length === 0 ||
+        !range ||
+        typeof range.start !== "number" ||
+        typeof range.end !== "number" ||
+        !Number.isFinite(range.start) ||
+        !Number.isFinite(range.end) ||
+        range.start < 0 ||
+        range.end < 0
+      ) {
+        this.previewText = text;
+      } else {
+        const s = Math.min(this.previewText.length, Math.max(0, Math.trunc(range.start)));
+        const e = Math.min(this.previewText.length, Math.max(s, Math.trunc(range.end)));
+        this.previewText = this.previewText.slice(0, s) + text + this.previewText.slice(e);
+      }
+      this.emit(capturedToken, capturedNodeId, "preview", this.previewText, 0);
+    };
+    const onFinishPreview = (): void => {
+      if (
+        this.closed ||
+        !this.isHostActive() ||
+        this.generation !== capturedGen ||
+        (!this.attached && !this.attaching) ||
+        capturedToken <= 0 ||
+        capturedNodeId <= 0
+      ) {
+        return;
+      }
+      const committed = this.previewText;
+      this.previewText = "";
+      this.emit(capturedToken, capturedNodeId, "finish-preview", committed, 0);
+    };
     try {
-      this.controller.on("setPreviewText", this.onSetPreviewText);
-      this.controller.on("finishTextPreview", this.onFinishTextPreview);
-      this.previewBound = true;
-    } catch {}
+      this.controller.on("setPreviewText", onSetPreview);
+      this.boundSetPreview = onSetPreview;
+      this.controller.on("finishTextPreview", onFinishPreview);
+      this.boundFinishPreview = onFinishPreview;
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private unbindPreviewListeners(): void {
-    if (!this.previewBound) {
-      return;
+    const setPreview = this.boundSetPreview;
+    this.boundSetPreview = undefined;
+    if (setPreview !== undefined) {
+      try {
+        this.controller.off("setPreviewText", setPreview);
+      } catch {}
     }
-    this.previewBound = false;
-    try {
-      this.controller.off("setPreviewText", this.onSetPreviewText);
-    } catch {}
-    try {
-      this.controller.off("finishTextPreview", this.onFinishTextPreview);
-    } catch {}
+    const finishPreview = this.boundFinishPreview;
+    this.boundFinishPreview = undefined;
+    if (finishPreview !== undefined) {
+      try {
+        this.controller.off("finishTextPreview", finishPreview);
+      } catch {}
+    }
   }
 
-  private bindPostAttachListeners(): void {
-    if (this.listenersBound) {
-      return;
-    }
+  private bindPostAttachListeners(gen: number, token: number, nodeId: number): boolean {
+    this.unbindPostAttachListeners();
+    const capturedGen = gen;
+    const capturedToken = token;
+    const capturedNodeId = nodeId;
+    const isCurrent = (): boolean =>
+      !this.closed &&
+      this.isHostActive() &&
+      this.generation === capturedGen &&
+      this.attached &&
+      capturedToken > 0 &&
+      capturedNodeId > 0;
+    const onInsertText = (text: string): void => {
+      if (!isCurrent()) {
+        return;
+      }
+      const hadPreview = this.previewText.length > 0;
+      this.previewText = "";
+      if (text.length > 0 || hadPreview) {
+        this.emit(capturedToken, capturedNodeId, "insert", text, 0);
+      }
+    };
+    const onDeleteLeft = (length: number): void => {
+      if (!isCurrent() || !Number.isFinite(length)) {
+        return;
+      }
+      const count = Math.min(0x7fffffff, Math.trunc(length));
+      if (count > 0) {
+        this.emit(capturedToken, capturedNodeId, "delete-left", "", count);
+      }
+    };
+    const onDeleteRight = (length: number): void => {
+      if (!isCurrent() || !Number.isFinite(length)) {
+        return;
+      }
+      const count = Math.min(0x7fffffff, Math.trunc(length));
+      if (count > 0) {
+        this.emit(capturedToken, capturedNodeId, "delete-right", "", count);
+      }
+    };
+    const onSendFunctionKey = (key: inputMethod.FunctionKey): void => {
+      if (!isCurrent()) {
+        return;
+      }
+      this.emit(capturedToken, capturedNodeId, "enter", "", key.enterKeyType);
+    };
+    const onMoveCursor = (direction: inputMethod.Direction): void => {
+      if (!isCurrent()) {
+        return;
+      }
+      this.emit(capturedToken, capturedNodeId, "move-cursor", "", direction);
+    };
     this.listenersBound = true;
     try {
-      this.controller.on("insertText", this.onInsertText);
-      this.controller.on("deleteLeft", this.onDeleteLeft);
-      this.controller.on("deleteRight", this.onDeleteRight);
-      this.controller.on("sendFunctionKey", this.onSendFunctionKey);
-      this.controller.on("moveCursor", this.onMoveCursor);
+      this.controller.on("insertText", onInsertText);
+      this.boundInsertText = onInsertText;
+      this.controller.on("deleteLeft", onDeleteLeft);
+      this.boundDeleteLeft = onDeleteLeft;
+      this.controller.on("deleteRight", onDeleteRight);
+      this.boundDeleteRight = onDeleteRight;
+      this.controller.on("sendFunctionKey", onSendFunctionKey);
+      this.boundSendFunctionKey = onSendFunctionKey;
+      this.controller.on("moveCursor", onMoveCursor);
+      this.boundMoveCursor = onMoveCursor;
       this.controller.on("getLeftTextOfCursor", this.onGetLeftText);
       this.controller.on("getRightTextOfCursor", this.onGetRightText);
       this.controller.on("getTextIndexAtCursor", this.onGetTextIndex);
-    } catch {}
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private unbindPostAttachListeners(): void {
@@ -196,21 +298,41 @@ export class CustomImeController {
       return;
     }
     this.listenersBound = false;
-    try {
-      this.controller.off("insertText", this.onInsertText);
-    } catch {}
-    try {
-      this.controller.off("deleteLeft", this.onDeleteLeft);
-    } catch {}
-    try {
-      this.controller.off("deleteRight", this.onDeleteRight);
-    } catch {}
-    try {
-      this.controller.off("sendFunctionKey", this.onSendFunctionKey);
-    } catch {}
-    try {
-      this.controller.off("moveCursor", this.onMoveCursor);
-    } catch {}
+    const insertText = this.boundInsertText;
+    this.boundInsertText = undefined;
+    if (insertText !== undefined) {
+      try {
+        this.controller.off("insertText", insertText);
+      } catch {}
+    }
+    const deleteLeft = this.boundDeleteLeft;
+    this.boundDeleteLeft = undefined;
+    if (deleteLeft !== undefined) {
+      try {
+        this.controller.off("deleteLeft", deleteLeft);
+      } catch {}
+    }
+    const deleteRight = this.boundDeleteRight;
+    this.boundDeleteRight = undefined;
+    if (deleteRight !== undefined) {
+      try {
+        this.controller.off("deleteRight", deleteRight);
+      } catch {}
+    }
+    const sendFunctionKey = this.boundSendFunctionKey;
+    this.boundSendFunctionKey = undefined;
+    if (sendFunctionKey !== undefined) {
+      try {
+        this.controller.off("sendFunctionKey", sendFunctionKey);
+      } catch {}
+    }
+    const moveCursor = this.boundMoveCursor;
+    this.boundMoveCursor = undefined;
+    if (moveCursor !== undefined) {
+      try {
+        this.controller.off("moveCursor", moveCursor);
+      } catch {}
+    }
     try {
       this.controller.off("getLeftTextOfCursor", this.onGetLeftText);
     } catch {}
@@ -222,12 +344,41 @@ export class CustomImeController {
     } catch {}
   }
 
-  private attach(command: CustomImeWireCommand): void {
-    if (this.closed || this.isNativeTextOwnerActive()) {
+  private detachNativeSession(): void {
+    if (this.isNativeTextOwnerActive()) {
+      this.nativeSessionSeq += 1;
+      this.nativeSessionActive = false;
       return;
     }
+    if (!this.nativeSessionActive) {
+      return;
+    }
+    const seq = ++this.nativeSessionSeq;
+    try {
+      const p = this.controller.detach();
+      p.then((): void => {
+        if (this.nativeSessionSeq === seq) {
+          this.nativeSessionActive = false;
+        }
+      }).catch((): void => {
+        // Keep nativeSessionActive = true so subsequent detach() / close() retries.
+      });
+    } catch {
+      // Synchronous throw: keep nativeSessionActive = true so subsequent detach() / close() retries.
+    }
+  }
+
+  private attach(command: CustomImeWireCommand): void {
+    if (this.closed) {
+      return;
+    }
+    const token = this.parseToken(command.token);
     const nodeId = command.nodeId ?? 0;
-    if (nodeId <= 0) {
+    if (token <= 0 || nodeId <= 0) {
+      return;
+    }
+    if (!this.isHostActive() || this.isNativeTextOwnerActive()) {
+      this.emit(token, nodeId, "attach-failed", "", 0);
       return;
     }
     const windowId = command.windowId ?? 0;
@@ -236,6 +387,7 @@ export class CustomImeController {
 
     if (
       (this.attached || this.attaching) &&
+      this.activeToken === token &&
       this.activeNodeId === nodeId &&
       this.activeWindowId === windowId
     ) {
@@ -253,15 +405,30 @@ export class CustomImeController {
 
     const gen = ++this.generation;
     this.unbindPostAttachListeners();
+    this.previewText = "";
     this.attached = false;
     this.attaching = true;
+    this.activeToken = token;
     this.activeNodeId = nodeId;
     this.activeWindowId = windowId;
     this.lastCursor = cursor;
     this.lastCursorKey = key;
 
     // Preview callbacks must be subscribed before attach() on HarmonyOS.
-    this.bindPreviewListeners();
+    if (!this.bindPreviewListeners(gen, token, nodeId)) {
+      this.unbindPreviewListeners();
+      this.attaching = false;
+      this.attached = false;
+      this.activeToken = 0;
+      this.activeNodeId = 0;
+      this.activeWindowId = 0;
+      this.previewText = "";
+      this.lastCursorKey = "";
+      this.lastCursor = undefined;
+      this.detachNativeSession();
+      this.emit(token, nodeId, "attach-failed", "", 0);
+      return;
+    }
 
     const config: inputMethod.TextConfig = {
       inputAttribute: {
@@ -274,22 +441,59 @@ export class CustomImeController {
     };
 
     try {
+      this.nativeSessionSeq += 1;
+      this.nativeSessionActive = true;
       this.controller
         .attach(command.showKeyboard === true, config)
         .then((): void => {
-          if (this.closed || this.generation !== gen || this.isNativeTextOwnerActive()) {
-            // If we were blurred while attach() was in flight (and no native
-            // editor or input alert took over), release the newly attached IMF session.
-            if (!this.isNativeTextOwnerActive() && this.activeNodeId === 0) {
-              try {
-                this.controller.detach().catch((): void => {});
-              } catch {}
+          if (
+            this.closed ||
+            !this.isHostActive() ||
+            this.generation !== gen ||
+            this.isNativeTextOwnerActive()
+          ) {
+            if (this.generation === gen && !this.isHostActive() && !this.closed) {
+              this.attaching = false;
+              this.attached = false;
+              this.activeToken = 0;
+              this.activeNodeId = 0;
+              this.activeWindowId = 0;
+              this.previewText = "";
+              this.lastCursorKey = "";
+              this.lastCursor = undefined;
+              this.unbindPreviewListeners();
+              if (!this.isNativeTextOwnerActive()) {
+                this.nativeSessionSeq += 1;
+                this.nativeSessionActive = true;
+                this.detachNativeSession();
+              }
+              this.emit(token, nodeId, "attach-failed", "", 0);
+            } else if (!this.isNativeTextOwnerActive() && this.activeNodeId === 0) {
+              // If we were blurred while attach() was in flight (and no native
+              // editor or input alert took over), release the newly attached IMF session.
+              this.nativeSessionSeq += 1;
+              this.nativeSessionActive = true;
+              this.detachNativeSession();
             }
             return;
           }
           this.attaching = false;
           this.attached = true;
-          this.bindPostAttachListeners();
+          if (!this.bindPostAttachListeners(gen, token, nodeId)) {
+            this.unbindPostAttachListeners();
+            this.unbindPreviewListeners();
+            this.attaching = false;
+            this.attached = false;
+            this.activeToken = 0;
+            this.activeNodeId = 0;
+            this.activeWindowId = 0;
+            this.previewText = "";
+            this.lastCursorKey = "";
+            this.lastCursor = undefined;
+            this.detachNativeSession();
+            this.emit(token, nodeId, "attach-failed", "", 0);
+            return;
+          }
           if (this.lastCursor !== undefined && this.lastCursorKey !== key) {
             try {
               this.controller.updateCursor(this.lastCursor).catch((): void => {});
@@ -300,22 +504,30 @@ export class CustomImeController {
           if (this.generation === gen) {
             this.attaching = false;
             this.attached = false;
+            this.activeToken = 0;
             this.activeNodeId = 0;
             this.activeWindowId = 0;
+            this.previewText = "";
             this.lastCursorKey = "";
             this.lastCursor = undefined;
             this.unbindPreviewListeners();
+            this.detachNativeSession();
+            this.emit(token, nodeId, "attach-failed", "", 0);
           }
         });
     } catch {
       if (this.generation === gen) {
         this.attaching = false;
         this.attached = false;
+        this.activeToken = 0;
         this.activeNodeId = 0;
         this.activeWindowId = 0;
+        this.previewText = "";
         this.lastCursorKey = "";
         this.lastCursor = undefined;
         this.unbindPreviewListeners();
+        this.detachNativeSession();
+        this.emit(token, nodeId, "attach-failed", "", 0);
       }
     }
   }
@@ -324,7 +536,10 @@ export class CustomImeController {
     if (this.closed || (!this.attached && !this.attaching)) {
       return;
     }
-    if ((command.nodeId ?? 0) !== this.activeNodeId) {
+    if (
+      this.parseToken(command.token) !== this.activeToken ||
+      (command.nodeId ?? 0) !== this.activeNodeId
+    ) {
       return;
     }
     const cursor = this.buildCursor(command);
@@ -342,10 +557,18 @@ export class CustomImeController {
   }
 
   private showKeyboard(command: CustomImeWireCommand): void {
-    if (this.closed || this.isNativeTextOwnerActive() || !this.attached) {
+    if (
+      this.closed ||
+      !this.isHostActive() ||
+      this.isNativeTextOwnerActive() ||
+      !this.attached
+    ) {
       return;
     }
-    if ((command.nodeId ?? 0) !== this.activeNodeId) {
+    if (
+      this.parseToken(command.token) !== this.activeToken ||
+      (command.nodeId ?? 0) !== this.activeNodeId
+    ) {
       return;
     }
     try {
@@ -353,21 +576,31 @@ export class CustomImeController {
     } catch {}
   }
 
-  detach(abandon: boolean): void {
+  detach(abandon: boolean, notifyDetached: boolean = false): void {
     const wasActive = this.attached || this.attaching;
+    const hadNativeSession = this.nativeSessionActive;
+    const prevToken = this.activeToken;
+    const prevNodeId = this.activeNodeId;
     this.generation += 1;
     this.attached = false;
     this.attaching = false;
+    this.activeToken = 0;
     this.activeNodeId = 0;
     this.activeWindowId = 0;
+    this.previewText = "";
     this.lastCursorKey = "";
     this.lastCursor = undefined;
     this.unbindPostAttachListeners();
     this.unbindPreviewListeners();
-    if (!abandon && !this.isNativeTextOwnerActive() && wasActive) {
-      try {
-        this.controller.detach().catch((): void => {});
-      } catch {}
+    if (abandon || this.isNativeTextOwnerActive()) {
+      this.nativeSessionSeq += 1;
+      this.nativeSessionActive = false;
+    } else if (wasActive || hadNativeSession) {
+      this.nativeSessionActive = true;
+      this.detachNativeSession();
+    }
+    if (notifyDetached && wasActive && prevToken > 0 && prevNodeId > 0) {
+      this.emit(prevToken, prevNodeId, "attach-failed", "", 0);
     }
   }
 

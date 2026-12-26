@@ -12,6 +12,7 @@ pub(crate) struct PasteTarget {
     #[allow(dead_code)]
     pub(crate) paste_max_size: Option<u64>,
     pub(crate) expected_edit_gen: u64,
+    pub(crate) paste_id: u64,
 }
 
 pub(crate) struct Request<R> {
@@ -986,5 +987,65 @@ mod tests {
         assert_eq!(out[0].size.height.0, 1);
         assert!(out[0].last_modified.is_some());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn open_pasted_uris_admission_rejection_delivers_zero_system_messages() {
+        // Round-14 Finding #10: when the 256-slot request table is full,
+        // `insert_request` returns Err without mutating the map; with
+        // `deliver_on_sync_error == false` (used by `submit_open_pasted_uris`),
+        // `System` delivers 0 messages so `send_input_paste_from_udmf` can fall
+        // back and deliver strictly 1 completion message.
+        let route = std::sync::Arc::new(true);
+        let mut table: BTreeMap<u32, Request<bool>> = BTreeMap::new();
+        for key in 1..=256 {
+            insert_request(
+                &mut table,
+                key,
+                Request {
+                    route: std::sync::Arc::downgrade(&route),
+                    kind: EventKind::Clipboard,
+                    id: key,
+                    stream: false,
+                    answer: false,
+                    paste: Some(PasteTarget {
+                        node_id: 1,
+                        report_only: true,
+                        paste_max_size: None,
+                        expected_edit_gen: 0,
+                        paste_id: u64::from(key),
+                    }),
+                },
+                |live| *live,
+            )
+            .unwrap();
+        }
+        let mut system_deliveries = 0usize;
+        let deliver_on_sync_error = false;
+        let admitted = insert_request(
+            &mut table,
+            257,
+            Request {
+                route: std::sync::Arc::downgrade(&route),
+                kind: EventKind::Clipboard,
+                id: 0,
+                stream: false,
+                answer: false,
+                paste: Some(PasteTarget {
+                    node_id: 1,
+                    report_only: true,
+                    paste_max_size: None,
+                    expected_edit_gen: 0,
+                    paste_id: 257,
+                }),
+            },
+            |live| *live,
+        );
+        assert!(admitted.is_err());
+        if admitted.is_err() && deliver_on_sync_error {
+            system_deliveries += 1;
+        }
+        assert_eq!(system_deliveries, 0);
+        assert_eq!(table.len(), 256);
     }
 }

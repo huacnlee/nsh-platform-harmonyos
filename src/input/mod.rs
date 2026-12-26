@@ -1,4 +1,5 @@
 pub(crate) mod cursor;
+pub(crate) mod custom_ime;
 pub(crate) mod editor;
 pub(crate) mod editor_state;
 pub(crate) mod events;

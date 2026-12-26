@@ -91,16 +91,98 @@ impl Node {
             .as_ref()
             .is_some_and(|a| !a.model.is_empty())
     }
+    pub(crate) fn has_selection_anchor(&self) -> bool {
+        self.selection_area
+            .borrow()
+            .as_ref()
+            .is_some_and(|a| a.model != nsh_core::selection::SelectionModel::default())
+    }
+    fn sync_keyboard_selection(&self) {
+        if let Some(route) = self.dispatcher.upgrade() {
+            let mut keyboard = route.keyboard.lock().unwrap();
+            if self.has_selection() {
+                keyboard.selection = Some(self.id);
+            } else if keyboard.selection == Some(self.id) {
+                keyboard.selection = None;
+            }
+            if self.has_selection_anchor() {
+                keyboard.selection_anchor = Some(self.id);
+            } else if keyboard.selection_anchor == Some(self.id) {
+                keyboard.selection_anchor = None;
+            }
+        }
+    }
+    fn has_active_selection_gesture(&self) -> bool {
+        match self.touches.try_borrow() {
+            Ok(touches) => touches.has_selection_gesture_for(self.id),
+            Err(_) => true,
+        }
+    }
+    fn selection_rehome_target(&self) -> Option<Rc<Node>> {
+        self.selection_area
+            .borrow()
+            .as_ref()
+            .and_then(|a| a.area_root())
+            .filter(|area_root| {
+                area_root.id != self.id
+                    && area_root.active.get()
+                    && !area_root.pending_delete.get()
+                    && area_root.visible_in_tree()
+                    && (area_root.selectable() || area_root.interaction.selectable_view())
+            })
+    }
+    fn rehome_selection_to(&self, area_root: Rc<Node>) -> Result<Rc<Node>> {
+        let area = self.selection_area.borrow_mut().take();
+        *area_root.selection_area.borrow_mut() = area;
+        *self.selected_text.borrow_mut() = Some(Rc::downgrade(&area_root));
+        area_root
+            .selection
+            .desktop
+            .set(self.selection.desktop.replace(false));
+        self.selection.menu.set(false);
+        if let Some(route) = area_root.dispatcher.upgrade() {
+            let mut keyboard = route.keyboard.lock().unwrap();
+            if area_root.has_selection() {
+                keyboard.selection = Some(area_root.id);
+            } else if keyboard.selection == Some(self.id) {
+                keyboard.selection = None;
+            }
+            if area_root.has_selection_anchor() {
+                keyboard.selection_anchor = Some(area_root.id);
+            } else if keyboard.selection_anchor == Some(self.id) {
+                keyboard.selection_anchor = None;
+            }
+        }
+        if let Ok(mut touches) = area_root.touches.try_borrow_mut() {
+            touches.retarget_selection_owner(self.id, &area_root);
+        }
+        self.selection_clear_local()?;
+        if !area_root.selection.desktop.get() && area_root.has_selection() {
+            area_root.ensure_wrapper()?;
+        }
+        Ok(area_root)
+    }
     pub(crate) fn selection_refresh(&self) -> Result<()> {
-        if !(self.selectable() || self.interaction.selectable_view()) {
+        if !self.visible_in_tree() || !(self.selectable() || self.interaction.selectable_view()) {
+            let keep_anchor = self.has_selection()
+                || (self.selection.desktop.get() && self.has_selection_anchor())
+                || self.has_active_selection_gesture();
+            if keep_anchor && let Some(area_root) = self.selection_rehome_target() {
+                let area_root = self.rehome_selection_to(area_root)?;
+                return area_root.selection_refresh();
+            }
             return self.selection_clear();
         }
         if let Some(area) = self.selection_area.borrow_mut().as_mut() {
             area.update(self, |_, _, _| {})?;
         }
-        if !self.has_selection() {
+        if (!self.has_selection_anchor()
+            || (!self.has_selection() && !self.selection.desktop.get()))
+            && !self.has_active_selection_gesture()
+        {
             return self.selection_clear();
         }
+        self.sync_keyboard_selection();
         self.update_wrapper()
     }
     fn selection_range(&self) -> Option<Range<usize>> {
@@ -117,8 +199,29 @@ impl Node {
         }
         Ok(())
     }
+    pub(crate) fn selection_deactivate(&self) -> Result<()> {
+        let has_selection = self.has_selection();
+        let owns_area = self.selection_area.borrow().is_some();
+        let keep_anchor = has_selection
+            || (self.selection.desktop.get() && self.has_selection_anchor())
+            || self.has_active_selection_gesture();
+        let rehome_target = if owns_area {
+            self.selection_rehome_target()
+        } else {
+            None
+        };
+        match super::state::deactivate_action(keep_anchor, owns_area, rehome_target.is_some()) {
+            super::state::DeactivateAction::ClearLocal => self.selection_clear_local(),
+            super::state::DeactivateAction::RehomeToAreaRoot => {
+                let area_root =
+                    self.rehome_selection_to(rehome_target.expect("rehome target checked"))?;
+                area_root.update_wrapper()
+            }
+            super::state::DeactivateAction::ClearAll => self.selection_clear(),
+        }
+    }
     pub(crate) fn selection_clear(&self) -> Result<()> {
-        if self.selection.range.get().is_none() && !self.has_selection() {
+        if self.selection.range.get().is_none() && self.selection_area.borrow().is_none() {
             return Ok(());
         }
         let owner = self
@@ -131,7 +234,9 @@ impl Node {
             area.clear(owner)?;
         }
         if let Some(route) = owner.dispatcher.upgrade() {
-            route.keyboard.lock().unwrap().selection = None;
+            let mut keyboard = route.keyboard.lock().unwrap();
+            keyboard.selection = None;
+            keyboard.selection_anchor = None;
         }
         owner.selection.menu.set(false);
         owner.selection.desktop.set(false);
@@ -165,9 +270,7 @@ impl Node {
         *self.selection_area.borrow_mut() = Some(area);
         *self.selected_text.borrow_mut() = Some(Rc::downgrade(self));
         self.selection.desktop.set(false);
-        if let Some(route) = self.dispatcher.upgrade() {
-            route.keyboard.lock().unwrap().selection = Some(self.id);
-        }
+        self.sync_keyboard_selection();
         self.ensure_wrapper()?;
         self.selection_menu_show(true)?;
         self.touches.borrow_mut().selection_started(self, (x, y))?;
@@ -187,22 +290,33 @@ impl Node {
             return Ok(false);
         }
         let target_root = Area::root(self);
-        if extend
-            && let Some(existing) = self
+        if extend {
+            let existing = self
                 .selected_text
                 .borrow()
                 .as_ref()
                 .and_then(std::rc::Weak::upgrade)
-            && Rc::ptr_eq(&Area::root(&existing), &target_root)
-            && let Some(area) = existing.selection_area.borrow_mut().as_mut()
-        {
-            existing.selection.desktop.set(true);
-            existing.selection.menu.set(false);
-            area.update(self, |model, texts, matrix| {
-                model.press(texts, project(matrix, (x, y)), clicks, true);
-            })?;
-            existing.update_wrapper()?;
-            return Ok(true);
+                .filter(|existing| Rc::ptr_eq(&Area::root(existing), &target_root));
+            if let Some(existing) = existing {
+                let updated = {
+                    let mut slot = existing.selection_area.borrow_mut();
+                    if let Some(area) = slot.as_mut() {
+                        existing.selection.desktop.set(true);
+                        existing.selection.menu.set(false);
+                        area.update(self, |model, texts, matrix| {
+                            model.press(texts, project(matrix, (x, y)), clicks, true);
+                        })?;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if updated {
+                    existing.sync_keyboard_selection();
+                    existing.update_wrapper()?;
+                    return Ok(true);
+                }
+            }
         }
         self.clear_text_selection()?;
         let mut area = Area::new(&target_root);
@@ -213,9 +327,7 @@ impl Node {
         *self.selected_text.borrow_mut() = Some(Rc::downgrade(self));
         self.selection.desktop.set(true);
         self.selection.menu.set(false);
-        if let Some(route) = self.dispatcher.upgrade() {
-            route.keyboard.lock().unwrap().selection = Some(self.id);
-        }
+        self.sync_keyboard_selection();
         self.update_wrapper()?;
         Ok(true)
     }
@@ -239,9 +351,7 @@ impl Node {
         *self.selected_text.borrow_mut() = Some(Rc::downgrade(self));
         self.selection.desktop.set(desktop);
         self.selection.menu.set(false);
-        if let Some(route) = self.dispatcher.upgrade() {
-            route.keyboard.lock().unwrap().selection = Some(self.id);
-        }
+        self.sync_keyboard_selection();
         if !desktop {
             self.ensure_wrapper()?;
         }
@@ -272,6 +382,7 @@ impl Node {
                 model.drag(texts, project(matrix, point));
             })?;
         }
+        self.sync_keyboard_selection();
         self.update_wrapper()
     }
     pub(crate) fn selection_mark_dragging(&self, dragging: bool) {
@@ -395,11 +506,14 @@ impl Node {
         if !self.visible_in_tree() || self.accessibility_state.spec.borrow().state.disabled {
             return Ok(());
         }
-        if !self.has_selection() {
+        if !self.has_selection_anchor() {
             return Ok(());
         }
         match command {
             Command::Copy => {
+                if !self.has_selection() {
+                    return Ok(());
+                }
                 let (text, html) = self
                     .selection_area
                     .borrow()
@@ -420,9 +534,15 @@ impl Node {
                         model.select_all(texts);
                     })?;
                 }
+                self.sync_keyboard_selection();
                 self.selection_menu_show(false)?;
             }
-            Command::Clear => self.selection_clear()?,
+            Command::Clear => {
+                if !self.has_selection() {
+                    return Ok(());
+                }
+                self.selection_clear()?;
+            }
             Command::Extend(movement, direction) => {
                 let (area_root, caret) = {
                     let mut slot = self.selection_area.borrow_mut();
@@ -433,6 +553,7 @@ impl Node {
                     let caret = area.extend(self, movement, direction)?;
                     (root, caret)
                 };
+                self.sync_keyboard_selection();
                 self.update_wrapper()?;
                 if let (Some(area_root), Some((focus_node, caret))) = (area_root, caret) {
                     reveal_caret(&area_root, &focus_node, caret)?;

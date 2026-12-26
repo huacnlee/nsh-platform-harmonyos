@@ -1,9 +1,6 @@
 //! Pure NSH dialog and sheet presentation rules shared with host-side unit tests.
 
-use nsh_core::{
-    Color, DialogButton, DialogButtonStyle, ModalConfig, ModalPresentation, SheetDetent,
-    color::Hsla,
-};
+use nsh_core::{Color, DialogButton, DialogButtonStyle, color::Hsla};
 
 /// Resolved ARGB theme colors for a custom-themed system alert or action sheet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,76 +80,10 @@ pub(crate) fn resolve_dialog_theme(
     .then_some(colors)
 }
 
-/// Computes the height of a [`SheetDetent`] in `room` (`screen - safe_top`) on
-/// a window of height `screen`, matching `nsh-base`'s `Sheet` specification.
-pub(crate) fn detent_height(detent: SheetDetent, room: f32, screen: f32) -> f32 {
-    let room = room.max(0.0);
-    let height = match detent {
-        SheetDetent::Medium => screen * 0.5,
-        SheetDetent::Large => room,
-        SheetDetent::Height(h) => h.0,
-        SheetDetent::Fraction(f) => room * f.0.clamp(0.0, 1.0),
-    };
-    height.clamp(0.0, room)
-}
-
-/// Resolves the `(width, height, undimmed)` presentation geometry of a native
-/// `<Dialog>` / `<Modal>` in logical `vp`.
-pub(crate) fn resolve_sheet_metrics(
-    width: f32,
-    height: f32,
-    safe_top: f32,
-    config: &ModalConfig,
-) -> (f32, f32, bool) {
-    match config.presentation {
-        ModalPresentation::FullScreen => (width, height, true),
-        ModalPresentation::PageSheet | ModalPresentation::FormSheet => {
-            let max_w = if config.presentation == ModalPresentation::PageSheet {
-                720.0
-            } else {
-                540.0
-            };
-            let target_w = width.min(max_w);
-            if config.detents.is_empty() {
-                let target_h = if config.presentation == ModalPresentation::PageSheet {
-                    (height - safe_top - 24.0).max(0.0)
-                } else {
-                    (height - 32.0).clamp(0.0, 620.0)
-                };
-                return (target_w, target_h, false);
-            }
-            let room = (height - safe_top).max(0.0);
-            let preferred = config
-                .detent
-                .or(config.default_detent)
-                .filter(|d| config.detents.contains(d));
-            let active = preferred.unwrap_or_else(|| {
-                *config
-                    .detents
-                    .iter()
-                    .min_by(|a, b| {
-                        detent_height(**a, room, height)
-                            .total_cmp(&detent_height(**b, room, height))
-                    })
-                    .expect("non-empty detents")
-            });
-            let active_h = detent_height(active, room, height);
-            let undimmed = config
-                .largest_undimmed_detent
-                .filter(|d| config.detents.contains(d))
-                .is_some_and(|limit| active_h <= detent_height(limit, room, height) + 0.5);
-            (target_w, active_h, undimmed)
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nsh_core::{
-        element::{AdaptiveColor, Tokens},
-        geometry::{Percentage, Points},
-    };
+    use nsh_core::element::{AdaptiveColor, Tokens};
 
     fn btn(text: &str, style: DialogButtonStyle) -> DialogButton {
         DialogButton {
@@ -226,53 +157,5 @@ mod tests {
         low_contrast.set_color("primary", AdaptiveColor::rgb(0x2563eb, 0x181818));
         let dark_low = resolve_dialog_theme(Some(&low_contrast), true).unwrap();
         assert_eq!(dark_low.button, None);
-    }
-
-    #[test]
-    fn sheet_metrics_honor_detents_default_detent_and_undimmed_limit() {
-        let mut cfg = ModalConfig {
-            presentation: ModalPresentation::PageSheet,
-            ..Default::default()
-        };
-        assert_eq!(
-            resolve_sheet_metrics(390.0, 844.0, 44.0, &cfg),
-            (390.0, 776.0, false)
-        );
-
-        cfg.detents = vec![SheetDetent::Medium, SheetDetent::Large];
-        cfg.largest_undimmed_detent = Some(SheetDetent::Medium);
-        // Without detent/default_detent, opens at smallest detent (Medium = 422), undimmed.
-        assert_eq!(
-            resolve_sheet_metrics(390.0, 844.0, 44.0, &cfg),
-            (390.0, 422.0, true)
-        );
-
-        // Controlled detent Large exceeds undimmed limit -> dimmed.
-        cfg.detent = Some(SheetDetent::Large);
-        assert_eq!(
-            resolve_sheet_metrics(390.0, 844.0, 44.0, &cfg),
-            (390.0, 800.0, false)
-        );
-
-        // FormSheet clamps width to 540 and honors fraction/height detents.
-        cfg.presentation = ModalPresentation::FormSheet;
-        cfg.detents = vec![
-            SheetDetent::Fraction(Percentage(0.3)),
-            SheetDetent::Height(Points(500.0)),
-        ];
-        cfg.detent = None;
-        cfg.default_detent = Some(SheetDetent::Height(Points(500.0)));
-        cfg.largest_undimmed_detent = None;
-        assert_eq!(
-            resolve_sheet_metrics(800.0, 844.0, 44.0, &cfg),
-            (540.0, 500.0, false)
-        );
-
-        // FullScreen ignores detents and remains undimmed (owns its own backdrop).
-        cfg.presentation = ModalPresentation::FullScreen;
-        assert_eq!(
-            resolve_sheet_metrics(390.0, 844.0, 44.0, &cfg),
-            (390.0, 844.0, true)
-        );
     }
 }

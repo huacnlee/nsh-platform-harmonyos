@@ -175,6 +175,7 @@ impl System {
         report_only: bool,
         paste_max_size: Option<u64>,
         expected_edit_gen: u64,
+        paste_id: u64,
     ) -> napi_ohos::Result<()> {
         self.clipboard.paste_to_input(
             host.clone(),
@@ -183,6 +184,7 @@ impl System {
             report_only,
             paste_max_size,
             expected_edit_gen,
+            paste_id,
         )
     }
 
@@ -196,6 +198,7 @@ impl System {
         report_only: bool,
         paste_max_size: Option<u64>,
         expected_edit_gen: u64,
+        paste_id: u64,
     ) -> napi_ohos::Result<()> {
         self.clipboard.paste_to_input_for_test(
             host.clone(),
@@ -204,6 +207,7 @@ impl System {
             report_only,
             paste_max_size,
             expected_edit_gen,
+            paste_id,
         )
     }
 
@@ -338,7 +342,10 @@ impl System {
         paste: PasteTarget,
     ) -> napi_ohos::Result<()> {
         let max_bytes = paste.paste_max_size.map(|m| m as f64);
-        self.submit(
+        // Do not deliver a cancellation on synchronous admission/dispatch error:
+        // `send_input_paste_from_udmf` falls back to its local UDMF text/image path
+        // and delivers the single completion message itself.
+        self.submit_with_policy(
             host,
             Request {
                 route,
@@ -354,6 +361,7 @@ impl System {
                 max_bytes,
                 ..Default::default()
             },
+            false,
         )
     }
 
@@ -363,6 +371,16 @@ impl System {
         request: Request<Dispatcher>,
         data: SystemCommand,
     ) -> napi_ohos::Result<()> {
+        self.submit_with_policy(host, request, data, true)
+    }
+
+    fn submit_with_policy(
+        &self,
+        host: &Services,
+        request: Request<Dispatcher>,
+        data: SystemCommand,
+        deliver_on_sync_error: bool,
+    ) -> napi_ohos::Result<()> {
         let key = match self
             .next
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
@@ -370,11 +388,13 @@ impl System {
             Ok(previous) => previous + 1,
             Err(_) => {
                 let message = "system request IDs exhausted";
-                Self::deliver(
-                    request,
-                    SystemEvent::failure(message, "ERR_NSH_QUOTA_EXCEEDED"),
-                    crate::input::editor_state::PastedFilesPayload::new(None),
-                );
+                if deliver_on_sync_error {
+                    Self::deliver(
+                        request,
+                        SystemEvent::failure(message, "ERR_NSH_QUOTA_EXCEEDED"),
+                        crate::input::editor_state::PastedFilesPayload::new(None),
+                    );
+                }
                 return Err(napi_ohos::Error::from_reason(message));
             }
         };
@@ -385,11 +405,13 @@ impl System {
             |d| d.live.load(Ordering::Acquire),
         );
         if let Err(message) = admitted {
-            Self::deliver(
-                request,
-                SystemEvent::failure(&message, "ERR_NSH_QUOTA_EXCEEDED"),
-                crate::input::editor_state::PastedFilesPayload::new(None),
-            );
+            if deliver_on_sync_error {
+                Self::deliver(
+                    request,
+                    SystemEvent::failure(&message, "ERR_NSH_QUOTA_EXCEEDED"),
+                    crate::input::editor_state::PastedFilesPayload::new(None),
+                );
+            }
             return Err(napi_ohos::Error::from_reason(message));
         }
         if let Err(error) = host.send_host_command(HostCommand {
@@ -398,11 +420,15 @@ impl System {
             system: Some(data),
             ..Default::default()
         }) {
-            self.complete(
-                key,
-                SystemEvent::failure(&error.to_string(), "ERR_NSH_HOST_ERROR"),
-                crate::input::editor_state::PastedFilesPayload::new(None),
-            );
+            if deliver_on_sync_error {
+                self.complete(
+                    key,
+                    SystemEvent::failure(&error.to_string(), "ERR_NSH_HOST_ERROR"),
+                    crate::input::editor_state::PastedFilesPayload::new(None),
+                );
+            } else {
+                self.requests.lock().unwrap().remove(&key);
+            }
             return Err(error);
         }
         Ok(())
@@ -444,6 +470,7 @@ impl System {
             report_only,
             paste_max_size: _,
             expected_edit_gen,
+            paste_id,
         }) = request.paste
         {
             let text = value.text.unwrap_or_default();
@@ -471,6 +498,12 @@ impl System {
                     image_too_large,
                     report_only,
                     expected_edit_gen,
+                    paste_id,
+                });
+            } else {
+                route.send(Message::InputPasteCancelled {
+                    id: node_id,
+                    paste_id,
                 });
             }
             return;

@@ -365,12 +365,6 @@ impl Modal {
             && config.close_on_escape == default.close_on_escape
             && config.close_on_backdrop_press == default.close_on_backdrop_press
             && config.close_on_swipe == default.close_on_swipe
-            && config.detents.is_empty()
-            && config.detent.is_none()
-            && config.default_detent.is_none()
-            && !config.grabber
-            && config.largest_undimmed_detent.is_none()
-            && !config.closing
             && (config.window == nsh_core::ROOT_ID || config.window == default.window)
     }
     pub(crate) fn config_window(&self) -> nsh_core::NodeId {
@@ -1557,35 +1551,13 @@ impl Modal {
             return Ok(());
         }
         self.ensure_dialog()?;
-        let config = self.config.borrow();
-        let full = config.presentation == ModalPresentation::FullScreen;
-        let undimmed = if full {
-            true
-        } else {
-            let available = self
-                .available
-                .get()
-                .or_else(|| self.owner.upgrade().map(|o| o.platform.get().window.into()))
-                .unwrap_or_default();
-            let safe_top = self
-                .owner
-                .upgrade()
-                .map_or(0.0, |o| o.platform.get().safe_area.top.0);
-            crate::services::dialog_policy::resolve_sheet_metrics(
-                available.width,
-                available.height,
-                safe_top,
-                &config,
-            )
-            .2
-        };
+        let full = self.config.borrow().presentation == ModalPresentation::FullScreen;
         let dialog = self.dialog.borrow();
         let dialog = dialog.as_ref().expect("ensured modal dialog");
         // A full-screen modal owns its backdrop and hit-test surface.
         // ArkUI's default modal mask would dim that backdrop a second time.
-        // Sheets still need the native mask outside their smaller content bounds
-        // unless their active detent is at or below `largest_undimmed_detent`.
-        dialog.modal_mode(!undimmed)?;
+        // Sheets still need the native mask outside their smaller content bounds.
+        dialog.modal_mode(!full)?;
         // A full-screen surface paints to the keyboard edge. Non-fullscreen
         // sheets keep the same 12 vp keyboard clearance as the iOS backend.
         dialog.keyboard_avoid_distance(
@@ -1997,24 +1969,25 @@ impl Modal {
         if self.is_desktop_window() || self.hosted_in_main.get() || self.is_sub_window_modal() {
             return Size::new(width, height);
         }
-        let config = self.config.borrow();
-        let safe_top = if config.presentation == ModalPresentation::FullScreen {
-            0.0
-        } else {
-            let scale = owner.scale.get() as f64;
-            Self::insets_for_rect(
-                owner,
-                WindowRect {
-                    width: width as f64 * scale,
-                    height: height as f64 * scale,
-                    ..WindowRect::default()
-                },
-            )
-            .map_or(owner.platform.get().safe_area.top.0, |insets| insets.top.0)
-        };
-        let (w, h, _) =
-            crate::services::dialog_policy::resolve_sheet_metrics(width, height, safe_top, &config);
-        Size::new(w, h)
+        match self.config.borrow().presentation {
+            ModalPresentation::FullScreen => Size::new(width, height),
+            ModalPresentation::PageSheet => {
+                let scale = owner.scale.get() as f64;
+                let safe_top = Self::insets_for_rect(
+                    owner,
+                    WindowRect {
+                        width: width as f64 * scale,
+                        height: height as f64 * scale,
+                        ..WindowRect::default()
+                    },
+                )
+                .map_or(owner.platform.get().safe_area.top.0, |insets| insets.top.0);
+                Size::new(width.min(720.0), (height - safe_top - 24.0).max(0.0))
+            }
+            ModalPresentation::FormSheet => {
+                Size::new(width.min(540.0), (height - 32.0).clamp(0.0, 620.0))
+            }
+        }
     }
     fn sub_window_scale(&self, owner: &Node) -> f32 {
         self.desktop

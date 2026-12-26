@@ -96,6 +96,7 @@ export interface EditorReceipt {
 
 export interface EditorSettings {
   belowViewport: boolean
+  desktop: boolean
   targetId: number
   windowId?: number
   multiline: boolean
@@ -547,7 +548,7 @@ export declare function nshCloseSession(sessionId: number): void
 
 export declare function nshCreateSession(init: HostInit, platformWindowId: number, resourceManager: object, applyBatch: (batch: Batch) => void, onCommand: (command: HostCommand) => void, tabBar: (context: TabBarContext) => object, frameFactory: (callbacks: { frame(timestamp: number): boolean }) => (request: object) => void, queryWindowDisplayId?: (platformWindowId: number) => number | undefined): number
 
-export declare function nshCustomImeEvent(sessionId: number, nodeId: number, kind: string, text: string, count: number): void
+export declare function nshCustomImeEvent(sessionId: number, token: number, nodeId: number, kind: string, text: string, count: number): void
 
 export declare function nshDesktopEvent(sessionId: number, kind: string, payload: string): void
 

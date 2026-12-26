@@ -129,18 +129,15 @@ pub(crate) type HostCommandCallback =
 
 #[derive(Clone, Debug)]
 pub(crate) struct CustomImeEvent {
+    pub(crate) token: u64,
     pub(crate) node_id: nsh_core::NodeId,
     pub(crate) kind: String,
     pub(crate) text: String,
     pub(crate) count: i32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CustomImeAttachment {
-    node_id: nsh_core::NodeId,
-    window_id: i32,
-    show_keyboard: bool,
-    rect: [i32; 4],
+pub(crate) fn dispatcher_surface_id(route: &Arc<Dispatcher>) -> usize {
+    Arc::as_ptr(route) as usize
 }
 
 pub(crate) fn get(session_id: u32) -> Result<Arc<Services>> {
@@ -282,7 +279,7 @@ pub(crate) struct Services {
     overlays: Mutex<Vec<(u64, Weak<Dispatcher>)>>,
     next_overlay: AtomicU64,
     keyboard: Mutex<Option<crate::input::keyboard::KeyboardWindow>>,
-    custom_ime: Mutex<Option<CustomImeAttachment>>,
+    custom_ime: Mutex<crate::input::custom_ime::CustomImeSlot<Weak<Dispatcher>>>,
     #[cfg(feature = "dev")]
     test_modifiers: Mutex<nsh_core::keymap::Modifiers>,
     window_id: AtomicU32,
@@ -725,75 +722,175 @@ impl Services {
             .unwrap_or(0)
     }
 
+    pub(crate) fn is_custom_ime_attached(
+        &self,
+        surface_id: usize,
+        node_id: nsh_core::NodeId,
+    ) -> bool {
+        self.custom_ime
+            .lock()
+            .unwrap()
+            .is_attached(surface_id, node_id)
+    }
+
+    pub(crate) fn is_custom_ime_token_active(
+        &self,
+        surface_id: usize,
+        token: u64,
+        node_id: nsh_core::NodeId,
+    ) -> bool {
+        self.custom_ime
+            .lock()
+            .unwrap()
+            .is_token_active(surface_id, token, node_id)
+    }
+
+    pub(crate) fn claim_custom_ime_surface(&self, surface_id: usize, route: &Arc<Dispatcher>) {
+        if self.check().is_err()
+            || !route.live.load(Ordering::Acquire)
+            || !route.custom_ime_eligible.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let displaced = self
+            .custom_ime
+            .lock()
+            .unwrap()
+            .claim_surface(surface_id, Arc::downgrade(route));
+        if let Some((prev, prev_route)) = displaced {
+            if let Some(prev_route) = prev_route.upgrade()
+                && prev_route.live.load(Ordering::Acquire)
+            {
+                prev_route.send(Message::CustomIme(CustomImeEvent {
+                    token: prev.token,
+                    node_id: prev.node_id,
+                    kind: "attach-failed".into(),
+                    text: String::new(),
+                    count: 0,
+                }));
+            }
+            if self.check().is_ok() {
+                let payload = serde_json::json!({
+                    "op": "detach",
+                    "abandon": false,
+                });
+                let _ = self.send_host_command(HostCommand {
+                    kind: "custom-ime".into(),
+                    text: Some(payload.to_string()),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    pub(crate) fn release_custom_ime_surface(&self, surface_id: usize) {
+        self.custom_ime.lock().unwrap().release_surface(surface_id);
+    }
+
+    pub(crate) fn can_surface_own_main_window_focus(&self, surface_id: usize) -> bool {
+        self.custom_ime
+            .lock()
+            .unwrap()
+            .can_own_main_window_focus(surface_id, |owner_route| {
+                owner_route.upgrade().is_some_and(|owner| {
+                    owner.live.load(Ordering::Acquire)
+                        && (owner.surface_attached_and_visible.load(Ordering::Acquire)
+                            || owner.custom_ime_eligible.load(Ordering::Acquire))
+                })
+            })
+    }
+
     pub(crate) fn sync_custom_ime_attach(
         &self,
+        surface_id: usize,
+        route: &Arc<Dispatcher>,
         node_id: nsh_core::NodeId,
         window_id: i32,
         show_keyboard: bool,
         rect: [i32; 4],
-    ) {
+    ) -> Option<u64> {
         if self.check().is_err() || !self.is_foreground() {
-            return;
+            return None;
         }
-        let next = CustomImeAttachment {
+        let (action, displaced) = self.custom_ime.lock().unwrap().attach(
+            surface_id,
             node_id,
             window_id,
             show_keyboard,
             rect,
-        };
-        let prev = {
-            let mut slot = self.custom_ime.lock().unwrap();
-            if *slot == Some(next) {
-                return;
-            }
-            slot.replace(next)
-        };
-        let payload = if prev.is_some_and(|old| {
-            old.node_id == next.node_id
-                && old.window_id == next.window_id
-                && old.show_keyboard == next.show_keyboard
-        }) {
-            serde_json::json!({
-                "op": "cursor",
-                "nodeId": next.node_id,
-                "left": next.rect[0],
-                "top": next.rect[1],
-                "width": next.rect[2],
-                "height": next.rect[3],
-            })
-        } else {
-            serde_json::json!({
-                "op": "attach",
-                "nodeId": next.node_id,
-                "windowId": next.window_id,
-                "showKeyboard": next.show_keyboard,
-                "left": next.rect[0],
-                "top": next.rect[1],
-                "width": next.rect[2],
-                "height": next.rect[3],
-            })
+            Arc::downgrade(route),
+            |prev_route| {
+                prev_route.upgrade().is_some_and(|prev| {
+                    prev.live.load(Ordering::Acquire)
+                        && (prev.surface_attached_and_visible.load(Ordering::Acquire)
+                            || prev.custom_ime_eligible.load(Ordering::Acquire))
+                })
+            },
+        );
+        if let Some((prev, prev_route)) = displaced
+            && let Some(prev_route) = prev_route.upgrade()
+            && prev_route.live.load(Ordering::Acquire)
+        {
+            prev_route.send(Message::CustomIme(CustomImeEvent {
+                token: prev.token,
+                node_id: prev.node_id,
+                kind: "attach-failed".into(),
+                text: String::new(),
+                count: 0,
+            }));
+        }
+        let (attached_token, payload) = match action {
+            crate::input::custom_ime::CustomImeWireAction::None => return None,
+            crate::input::custom_ime::CustomImeWireAction::Cursor(next) => (
+                None,
+                serde_json::json!({
+                    "op": "cursor",
+                    "token": next.token,
+                    "nodeId": next.node_id,
+                    "left": next.rect[0],
+                    "top": next.rect[1],
+                    "width": next.rect[2],
+                    "height": next.rect[3],
+                }),
+            ),
+            crate::input::custom_ime::CustomImeWireAction::Attach(next) => (
+                Some(next.token),
+                serde_json::json!({
+                    "op": "attach",
+                    "token": next.token,
+                    "nodeId": next.node_id,
+                    "windowId": next.window_id,
+                    "showKeyboard": next.show_keyboard,
+                    "left": next.rect[0],
+                    "top": next.rect[1],
+                    "width": next.rect[2],
+                    "height": next.rect[3],
+                }),
+            ),
         };
         let _ = self.send_host_command(HostCommand {
             kind: "custom-ime".into(),
             text: Some(payload.to_string()),
             ..Default::default()
         });
+        attached_token
     }
 
-    pub(crate) fn show_custom_ime_keyboard(&self, node_id: nsh_core::NodeId) {
+    pub(crate) fn show_custom_ime_keyboard(&self, surface_id: usize, node_id: nsh_core::NodeId) {
         if self.check().is_err() || !self.is_foreground() {
             return;
         }
-        let attached = self
+        let Some(token) = self
             .custom_ime
             .lock()
             .unwrap()
-            .is_some_and(|cur| cur.node_id == node_id && cur.show_keyboard);
-        if !attached {
+            .show_token(surface_id, node_id)
+        else {
             return;
-        }
+        };
         let payload = serde_json::json!({
             "op": "show",
+            "token": token,
             "nodeId": node_id,
         });
         let _ = self.send_host_command(HostCommand {
@@ -803,8 +900,8 @@ impl Services {
         });
     }
 
-    pub(crate) fn sync_custom_ime_detach(&self, abandon: bool) {
-        let had = self.custom_ime.lock().unwrap().take().is_some();
+    pub(crate) fn sync_custom_ime_detach(&self, surface_id: usize, abandon: bool) {
+        let had = self.custom_ime.lock().unwrap().detach(surface_id);
         if !had || self.check().is_err() {
             return;
         }
@@ -819,23 +916,51 @@ impl Services {
         });
     }
 
+    pub(crate) fn clear_custom_ime_if_token_matches(
+        &self,
+        surface_id: usize,
+        token: u64,
+        node_id: nsh_core::NodeId,
+    ) -> bool {
+        self.custom_ime
+            .lock()
+            .unwrap()
+            .clear_if_token_matches(surface_id, token, node_id)
+    }
+
     pub(crate) fn handle_custom_ime_event(
         &self,
+        token: u64,
         node_id: nsh_core::NodeId,
         kind: String,
         text: String,
         count: i32,
     ) {
-        if self.check().is_err() {
+        if self.check().is_err() || token == 0 {
             return;
         }
-        let event = CustomImeEvent {
-            node_id,
-            kind,
-            text,
-            count,
+        let is_attach_failed = kind == "attach-failed";
+        let target = {
+            let slot = self.custom_ime.lock().unwrap();
+            let route_ref = if is_attach_failed {
+                slot.route_for_token(token)
+            } else {
+                slot.active_route_for_token(token)
+            };
+            route_ref.and_then(Weak::upgrade).filter(|route| {
+                route.live.load(Ordering::Acquire)
+                    && (is_attach_failed || route.custom_ime_eligible.load(Ordering::Acquire))
+            })
         };
-        self.broadcast(|| Message::CustomIme(event.clone()));
+        if let Some(route) = target {
+            route.send(Message::CustomIme(CustomImeEvent {
+                token,
+                node_id,
+                kind,
+                text,
+                count,
+            }));
+        }
     }
 
     pub(crate) fn modifiers(&self) -> nsh_core::keymap::Modifiers {
@@ -1521,7 +1646,7 @@ impl Services {
                 let _ = ohos_multi_modal_input_binding::set_pointer_visible(true);
             }
             self.keyboard.lock().unwrap().take();
-            self.custom_ime.lock().unwrap().take();
+            self.custom_ime.lock().unwrap().clear();
             #[cfg(feature = "dev")]
             self.test_clear_modifiers();
             self.open_urls.lock().unwrap().clear();

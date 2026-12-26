@@ -399,7 +399,7 @@ impl Node {
         }
         self.animated_opacity.set(None);
         callback(|| self.cursor.update(self, false));
-        callback(|| self.selection_clear());
+        callback(|| self.selection_deactivate());
         if self.scene_active() {
             self.invalidate_scene();
         }
@@ -441,9 +441,9 @@ impl Node {
                 if keyboard.focused == Some(self.id) {
                     keyboard.focused = None;
                 }
+                keyboard.set_native_composing(self.id, false);
                 if keyboard.input == Some(self.id) {
                     keyboard.input = None;
-                    keyboard.composing = false;
                     true
                 } else {
                     false

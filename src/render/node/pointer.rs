@@ -75,6 +75,12 @@ impl Node {
                 }
                 if event == EventKind::Focus {
                     self.key_focus.replace(self.weak.clone());
+                    if let Some(route) = self.dispatcher.upgrade()
+                        && crate::input::keyboard::is_surface_custom_ime_active(self, &route)
+                    {
+                        let surface_id = crate::app::session::dispatcher_surface_id(&route);
+                        self.host.claim_custom_ime_surface(surface_id, &route);
+                    }
                 } else if self.key_focus.borrow().ptr_eq(&self.weak) {
                     self.key_focus.replace(Default::default());
                 }
@@ -113,6 +119,15 @@ impl Node {
                 self.sync_custom_ime();
             }
             self.control.dispatch_event(self.id, event, payload);
+        }
+    }
+    pub(crate) fn note_custom_ime_subtree_content_change(&self) {
+        let Some(target_id) = self.custom_ime_delete.borrow().active_node_id() else {
+            return;
+        };
+        if self.id == target_id || self.is_descendant_of(target_id) {
+            self.custom_ime_content_rev
+                .set(self.custom_ime_content_rev.get().wrapping_add(1));
         }
     }
     pub(crate) fn set_events(self: &Rc<Self>, events: EventMask) -> Result<()> {
