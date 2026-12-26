@@ -507,7 +507,7 @@ fn merge_patch_entries(base: &str, entries: &[PatchEntry]) -> String {
 }
 
 /// NSH crates whose version requirements in third-party nshms are retargeted to
-/// this platform's NSH series (`0.10`) so an nshm built for an earlier NSH does
+/// this platform's NSH series (`0.11`) so an nshm built for an earlier NSH does
 /// not pull a second copy of `nsh-core` into the HarmonyOS runner.
 const RETARGET_NSH_CRATES: &[&str] = &[
     "nsh-core",
@@ -538,7 +538,7 @@ fn target_nsh_minor() -> String {
 }
 
 /// Returns true when a Cargo version requirement string `req` does not accept
-/// `target_version` (for example `"0.8"`, `"^0.7.2"`, `"~0.8.1"` against `0.10.0`),
+/// `target_version` (for example `"0.8"`, `"^0.7.2"`, `"~0.8.1"` against `0.11.0`),
 /// while accepting open lower bounds (`">=0.7"`, `"*"`) and matching requirements.
 fn version_req_needs_retarget(req: &str, target_version: &semver::Version) -> bool {
     let req = req.trim();
@@ -2068,29 +2068,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
     #[test]
     fn earlier_nsh_requirement_is_detected_and_retargeted_with_metadata_preserved() {
         let target = target_nsh_version();
-        assert!(version_req_needs_retarget("0.9", &target));
+        assert!(version_req_needs_retarget("0.10", &target));
         assert!(version_req_needs_retarget("^0.7.2", &target));
-        assert!(version_req_needs_retarget("~0.9.1", &target));
-        assert!(!version_req_needs_retarget("0.10", &target));
-        assert!(!version_req_needs_retarget("^0.10.0", &target));
+        assert!(version_req_needs_retarget("~0.10.1", &target));
+        assert!(!version_req_needs_retarget("0.11", &target));
+        assert!(!version_req_needs_retarget("^0.11.0", &target));
         assert!(!version_req_needs_retarget(">=0.7", &target));
         assert!(!version_req_needs_retarget("*", &target));
 
         assert!(package_needs_retarget(
             &serde_json::json!({
-                "dependencies": [{ "name": "nsh-core", "req": "^0.9", "kind": null, "path": null }]
-            }),
-            &target,
-        ));
-        assert!(!package_needs_retarget(
-            &serde_json::json!({
-                "dependencies": [{ "name": "nsh-core", "req": "^0.9", "kind": null, "path": "/local/nsh-core" }]
-            }),
-            &target,
-        ));
-        assert!(!package_needs_retarget(
-            &serde_json::json!({
                 "dependencies": [{ "name": "nsh-core", "req": "^0.10", "kind": null, "path": null }]
+            }),
+            &target,
+        ));
+        assert!(!package_needs_retarget(
+            &serde_json::json!({
+                "dependencies": [{ "name": "nsh-core", "req": "^0.10", "kind": null, "path": "/local/nsh-core" }]
+            }),
+            &target,
+        ));
+        assert!(!package_needs_retarget(
+            &serde_json::json!({
+                "dependencies": [{ "name": "nsh-core", "req": "^0.11", "kind": null, "path": null }]
             }),
             &target,
         ));
@@ -2105,7 +2105,7 @@ edition = "2024"
 permissions = [{ name = "ohos.permission.CAMERA" }]
 
 [dependencies]
-nsh-core = "0.9"
+nsh-core = "0.10"
 serde = "1"
 "#;
 
@@ -2140,7 +2140,7 @@ serde = "1"
 
         let generated = fs::read_to_string(expected_dir.join("Cargo.toml")).unwrap();
         assert!(
-            generated.contains("version = \"0.10\", package = \"nsh-core\""),
+            generated.contains("version = \"0.11\", package = \"nsh-core\""),
             "generated:\n{generated}"
         );
         assert!(
@@ -2172,7 +2172,7 @@ mod retarget_dep_tests {
             "name": "foo",
             "source": "git+https://github.com/acme/foo?rev=abc123",
         });
-        let line = format_retargeted_dep(&dep, "0.10", None);
+        let line = format_retargeted_dep(&dep, "0.11", None);
         assert!(
             line.contains("git = \"https://github.com/acme/foo\""),
             "{line}"
@@ -2182,7 +2182,7 @@ mod retarget_dep_tests {
             "name": "foo",
             "source": "git+https://github.com/acme/foo?branch=dev",
         });
-        assert!(format_retargeted_dep(&dep, "0.10", None).contains("branch = \"dev\""));
+        assert!(format_retargeted_dep(&dep, "0.11", None).contains("branch = \"dev\""));
     }
 }
 
@@ -2225,7 +2225,7 @@ mod review79 {
             fs::write(dir.join("src/lib.rs"), "").unwrap();
             fs::write(
                 dir.join("Cargo.toml"),
-                "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nnsh-core = \"0.10\"\n",
+                "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nnsh-core = \"0.11\"\n",
             )
             .unwrap();
             fs::write(
@@ -2291,7 +2291,7 @@ other = { git = "https://example.invalid/other.git", rev = "abc123" }
         .unwrap();
         fixture.workspace_copy();
         let pkg = fixture.effective_package();
-        assert_eq!(pkg["dependencies"][0]["req"], "^0.10");
+        assert_eq!(pkg["dependencies"][0]["req"], "^0.11");
     }
 
     #[test]

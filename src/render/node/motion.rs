@@ -46,6 +46,7 @@ impl Node {
         self: &Rc<Self>,
         raw: Rect,
         animation: Option<&nsh_core::LayoutAnimation>,
+        content: Option<(nsh_core::SharedResize, nsh_core::Size<nsh_core::Points>)>,
     ) -> Result<()> {
         self.raw_frame.set(raw);
         let frame = self.adjusted_frame(raw);
@@ -54,11 +55,16 @@ impl Node {
         }
         let animate = animation.filter(|_| !self.navigated() && !self.platform.get().reduce_motion);
         if animate.is_some() || self.live.borrow().is_some() {
-            let moving = self
-                .live
-                .borrow_mut()
-                .get_or_insert_with(Default::default)
-                .frame(self.frame.get(), frame, animate);
+            let moving = {
+                let mut live = self.live.borrow_mut();
+                let live = live.get_or_insert_with(Default::default);
+                let moving = live.frame(self.frame.get(), frame, animate);
+                if let Some((resize, size)) = content {
+                    live.follow_content(resize, size);
+                }
+                moving
+            };
+            self.sync_frame_content()?;
             if moving {
                 self.animator.track(self);
                 return Ok(());
@@ -66,6 +72,45 @@ impl Node {
         }
         self.set_frame(raw)
     }
+
+    pub(crate) fn parent_content_scale(&self) -> Option<(f32, nsh_core::Point<nsh_core::Points>)> {
+        self.parent_node
+            .borrow()
+            .upgrade()?
+            .frame_content
+            .get()?
+            .scale
+    }
+
+    pub(super) fn sync_frame_content(&self) -> Result<()> {
+        let next = self
+            .live
+            .borrow()
+            .as_ref()
+            .and_then(|live| live.frame_content(self.frame.get()));
+        let old = self.frame_content.replace(next);
+        if old.is_some() != next.is_some() {
+            self.apply_clip()?;
+            self.sync_border_layering()?;
+        }
+        if old.and_then(|c| c.scale) != next.and_then(|c| c.scale) {
+            for child in self
+                .children
+                .borrow()
+                .iter()
+                .filter_map(std::rc::Weak::upgrade)
+            {
+                child.refresh_content_transform()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn refresh_content_transform(&self) -> Result<()> {
+        self.transform(&self.style.borrow(), |_| None)?;
+        self.animator.apply_node(self)
+    }
+
     pub(crate) fn inserted(
         self: &Rc<Self>,
         animation: Option<&nsh_core::LayoutAnimation>,
@@ -186,6 +231,9 @@ impl Node {
         }
         if let Some(frame) = step.frame {
             self.set_frame(frame)?;
+        }
+        if self.frame_content.get().is_some() {
+            self.sync_frame_content()?;
         }
         let previous = self.extra.replace((step.opacity, step.extra));
         if step.restyled {

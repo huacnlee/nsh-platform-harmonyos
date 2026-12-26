@@ -18,6 +18,22 @@ function App() {
     });
     result.set(`${title}: ${answer.action ?? "dismissed"}`);
   };
+  const showRename = async () => {
+    const answer = await AlertDialog.show({
+      title: "Rename",
+      input: {
+        defaultValue: "Trip",
+        placeholder: "Name",
+        selectTextOnFocus: true,
+        required: true,
+      },
+      actions: [
+        { id: "cancel", label: "取消", role: "cancel" },
+        { id: "rename", label: "重命名" },
+      ],
+    });
+    result.set(`Rename: ${answer.action ?? "dismissed"}:${answer.value ?? ""}`);
+  };
   return (
     <View style={{ flex: 1, padding: 24, gap: 16 }}>
       <Text>System dialog probe</Text>
@@ -25,6 +41,7 @@ function App() {
       <View onPress={() => show()} style={{ padding: 12 }}><Text>Open alert</Text></View>
       <View onPress={() => show(true)} style={{ padding: 12 }}><Text>Open sheet</Text></View>
       <View onPress={() => show(false, false)} style={{ padding: 12 }}><Text>Require choice</Text></View>
+      <View onPress={() => showRename()} style={{ padding: 12 }}><Text>Rename dialog</Text></View>
       <View onPress={() => { void show(false, true, "First"); void show(false, true, "Second"); }} style={{ padding: 12 }}>
         <Text>Queue two alerts</Text>
       </View>

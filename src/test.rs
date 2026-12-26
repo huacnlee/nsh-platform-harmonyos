@@ -6,7 +6,7 @@ mod native;
 mod report;
 
 use anyhow::{Context, bail};
-use nsh_testing::{HostTarget, Platform, TestRun};
+use nsh_testing::{BailCounter, HostTarget, Platform, TestRun};
 use std::{
     fs,
     io::{self, IsTerminal as _, Read},
@@ -48,7 +48,9 @@ impl UinputDisplayMode {
 
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Options {
-    pub(crate) filter: Option<String>,
+    pub(crate) filters: Vec<String>,
+    pub(crate) bail: Option<usize>,
+    pub(crate) retry: u32,
     pub(crate) trace: bool,
     pub(crate) junit: Option<PathBuf>,
     pub(crate) uinput_display: Option<UinputDisplayMode>,
@@ -167,7 +169,10 @@ impl<'a> Runner<'a> {
             ui_sets: sets.clone(),
             compile: nsh_testing::compiler(sets),
             work_dir: self.plan.work.join("files"),
-            filter: self.options.test.filter.clone(),
+            filters: self.options.test.filters.clone(),
+            only_tests: None,
+            bail: self.options.test.bail,
+            retry: self.options.test.retry,
             trace: self
                 .options
                 .test
@@ -179,15 +184,26 @@ impl<'a> Runner<'a> {
         };
         let start = Instant::now();
         let mut report = report::Report::default();
+        let failures = run.bail.map(|limit| BailCounter::new(limit, 0));
         for file in &self.plan.files {
+            if failures.as_ref().is_some_and(BailCounter::is_reached) {
+                break;
+            }
             let _ = fs::remove_file(join_all(&self.plan.work, ["artifacts", "last.png"]));
             if cancelled.load(Ordering::Acquire) {
                 report.error(file, "test run interrupted");
                 break;
             }
-            if let Err(error) = nsh_testing::run_file(&run, file, &mut |result| {
-                report.record(file, result, &self.plan.work)
-            }) {
+            let mut record =
+                |result: &nsh_testing::TestResult| report.record(file, result, &self.plan.work);
+            let outcome = match &failures {
+                Some(counter) => counter.run_file(&run, file, &mut record),
+                None => nsh_testing::run_file(&run, file, &mut record),
+            };
+            if let Err(error) = outcome {
+                if let Some(counter) = &failures {
+                    counter.record_failure();
+                }
                 report.error(file, &error);
             }
         }

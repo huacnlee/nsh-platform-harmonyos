@@ -1551,8 +1551,7 @@ impl Modal {
             return Ok(());
         }
         self.ensure_dialog()?;
-        let config = self.config.borrow();
-        let full = config.presentation == ModalPresentation::FullScreen;
+        let full = self.config.borrow().presentation == ModalPresentation::FullScreen;
         let dialog = self.dialog.borrow();
         let dialog = dialog.as_ref().expect("ensured modal dialog");
         // A full-screen modal owns its backdrop and hit-test surface.

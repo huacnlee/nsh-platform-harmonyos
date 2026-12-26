@@ -6,6 +6,7 @@ import { type WireMenuItem } from "../desktop/DesktopMenuUtils";
 
 export interface EditorSettings {
   belowViewport?: boolean;
+  desktop?: boolean;
   targetId: number;
   windowId?: number | null;
   multiline: boolean;
@@ -292,6 +293,7 @@ export interface NativeTrayHost {
 
 export interface NshRuntimeContext {
   isActive(): boolean;
+  isDesktop?(): boolean;
   getUIContext(): UIContext;
   getUIContextFor?(componentId: string): UIContext;
   getWindowUIContext?(windowId: number): UIContext | undefined;

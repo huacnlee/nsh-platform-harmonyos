@@ -696,8 +696,6 @@ export async function openFileDialog(
     options.maxSelectNumber = Math.max(1, Math.min(500, count ?? 1));
     if (mode === "folders") {
       options.selectMode = picker.DocumentSelectMode.FOLDER;
-    } else if (mode === "both") {
-      options.selectMode = picker.DocumentSelectMode.MIXED;
     } else {
       options.selectMode = picker.DocumentSelectMode.FILE;
     }
@@ -706,7 +704,7 @@ export async function openFileDialog(
     if (mode === "folders") {
       options.maxSelectNumber = 500;
     } else {
-      options.maxSelectNumber = Math.max(1, Math.min(500, count ?? (mode === "both" ? 500 : 1)));
+      options.maxSelectNumber = Math.max(1, Math.min(500, count ?? 1));
     }
   }
   if (filters && filters.length > 0 && mode !== "folders") {

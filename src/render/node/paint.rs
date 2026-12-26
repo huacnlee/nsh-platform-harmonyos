@@ -206,12 +206,23 @@ impl Node {
     pub(crate) fn direct_scene_text(&self) -> Option<crate::render::composition::draw::DirectText> {
         let drawing = self.text_drawing.borrow().as_ref()?.clone();
         let content = self.content.get();
-        let raster_scale = self
-            .raster
-            .borrow()
-            .as_ref()
-            .and_then(|layout| layout.0.downcast_ref::<NativeText>())
-            .map_or(self.scale.get(), |raster| raster.scale);
+        let (raster_scale, glyph_mask) = {
+            let clip_text = self
+                .style
+                .borrow()
+                .effects
+                .as_ref()
+                .is_some_and(|effects| effects.background_clip_text);
+            let raster = self.raster.borrow();
+            let native = raster
+                .as_ref()
+                .and_then(|layout| layout.0.downcast_ref::<NativeText>());
+            let scale = native.map_or(self.scale.get(), |r| r.scale);
+            let mask = clip_text
+                .then(|| native.and_then(|r| r.glyph_mask(&self.fonts)))
+                .flatten();
+            (scale, mask)
+        };
         let tint = self
             .tint
             .get()
@@ -224,6 +235,7 @@ impl Node {
             .map(argb);
         Some(crate::render::composition::draw::DirectText {
             drawing,
+            glyph_mask,
             x: content.x,
             y: content.y + self.raster_origin_y.get(),
             raster_scale,
@@ -440,14 +452,40 @@ impl Node {
                         .and_then(|live| live.text_color())
                 })
                 .map(argb);
-            let raster_scale = self
-                .raster
-                .borrow()
-                .as_ref()
-                .and_then(|layout| layout.0.downcast_ref::<NativeText>())
-                .map_or(scale, |raster| raster.scale);
+            let (raster_scale, glyph_mask) = {
+                let clip_text = has_area
+                    && self
+                        .style
+                        .borrow()
+                        .effects
+                        .as_ref()
+                        .is_some_and(|effects| effects.background_clip_text);
+                let raster = self.raster.borrow();
+                let native = raster
+                    .as_ref()
+                    .and_then(|layout| layout.0.downcast_ref::<NativeText>());
+                let raster_scale = native.map_or(scale, |r| r.scale);
+                let mask = clip_text
+                    .then(|| native.and_then(|r| r.glyph_mask(&self.fonts)))
+                    .flatten();
+                (raster_scale, mask)
+            };
             let tx = (content.x * scale).round();
             let ty = ((content.y + self.raster_origin_y.get()) * scale).round();
+            if let Some(mask) = glyph_mask {
+                let style = self.style.borrow();
+                let size = Size::new(frame.width, frame.height);
+                crate::render::decor::draw_background_clip_text(
+                    canvas,
+                    &style,
+                    size,
+                    scale,
+                    tx,
+                    ty,
+                    raster_scale,
+                    &mut mask.lock().expect("text glyph mask"),
+                );
+            }
             let scale_mismatch = (scale - raster_scale).abs() > f32::EPSILON;
             let needs_save = tx != 0.0 || ty != 0.0 || scale_mismatch;
             if needs_save {

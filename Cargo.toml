@@ -1,7 +1,7 @@
 [package]
 name = "nsh-platform-harmonyos"
 description = "The `harmonyos` target of Native Shell, as a platform nshm: `nsh add nsh-platform-harmonyos`, then `nsh run --target harmonyos`."
-version = "0.10.0"
+version = "0.11.0"
 keywords = ["nshm", "harmonyos", "openharmony", "nsh"]
 edition.workspace = true
 license.workspace = true
@@ -222,16 +222,16 @@ missing_docs = "warn"
 unreachable_pub = "deny"
 
 [workspace.dependencies]
-nsh-core = "0.10"
-nsh-engine = { version = "0.10", default-features = false }
-nsh-base = { version = "0.10", default-features = false }
-nsh-bundler = { version = "0.10", default-features = false }
-nsh-package = "0.10"
-nsh-updater = "0.10"
-nsh-dev = "0.10"
-nsh-testing = { version = "0.10", default-features = false }
-nsh-extra = { version = "0.10", default-features = false }
-nsh-gpu = "0.10"
+nsh-core = "0.11"
+nsh-engine = { version = "0.11", default-features = false }
+nsh-base = { version = "0.11", default-features = false }
+nsh-bundler = { version = "0.11", default-features = false }
+nsh-package = "0.11"
+nsh-updater = "0.11"
+nsh-dev = "0.11"
+nsh-testing = { version = "0.11", default-features = false }
+nsh-extra = { version = "0.11", default-features = false }
+nsh-gpu = "0.11"
 ash = { version = "0.38", default-features = false, features = ["loaded"] }
 serde = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png"] }

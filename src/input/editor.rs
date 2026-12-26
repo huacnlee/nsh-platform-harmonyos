@@ -34,6 +34,10 @@ pub(crate) struct Input {
     weak: Weak<Self>,
     config: RefCell<InputConfig>,
     state: RefCell<State>,
+    published_value: RefCell<(String, u32)>,
+    refilled_text: RefCell<Option<String>>,
+    active_refill_prefix: RefCell<Option<String>>,
+    pending_ui_sync: Cell<bool>,
     content: Cell<Rect>,
     closed: Cell<bool>,
     hit_test: Cell<u32>,
@@ -122,10 +126,11 @@ impl Input {
                     )
                 };
                 if let Some(id) = matched.fired() {
-                    route.send(crate::app::runtime::Message::HostEvent(
+                    owner.control.dispatch_event(
+                        nsh_core::ROOT_ID,
                         EventKind::KeyCommand,
                         EventPayload::Value(PayloadValue::Number(id as f64)),
-                    ));
+                    );
                 }
                 if matched.consumed() {
                     return;
@@ -159,7 +164,7 @@ impl Input {
                 (2017, false) => self.command("select-all", 0, 0),
                 (2019, false) => self.command("copy", 0, 0),
                 (2038, false) => {
-                    let _ = self.paste_from_clipboard_for_test();
+                    let _ = self.request_clipboard_paste_for_test();
                 }
                 (2040, false) => self.command("cut", 0, 0),
                 (2041, false) => self.command("redo", 0, 0),
@@ -212,6 +217,10 @@ impl Input {
             weak: weak.clone(),
             config: RefCell::new(InputConfig::default()),
             state: RefCell::default(),
+            published_value: RefCell::new((String::new(), 0)),
+            refilled_text: RefCell::new(None),
+            active_refill_prefix: RefCell::new(None),
+            pending_ui_sync: Cell::new(false),
             content: Cell::new(Rect::default()),
             closed: Cell::new(false),
             hit_test: Cell::new(i32::from(HitTestMode::Default) as u32),
@@ -260,11 +269,32 @@ impl Input {
             if !self.config.borrow().editable {
                 return Ok(self.state.borrow().count);
             }
-            let changed = self.state.borrow_mut().changed(event.text.clone());
-            let Some(count) = changed else {
-                return Ok(self.state.borrow().count);
-            };
-            event.count = count;
+            let allow_repeat_empty = self.is_ime_cursor_sink();
+            let defer_change = allow_repeat_empty
+                && self.owner.upgrade().is_some_and(|owner| {
+                    owner.dispatcher.upgrade().is_some_and(|route| {
+                        route
+                            .keyboard
+                            .lock()
+                            .unwrap()
+                            .sink_queue
+                            .has_pending(owner.id)
+                    })
+                });
+            if !defer_change {
+                let changed = self
+                    .state
+                    .borrow_mut()
+                    .changed_with(event.text.clone(), allow_repeat_empty);
+                let Some(count) = changed else {
+                    return Ok(self.state.borrow().count);
+                };
+                if allow_repeat_empty {
+                    *self.refilled_text.borrow_mut() = None;
+                }
+                self.sync_published_from_state();
+                event.count = count;
+            }
         }
         self.event(event, pasted_files)?;
         Ok(self.state.borrow().count)
@@ -343,19 +373,92 @@ impl Input {
             self.command("cursor", 0, 0);
         }
     }
+    pub(crate) fn request_clipboard_paste(&self) -> Result<()> {
+        let deferred = self.is_ime_cursor_sink()
+            && self.owner.upgrade().is_some_and(|owner| {
+                owner.dispatcher.upgrade().is_some_and(|route| {
+                    let mut snapshot = route.keyboard.lock().unwrap();
+                    if snapshot.sink_queue.has_pending(owner.id) {
+                        snapshot
+                            .sink_queue
+                            .push(editor_state::PendingSinkOp::ClipboardPaste { node: owner.id });
+                        true
+                    } else {
+                        false
+                    }
+                })
+            });
+        if deferred {
+            return Ok(());
+        }
+        self.paste_from_clipboard()
+    }
+    #[cfg(feature = "dev")]
+    pub(crate) fn request_clipboard_paste_for_test(&self) -> Result<()> {
+        let deferred = self.is_ime_cursor_sink()
+            && self.owner.upgrade().is_some_and(|owner| {
+                owner.dispatcher.upgrade().is_some_and(|route| {
+                    let mut snapshot = route.keyboard.lock().unwrap();
+                    if snapshot.sink_queue.has_pending(owner.id) {
+                        snapshot.sink_queue.push(
+                            editor_state::PendingSinkOp::ClipboardPasteForTest { node: owner.id },
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                })
+            });
+        if deferred {
+            return Ok(());
+        }
+        self.paste_from_clipboard_for_test()
+    }
     pub(crate) fn paste_from_clipboard(&self) -> Result<()> {
         let Some(owner) = self.owner.upgrade().filter(|_| !self.closed.get()) else {
             return Ok(());
         };
-        let config = self.config.borrow();
-        owner.host.system.paste_to_input(
+        let (report_only, paste_max_size) = {
+            let config = self.config.borrow();
+            (
+                config.paste_behavior == nsh_core::PasteBehavior::Report,
+                config.paste_max_size,
+            )
+        };
+        let paste_id = if self.is_ime_cursor_sink()
+            && let Some(route) = owner.dispatcher.upgrade()
+        {
+            route
+                .keyboard
+                .lock()
+                .unwrap()
+                .sink_queue
+                .arm_clipboard_paste(owner.id)
+        } else {
+            0
+        };
+        let result = owner.host.system.paste_to_input(
             &owner.host,
             owner.dispatcher.clone(),
             owner.id,
-            config.paste_behavior == nsh_core::PasteBehavior::Report,
-            config.paste_max_size,
+            report_only,
+            paste_max_size,
             self.paste_edit_gen(),
-        )?;
+            paste_id,
+        );
+        if let Err(err) = result {
+            if paste_id != 0
+                && let Some(route) = owner.dispatcher.upgrade()
+            {
+                route
+                    .keyboard
+                    .lock()
+                    .unwrap()
+                    .sink_queue
+                    .take_clipboard_paste(owner.id, paste_id);
+            }
+            return Err(err.into());
+        }
         Ok(())
     }
     #[cfg(feature = "dev")]
@@ -363,15 +466,47 @@ impl Input {
         let Some(owner) = self.owner.upgrade().filter(|_| !self.closed.get()) else {
             return Ok(());
         };
-        let config = self.config.borrow();
-        owner.host.system.paste_to_input_for_test(
+        let (report_only, paste_max_size) = {
+            let config = self.config.borrow();
+            (
+                config.paste_behavior == nsh_core::PasteBehavior::Report,
+                config.paste_max_size,
+            )
+        };
+        let paste_id = if self.is_ime_cursor_sink()
+            && let Some(route) = owner.dispatcher.upgrade()
+        {
+            route
+                .keyboard
+                .lock()
+                .unwrap()
+                .sink_queue
+                .arm_clipboard_paste(owner.id)
+        } else {
+            0
+        };
+        let result = owner.host.system.paste_to_input_for_test(
             &owner.host,
             owner.dispatcher.clone(),
             owner.id,
-            config.paste_behavior == nsh_core::PasteBehavior::Report,
-            config.paste_max_size,
+            report_only,
+            paste_max_size,
             self.paste_edit_gen(),
-        )?;
+            paste_id,
+        );
+        if let Err(err) = result {
+            if paste_id != 0
+                && let Some(route) = owner.dispatcher.upgrade()
+            {
+                route
+                    .keyboard
+                    .lock()
+                    .unwrap()
+                    .sink_queue
+                    .take_clipboard_paste(owner.id, paste_id);
+            }
+            return Err(err.into());
+        }
         Ok(())
     }
     fn event(
@@ -384,9 +519,41 @@ impl Input {
         };
         owner.invalidate_composites();
         match event.kind.as_str() {
-            "paste" => owner.emit(
-                EventKind::Paste,
-                EventPayload::Paste(Box::new(build_paste_event(
+            "paste-wait" if self.is_ime_cursor_sink() && event.start > 0 => {
+                if let Some(route) = owner.dispatcher.upgrade() {
+                    route.keyboard.lock().unwrap().sink_queue.push(
+                        editor_state::PendingSinkOp::AwaitArkTsPaste {
+                            node: owner.id,
+                            token: event.start,
+                        },
+                    );
+                }
+            }
+            "paste-cancel" if self.is_ime_cursor_sink() && event.start > 0 => {
+                if let Some(route) = owner.dispatcher.upgrade() {
+                    let (removed, node_pending, any_pending) = {
+                        let mut snapshot = route.keyboard.lock().unwrap();
+                        let removed = snapshot
+                            .sink_queue
+                            .cancel_arkts_paste(owner.id, event.start);
+                        (
+                            removed,
+                            snapshot.sink_queue.has_pending(owner.id),
+                            snapshot.sink_queue.has_any_pending(),
+                        )
+                    };
+                    if removed {
+                        if any_pending {
+                            route.send(crate::app::runtime::Message::DrainPendingSinkOps(0));
+                        }
+                        if !node_pending {
+                            self.flush_deferred_ui_sync();
+                        }
+                    }
+                }
+            }
+            "paste" => {
+                let mut paste = Some(Box::new(build_paste_event(
                     event.text,
                     event.html,
                     event.files,
@@ -397,16 +564,101 @@ impl Input {
                         .filter(|v| v.is_finite() && *v > 0.0)
                         .map(|v| v.round() as u64),
                     self.config.borrow().paste_max_size,
-                ))),
-            ),
+                )));
+                if self.is_ime_cursor_sink() && event.start > 0 {
+                    if let Some(route) = owner.dispatcher.upgrade()
+                        && let Some(event_box) = paste.take()
+                    {
+                        let resolved = route
+                            .keyboard
+                            .lock()
+                            .unwrap()
+                            .sink_queue
+                            .resolve_arkts_paste(
+                                owner.id,
+                                event.start,
+                                editor_state::PendingSinkOp::Paste {
+                                    node: owner.id,
+                                    event: event_box,
+                                },
+                            );
+                        if resolved {
+                            route.send(crate::app::runtime::Message::DrainPendingSinkOps(0));
+                        }
+                    }
+                    return owner.flush_arkui();
+                }
+                let deferred = self.is_ime_cursor_sink()
+                    && owner.dispatcher.upgrade().is_some_and(|route| {
+                        let mut snapshot = route.keyboard.lock().unwrap();
+                        if snapshot.sink_queue.has_pending(owner.id) {
+                            if let Some(event) = paste.take() {
+                                snapshot
+                                    .sink_queue
+                                    .push(editor_state::PendingSinkOp::Paste {
+                                        node: owner.id,
+                                        event,
+                                    });
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                if !deferred && let Some(event) = paste {
+                    self.clear_active_refill_prefix();
+                    owner.emit(EventKind::Paste, EventPayload::Paste(event));
+                }
+            }
             "edit-action" => {
-                if event.text == "paste" {
-                    self.paste_from_clipboard()?;
-                } else {
-                    owner.emit(
-                        EventKind::EditAction,
-                        EventPayload::Map(vec![("action", PayloadValue::Str(event.text))]),
-                    );
+                if self.is_ime_cursor_sink() && event.text == "paste" && event.start > 0 {
+                    if let Some(route) = owner.dispatcher.upgrade() {
+                        let resolved = route
+                            .keyboard
+                            .lock()
+                            .unwrap()
+                            .sink_queue
+                            .resolve_arkts_paste(
+                                owner.id,
+                                event.start,
+                                editor_state::PendingSinkOp::ClipboardPaste { node: owner.id },
+                            );
+                        if resolved {
+                            route.send(crate::app::runtime::Message::DrainPendingSinkOps(0));
+                        }
+                    }
+                    return owner.flush_arkui();
+                }
+                let deferred = self.is_ime_cursor_sink()
+                    && owner.dispatcher.upgrade().is_some_and(|route| {
+                        let mut snapshot = route.keyboard.lock().unwrap();
+                        if snapshot.sink_queue.has_pending(owner.id) {
+                            if event.text == "paste" {
+                                snapshot.sink_queue.push(
+                                    editor_state::PendingSinkOp::ClipboardPaste { node: owner.id },
+                                );
+                            } else {
+                                snapshot
+                                    .sink_queue
+                                    .push(editor_state::PendingSinkOp::EditAction {
+                                        node: owner.id,
+                                        action: event.text.clone(),
+                                    });
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                if !deferred {
+                    if event.text == "paste" {
+                        self.paste_from_clipboard()?;
+                    } else {
+                        owner.emit(
+                            EventKind::EditAction,
+                            EventPayload::Map(vec![("action", PayloadValue::Str(event.text))]),
+                        );
+                    }
                 }
             }
             "caret" => {
@@ -427,32 +679,66 @@ impl Input {
             }
             "composition" => {
                 let composing = !event.text.is_empty();
+                let was_composing = self.is_composing();
+                let is_sink = self.is_ime_cursor_sink();
+                let mut defer_composition = false;
+                let mut fence_to_schedule: Option<u64> = None;
                 if let Some(route) = owner.dispatcher.upgrade() {
-                    route.keyboard.lock().unwrap().composing = composing;
+                    let mut snapshot = route.keyboard.lock().unwrap();
+                    if is_sink && snapshot.sink_queue.has_pending(owner.id) {
+                        snapshot
+                            .sink_queue
+                            .push(editor_state::PendingSinkOp::Composition {
+                                node: owner.id,
+                                composing,
+                                text: event.text.clone(),
+                                start: event.start,
+                                end: event.end,
+                            });
+                        defer_composition = true;
+                    } else {
+                        snapshot.set_native_composing(owner.id, composing);
+                        if is_sink {
+                            if !composing && was_composing {
+                                let seq = snapshot.sink_queue.next_fence();
+                                snapshot.sink_queue.arm_keymap_fence(owner.id, seq);
+                                fence_to_schedule = Some(seq);
+                            } else if composing {
+                                snapshot.sink_queue.clear_keymap_fence_for(owner.id);
+                            }
+                        }
+                    }
                 }
-                if !self.is_ime_cursor_sink() {
-                    let shown = composing.then(|| {
-                        let base = &self.state.borrow().text;
-                        let at = nsh_core::text_edit::utf16_to_byte(base, event.start);
-                        let mut full = String::with_capacity(base.len() + event.text.len());
-                        full.push_str(&base[..at]);
-                        full.push_str(&event.text);
-                        full.push_str(&base[at..]);
-                        full
-                    });
-                    owner.control.input_composing(owner.id, shown);
-                }
-                owner.emit(
-                    EventKind::CompositionChange,
-                    EventPayload::Map(vec![
-                        ("composing", PayloadValue::Bool(composing)),
-                        ("text", PayloadValue::Str(event.text)),
-                        ("start", PayloadValue::Number(event.start as f64)),
-                        ("end", PayloadValue::Number(event.end as f64)),
-                    ]),
-                );
-                if self.state.borrow_mut().composition(composing) {
-                    self.update();
+                if !defer_composition {
+                    self.state.borrow_mut().selection = (event.start, event.end);
+                    if !is_sink {
+                        let shown = composing.then(|| {
+                            let base = &self.state.borrow().text;
+                            let at = nsh_core::text_edit::utf16_to_byte(base, event.start);
+                            let mut full = String::with_capacity(base.len() + event.text.len());
+                            full.push_str(&base[..at]);
+                            full.push_str(&event.text);
+                            full.push_str(&base[at..]);
+                            full
+                        });
+                        owner.control.input_composing(owner.id, shown);
+                    }
+                    owner.emit(
+                        EventKind::CompositionChange,
+                        EventPayload::Map(vec![
+                            ("composing", PayloadValue::Bool(composing)),
+                            ("text", PayloadValue::Str(event.text)),
+                            ("start", PayloadValue::Number(event.start as f64)),
+                            ("end", PayloadValue::Number(event.end as f64)),
+                        ]),
+                    );
+                    if let Some(seq) = fence_to_schedule {
+                        schedule_sink_fence(&owner, seq);
+                    }
+                    let flushed = self.state.borrow_mut().composition(composing);
+                    if flushed {
+                        self.flush_deferred_ui_sync();
+                    }
                 }
             }
             "scroll" => {
@@ -476,20 +762,107 @@ impl Input {
                 }
             }
             "change" => {
-                {
-                    let mut state = self.state.borrow_mut();
-                    state.text = event.text.clone();
-                    state.count = event.count;
+                let deferred = self.is_ime_cursor_sink()
+                    && owner.dispatcher.upgrade().is_some_and(|route| {
+                        let mut snapshot = route.keyboard.lock().unwrap();
+                        if snapshot.sink_queue.has_pending(owner.id) {
+                            snapshot
+                                .sink_queue
+                                .push(editor_state::PendingSinkOp::Change {
+                                    node: owner.id,
+                                    text: event.text.clone(),
+                                });
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                if !deferred {
+                    {
+                        let mut state = self.state.borrow_mut();
+                        state.text = event.text.clone();
+                        state.count = event.count;
+                    }
+                    owner.emit(
+                        EventKind::ChangeText,
+                        EventPayload::Text {
+                            text: event.text,
+                            count: event.count,
+                        },
+                    );
                 }
-                owner.emit(
-                    EventKind::ChangeText,
-                    EventPayload::Text {
-                        text: event.text,
-                        count: event.count,
-                    },
-                );
+            }
+            "sink-replace"
+                if self.is_ime_cursor_sink()
+                    && !event.text.is_empty()
+                    && event.start < event.end =>
+            {
+                let deferred = owner.dispatcher.upgrade().is_some_and(|route| {
+                    let mut snapshot = route.keyboard.lock().unwrap();
+                    if snapshot.sink_queue.has_pending(owner.id) {
+                        snapshot
+                            .sink_queue
+                            .push(editor_state::PendingSinkOp::SinkReplace {
+                                node: owner.id,
+                                key: event.text.clone(),
+                                start: event.start,
+                                end: event.end,
+                            });
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if !deferred {
+                    owner.emit(
+                        EventKind::KeyPress,
+                        EventPayload::Map(vec![
+                            ("key", PayloadValue::Str(event.text)),
+                            ("start", PayloadValue::Number(event.start as f64)),
+                            ("end", PayloadValue::Number(event.end as f64)),
+                        ]),
+                    );
+                }
+            }
+            "sink-append" if self.is_ime_cursor_sink() && !event.text.is_empty() => {
+                if let Some(route) = owner.dispatcher.upgrade() {
+                    let seq = {
+                        let mut snapshot = route.keyboard.lock().unwrap();
+                        let seq = snapshot.sink_queue.next_fence();
+                        snapshot
+                            .sink_queue
+                            .push(editor_state::PendingSinkOp::AppendAfterRefill {
+                                node: owner.id,
+                                text: event.text,
+                                min_fence: seq,
+                            });
+                        seq
+                    };
+                    schedule_sink_fence(&owner, seq);
+                } else {
+                    let next = format!("{}{}", self.state.borrow().text, event.text);
+                    editor_state::commit_deferred_sink_change(&self.state, next, |text, count| {
+                        owner.emit(EventKind::ChangeText, EventPayload::Text { text, count });
+                        self.flush_deferred_ui_sync();
+                    });
+                }
             }
             "focus" => {
+                let deferred = self.is_ime_cursor_sink()
+                    && owner.dispatcher.upgrade().is_some_and(|route| {
+                        let mut snapshot = route.keyboard.lock().unwrap();
+                        if snapshot.sink_queue.has_any_pending() {
+                            snapshot
+                                .sink_queue
+                                .push(editor_state::PendingSinkOp::Focus { node: owner.id });
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                if deferred {
+                    return Ok(());
+                }
                 if !self.state.borrow_mut().focus(true) {
                     return Ok(());
                 }
@@ -510,49 +883,90 @@ impl Input {
                 }
             }
             "blur" => {
+                let is_sink = self.is_ime_cursor_sink();
+                let deferred_blur = is_sink
+                    && owner.dispatcher.upgrade().is_some_and(|route| {
+                        let mut snapshot = route.keyboard.lock().unwrap();
+                        if snapshot.sink_queue.has_any_pending() {
+                            snapshot
+                                .sink_queue
+                                .push(editor_state::PendingSinkOp::Blur { node: owner.id });
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                if deferred_blur {
+                    return Ok(());
+                }
+                self.clear_active_refill_prefix();
+                let was_composing = self.is_composing();
+                let end = self.state.borrow().selection.1;
                 let had_composing = if let Some(route) = owner.dispatcher.upgrade() {
-                    std::mem::replace(&mut route.keyboard.lock().unwrap().composing, false)
+                    let mut snapshot = route.keyboard.lock().unwrap();
+                    snapshot.sink_queue.clear_keymap_fence_for(owner.id);
+                    snapshot.set_native_composing(owner.id, false)
                 } else {
                     false
                 };
-                if had_composing {
+                if was_composing || had_composing {
                     owner.control.input_composing(owner.id, None);
                     owner.emit(
                         EventKind::CompositionChange,
                         EventPayload::Map(vec![
                             ("composing", PayloadValue::Bool(false)),
                             ("text", PayloadValue::Str(String::new())),
-                            ("start", PayloadValue::Number(0.0)),
-                            ("end", PayloadValue::Number(0.0)),
+                            ("start", PayloadValue::Number(end as f64)),
+                            ("end", PayloadValue::Number(end as f64)),
                         ]),
                     );
                 }
-                if self.state.borrow_mut().composition(false) {
-                    self.update();
+                let flushed = self.state.borrow_mut().composition(false);
+                if flushed {
+                    self.flush_deferred_ui_sync();
                 }
                 if self.state.borrow_mut().focus(false) {
                     owner.emit(EventKind::Blur, EventPayload::None);
                 }
             }
             "submit" => {
-                if self.config.borrow().submit() != SubmitBehavior::Newline {
-                    self.key(&owner, "Enter");
+                let newline = self.config.borrow().submit() == SubmitBehavior::Newline;
+                let deferred = self.is_ime_cursor_sink()
+                    && owner.dispatcher.upgrade().is_some_and(|route| {
+                        let mut snapshot = route.keyboard.lock().unwrap();
+                        if snapshot.sink_queue.has_pending(owner.id) {
+                            snapshot
+                                .sink_queue
+                                .push(editor_state::PendingSinkOp::Submit {
+                                    node: owner.id,
+                                    newline,
+                                });
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                if !deferred {
+                    let (text, count) = {
+                        let state = self.state.borrow();
+                        (state.text.clone(), state.count)
+                    };
+                    if !newline {
+                        self.key(&owner, "Enter");
+                    }
+                    owner.emit(EventKind::SubmitEditing, EventPayload::Text { text, count });
                 }
+            }
+            "selection" => {
+                self.state.borrow_mut().selection = (event.start, event.end);
                 owner.emit(
-                    EventKind::SubmitEditing,
-                    EventPayload::Text {
-                        text: self.state.borrow().text.clone(),
-                        count: self.state.borrow().count,
-                    },
+                    EventKind::SelectionChange,
+                    EventPayload::Map(vec![
+                        ("start", PayloadValue::Number(event.start as f64)),
+                        ("end", PayloadValue::Number(event.end as f64)),
+                    ]),
                 );
             }
-            "selection" => owner.emit(
-                EventKind::SelectionChange,
-                EventPayload::Map(vec![
-                    ("start", PayloadValue::Number(event.start as f64)),
-                    ("end", PayloadValue::Number(event.end as f64)),
-                ]),
-            ),
             "size" => owner.emit(
                 EventKind::ContentSizeChange,
                 EventPayload::Map(vec![
@@ -566,18 +980,87 @@ impl Input {
                     || event.text == "Enter"
                     || event.text.chars().count() == 1 =>
             {
-                self.key(&owner, &event.text)
+                if owner.platform.get().os.is_desktop() {
+                    owner
+                        .control
+                        .set_input_modality(nsh_core::platform::InputModality::Keyboard);
+                }
+                if event.text == "Backspace" && self.is_ime_cursor_sink() {
+                    let action = if let Some(route) = owner.dispatcher.upgrade() {
+                        let mut snapshot = route.keyboard.lock().unwrap();
+                        let window = owner.key_window_id();
+                        let keymap_window = snapshot.keymap_window(window);
+                        let awaiting = snapshot.sink_queue.is_awaiting_keymap(owner.id);
+                        let has_pending = snapshot.sink_queue.has_pending(owner.id);
+                        let routed = editor_state::route_sink_backspace(
+                            &snapshot.map,
+                            keymap_window,
+                            awaiting,
+                            has_pending,
+                        );
+                        if routed == editor_state::SinkBackspaceRoute::Defer {
+                            snapshot
+                                .sink_queue
+                                .push(editor_state::PendingSinkOp::Backspace {
+                                    node: owner.id,
+                                    window,
+                                });
+                        }
+                        routed
+                    } else {
+                        editor_state::SinkBackspaceRoute::KeyPress
+                    };
+                    match action {
+                        editor_state::SinkBackspaceRoute::Command(id) => {
+                            owner.control.dispatch_event(
+                                nsh_core::ROOT_ID,
+                                EventKind::KeyCommand,
+                                EventPayload::Value(PayloadValue::Number(id as f64)),
+                            );
+                        }
+                        editor_state::SinkBackspaceRoute::Defer => {}
+                        editor_state::SinkBackspaceRoute::KeyPress => self.key(&owner, "Backspace"),
+                    }
+                } else {
+                    let deferred = self.is_ime_cursor_sink()
+                        && owner.dispatcher.upgrade().is_some_and(|route| {
+                            let mut snapshot = route.keyboard.lock().unwrap();
+                            if snapshot.sink_queue.has_pending(owner.id) {
+                                snapshot.sink_queue.push(editor_state::PendingSinkOp::Key {
+                                    node: owner.id,
+                                    key: event.text.clone(),
+                                });
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    if !deferred {
+                        self.key(&owner, &event.text);
+                    }
+                }
             }
             "delete-to-doc-start" => {
                 if let Some(route) = owner.dispatcher.upgrade() {
                     use nsh_core::keymap::{Key, Keystroke, Modifiers};
                     let window = owner.key_window_id();
-                    let (select_id, delete_id) = {
-                        let snapshot = route.keyboard.lock().unwrap();
-                        let window = snapshot.keymap_window(window);
-                        (
-                            snapshot.map.find_in(
-                                window,
+                    let (deferred, select_id, delete_id) = {
+                        let mut snapshot = route.keyboard.lock().unwrap();
+                        if self.is_ime_cursor_sink()
+                            && (snapshot.sink_queue.has_pending(owner.id)
+                                || snapshot.sink_queue.is_awaiting_keymap(owner.id))
+                        {
+                            snapshot.sink_queue.push(
+                                editor_state::PendingSinkOp::DeleteToDocStart {
+                                    node: owner.id,
+                                    window,
+                                },
+                            );
+                            (true, None, None)
+                        } else {
+                            let keymap_window = snapshot.keymap_window(window);
+                            let select = snapshot.map.find_in(
+                                keymap_window,
                                 Keystroke {
                                     key: Key::Home,
                                     modifiers: Modifiers {
@@ -588,28 +1071,31 @@ impl Input {
                                 },
                                 true,
                                 false,
-                            ),
-                            snapshot.map.find_in(
-                                window,
+                            );
+                            let delete = snapshot.map.find_in(
+                                keymap_window,
                                 Keystroke {
                                     key: Key::Backspace,
                                     modifiers: Modifiers::default(),
                                 },
                                 true,
                                 false,
-                            ),
-                        )
+                            );
+                            (false, select.fired(), delete.fired())
+                        }
                     };
-                    if let Some(id) = select_id.fired() {
-                        route.send(crate::app::runtime::Message::HostEvent(
+                    if !deferred && let Some(id) = select_id {
+                        owner.control.dispatch_event(
+                            nsh_core::ROOT_ID,
                             EventKind::KeyCommand,
                             EventPayload::Value(PayloadValue::Number(id as f64)),
-                        ));
-                        if let Some(del) = delete_id.fired() {
-                            route.send(crate::app::runtime::Message::HostEvent(
+                        );
+                        if let Some(del) = delete_id {
+                            owner.control.dispatch_event(
+                                nsh_core::ROOT_ID,
                                 EventKind::KeyCommand,
                                 EventPayload::Value(PayloadValue::Number(del as f64)),
-                            ));
+                            );
                         } else {
                             self.key(&owner, "Backspace");
                         }
@@ -619,26 +1105,40 @@ impl Input {
             "undo" => {
                 if let Some(route) = owner.dispatcher.upgrade() {
                     use nsh_core::keymap::{Key, Keystroke, Modifiers};
-                    let matched = {
-                        let snapshot = route.keyboard.lock().unwrap();
-                        snapshot.map.find_in(
-                            snapshot.keymap_window(owner.key_window_id()),
-                            Keystroke {
-                                key: Key::Char('z'),
-                                modifiers: Modifiers {
-                                    ctrl: true,
-                                    ..Modifiers::default()
+                    let window = owner.key_window_id();
+                    let (deferred, matched_id) = {
+                        let mut snapshot = route.keyboard.lock().unwrap();
+                        if self.is_ime_cursor_sink()
+                            && (snapshot.sink_queue.has_pending(owner.id)
+                                || snapshot.sink_queue.is_awaiting_keymap(owner.id))
+                        {
+                            snapshot.sink_queue.push(editor_state::PendingSinkOp::Undo {
+                                node: owner.id,
+                                window,
+                            });
+                            (true, None)
+                        } else {
+                            let matched = snapshot.map.find_in(
+                                snapshot.keymap_window(window),
+                                Keystroke {
+                                    key: Key::Char('z'),
+                                    modifiers: Modifiers {
+                                        ctrl: true,
+                                        ..Modifiers::default()
+                                    },
                                 },
-                            },
-                            true,
-                            false,
-                        )
+                                true,
+                                false,
+                            );
+                            (false, matched.fired())
+                        }
                     };
-                    if let Some(id) = matched.fired() {
-                        route.send(crate::app::runtime::Message::HostEvent(
+                    if !deferred && let Some(id) = matched_id {
+                        owner.control.dispatch_event(
+                            nsh_core::ROOT_ID,
                             EventKind::KeyCommand,
                             EventPayload::Value(PayloadValue::Number(id as f64)),
-                        ));
+                        );
                     }
                 }
             }
@@ -709,6 +1209,19 @@ impl Input {
         false
     }
 
+    fn sync_published_from_state(&self) {
+        let next = {
+            let state = self.state.borrow();
+            (state.text.clone(), state.count)
+        };
+        *self.published_value.borrow_mut() = next;
+        self.pending_ui_sync.set(false);
+    }
+    pub(crate) fn flush_deferred_ui_sync(&self) {
+        self.sync_published_from_state();
+        self.update();
+    }
+
     pub(crate) fn update(&self) {
         let Some(owner) = self.owner.upgrade().filter(|_| !self.closed.get()) else {
             return;
@@ -719,6 +1232,21 @@ impl Input {
         let Some(target_id) = self.target_id() else {
             return;
         };
+        if self.is_ime_cursor_sink()
+            && owner.dispatcher.upgrade().is_some_and(|route| {
+                route
+                    .keyboard
+                    .lock()
+                    .unwrap()
+                    .sink_queue
+                    .has_pending(owner.id)
+            })
+        {
+            self.pending_ui_sync.set(true);
+            return;
+        }
+        self.sync_published_from_state();
+        let (published_text, published_count) = self.published_value.borrow().clone();
         let config = self.config.borrow();
         let accessibility = owner.accessibility_state.spec.borrow();
         let keyboard = if config.secure {
@@ -762,6 +1290,7 @@ impl Input {
         );
         owner.editor_update(EditorSettings {
             below_viewport: false,
+            desktop: owner.platform.get().os.is_desktop(),
             accessibility: Some(EditorAccessibility {
                 label: accessibility.label.as_deref().unwrap_or("").to_owned(),
                 hint: accessibility.help_text(None).unwrap_or_default(),
@@ -779,8 +1308,8 @@ impl Input {
             window_id,
             multiline: config.multiline && !config.secure,
             secure: config.secure,
-            text: self.state.borrow().text.clone(),
-            count: self.state.borrow().count,
+            text: published_text,
+            count: published_count,
             width: self.content.get().width as f64,
             height: self.content.get().height as f64,
             placeholder: config.placeholder.clone(),
@@ -826,17 +1355,202 @@ impl Input {
             auto_focus: config.auto_focus,
         });
     }
+    pub(crate) fn active_refill_prefix(&self) -> Option<String> {
+        self.active_refill_prefix.borrow().clone()
+    }
+    pub(crate) fn active_refill_prefix_utf16_len(&self) -> u32 {
+        self.active_refill_prefix
+            .borrow()
+            .as_deref()
+            .map_or(0, |p| p.encode_utf16().count() as u32)
+    }
+    pub(crate) fn clear_active_refill_prefix(&self) {
+        *self.active_refill_prefix.borrow_mut() = None;
+    }
+    pub(crate) fn take_pending_ui_sync(&self) -> bool {
+        self.pending_ui_sync.replace(false)
+    }
     pub(crate) fn value(&self, text: String, count: u32) -> Result<bool> {
         let mut state = self.state.borrow_mut();
         if state.is_stale(count) {
             return Ok(false);
         }
+        if self.is_ime_cursor_sink() {
+            *self.refilled_text.borrow_mut() = Some(text.clone());
+        }
         let changed = state.controlled(text, count);
         drop(state);
+        let defer_ui_sync = self.is_ime_cursor_sink()
+            && self.owner.upgrade().is_some_and(|owner| {
+                owner.dispatcher.upgrade().is_some_and(|route| {
+                    route
+                        .keyboard
+                        .lock()
+                        .unwrap()
+                        .sink_queue
+                        .has_pending(owner.id)
+                })
+            });
+        if !defer_ui_sync {
+            *self.active_refill_prefix.borrow_mut() = None;
+            self.sync_published_from_state();
+        }
         if changed {
-            self.update();
+            if defer_ui_sync {
+                self.pending_ui_sync.set(true);
+            } else {
+                self.update();
+            }
         }
         Ok(true)
+    }
+    pub(crate) fn drain_append_after_refill(&self, text: String, sync_ui: bool) {
+        let Some(owner) = self.owner.upgrade().filter(|_| !self.closed.get()) else {
+            return;
+        };
+        let prefix = editor_state::commit_append_after_refill(
+            &self.state,
+            &self.refilled_text,
+            &text,
+            |next, count| {
+                owner.emit(
+                    EventKind::ChangeText,
+                    EventPayload::Text { text: next, count },
+                );
+                if sync_ui {
+                    self.sync_published_from_state();
+                    self.update();
+                    let _ = owner.flush_arkui();
+                } else {
+                    self.pending_ui_sync.set(false);
+                }
+            },
+        );
+        *self.active_refill_prefix.borrow_mut() =
+            (!prefix.is_empty() && !sync_ui).then_some(prefix);
+    }
+    pub(crate) fn drain_change(&self, text: String, sync_ui: bool) {
+        let Some(owner) = self.owner.upgrade().filter(|_| !self.closed.get()) else {
+            return;
+        };
+        editor_state::commit_deferred_sink_change(&self.state, text, |text, count| {
+            *self.refilled_text.borrow_mut() = None;
+            owner.emit(EventKind::ChangeText, EventPayload::Text { text, count });
+            if sync_ui {
+                *self.active_refill_prefix.borrow_mut() = None;
+                self.sync_published_from_state();
+                self.update();
+                let _ = owner.flush_arkui();
+            } else {
+                self.pending_ui_sync.set(false);
+            }
+        });
+    }
+    pub(crate) fn drain_submit(&self, newline: bool) {
+        let Some(owner) = self.owner.upgrade().filter(|_| !self.closed.get()) else {
+            return;
+        };
+        let (text, count) = {
+            let state = self.state.borrow();
+            (state.text.clone(), state.count)
+        };
+        if !newline {
+            self.key(&owner, "Enter");
+        }
+        owner.emit(EventKind::SubmitEditing, EventPayload::Text { text, count });
+    }
+    pub(crate) fn drain_focus(&self) {
+        let Some(owner) = self.owner.upgrade().filter(|_| !self.closed.get()) else {
+            return;
+        };
+        if !self.state.borrow_mut().focus(true) {
+            return;
+        }
+        let mut fence_to_schedule: Option<u64> = None;
+        if self.is_ime_cursor_sink()
+            && let Some(route) = owner.dispatcher.upgrade()
+        {
+            let mut snapshot = route.keyboard.lock().unwrap();
+            let seq = snapshot.sink_queue.next_fence();
+            snapshot.sink_queue.arm_keymap_fence(owner.id, seq);
+            fence_to_schedule = Some(seq);
+        }
+        let _ = owner.clear_text_selection();
+        owner.emit(EventKind::Focus, EventPayload::None);
+        if let Some(seq) = fence_to_schedule {
+            schedule_sink_fence(&owner, seq);
+        }
+    }
+    pub(crate) fn drain_composition(&self, composing: bool, text: String, start: u32, end: u32) {
+        let Some(owner) = self.owner.upgrade().filter(|_| !self.closed.get()) else {
+            return;
+        };
+        let was_composing = self.is_composing();
+        self.state.borrow_mut().selection = (start, end);
+        let mut fence_to_schedule: Option<u64> = None;
+        if let Some(route) = owner.dispatcher.upgrade() {
+            let mut snapshot = route.keyboard.lock().unwrap();
+            snapshot.set_native_composing(owner.id, composing);
+            if self.is_ime_cursor_sink() {
+                if !composing && was_composing {
+                    let seq = snapshot.sink_queue.next_fence();
+                    snapshot.sink_queue.arm_keymap_fence(owner.id, seq);
+                    fence_to_schedule = Some(seq);
+                } else if composing {
+                    snapshot.sink_queue.clear_keymap_fence_for(owner.id);
+                }
+            }
+        }
+        owner.emit(
+            EventKind::CompositionChange,
+            EventPayload::Map(vec![
+                ("composing", PayloadValue::Bool(composing)),
+                ("text", PayloadValue::Str(text)),
+                ("start", PayloadValue::Number(start as f64)),
+                ("end", PayloadValue::Number(end as f64)),
+            ]),
+        );
+        if let Some(seq) = fence_to_schedule {
+            schedule_sink_fence(&owner, seq);
+        }
+        let flushed = self.state.borrow_mut().composition(composing);
+        if flushed {
+            self.flush_deferred_ui_sync();
+            let _ = owner.flush_arkui();
+        }
+    }
+    pub(crate) fn drain_blur(&self) {
+        let Some(owner) = self.owner.upgrade().filter(|_| !self.closed.get()) else {
+            return;
+        };
+        self.clear_active_refill_prefix();
+        let was_composing = self.is_composing();
+        let end = self.state.borrow().selection.1;
+        let had_composing = owner.dispatcher.upgrade().is_some_and(|route| {
+            let mut snapshot = route.keyboard.lock().unwrap();
+            snapshot.sink_queue.clear_keymap_fence_for(owner.id);
+            snapshot.set_native_composing(owner.id, false)
+        });
+        if was_composing || had_composing {
+            owner.control.input_composing(owner.id, None);
+            owner.emit(
+                EventKind::CompositionChange,
+                EventPayload::Map(vec![
+                    ("composing", PayloadValue::Bool(false)),
+                    ("text", PayloadValue::Str(String::new())),
+                    ("start", PayloadValue::Number(end as f64)),
+                    ("end", PayloadValue::Number(end as f64)),
+                ]),
+            );
+        }
+        let flushed = self.state.borrow_mut().composition(false);
+        if flushed {
+            self.flush_deferred_ui_sync();
+        }
+        if self.state.borrow_mut().focus(false) {
+            owner.emit(EventKind::Blur, EventPayload::None);
+        }
+        let _ = owner.flush_arkui();
     }
     pub(crate) fn content(&self, content: Rect) -> Result<()> {
         if self.content.replace(content) != content {
@@ -860,18 +1574,43 @@ impl Input {
                 self.update();
             } else {
                 self.route.borrow_mut().take();
+                self.clear_active_refill_prefix();
+                self.pending_ui_sync.set(false);
+                let was_composing = self.is_composing();
+                let end = self.state.borrow().selection.1;
                 let _ = self.state.borrow_mut().composition(false);
                 if let Some(owner) = self.owner.upgrade() {
+                    let had_native = if let Some(route) = owner.dispatcher.upgrade() {
+                        let (had_native, drain_remaining) = {
+                            let mut snapshot = route.keyboard.lock().unwrap();
+                            snapshot.sink_queue.clear_node(owner.id);
+                            let had = snapshot.set_native_composing(owner.id, false);
+                            (had, snapshot.sink_queue.has_any_pending())
+                        };
+                        if drain_remaining {
+                            route.send(crate::app::runtime::Message::DrainPendingSinkOps(0));
+                        }
+                        had_native
+                    } else {
+                        false
+                    };
                     owner.control.input_composing(owner.id, None);
+                    if was_composing || had_native {
+                        owner.emit(
+                            EventKind::CompositionChange,
+                            EventPayload::Map(vec![
+                                ("composing", PayloadValue::Bool(false)),
+                                ("text", PayloadValue::Str(String::new())),
+                                ("start", PayloadValue::Number(end as f64)),
+                                ("end", PayloadValue::Number(end as f64)),
+                            ]),
+                        );
+                    }
                 }
                 // SDK lifecycle cleanup retires its borrowed edge before releasing its BuilderNode.
                 // Keep this target until that cleanup or a later replacement batch acknowledges it.
-                if self.state.borrow_mut().focus(false)
-                    && let Some(owner) = self.owner.upgrade()
-                {
-                    if let Some(route) = owner.dispatcher.upgrade() {
-                        route.keyboard.lock().unwrap().composing = false;
-                    }
+                let blurred = self.state.borrow_mut().focus(false);
+                if blurred && let Some(owner) = self.owner.upgrade() {
                     owner.emit(EventKind::Blur, EventPayload::None);
                 }
             }
@@ -935,6 +1674,36 @@ impl Input {
         self.command(if focused { "focus" } else { "blur" }, 0, 0);
         Ok(())
     }
+    pub(crate) fn end_composition_for_focus_transfer(&self) {
+        let Some(owner) = self.owner.upgrade().filter(|_| !self.closed.get()) else {
+            return;
+        };
+        let was_composing = self.is_composing();
+        let end = self.state.borrow().selection.1;
+        let had_native = owner.dispatcher.upgrade().is_some_and(|route| {
+            route
+                .keyboard
+                .lock()
+                .unwrap()
+                .set_native_composing(owner.id, false)
+        });
+        if was_composing || had_native {
+            owner.control.input_composing(owner.id, None);
+            owner.emit(
+                EventKind::CompositionChange,
+                EventPayload::Map(vec![
+                    ("composing", PayloadValue::Bool(false)),
+                    ("text", PayloadValue::Str(String::new())),
+                    ("start", PayloadValue::Number(end as f64)),
+                    ("end", PayloadValue::Number(end as f64)),
+                ]),
+            );
+        }
+        let flushed = self.state.borrow_mut().composition(false);
+        if flushed {
+            self.flush_deferred_ui_sync();
+        }
+    }
     pub(crate) fn selection(&self, start: u32, end: u32) -> Result<()> {
         let (start, end) = editor_state::selection(&self.state.borrow().text, start, end);
         self.command("selection", start as u32, end as u32);
@@ -953,11 +1722,16 @@ impl Input {
             && let Some(target_id) = self.target_id()
         {
             if let Some(route) = owner.dispatcher.upgrade() {
-                route.keyboard.lock().unwrap().composing = false;
+                route
+                    .keyboard
+                    .lock()
+                    .unwrap()
+                    .set_native_composing(owner.id, false);
             }
             owner.control.input_composing(owner.id, None);
-            if self.state.borrow_mut().composition(false) {
-                self.update();
+            let flushed = self.state.borrow_mut().composition(false);
+            if flushed {
+                self.flush_deferred_ui_sync();
             }
             owner.editor_command(EditorCommand {
                 target_id,
@@ -979,13 +1753,14 @@ impl Input {
         image_too_large: Option<u64>,
         _report_only: bool,
         expected_edit_gen: u64,
+        from_fenced_queue: bool,
     ) -> Result<()> {
         let Some(owner) = self.owner.upgrade().filter(|_| !self.closed.get()) else {
             return Ok(());
         };
         // Reject stale async clipboard completions if the editor's text changed
         // or another input took focus while reading the clipboard.
-        if self.state.borrow().edit_gen != expected_edit_gen {
+        if !from_fenced_queue && self.state.borrow().edit_gen != expected_edit_gen {
             return Ok(());
         }
         if let Some(route) = owner.dispatcher.upgrade()
@@ -1002,7 +1777,7 @@ impl Input {
                 config.paste_max_size,
             )
         };
-        let paste = build_paste_event(
+        let mut paste = Some(Box::new(build_paste_event(
             text.clone(),
             html,
             files,
@@ -1010,10 +1785,51 @@ impl Input {
             image,
             image_too_large,
             paste_max_size,
-        );
-        owner.emit(EventKind::Paste, EventPayload::Paste(Box::new(paste)));
-        if !report_only && editable && !text.is_empty() {
-            self.insert_text_kind("paste-insert", text)?;
+        )));
+        let deferred = !from_fenced_queue
+            && report_only
+            && self.is_ime_cursor_sink()
+            && owner.dispatcher.upgrade().is_some_and(|route| {
+                let mut snapshot = route.keyboard.lock().unwrap();
+                if snapshot.sink_queue.has_pending(owner.id) {
+                    if let Some(event) = paste.take() {
+                        snapshot
+                            .sink_queue
+                            .push(editor_state::PendingSinkOp::Paste {
+                                node: owner.id,
+                                event,
+                            });
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+        if !deferred {
+            self.clear_active_refill_prefix();
+            if let Some(event) = paste {
+                owner.emit(EventKind::Paste, EventPayload::Paste(event));
+            }
+            if from_fenced_queue && let Some(route) = owner.dispatcher.upgrade() {
+                let seq = {
+                    let mut snapshot = route.keyboard.lock().unwrap();
+                    if snapshot.sink_queue.has_append_for_node(owner.id) {
+                        let seq = snapshot.sink_queue.next_fence();
+                        snapshot
+                            .sink_queue
+                            .bump_append_fence_for_node(owner.id, seq);
+                        Some(seq)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(seq) = seq {
+                    schedule_sink_fence(&owner, seq);
+                }
+            }
+            if !report_only && editable && !text.is_empty() {
+                self.insert_text_kind("paste-insert", text)?;
+            }
         }
         Ok(())
     }
@@ -1080,13 +1896,41 @@ impl Input {
     }
     fn retire(&self) -> Result<()> {
         self.route.borrow_mut().take();
+        self.clear_active_refill_prefix();
+        self.pending_ui_sync.set(false);
+        let was_composing = self.is_composing();
+        let end = self.state.borrow().selection.1;
         let _ = self.state.borrow_mut().composition(false);
         if let Some(owner) = self.owner.upgrade() {
-            if let Some(route) = owner.dispatcher.upgrade() {
-                route.keyboard.lock().unwrap().composing = false;
+            let had_native = if let Some(route) = owner.dispatcher.upgrade() {
+                let (had_native, drain_remaining) = {
+                    let mut snapshot = route.keyboard.lock().unwrap();
+                    snapshot.sink_queue.clear_node(owner.id);
+                    let had = snapshot.set_native_composing(owner.id, false);
+                    (had, snapshot.sink_queue.has_any_pending())
+                };
+                if drain_remaining {
+                    route.send(crate::app::runtime::Message::DrainPendingSinkOps(0));
+                }
+                had_native
+            } else {
+                false
+            };
+            if was_composing || had_native {
+                owner.control.input_composing(owner.id, None);
+                owner.emit(
+                    EventKind::CompositionChange,
+                    EventPayload::Map(vec![
+                        ("composing", PayloadValue::Bool(false)),
+                        ("text", PayloadValue::Str(String::new())),
+                        ("start", PayloadValue::Number(end as f64)),
+                        ("end", PayloadValue::Number(end as f64)),
+                    ]),
+                );
             }
             // The pending batch retains the old target until SDK retirement is acknowledged.
-            if let Some(old) = self.target.borrow_mut().take() {
+            let old = self.target.borrow_mut().take();
+            if let Some(old) = old {
                 owner.editor_remove(old);
             }
             if self.state.borrow_mut().focus(false) {
@@ -1102,6 +1946,17 @@ impl Input {
     pub(crate) fn suspend(&self) -> Result<()> {
         self.focus(false)
     }
+}
+
+fn schedule_sink_fence(owner: &Node, seq: u64) {
+    let weak_route = owner.dispatcher.clone();
+    owner.control.flush(move |_| {
+        if let Some(route) = weak_route.upgrade()
+            && route.live.load(std::sync::atomic::Ordering::Acquire)
+        {
+            route.send(crate::app::runtime::Message::DrainPendingSinkOps(seq));
+        }
+    });
 }
 
 fn build_paste_event(

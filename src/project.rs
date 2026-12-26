@@ -806,6 +806,12 @@ fn build_permissions_and_strings(
             localized_reasons: BTreeMap::new(),
             used_scene: None,
         },
+        Permission {
+            name: "ohos.permission.PRIVACY_WINDOW".to_owned(),
+            reason: None,
+            localized_reasons: BTreeMap::new(),
+            used_scene: None,
+        },
     ];
     if system_quit {
         permissions.push(Permission {

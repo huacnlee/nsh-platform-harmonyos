@@ -24,7 +24,7 @@ NSH's gallery on OpenHarmony 7.0 (API 26), in an emulator.
 ## Usage
 
 The platform is an [nshm](https://nsh.dev/docs/nshm#platform-nshm) that provides the `harmonyos` target. It follows
-NSH's releases (`0.10`), so use a matching [stable](https://nsh.dev/docs/installation) `nsh` release (`0.10`). In the
+NSH's releases (`0.11`), so use a matching [stable](https://nsh.dev/docs/installation) `nsh` release (`0.11`). In the
 app's directory:
 
 ```sh
@@ -78,7 +78,9 @@ nsh test examples/testing --target harmonyos --device <ID> --junit .nsh/results.
 ```
 
 The same `*.test.tsx` / `*.test.ts` files importing `nsh/test` run on the device.
-`--filter NAME` selects test names; `--trace` prints mount batches; `--uinput-display auto|always|never`
+Repeat `--filter NAME` to run tests whose names contain any of the given substrings.
+`--retry N` retries each failed test up to N times. `--bail [N]` stops after N failures across
+files (one when N is omitted). `--trace` prints mount batches. `--uinput-display auto|always|never`
 (or `NSH_HARMONYOS_UINPUT_DISPLAY`) controls whether `uinput -D <displayId>` is passed (defaults to
 `auto`, omitting `-D` on single-display devices and probing device `uinput` support on multi-display
 devices). A test file or
@@ -195,11 +197,15 @@ existing HarmonyOS project; [docs/architecture.md](docs/architecture.md) describ
   scroll views and lists with pull to refresh, text inputs, gestures and the responder system, the native animation
   graph, navigation stacks with HarmonyOS's headers, modals and sheets, popups, video, web views, accessibility,
   signed packages, `nsh dev` (feature `dev`), plus desktop multi-window, menus and tray support on `2in1`/PC devices.
-- NSH `0.10.0` was tested on an API 26 HarmonyOS `2in1` device and phone emulator.
+- All 21 tests in `examples/testing` passed with NSH `0.11.0` on HarmonyOS API 26 (`2in1` device, plus phone compatibility mode verification).
+
+### Platform limitations
+
+- **Hardware surfaces inside texture exports**: Embedded separate hardware surfaces (`Video` / `ArkWeb` `XComponent`s) inside GPU texture exports or `Scene` captures depend on system surface composition support.
 
 ## Following NSH
 
-The platform builds against NSH's released `0.10` crates on crates.io (to test a local NSH checkout, add a
+The platform builds against NSH's released `0.11` crates on crates.io (to test a local NSH checkout, add a
 `[patch.crates-io]` section pointing at it). Mount items, the text engine and events are NSH's protocol and grow
 with each release; a new NSH may add mount items this backend skips until it handles them (`render/mount.rs`).
 

@@ -134,6 +134,13 @@ impl Dialogs {
             }
             options.set("message", request.message.as_deref().unwrap_or(""))?;
             options.set("autoCancel", request.cancelable)?;
+            let effective_dark = self
+                .context
+                .appearance
+                .get()
+                .resolve(self.context.platform.get().color_scheme)
+                == nsh_engine::ColorScheme::Dark;
+            options.set("dark", effective_dark)?;
             options.set(
                 "appearance",
                 match self.context.appearance.get() {
@@ -142,6 +149,38 @@ impl Dialogs {
                     nsh_core::platform::Appearance::Dark => "dark",
                 },
             )?;
+            let default_button = super::dialog_policy::default_button_index(&request.buttons);
+            let focus_button = super::dialog_policy::initial_focus_button_index(&request.buttons);
+            options.set(
+                "defaultButtonIndex",
+                default_button.map_or(-1_i32, |i| i as i32),
+            )?;
+            options.set(
+                "focusButtonIndex",
+                focus_button.map_or(-1_i32, |i| i as i32),
+            )?;
+            if let Some(colors) = super::dialog_policy::resolve_dialog_theme(
+                self.context.theme.borrow().tokens.as_deref(),
+                effective_dark,
+            ) {
+                let mut theme_obj = Object::new(env)?;
+                if let Some(surface) = colors.surface {
+                    theme_obj.set("surface", surface)?;
+                }
+                if let Some(title) = colors.title {
+                    theme_obj.set("titleColor", title)?;
+                }
+                if let Some(message) = colors.message {
+                    theme_obj.set("messageColor", message)?;
+                }
+                if let Some(button) = colors.button {
+                    theme_obj.set("buttonColor", button)?;
+                }
+                if let Some(destructive) = colors.destructive {
+                    theme_obj.set("destructiveColor", destructive)?;
+                }
+                options.set("theme", theme_obj)?;
+            }
             #[cfg(feature = "dev")]
             for (event, visible) in [("onDidAppear", true), ("onWillDisappear", false)] {
                 let appeared = alert.appeared.clone();
@@ -170,9 +209,7 @@ impl Dialogs {
                         env.create_function_from_closure::<String, (), _>(
                             "nshDialogInputChange",
                             move |ctx| {
-                                if let Ok(text) = ctx.try_get::<String>(1)
-                                    && let napi_ohos::Either::A(text) = text
-                                {
+                                if let Ok(text) = ctx.first_arg::<String>() {
                                     *sink.borrow_mut() = text;
                                 }
                                 Ok(())
@@ -224,7 +261,7 @@ impl Dialogs {
                 option.set(
                     "action",
                     env.create_function_from_closure::<(), (), _>("nshDialogAction", move |_| {
-                        if active.get() && selected.get().is_none() {
+                        if active.get() {
                             selected.set(Some(index as i32));
                         }
                         Ok(())

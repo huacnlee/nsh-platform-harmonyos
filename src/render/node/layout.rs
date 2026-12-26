@@ -205,6 +205,9 @@ impl Node {
         self.invalidate_ink(self.applied.get().ink_outset)?;
         let size_changed = old.width != frame.width || old.height != frame.height;
         let position_changed = old.x != frame.x || old.y != frame.y;
+        if !size_changed && position_changed && self.parent_content_scale().is_some() {
+            self.refresh_content_transform()?;
+        }
         let px_size_changed = old_px.width != new_px.width || old_px.height != new_px.height;
         if !size_changed
             && position_changed
@@ -244,7 +247,8 @@ impl Node {
                 let style = self.style.borrow();
                 self.apply_borders(&style)?;
                 self.apply_clip()?;
-                if !style.transform.is_identity()
+                if self.parent_content_scale().is_some()
+                    || !style.transform.is_identity()
                     || self.extra.get().1 != crate::render::transition::Extra::NONE
                 {
                     self.transform(&style, |_| None)?;

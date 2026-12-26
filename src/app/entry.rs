@@ -305,17 +305,7 @@ pub(crate) fn nsh_pick_images_result(
         })
         .collect();
     if let Ok(host) = crate::app::session::get(session_id) {
-        host.complete_pick(pick_id, crate::services::system::Picked::Files(files));
-    }
-}
-
-#[napi]
-pub(crate) fn nsh_pick_folder_result(session_id: u32, pick_id: u32, path: Option<String>) {
-    if let Ok(host) = crate::app::session::get(session_id) {
-        let folder = path
-            .map(std::path::PathBuf::from)
-            .filter(|p| p.is_absolute());
-        host.complete_pick(pick_id, crate::services::system::Picked::Folder(folder));
+        host.complete_pick(pick_id, files);
     }
 }
 
@@ -364,6 +354,22 @@ pub(crate) fn nsh_speech_event(
 pub(crate) fn nsh_desktop_event(session_id: u32, kind: String, payload: String) {
     if let Ok(host) = crate::app::session::get(session_id) {
         host.handle_desktop_event(&kind, &payload);
+    }
+}
+
+#[napi]
+pub(crate) fn nsh_custom_ime_event(
+    session_id: u32,
+    token: f64,
+    node_id: u32,
+    kind: String,
+    text: String,
+    count: i32,
+) {
+    if let Some(token) = crate::input::custom_ime::decode_js_token(token)
+        && let Ok(host) = crate::app::session::get(session_id)
+    {
+        host.handle_custom_ime_event(token, node_id, kind, text, count);
     }
 }
 

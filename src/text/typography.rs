@@ -91,6 +91,7 @@ fn apply_paragraph_strut(style: &mut TypographyStyle, text: &AttributedText) {
                 || s.style.font_family != strut.font_family
                 || s.style.font_weight != strut.font_weight
                 || s.style.italic != strut.italic
+                || s.style.font_variation_settings != strut.font_variation_settings
         });
     if !needs_strut {
         return;
@@ -165,13 +166,17 @@ pub(crate) struct EngineText {
 
 pub(crate) struct NativeText {
     pub(crate) source: Arc<AttributedText>,
+    mask_source: Option<Arc<AttributedText>>,
     alignments: AttachmentAlignments,
     options: TextOptions,
     layout_width: f64,
     layout_size: (f32, f32),
     pub(crate) origin_y: f32,
+    padding_top: f32,
+    clip_rect_px: Option<[f32; 4]>,
     pub(crate) recording_size_px: (i32, i32),
     pub(crate) drawing: Mutex<Option<TextDrawing>>,
+    glyph_mask: OnceLock<Option<Arc<Mutex<GlyphMask>>>>,
     pub(crate) scale: f32,
     pub(crate) text: Arc<str>,
     pub(crate) links: Vec<(nsh_core::TextLink, Vec<[f32; 4]>)>,
@@ -183,9 +188,56 @@ pub(crate) struct NativeText {
     pub(crate) selection_color: Option<Color>,
 }
 
+/// Opaque white glyph recording used as a `DstIn` alpha mask for
+/// `backgroundClip: "text"`, independent of the text's own color.
+pub(crate) struct GlyphMask(ohos_drawing_binding::RecordCmd);
+
+// SAFETY: same as `TextDrawing` — completed Rosen recording owning its glyph
+// blobs, never mutated concurrently (always accessed behind its `Mutex`).
+unsafe impl Send for GlyphMask {}
+
+impl GlyphMask {
+    pub(crate) fn draw(&mut self, canvas: &Canvas) -> ohos_drawing_binding::Result<()> {
+        self.0.draw_nested(canvas)
+    }
+}
+
 impl NativeText {
     pub(crate) fn can_select(&self) -> bool {
         self.can_select
+    }
+
+    pub(crate) fn glyph_mask(
+        &self,
+        fonts: &Arc<Mutex<super::fonts::Fonts>>,
+    ) -> Option<Arc<Mutex<GlyphMask>>> {
+        let (width, height) = self.recording_size_px;
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        self.glyph_mask
+            .get_or_init(|| {
+                let source = self.mask_source.as_deref().unwrap_or(&self.source);
+                let (mut paragraph, _, _) =
+                    build_typography_inner(source, &self.alignments, &self.options, fonts, true);
+                paragraph.layout(self.layout_width);
+                let recording = ohos_drawing_binding::Recording::new(width, height).ok()?;
+                let canvas = recording.canvas();
+                canvas.save();
+                if let Some([l, t, r, b]) = self.clip_rect_px {
+                    let clip = ohos_drawing_binding::Rect::new(l, t, r, b);
+                    canvas.clip_rect(&clip, ohos_drawing_binding::ClipOperation::Intersect, false);
+                }
+                canvas.scale(self.scale, self.scale);
+                canvas.translate(0.0, self.padding_top);
+                paragraph.paint(canvas, 0.0, 0.0);
+                canvas.restore();
+                recording
+                    .finish()
+                    .ok()
+                    .map(|cmd| Arc::new(Mutex::new(GlyphMask(cmd))))
+            })
+            .clone()
     }
 
     pub(crate) fn selection_layout(
@@ -317,6 +369,16 @@ fn build_typography(
     options: &TextOptions,
     fonts_arc: &Arc<Mutex<super::fonts::Fonts>>,
 ) -> BuiltTypography {
+    build_typography_inner(text, alignments, options, fonts_arc, false)
+}
+
+fn build_typography_inner(
+    text: &AttributedText,
+    alignments: &AttachmentAlignments,
+    options: &TextOptions,
+    fonts_arc: &Arc<Mutex<super::fonts::Fonts>>,
+    mask_only: bool,
+) -> BuiltTypography {
     let rtl = text.writing_direction.unwrap_or(text.rtl);
     let mut style = TypographyStyle::new();
     apply_paragraph_strut(&mut style, text);
@@ -376,29 +438,37 @@ fn build_typography(
     let mut decorations = Vec::new();
     for span in &text.spans {
         let hidden = span.style.hidden;
-        if !hidden
+        if !mask_only
+            && !hidden
             && let Some(bg) = span.style.background
             && span.start < span.end
         {
             backgrounds.push((span.start, span.end, bg));
         }
         let mut style = TextStyle::new();
-        let custom_decoration = !hidden
+        let custom_decoration = !mask_only
+            && !hidden
             && (((span.style.decoration_thickness.is_some()
                 || span.style.underline_offset.is_some())
                 && (span.style.decoration.underline || span.style.decoration.line_through))
                 || (span.style.decoration.underline && span.style.decoration.line_through));
-        style.set_color(if hidden { 0 } else { argb(span.style.color) });
+        style.set_color(if hidden {
+            0
+        } else if mask_only {
+            0xFFFF_FFFF
+        } else {
+            argb(span.style.color)
+        });
         let mut decoration = ohos_drawing_binding::TextDecoration::NONE;
-        if !hidden && span.style.decoration.underline && !custom_decoration {
+        if !mask_only && !hidden && span.style.decoration.underline && !custom_decoration {
             decoration |= ohos_drawing_binding::TextDecoration::UNDERLINE;
         }
-        if !hidden && span.style.decoration.line_through && !custom_decoration {
+        if !mask_only && !hidden && span.style.decoration.line_through && !custom_decoration {
             decoration |= ohos_drawing_binding::TextDecoration::LINE_THROUGH;
         }
         style.set_decoration(
             decoration,
-            if hidden {
+            if mask_only || hidden {
                 0
             } else {
                 argb(span.style.decoration_color.unwrap_or(span.style.color))
@@ -417,7 +487,10 @@ fn build_typography(
                 nsh_core::DecorationStyle::Wavy => ohos_drawing_binding::DecorationPattern::Wavy,
             },
         );
-        if !hidden && let Some(shadow) = text.shadow {
+        if !mask_only
+            && !hidden
+            && let Some(shadow) = text.shadow
+        {
             // Paragraph painting runs under `canvas.scale(scale, scale)`, so shadow blur
             // stays in logical points using the CSS `text-shadow` sigma (`radius * 0.5`).
             let sigma = f64::from(crate::render::composition::geometry::shadow_blur_sigma(
@@ -458,6 +531,11 @@ fn build_typography(
         {
             if let Ok(tag) = std::str::from_utf8(&tag) {
                 style.add_font_feature(tag, value as i32);
+            }
+        }
+        for (axis, value) in span.style.font_variation_settings.axes() {
+            if let Ok(axis) = std::str::from_utf8(axis) {
+                style.add_font_variation(axis, *value);
             }
         }
         if let Some(locale) = text.locale {
@@ -905,6 +983,7 @@ impl TextEngine for OhosTextEngine {
         // SAFETY: `owned.native` is a live laid-out `OH_Drawing_Typography`.
         let exceeded_max_lines =
             unsafe { OH_Drawing_TypographyDidExceedMaxLines(owned.native.as_ptr().cast()) };
+        let mut trimmed_source: Option<Arc<AttributedText>> = None;
         let mut trimmed_paint = if exceeded_max_lines
             && prepared.source.max_lines > 0
             && prepared.source.ellipsize == nsh_core::EllipsizeMode::Tail
@@ -925,6 +1004,7 @@ impl TextEngine for OhosTextEngine {
                         &self.fonts,
                     );
                     typo.layout(target);
+                    trimmed_source = Some(Arc::new(trimmed));
                     (typo, bgs, decos)
                 })
         } else {
@@ -1014,8 +1094,19 @@ impl TextEngine for OhosTextEngine {
                 .selectable
                 .as_ref()
                 .is_some_and(|text| text.len() <= crate::text::selection::layout::MAX_TEXT_BYTES);
+        let clip_rect_px = if rec_box.clip_width_px.is_some() || rec_box.clip_bottom_px.is_some() {
+            Some([
+                0.0,
+                0.0,
+                rec_box.clip_width_px.unwrap_or(width) as f32,
+                rec_box.clip_bottom_px.unwrap_or(height) as f32,
+            ])
+        } else {
+            None
+        };
         let mut raster = NativeText {
             source: prepared.source.clone(),
+            mask_source: trimmed_source,
             alignments: if prepared.has_attachments {
                 prepared.alignments.clone()
             } else {
@@ -1025,8 +1116,11 @@ impl TextEngine for OhosTextEngine {
             layout_width: target,
             layout_size: (size.width, size.height),
             origin_y: rec_box.origin_y_pt,
+            padding_top,
+            clip_rect_px,
             recording_size_px: (width, height),
             drawing: Mutex::new(None),
+            glyph_mask: OnceLock::new(),
             scale,
             text: prepared.text.clone(),
             links: Vec::new(),

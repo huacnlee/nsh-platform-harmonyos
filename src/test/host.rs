@@ -8,7 +8,8 @@ use anyhow::{Context, bail};
 use nsh_dev::{
     AppInfo, ClientEvent, DevServer,
     protocol::{
-        AccessibilityNode, PickTarget, SpanStyle, StepOutcome, TestStep, ViewLayout, ViewStyle,
+        AccessibilityNode, LayoutNode, PickTarget, SpanStyle, StepOutcome, TestStep, ViewLayout,
+        ViewStyle,
     },
 };
 use nsh_testing::{
@@ -428,8 +429,11 @@ impl Scene for HarmonyScene {
     fn horizontal(&self, id: nsh_core::NodeId) -> Result<bool, String> {
         self.inner.horizontal(id)
     }
-    fn texts(&self) -> Result<Vec<String>, String> {
-        self.inner.texts()
+    fn texts(&self, selector: Option<&str>) -> Result<Vec<String>, String> {
+        self.inner.texts(selector)
+    }
+    fn layout_nodes(&self) -> Result<Vec<LayoutNode>, String> {
+        self.inner.layout_nodes()
     }
     fn count(&self, selector: &str) -> Result<usize, String> {
         self.inner.count(selector)
@@ -464,6 +468,15 @@ impl Scene for HarmonyScene {
     fn answered(&self) -> Result<(), String> {
         self.inner.answered()
     }
+    fn picks(&self) -> Result<Vec<nsh_core::picker::Pick>, String> {
+        self.inner.picks()
+    }
+    fn pending_pick(&self) -> Result<Option<nsh_core::picker::Pick>, String> {
+        self.inner.pending_pick()
+    }
+    fn answer_pick(&self, files: Vec<nsh_core::picker::PickedFile>) -> Result<(), String> {
+        self.inner.answer_pick(files)
+    }
     fn menu(&self) -> Result<Option<Vec<nsh_core::desktop::MenuItem>>, String> {
         self.inner.menu()
     }
@@ -472,6 +485,9 @@ impl Scene for HarmonyScene {
     }
     fn clipboard(&self) -> Result<Option<String>, String> {
         self.inner.clipboard()
+    }
+    fn clipboard_item(&self) -> Result<Option<nsh_dev::protocol::TestClipboardItem>, String> {
+        self.inner.clipboard_item()
     }
     fn storage(&self) -> Result<BTreeMap<String, String>, String> {
         self.inner.storage()

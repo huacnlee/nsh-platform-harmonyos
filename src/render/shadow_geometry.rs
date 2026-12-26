@@ -92,10 +92,15 @@ fn src_over(fg: Color, bg: Color) -> Color {
 
 /// Folds bottom-most constant-color `backgroundImage` ramps into `base` and
 /// returns `(native_background_color, remaining_top_gradient_count)`.
+/// When `backgroundClip: "text"` is set, the box itself paints no background —
+/// text painting masks the background color and images to the glyph shapes.
 pub(crate) fn effective_background(base: Color, style: &ViewStyle) -> (Color, usize) {
     let Some(effects) = style.effects.as_ref() else {
         return (base, 0);
     };
+    if effects.background_clip_text {
+        return (Color::TRANSPARENT, 0);
+    }
     let images = effects.background_images.as_slice();
     let mut color = base;
     let mut remaining = images.len();
@@ -316,6 +321,12 @@ mod tests {
         assert_eq!(
             effective_background(s.background_color, &s),
             (Color(0xffffffff), 1)
+        );
+        // `backgroundClip: "text"` suppresses box background fill and gradients.
+        Arc::make_mut(s.effects.as_mut().unwrap()).background_clip_text = true;
+        assert_eq!(
+            effective_background(s.background_color, &s),
+            (Color::TRANSPARENT, 0)
         );
     }
     #[test]

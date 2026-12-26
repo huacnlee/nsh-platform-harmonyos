@@ -50,7 +50,7 @@ Usage (through nsh, which finds this program on PATH):
   nsh package [APP] --target harmonyos [--arch ARCH] [--api LEVEL] [--out DIR] [--runtime-os OS]
   nsh run [APP] --target harmonyos [--arch ARCH] [--api LEVEL] [--device ID] [--release]
   nsh dev [APP] --target harmonyos [--arch ARCH] [--api LEVEL] [--device ID] [--port PORT] [--release]
-  nsh test [PATH] --target harmonyos [--arch ARCH] [--api LEVEL] [--device ID] [--filter NAME] [--junit FILE] [--uinput-display MODE]
+  nsh test [PATH] --target harmonyos [--arch ARCH] [--api LEVEL] [--device ID] [--filter NAME] [--bail [N]] [--retry N] [--junit FILE] [--uinput-display MODE]
 
 Commands:
   package   Build the app into a DevEco Studio project (default: .nsh/out/harmonyos),
@@ -73,7 +73,9 @@ Options:
       --release          Build the native library optimized (`package` always does)
       --debug            Build it unoptimized (faster to build)
       --no-hap           Write the project only, without building the HAP
-      --filter NAME      Run only tests whose names contain NAME
+      --filter NAME      Match any given NAME substring (repeatable)
+      --bail [N]         Stop after N failures across test files (default 1)
+      --retry N          Retry failed tests up to N times
       --trace            Print test mount batches and timings
       --junit FILE       Also write test results as JUnit XML
       --uinput-display MODE
@@ -120,7 +122,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> anyhow::Result<Options> {
         hap: true,
         ..Options::default()
     };
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().peekable();
     let mut end_of_options = false;
     while let Some(raw_arg) = args.next() {
         if !end_of_options && raw_arg == "--" {
@@ -201,7 +203,25 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> anyhow::Result<Options> {
                 options.hap = false;
             }
             Some("--filter") => {
-                options.test.filter = Some(text_arg(value("--filter")?, "--filter")?);
+                options
+                    .test
+                    .filters
+                    .push(text_arg(value("--filter")?, "--filter")?);
+            }
+            Some("--bail") => {
+                let n = inline.or_else(|| args.next_if(|v| !v.to_string_lossy().starts_with('-')));
+                options.test.bail = Some(match n {
+                    Some(n) => text_arg(n, "--bail")?
+                        .parse::<std::num::NonZeroUsize>()
+                        .context("--bail needs a positive number")?
+                        .get(),
+                    None => 1,
+                });
+            }
+            Some("--retry") => {
+                options.test.retry = text_arg(value("--retry")?, "--retry")?
+                    .parse()
+                    .context("--retry needs a nonnegative number")?;
             }
             Some("--trace") => {
                 no_value("--trace", &inline)?;
@@ -248,7 +268,9 @@ fn run(options: anyhow::Result<Options>) -> anyhow::Result<()> {
         && options.command != "help"
         && options.test != test::Options::default()
     {
-        bail!("--filter, --trace, --junit and --uinput-display are options of test");
+        bail!(
+            "--filter, --bail, --retry, --trace, --junit and --uinput-display are options of test"
+        );
     }
     match options.command.as_str() {
         "" | "help" => println!("{USAGE}"),
@@ -1082,12 +1104,33 @@ mod tests {
     }
 
     #[test]
+    fn test_failure_limits_and_retries() {
+        let options = parse(args("test app --bail --retry 2")).unwrap();
+        assert_eq!(options.test.bail, Some(1));
+        assert_eq!(options.test.retry, 2);
+        for flag in ["--bail=3", "--bail 3"] {
+            assert_eq!(
+                parse(args(&format!("test app {flag}"))).unwrap().test.bail,
+                Some(3)
+            );
+        }
+        for invalid in [
+            "test --bail 0",
+            "test --retry -1",
+            "test --retry",
+            "run --bail",
+        ] {
+            assert!(run(parse(args(invalid))).is_err());
+        }
+    }
+
+    #[test]
     fn device_test_arguments_are_forwarded_without_changing_paths() {
         let options = parse(args(
-            "test examples/counter --device dev --filter counts --trace --junit report.xml --uinput-display never",
+            "test examples/counter --device dev --filter counts --filter edits --trace --junit report.xml --uinput-display never",
         ))
         .unwrap();
-        assert_eq!(options.test.filter.as_deref(), Some("counts"));
+        assert_eq!(options.test.filters, ["counts", "edits"]);
         assert_eq!(options.test.junit, Some("report.xml".into()));
         assert_eq!(
             options.test.uinput_display,

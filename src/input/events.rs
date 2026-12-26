@@ -131,6 +131,12 @@ impl Interaction {
     pub(crate) fn continues_text(&self) -> bool {
         self.props.borrow().continues_text
     }
+    pub(crate) fn selection_document(&self) -> Option<nsh_core::selection::SelectionDocument> {
+        self.props.borrow().selection_document.clone()
+    }
+    pub(crate) fn document_line(&self) -> Option<u32> {
+        self.props.borrow().document_line
+    }
     pub(crate) fn test_id(&self) -> Option<String> {
         self.props.borrow().test_id.as_deref().map(str::to_owned)
     }
@@ -141,17 +147,17 @@ impl Interaction {
     pub(crate) fn hit_region(&self, owner: &Node) -> Result<()> {
         let frame = owner.frame.get();
         let slop = self.props.borrow().hit_slop;
-        let clip_path = owner.style.borrow().clip_path().copied();
+        let clip_path = owner.style.borrow().clip_path().cloned();
         let region = crate::input::intercept::response_region_percent(
             frame.width,
             frame.height,
             slop,
-            clip_path,
+            clip_path.as_ref(),
         );
         // ArkUI visits the children of an unclipped node even outside its own
         // response region. Extending the parent to their bounding box lets a
         // decorative sibling intercept clicks in empty space between children.
-        // Conversely, shrinking `ResponseRegion` to `clipPath`'s resolved inset
+        // Conversely, shrinking `ResponseRegion` to `clipPath`'s bounding
         // rect lets touch, click, hover, and wheel events pass through clipped
         // margins directly to underlying siblings.
         if let Some(region) = region {
@@ -312,7 +318,7 @@ impl Interaction {
     pub(crate) fn focus_command(&self) -> (u32, bool) {
         (self.focus_command_gen.get(), self.focus_command_focus.get())
     }
-    pub(crate) fn command_focus(&self, owner: &Rc<Node>, focused: bool) -> Result<()> {
+    pub(crate) fn command_focus(&self, owner: &Rc<Node>, focused: bool) -> Result<bool> {
         if matches!(
             owner.kind,
             nsh_core::ViewKind::Input
@@ -321,24 +327,28 @@ impl Interaction {
                 | nsh_core::ViewKind::Modal
         ) || owner.id == nsh_core::ROOT_ID
         {
-            return Ok(());
+            return Ok(false);
         }
         if focused {
+            if !owner.visible_in_tree() {
+                return Ok(false);
+            }
             let props = self.props.borrow();
             if props.focusable == Some(false) || props.accessibility.state.disabled {
-                return Ok(());
+                return Ok(false);
             }
             drop(props);
             self.focus_wrapped.set(true);
         }
         if !focused && !self.needs_focus_wrapper(owner) && owner.wrapper.borrow().is_none() {
-            return Ok(());
+            return Ok(false);
         }
         let next = self.focus_command_gen.get().wrapping_add(1).max(1);
         self.focus_command_gen.set(next);
         self.focus_command_focus.set(focused);
         owner.ensure_wrapper()?;
-        owner.update_wrapper()
+        owner.update_wrapper()?;
+        Ok(true)
     }
     fn sync_key_focus(&self, owner: &Rc<Node>) -> Result<()> {
         if matches!(
@@ -375,6 +385,9 @@ impl Interaction {
             input.update();
         }
         self.sync_key_focus(owner)?;
+        if old.contains(EventKind::TextInput) != events.contains(EventKind::TextInput) {
+            owner.sync_custom_ime();
+        }
         if let Some(scroll) = owner.scroll.borrow().as_ref() {
             scroll.refreshable(events.contains(EventKind::Refresh))?;
         }
@@ -650,6 +663,22 @@ impl Interaction {
                                     }
                                 }
                                 UIMouseEventAction::Press => {
+                                    if let Some(route) = owner.dispatcher.upgrade()
+                                        && crate::input::keyboard::is_surface_custom_ime_active(
+                                            &owner, &route,
+                                        )
+                                    {
+                                        let surface_id =
+                                            crate::app::session::dispatcher_surface_id(&route);
+                                        owner.host.claim_custom_ime_surface(surface_id, &route);
+                                        if let Some(focused) = owner.key_focus.borrow().upgrade()
+                                            && !owner
+                                                .host
+                                                .is_custom_ime_attached(surface_id, focused.id)
+                                        {
+                                            owner.sync_custom_ime();
+                                        }
+                                    }
                                     owner.control.set_input_modality(
                                         nsh_core::platform::InputModality::Pointer,
                                     );
@@ -882,6 +911,8 @@ impl Interaction {
     pub(crate) fn props(&self, owner: &Rc<Node>, props: ViewProps) -> Result<()> {
         let old_props = self.props.borrow().clone();
         let selection_changed = old_props.selectable_view != props.selectable_view;
+        let selection_doc_changed = old_props.selection_document != props.selection_document
+            || old_props.document_line != props.document_line;
         let pointer_changed = old_props.pointer_events != props.pointer_events;
         let window_control_changed = old_props.window_control != props.window_control;
         let focusable_changed = old_props.focusable != props.focusable
@@ -935,9 +966,22 @@ impl Interaction {
             &old_props.accessibility,
             &props.accessibility,
         )?;
+        let value_text_changed = old_props
+            .accessibility
+            .value
+            .as_ref()
+            .and_then(|v| v.text.as_deref())
+            != props
+                .accessibility
+                .value
+                .as_ref()
+                .and_then(|v| v.text.as_deref());
         let disabled = props.accessibility.state.disabled;
         let native_id = props.native_id.clone();
         *self.props.borrow_mut() = props;
+        if value_text_changed {
+            owner.note_custom_ime_subtree_content_change();
+        }
         if let Some(scroll) = owner.scroll.borrow().as_ref() {
             owner
                 .scroll_watchers
@@ -958,6 +1002,8 @@ impl Interaction {
         }
         if selection_changed {
             owner.selection_configure()?;
+        } else if selection_doc_changed && owner.has_selection() {
+            owner.selection_refresh()?;
         }
         self.sync_key_focus(owner)
     }

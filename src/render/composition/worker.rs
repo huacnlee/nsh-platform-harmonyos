@@ -123,7 +123,7 @@ enum Task {
     Resume,
     Wake(Key, Weak<Shared>),
     Slot(Key, NodeId, u16, AnimationValue),
-    Transition(Key, NodeId, std::time::Duration),
+    Transition(Key, NodeId, std::time::Duration, bool),
     Capture {
         key: crate::render::shader::navigation::Key,
         source: Key,
@@ -936,7 +936,7 @@ impl Worker {
                                 }
                             }
                         }
-                        Task::Transition(key, id, duration) => {
+                        Task::Transition(key, id, duration, reverse) => {
                             if let Some(entry) = entries
                                 .get_mut(&key.slot())
                                 .filter(|entry| entry.key == key)
@@ -956,12 +956,12 @@ impl Worker {
                                         && entry.needs_shader_warmup(&shaders, precompiler.as_ref()))
                                 {
                                     entry.waiting_for_shader = true;
-                                    entry.pending_transitions.push((id, duration));
+                                    entry.pending_transitions.push((id, duration, reverse));
                                 } else {
                                     if let Err(error) = entry
                                         .shaders
                                         .layers(&shaders)
-                                        .and_then(|()| entry.shaders.transition(id, duration))
+                                        .and_then(|()| entry.shaders.transition(id, duration, reverse))
                                     {
                                         if let Some(route) = route.upgrade() {
                                             for (id, revision) in entry.shaders.take_refused_frames()
@@ -1542,7 +1542,7 @@ struct Entry {
     window_dirty: bool,
     waiting_for_shader: bool,
     pending_slots: Vec<(NodeId, u16, AnimationValue)>,
-    pending_transitions: Vec<(NodeId, std::time::Duration)>,
+    pending_transitions: Vec<(NodeId, std::time::Duration, bool)>,
     pending_readback_bytes: u64,
     navigation: Option<Navigation<Option<Snapshot>>>,
     completed: Option<crate::render::shader::navigation::Key>,
@@ -1685,8 +1685,8 @@ impl Entry {
             self.shaders.slot(id, slot, value);
             changed = true;
         }
-        for (id, duration) in self.pending_transitions.drain(..) {
-            if let Err(error) = self.shaders.transition(id, duration) {
+        for (id, duration, reverse) in self.pending_transitions.drain(..) {
+            if let Err(error) = self.shaders.transition(id, duration, reverse) {
                 log::warn!("shader transition: {error}");
             }
             changed = true;
@@ -2389,11 +2389,16 @@ impl Composite {
     pub(crate) fn shader_slot(&self, id: NodeId, slot: u16, value: AnimationValue) {
         let _ = self.worker.send.send(Task::Slot(self.key, id, slot, value));
     }
-    pub(crate) fn shader_transition(&self, id: NodeId, duration: std::time::Duration) {
+    pub(crate) fn shader_transition(
+        &self,
+        id: NodeId,
+        duration: std::time::Duration,
+        reverse: bool,
+    ) {
         let _ = self
             .worker
             .send
-            .send(Task::Transition(self.key, id, duration));
+            .send(Task::Transition(self.key, id, duration, reverse));
     }
     pub(crate) fn capture(&self, key: crate::render::shader::navigation::Key, before_screen: bool) {
         let _ = self.worker.send.send(Task::Capture {

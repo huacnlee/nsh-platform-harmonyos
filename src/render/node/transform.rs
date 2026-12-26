@@ -227,7 +227,9 @@ impl Node {
                 .as_ref()
                 .is_some_and(|scroll| scroll.mirrored())
         });
-        let is_identity = style.transform.ops().is_empty()
+        let content_scale = self.parent_content_scale();
+        let is_identity = content_scale.is_none()
+            && style.transform.ops().is_empty()
             && !parent_mirrored
             && extra == crate::render::transition::Extra::NONE
             && pinned == (0.0, 0.0)
@@ -293,12 +295,37 @@ impl Node {
                 .mul(&m)
         };
         let mut matrix = m.0;
-        let pure_presentation_shift = style.transform.ops().is_empty()
+        let pure_presentation_shift = content_scale.is_none()
+            && style.transform.ops().is_empty()
             && !parent_mirrored
             && extra == crate::render::transition::Extra::NONE
             && pinned == (0.0, 0.0);
         matrix[12] += pinned.0 as f64 + nav_x;
         matrix[13] += pres_y + pinned.1 as f64;
+        let frame = self.frame.get();
+        let ox = style
+            .transform_origin
+            .x
+            .to_points(
+                nsh_core::geometry::AbsoluteLength::Points(Points(frame.width)),
+                nsh_core::geometry::REM_SIZE,
+            )
+            .0;
+        let oy = style
+            .transform_origin
+            .y
+            .to_points(
+                nsh_core::geometry::AbsoluteLength::Points(Points(frame.height)),
+                nsh_core::geometry::REM_SIZE,
+            )
+            .0;
+        let oz = style.transform_origin.z.0;
+        let center = [ox, oy, oz];
+        if let Some((k, offset)) = content_scale {
+            let follow =
+                crate::render::transition::FrameContent::child_matrix(k, offset, frame, center);
+            matrix = Matrix(matrix).mul(&follow).0;
+        }
         // ArkUI matrices translate in pixels; core matrices use surface vp.
         let mut raw_values = [0.0f32; 16];
         for (i, v) in matrix.into_iter().enumerate() {
@@ -354,25 +381,6 @@ impl Node {
                 .set_i32_attribute(Attribute::Visibility, visibility)?;
             applied.visibility = visibility;
         }
-        let frame = self.frame.get();
-        let ox = style
-            .transform_origin
-            .x
-            .to_points(
-                nsh_core::geometry::AbsoluteLength::Points(Points(frame.width)),
-                nsh_core::geometry::REM_SIZE,
-            )
-            .0;
-        let oy = style
-            .transform_origin
-            .y
-            .to_points(
-                nsh_core::geometry::AbsoluteLength::Points(Points(frame.height)),
-                nsh_core::geometry::REM_SIZE,
-            )
-            .0;
-        let oz = style.transform_origin.z.0;
-        let center = [ox, oy, oz];
         if applied.transform_center != center {
             native.set_attribute(Attribute::TransformCenter, center.into())?;
             applied.transform_center = center;

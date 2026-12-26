@@ -521,6 +521,9 @@ pub(crate) fn header_heights_for_os(os: Os) -> (Points, Points) {
 
 /// Converts a keymap `Keystroke` into a desktop menu `Shortcut` for `MenuItem::find_shortcut`.
 pub(crate) fn shortcut_from_keystroke(stroke: Keystroke) -> Option<Shortcut> {
+    if stroke.modifiers.alt_graph {
+        return None;
+    }
     use nsh_core::desktop::Key as DesktopKey;
     let key = match stroke.key {
         KeymapKey::Char(' ') => DesktopKey::Space,
@@ -953,6 +956,8 @@ pub(crate) enum WireCommand {
         backdrop: Option<&'static str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         shadow: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        capture: Option<bool>,
     },
     #[serde(rename_all = "camelCase")]
     CloseSubWindow {
@@ -1004,6 +1009,8 @@ pub(crate) enum WireCommand {
         backdrop: Option<&'static str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         shadow: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        capture: Option<bool>,
     },
     #[serde(rename_all = "camelCase")]
     Request {
@@ -1219,6 +1226,7 @@ pub(crate) fn wire_attributes_for(window_id: Option<u32>, attrs: &WindowAttribut
         transparent: attrs.transparent,
         backdrop: attrs.backdrop.map(backdrop_name),
         shadow: attrs.shadow,
+        capture: attrs.capture,
     }
 }
 
@@ -1326,6 +1334,7 @@ pub(crate) fn wire_open_sub_window_for(
         transparent: attrs.transparent,
         backdrop: attrs.backdrop.map(backdrop_name),
         shadow: attrs.shadow,
+        capture: attrs.capture,
     }
 }
 
@@ -2894,6 +2903,31 @@ mod tests {
             shortcut_from_keystroke(stroke),
             Some(Shortcut::parse("ctrl+q", false).unwrap())
         );
+
+        // Ctrl+Alt+Q without AltGr produces a menu shortcut; with AltGr it must not.
+        let ctrl_alt_q = Keystroke {
+            key: KeymapKey::Char('q'),
+            modifiers: Modifiers {
+                ctrl: true,
+                alt: true,
+                alt_graph: false,
+                ..Modifiers::default()
+            },
+        };
+        assert_eq!(
+            shortcut_from_keystroke(ctrl_alt_q),
+            Some(Shortcut::parse("ctrl+alt+q", false).unwrap())
+        );
+        let altgr_q = Keystroke {
+            key: KeymapKey::Char('q'),
+            modifiers: Modifiers {
+                ctrl: true,
+                alt: true,
+                alt_graph: true,
+                ..Modifiers::default()
+            },
+        };
+        assert_eq!(shortcut_from_keystroke(altgr_q), None);
     }
 
     #[test]
@@ -3954,5 +3988,22 @@ mod tests {
             resolve_test_window_display_id(false, Some(None), None, |_| None),
             Ok(None)
         );
+    }
+
+    #[test]
+    fn wire_attributes_and_sub_window_serialize_capture_flag() {
+        let mut attrs = WindowAttributes::default();
+        let default_json = serde_json::to_value(wire_attributes(&attrs)).unwrap();
+        assert!(default_json.get("capture").is_none());
+
+        attrs.capture = Some(false);
+        let private_json = serde_json::to_value(wire_attributes(&attrs)).unwrap();
+        assert_eq!(private_json["capture"], false);
+
+        let mut open = OpenWindow::default();
+        open.options.attributes.capture = Some(false);
+        let open_json =
+            serde_json::to_value(wire_open_sub_window(42, &open, (640.0, 480.0))).unwrap();
+        assert_eq!(open_json["capture"], false);
     }
 }

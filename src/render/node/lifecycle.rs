@@ -77,10 +77,12 @@ impl Node {
             interaction: Interaction::default(),
             style: RefCell::new(Box::default()),
             animated_opacity: Cell::new(None),
+            applied_clip_path: RefCell::default(),
             applied: Cell::new(AppliedStyle {
                 visual_ptr,
                 ..AppliedStyle::default()
             }),
+            frame_content: Cell::new(None),
             styled: Cell::new(false),
             live: RefCell::default(),
             leaving: Cell::new(false),
@@ -397,7 +399,7 @@ impl Node {
         }
         self.animated_opacity.set(None);
         callback(|| self.cursor.update(self, false));
-        callback(|| self.selection_clear());
+        callback(|| self.selection_deactivate());
         if self.scene_active() {
             self.invalidate_scene();
         }
@@ -431,6 +433,7 @@ impl Node {
             .is_some_and(|node| node.id == self.id)
         {
             *self.key_focus.borrow_mut() = Weak::new();
+            self.sync_custom_ime();
         }
         if let Some(route) = self.dispatcher.upgrade() {
             let input_cleared = {
@@ -438,9 +441,9 @@ impl Node {
                 if keyboard.focused == Some(self.id) {
                     keyboard.focused = None;
                 }
+                keyboard.set_native_composing(self.id, false);
                 if keyboard.input == Some(self.id) {
                     keyboard.input = None;
-                    keyboard.composing = false;
                     true
                 } else {
                     false

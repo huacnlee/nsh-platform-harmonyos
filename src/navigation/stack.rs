@@ -575,6 +575,13 @@ impl Screen {
         *self.peer.borrow_mut() = Rc::downgrade(&previous);
         Ok(true)
     }
+    fn resolved_motion(&self, owner: &Node) -> Option<(std::time::Duration, bool)> {
+        crate::navigation::motion::screen_motion(
+            self.config.borrow().animation,
+            owner.platform.get().os.is_desktop(),
+            owner.platform.get().reduce_motion,
+        )
+    }
     fn paint(&self) -> Result<()> {
         let Some(owner) = self.owner.upgrade() else {
             return Ok(());
@@ -594,8 +601,10 @@ impl Screen {
             return Ok(());
         }
         let p = self.progress.get();
-        let fade = self.config.borrow().animation == ScreenAnimation::Fade
-            || owner.platform.get().reduce_motion;
+        let fade = matches!(
+            self.config.borrow().animation,
+            ScreenAnimation::Fade | ScreenAnimation::Shared
+        ) || owner.platform.get().reduce_motion;
         let sign = if owner.platform.get().rtl { -1.0 } else { 1.0 };
         let (enter_x, _) =
             nsh_core::navigation::push_offsets(nsh_core::Points(owner.frame.get().width), 1.0 - p);
@@ -612,10 +621,7 @@ impl Screen {
         Ok(())
     }
     fn start_motion(&self, owner: &Rc<Node>, to: f32) -> Result<()> {
-        let motion = nsh_core::navigation::screen_motion(
-            self.config.borrow().animation,
-            owner.platform.get().reduce_motion,
-        );
+        let motion = self.resolved_motion(owner);
         *self.motion.borrow_mut() = Some(Motion::new(
             None,
             self.progress.get(),
@@ -682,11 +688,10 @@ impl Screen {
 
     fn push(&self) -> Result<()> {
         self.begin_transition(false);
-        let shader = self
-            .owner
-            .upgrade()
-            .is_some_and(|owner| owner.navigation_shader.borrow().is_some());
-        if (shader || self.config.borrow().animation != ScreenAnimation::None) && self.reveal()? {
+        let animated = self.owner.upgrade().is_some_and(|owner| {
+            owner.navigation_shader.borrow().is_some() || self.resolved_motion(&owner).is_some()
+        });
+        if animated && self.reveal()? {
             self.progress.set(1.0);
             self.animate(0.0)?;
         } else {
@@ -713,8 +718,7 @@ impl Screen {
             return Ok(true);
         }
         self.begin_transition(true);
-        if (self.config.borrow().animation == ScreenAnimation::None
-            && owner.navigation_shader.borrow().is_none())
+        if (self.resolved_motion(&owner).is_none() && owner.navigation_shader.borrow().is_none())
             || !self.reveal()?
         {
             self.progress.set(1.0);

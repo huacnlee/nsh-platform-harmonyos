@@ -7,6 +7,7 @@ use nsh_core::text_edit::{byte_to_utf16, char_len, clip_chars, pasted, utf16_to_
 pub(crate) struct State {
     pub(crate) text: String,
     pub(crate) count: u32,
+    pub(crate) selection: (u32, u32),
     pub(crate) focus_gen: u64,
     pub(crate) edit_gen: u64,
     focused: bool,
@@ -49,8 +50,13 @@ impl State {
         false
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn changed(&mut self, text: String) -> Option<u32> {
-        if self.text == text {
+        self.changed_with(text, false)
+    }
+
+    pub(crate) fn changed_with(&mut self, text: String, allow_repeat_empty: bool) -> Option<u32> {
+        if self.text == text && !(allow_repeat_empty && text.is_empty()) {
             return None;
         }
         let count = self.count.checked_add(1)?;
@@ -75,6 +81,431 @@ impl State {
 
     pub(crate) fn is_composing(&self) -> bool {
         self.composing
+    }
+}
+
+/// Applies a deferred hidden-sink text change, releasing the `RefCell<State>`
+/// mutable borrow BEFORE invoking `on_committed` (which calls `Input::update()`
+/// and re-borrows `state` immutably).
+pub(crate) fn commit_deferred_sink_change(
+    state: &std::cell::RefCell<State>,
+    next: String,
+    on_committed: impl FnOnce(String, u32),
+) {
+    let count = state.borrow_mut().changed_with(next.clone(), true);
+    if let Some(count) = count {
+        on_committed(next, count);
+    }
+}
+
+/// Computes the post-refill text from `refilled_text` (or current `state.text`),
+/// commits it to `state`, releases the `RefCell` borrow, and invokes `on_committed`.
+/// Returns the refilled prefix that was prepended ahead of `suffix`.
+pub(crate) fn commit_append_after_refill(
+    state: &std::cell::RefCell<State>,
+    refilled_text: &std::cell::RefCell<Option<String>>,
+    suffix: &str,
+    on_committed: impl FnOnce(String, u32),
+) -> String {
+    let cur = refilled_text
+        .borrow_mut()
+        .take()
+        .unwrap_or_else(|| state.borrow().text.clone());
+    let next = format!("{cur}{suffix}");
+    commit_deferred_sink_change(state, next, on_committed);
+    cur
+}
+
+/// Pending hidden-sink operations deferred in strict per-node FIFO order while
+/// waiting for a post-composition `MountItem::Keymap` or an engine refill fence.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PendingSinkOp {
+    Backspace {
+        node: nsh_core::NodeId,
+        window: nsh_core::NodeId,
+    },
+    DeleteToDocStart {
+        node: nsh_core::NodeId,
+        window: nsh_core::NodeId,
+    },
+    Undo {
+        node: nsh_core::NodeId,
+        window: nsh_core::NodeId,
+    },
+    Keystroke {
+        node: nsh_core::NodeId,
+        window: nsh_core::NodeId,
+        stroke: Option<nsh_core::keymap::Keystroke>,
+        modifiers: nsh_core::keymap::Modifiers,
+        unicode: u32,
+        caps_lock: Option<bool>,
+        key_text: String,
+        key_focus: nsh_core::keymap::KeyFocus,
+        repeat: bool,
+    },
+    AppendAfterRefill {
+        node: nsh_core::NodeId,
+        text: String,
+        min_fence: u64,
+    },
+    SinkReplace {
+        node: nsh_core::NodeId,
+        key: String,
+        start: u32,
+        end: u32,
+    },
+    Key {
+        node: nsh_core::NodeId,
+        key: String,
+    },
+    Change {
+        node: nsh_core::NodeId,
+        text: String,
+    },
+    Composition {
+        node: nsh_core::NodeId,
+        composing: bool,
+        text: String,
+        start: u32,
+        end: u32,
+    },
+    Submit {
+        node: nsh_core::NodeId,
+        newline: bool,
+    },
+    EditAction {
+        node: nsh_core::NodeId,
+        action: String,
+    },
+    Paste {
+        node: nsh_core::NodeId,
+        event: Box<nsh_core::PasteEvent>,
+    },
+    AwaitArkTsPaste {
+        node: nsh_core::NodeId,
+        token: u32,
+    },
+    ClipboardPaste {
+        node: nsh_core::NodeId,
+    },
+    #[cfg(feature = "dev")]
+    ClipboardPasteForTest {
+        node: nsh_core::NodeId,
+    },
+    Focus {
+        node: nsh_core::NodeId,
+    },
+    Blur {
+        node: nsh_core::NodeId,
+    },
+}
+
+impl PendingSinkOp {
+    pub(crate) fn node_id(&self) -> nsh_core::NodeId {
+        match self {
+            Self::Backspace { node, .. }
+            | Self::DeleteToDocStart { node, .. }
+            | Self::Undo { node, .. }
+            | Self::Keystroke { node, .. }
+            | Self::AppendAfterRefill { node, .. }
+            | Self::SinkReplace { node, .. }
+            | Self::Key { node, .. }
+            | Self::Change { node, .. }
+            | Self::Composition { node, .. }
+            | Self::Submit { node, .. }
+            | Self::EditAction { node, .. }
+            | Self::Paste { node, .. }
+            | Self::AwaitArkTsPaste { node, .. }
+            | Self::ClipboardPaste { node }
+            | Self::Focus { node }
+            | Self::Blur { node } => *node,
+            #[cfg(feature = "dev")]
+            Self::ClipboardPasteForTest { node } => *node,
+        }
+    }
+}
+
+/// Engine-fenced per-node FIFO queue for hidden-sink operations.
+#[derive(Default)]
+pub(crate) struct PendingSinkQueue {
+    ops: std::collections::VecDeque<PendingSinkOp>,
+    engine_fence_seq: u64,
+    completed_engine_fence: u64,
+    next_clipboard_paste_id: u64,
+    awaiting_keymap_fences: Vec<(nsh_core::NodeId, u64)>,
+    awaiting_clipboard_pastes: Vec<(nsh_core::NodeId, u64)>,
+}
+
+impl PendingSinkQueue {
+    pub(crate) fn has_any_pending(&self) -> bool {
+        !self.ops.is_empty()
+            || !self.awaiting_clipboard_pastes.is_empty()
+            || !self.awaiting_keymap_fences.is_empty()
+    }
+
+    pub(crate) fn has_pending(&self, node: nsh_core::NodeId) -> bool {
+        self.is_awaiting_clipboard_paste(node) || self.ops.iter().any(|op| op.node_id() == node)
+    }
+
+    pub(crate) fn effective_composing(&self, node: nsh_core::NodeId, current_native: bool) -> bool {
+        for op in self.ops.iter().rev() {
+            if let PendingSinkOp::Composition {
+                node: n, composing, ..
+            } = op
+                && *n == node
+            {
+                return *composing;
+            }
+        }
+        current_native
+    }
+
+    pub(crate) fn is_awaiting_keymap(&self, node: nsh_core::NodeId) -> bool {
+        self.awaiting_keymap_fences
+            .iter()
+            .any(|&(id, _)| id == node)
+    }
+
+    pub(crate) fn is_awaiting_clipboard_paste(&self, node: nsh_core::NodeId) -> bool {
+        self.awaiting_clipboard_pastes
+            .iter()
+            .any(|&(id, _)| id == node)
+    }
+
+    pub(crate) fn arm_clipboard_paste(&mut self, node: nsh_core::NodeId) -> u64 {
+        self.next_clipboard_paste_id = self.next_clipboard_paste_id.wrapping_add(1).max(1);
+        let id = self.next_clipboard_paste_id;
+        self.awaiting_clipboard_pastes.push((node, id));
+        id
+    }
+
+    pub(crate) fn take_clipboard_paste(&mut self, node: nsh_core::NodeId, paste_id: u64) -> bool {
+        if paste_id == 0 {
+            return false;
+        }
+        let before = self.awaiting_clipboard_pastes.len();
+        self.awaiting_clipboard_pastes
+            .retain(|&(id, pid)| !(id == node && pid == paste_id));
+        self.awaiting_clipboard_pastes.len() != before
+    }
+
+    pub(crate) fn clear_clipboard_paste_for(&mut self, node: nsh_core::NodeId) {
+        self.awaiting_clipboard_pastes.retain(|&(id, _)| id != node);
+    }
+
+    pub(crate) fn resolve_arkts_paste(
+        &mut self,
+        node: nsh_core::NodeId,
+        token: u32,
+        replacement: PendingSinkOp,
+    ) -> bool {
+        if let Some(slot) = self.ops.iter_mut().find(|op| {
+            matches!(
+                op,
+                PendingSinkOp::AwaitArkTsPaste { node: n, token: t } if *n == node && *t == token
+            )
+        }) {
+            *slot = replacement;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn cancel_arkts_paste(&mut self, node: nsh_core::NodeId, token: u32) -> bool {
+        if let Some(idx) = self.ops.iter().position(|op| {
+            matches!(
+                op,
+                PendingSinkOp::AwaitArkTsPaste { node: n, token: t } if *n == node && *t == token
+            )
+        }) {
+            self.ops.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn next_fence(&mut self) -> u64 {
+        self.engine_fence_seq = self.engine_fence_seq.wrapping_add(1).max(1);
+        self.engine_fence_seq
+    }
+
+    pub(crate) fn arm_keymap_fence(&mut self, node: nsh_core::NodeId, fence: u64) {
+        if let Some((_, existing)) = self
+            .awaiting_keymap_fences
+            .iter_mut()
+            .find(|(id, _)| *id == node)
+        {
+            *existing = (*existing).max(fence);
+        } else {
+            self.awaiting_keymap_fences.push((node, fence));
+        }
+    }
+
+    pub(crate) fn clear_keymap_fence_for(&mut self, node: nsh_core::NodeId) {
+        self.awaiting_keymap_fences.retain(|&(id, _)| id != node);
+    }
+
+    pub(crate) fn on_fence_completed(&mut self, seq: u64) {
+        if seq > self.completed_engine_fence {
+            self.completed_engine_fence = seq;
+        }
+        self.awaiting_keymap_fences
+            .retain(|&(_, fence)| self.completed_engine_fence < fence);
+    }
+
+    pub(crate) fn push(&mut self, op: PendingSinkOp) {
+        self.ops.push_back(op);
+    }
+
+    pub(crate) fn clear_node(&mut self, node: nsh_core::NodeId) {
+        self.clear_keymap_fence_for(node);
+        self.clear_clipboard_paste_for(node);
+        self.ops.retain(|op| op.node_id() != node);
+    }
+
+    pub(crate) fn has_later_text_mutation_for_node(
+        &self,
+        node: nsh_core::NodeId,
+        include_commands: bool,
+    ) -> bool {
+        self.ops.iter().any(|op| {
+            op.node_id() == node
+                && match op {
+                    PendingSinkOp::AppendAfterRefill { .. } | PendingSinkOp::Change { .. } => true,
+                    PendingSinkOp::Backspace { .. }
+                    | PendingSinkOp::DeleteToDocStart { .. }
+                    | PendingSinkOp::Undo { .. }
+                    | PendingSinkOp::Paste { .. }
+                    | PendingSinkOp::ClipboardPaste { .. }
+                    | PendingSinkOp::AwaitArkTsPaste { .. } => include_commands,
+                    #[cfg(feature = "dev")]
+                    PendingSinkOp::ClipboardPasteForTest { .. } => include_commands,
+                    _ => false,
+                }
+        })
+    }
+
+    pub(crate) fn has_append_for_node(&self, node: nsh_core::NodeId) -> bool {
+        self.ops.iter().any(|op| {
+            matches!(
+                op,
+                PendingSinkOp::AppendAfterRefill { node: id, .. } if *id == node
+            )
+        })
+    }
+
+    pub(crate) fn bump_append_fence_for_node(
+        &mut self,
+        node: nsh_core::NodeId,
+        new_fence: u64,
+    ) -> bool {
+        let mut bumped = false;
+        for op in &mut self.ops {
+            if let PendingSinkOp::AppendAfterRefill {
+                node: id,
+                min_fence,
+                ..
+            } = op
+                && *id == node
+            {
+                if new_fence > *min_fence {
+                    *min_fence = new_fence;
+                }
+                bumped = true;
+            }
+        }
+        bumped
+    }
+
+    /// Pops the head operation in strict surface-wide chronological FIFO order:
+    /// if `self.ops.front()` is blocked on a keymap remount, engine refill fence,
+    /// in-flight ArkTS paste, or in-flight clipboard paste, returns `None` so
+    /// subsequent focus transitions and edits stay strictly ordered behind it.
+    pub(crate) fn pop_ready(&mut self) -> Option<PendingSinkOp> {
+        let op = self.ops.front()?;
+        let node = op.node_id();
+        if self.is_awaiting_clipboard_paste(node) {
+            return None;
+        }
+        let ready = match op {
+            PendingSinkOp::Backspace { .. }
+            | PendingSinkOp::DeleteToDocStart { .. }
+            | PendingSinkOp::Undo { .. }
+            | PendingSinkOp::Keystroke { .. } => !self.is_awaiting_keymap(node),
+            PendingSinkOp::AppendAfterRefill { min_fence, .. } => {
+                self.completed_engine_fence >= *min_fence
+            }
+            PendingSinkOp::AwaitArkTsPaste { .. } => false,
+            PendingSinkOp::SinkReplace { .. }
+            | PendingSinkOp::Key { .. }
+            | PendingSinkOp::Change { .. }
+            | PendingSinkOp::Composition { .. }
+            | PendingSinkOp::Submit { .. }
+            | PendingSinkOp::EditAction { .. }
+            | PendingSinkOp::Paste { .. }
+            | PendingSinkOp::ClipboardPaste { .. } => true,
+            #[cfg(feature = "dev")]
+            PendingSinkOp::ClipboardPasteForTest { .. } => true,
+            PendingSinkOp::Focus { .. } | PendingSinkOp::Blur { .. } => {
+                self.awaiting_clipboard_pastes.is_empty() && self.awaiting_keymap_fences.is_empty()
+            }
+        };
+        if ready { self.ops.pop_front() } else { None }
+    }
+}
+
+/// Decides which nodes should emit an immediate `end_composition_for_focus_transfer`
+/// during desktop cross-window focus transfer, vs letting a composing hidden sink
+/// reconcile in ArkTS via `focus(false)` (`EditorCommand { kind: "blur" }`).
+pub(crate) fn focus_transfer_composition_ends(
+    prev_input: Option<nsh_core::NodeId>,
+    prev_composing: Option<nsh_core::NodeId>,
+    prev_input_is_sink: bool,
+) -> (bool, bool) {
+    let end_composing =
+        prev_composing.is_some_and(|comp_id| !(prev_input == Some(comp_id) && prev_input_is_sink));
+    let end_prev_input =
+        prev_input.is_some_and(|input_id| prev_composing != Some(input_id) && !prev_input_is_sink);
+    (end_composing, end_prev_input)
+}
+
+/// Routing outcome for a hidden-sink `"Backspace"` key event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SinkBackspaceRoute {
+    /// Dispatch `EventKind::KeyCommand` on `ROOT_ID`.
+    Command(u32),
+    /// Queue until the upcoming post-composition `MountItem::Keymap` arrives.
+    Defer,
+    /// Dispatch `EventKind::KeyPress("Backspace")` directly on the sink node.
+    KeyPress,
+}
+
+/// Resolves how a hidden-sink `"Backspace"` should be dispatched against the
+/// currently mounted `Keymap`.
+pub(crate) fn route_sink_backspace(
+    map: &nsh_core::keymap::Keymap,
+    keymap_window: nsh_core::NodeId,
+    awaiting_keymap: bool,
+    has_pending_ops: bool,
+) -> SinkBackspaceRoute {
+    if has_pending_ops || awaiting_keymap {
+        return SinkBackspaceRoute::Defer;
+    }
+    let matched = map.find_in(
+        keymap_window,
+        nsh_core::keymap::Keystroke {
+            key: nsh_core::keymap::Key::Backspace,
+            modifiers: nsh_core::keymap::Modifiers::default(),
+        },
+        true,
+        false,
+    );
+    if let Some(id) = matched.fired() {
+        SinkBackspaceRoute::Command(id)
+    } else {
+        SinkBackspaceRoute::KeyPress
     }
 }
 
@@ -830,5 +1261,600 @@ mod tests {
         assert!(should_suppress_synthetic_return(2119, true));
         assert!(!should_suppress_synthetic_return(2117, true));
         assert!(!should_suppress_synthetic_return(2119, false));
+    }
+
+    #[test]
+    fn hidden_sink_allows_consecutive_empty_changes_while_regular_inputs_deduplicate() {
+        let mut regular = State::default();
+        assert_eq!(regular.changed("abc".into()), Some(1));
+        assert_eq!(regular.changed(String::new()), Some(2));
+        assert_eq!(regular.changed(String::new()), None);
+
+        let mut sink = State::default();
+        assert_eq!(sink.changed_with("a".repeat(128), true), Some(1));
+        assert_eq!(sink.changed_with(String::new(), true), Some(2));
+        // Second synchronous empty change (draining the next 128-byte refilled chunk)
+        // must still advance count and forward through to the engine.
+        assert_eq!(sink.changed_with(String::new(), true), Some(3));
+        assert_eq!(sink.count, 3);
+        // Identical non-empty values still deduplicate even when allow_repeat_empty is true.
+        assert_eq!(sink.changed_with("x".into(), true), Some(4));
+        assert_eq!(sink.changed_with("x".into(), true), None);
+    }
+
+    #[test]
+    fn sink_backspace_routes_via_keymap_or_defers_while_awaiting_post_composition_keymap() {
+        use nsh_core::keymap::{Key, KeyBinding, Keymap, Keystroke, Modifiers, When};
+
+        let empty = Keymap::new(vec![]);
+        let bound = Keymap::new(vec![
+            KeyBinding::new(
+                42,
+                Keystroke {
+                    key: Key::Backspace,
+                    modifiers: Modifiers::default(),
+                },
+                When::Always,
+                true,
+            )
+            .focus_keys(true),
+        ]);
+
+        // Bound keymap dispatches KeyCommand(42) directly when not awaiting post-composition keymap.
+        assert_eq!(
+            route_sink_backspace(&bound, nsh_core::ROOT_ID, false, false),
+            SinkBackspaceRoute::Command(42)
+        );
+        // Even when an underlying app-wide Backspace binding exists in the current keymap,
+        // awaiting_keymap == true MUST defer until the composition-ending engine fence completes!
+        assert_eq!(
+            route_sink_backspace(&bound, nsh_core::ROOT_ID, true, false),
+            SinkBackspaceRoute::Defer
+        );
+        // Unbound keymap while RichEditor just ended composition also defers.
+        assert_eq!(
+            route_sink_backspace(&empty, nsh_core::ROOT_ID, true, false),
+            SinkBackspaceRoute::Defer
+        );
+        // Unbound keymap outside post-composition remount falls back to KeyPress("Backspace").
+        assert_eq!(
+            route_sink_backspace(&empty, nsh_core::ROOT_ID, false, false),
+            SinkBackspaceRoute::KeyPress
+        );
+        // Existing queued ops keep subsequent Backspaces in strict FIFO order.
+        assert_eq!(
+            route_sink_backspace(&bound, nsh_core::ROOT_ID, false, true),
+            SinkBackspaceRoute::Defer
+        );
+    }
+
+    #[test]
+    fn commit_append_after_refill_and_deferred_change_release_refcell_before_update() {
+        let state = std::cell::RefCell::new(State::default());
+        let refilled = std::cell::RefCell::new(Some("aZ".to_owned()));
+        let mut observed = Vec::new();
+
+        let prefix = commit_append_after_refill(&state, &refilled, "a", |next, count| {
+            // Simulates Input::update() re-borrowing `self.state.borrow()` — panics if RefMut leaked.
+            let s = state.borrow();
+            assert_eq!(s.text, next);
+            assert_eq!(s.count, count);
+            observed.push((next, count));
+        });
+        assert_eq!(prefix, "aZ");
+        assert_eq!(refilled.borrow().as_deref(), None);
+
+        commit_deferred_sink_change(&state, "aZab".to_owned(), |next, count| {
+            let s = state.borrow();
+            assert_eq!(s.text, next);
+            assert_eq!(s.count, count);
+            observed.push((next, count));
+        });
+        assert_eq!(
+            observed,
+            vec![("aZa".to_owned(), 1), ("aZab".to_owned(), 2)]
+        );
+    }
+
+    #[test]
+    fn pending_sink_queue_enforces_strict_fifo_fences_for_compositions_blur_and_refill_append() {
+        let mut q = PendingSinkQueue::default();
+
+        // 1. After CompositionChange(false) arms keymap fence f2:
+        //    an older fence f1 completing MUST NOT release Backspace prematurely;
+        //    only completing f2 releases Backspace!
+        let f1 = q.next_fence();
+        let f2 = q.next_fence();
+        q.arm_keymap_fence(10, f2);
+        q.push(PendingSinkOp::Backspace {
+            node: 10,
+            window: nsh_core::ROOT_ID,
+        });
+        q.push(PendingSinkOp::AppendAfterRefill {
+            node: 10,
+            text: "a".into(),
+            min_fence: f2,
+        });
+        q.push(PendingSinkOp::Composition {
+            node: 10,
+            composing: true,
+            text: "y".into(),
+            start: 1,
+            end: 2,
+        });
+        q.push(PendingSinkOp::Composition {
+            node: 10,
+            composing: false,
+            text: String::new(),
+            start: 1,
+            end: 1,
+        });
+        q.push(PendingSinkOp::Change {
+            node: 10,
+            text: "ab".into(),
+        });
+        q.push(PendingSinkOp::Submit {
+            node: 10,
+            newline: false,
+        });
+        q.push(PendingSinkOp::Blur { node: 10 });
+        q.push(PendingSinkOp::Focus { node: 10 });
+        assert!(q.pop_ready().is_none());
+
+        // Older pre-composition fence f1 does not clear awaiting_keymap_fence(f2).
+        q.on_fence_completed(f1);
+        assert!(q.is_awaiting_keymap(10));
+        assert!(q.pop_ready().is_none());
+
+        // 2. Completing composition-ending fence f2 releases Backspace first; draining Backspace
+        //    bumps AppendAfterRefill fence to f3, keeping AppendAfterRefill and all trailing ops blocked!
+        q.on_fence_completed(f2);
+        assert!(!q.is_awaiting_keymap(10));
+        assert_eq!(
+            q.pop_ready(),
+            Some(PendingSinkOp::Backspace {
+                node: 10,
+                window: nsh_core::ROOT_ID
+            })
+        );
+        assert!(q.has_append_for_node(10));
+        let f3 = q.next_fence();
+        assert!(q.bump_append_fence_for_node(10, f3));
+        assert!(q.pop_ready().is_none());
+
+        // Completing f3 unblocks all remaining ops in strict FIFO order.
+        q.on_fence_completed(f3);
+        assert_eq!(
+            q.pop_ready(),
+            Some(PendingSinkOp::AppendAfterRefill {
+                node: 10,
+                text: "a".into(),
+                min_fence: f3,
+            })
+        );
+        assert_eq!(
+            q.pop_ready(),
+            Some(PendingSinkOp::Composition {
+                node: 10,
+                composing: true,
+                text: "y".into(),
+                start: 1,
+                end: 2,
+            })
+        );
+        assert_eq!(
+            q.pop_ready(),
+            Some(PendingSinkOp::Composition {
+                node: 10,
+                composing: false,
+                text: String::new(),
+                start: 1,
+                end: 1,
+            })
+        );
+        assert_eq!(
+            q.pop_ready(),
+            Some(PendingSinkOp::Change {
+                node: 10,
+                text: "ab".into(),
+            })
+        );
+        assert_eq!(
+            q.pop_ready(),
+            Some(PendingSinkOp::Submit {
+                node: 10,
+                newline: false,
+            })
+        );
+        assert_eq!(q.pop_ready(), Some(PendingSinkOp::Blur { node: 10 }));
+        assert_eq!(q.pop_ready(), Some(PendingSinkOp::Focus { node: 10 }));
+        assert_eq!(q.pop_ready(), None);
+
+        // 3. DeleteToDocStart, Undo, Paste, and ClipboardPaste stay strictly ordered behind keymap fence.
+        let f4 = q.next_fence();
+        q.arm_keymap_fence(20, f4);
+        q.push(PendingSinkOp::DeleteToDocStart {
+            node: 20,
+            window: nsh_core::ROOT_ID,
+        });
+        q.push(PendingSinkOp::Paste {
+            node: 20,
+            event: Box::new(nsh_core::PasteEvent::new("Z")),
+        });
+        q.push(PendingSinkOp::ClipboardPaste { node: 20 });
+        q.push(PendingSinkOp::Undo {
+            node: 20,
+            window: nsh_core::ROOT_ID,
+        });
+        assert!(q.pop_ready().is_none());
+        q.on_fence_completed(f4);
+        assert_eq!(
+            q.pop_ready(),
+            Some(PendingSinkOp::DeleteToDocStart {
+                node: 20,
+                window: nsh_core::ROOT_ID,
+            })
+        );
+        assert_eq!(
+            q.pop_ready(),
+            Some(PendingSinkOp::Paste {
+                node: 20,
+                event: Box::new(nsh_core::PasteEvent::new("Z")),
+            })
+        );
+        assert_eq!(
+            q.pop_ready(),
+            Some(PendingSinkOp::ClipboardPaste { node: 20 })
+        );
+        assert_eq!(
+            q.pop_ready(),
+            Some(PendingSinkOp::Undo {
+                node: 20,
+                window: nsh_core::ROOT_ID,
+            })
+        );
+    }
+
+    #[test]
+    fn per_node_keymap_fences_hardware_keystrokes_clipboard_fences_and_superseded_updates() {
+        use nsh_core::keymap::{Key, KeyFocus, Keystroke, Modifiers};
+
+        // 1. Per-node awaiting_keymap_fences isolation (Round-13 Finding #4):
+        //    arming node B with fence f3 must NOT overwrite node A's fence f2.
+        let mut q = PendingSinkQueue::default();
+        let f1 = q.next_fence();
+        let f2 = q.next_fence();
+        let f3 = q.next_fence();
+        q.arm_keymap_fence(10, f2);
+        q.arm_keymap_fence(20, f3);
+        q.push(PendingSinkOp::Backspace {
+            node: 10,
+            window: nsh_core::ROOT_ID,
+        });
+        q.push(PendingSinkOp::Backspace {
+            node: 20,
+            window: nsh_core::ROOT_ID,
+        });
+        q.on_fence_completed(f1);
+        assert!(q.pop_ready().is_none());
+        q.on_fence_completed(f2);
+        assert_eq!(
+            q.pop_ready(),
+            Some(PendingSinkOp::Backspace {
+                node: 10,
+                window: nsh_core::ROOT_ID,
+            })
+        );
+        assert!(
+            q.pop_ready().is_none(),
+            "node 20 must stay blocked until f3"
+        );
+        q.on_fence_completed(f3);
+        assert_eq!(
+            q.pop_ready(),
+            Some(PendingSinkOp::Backspace {
+                node: 20,
+                window: nsh_core::ROOT_ID,
+            })
+        );
+
+        // 2. Hardware Keystroke queued behind AppendAfterRefill (Round-13 Finding #5):
+        let bs = Keystroke {
+            key: Key::Backspace,
+            modifiers: Modifiers::default(),
+        };
+        let mut kf = KeyFocus::default();
+        kf.editing = true;
+        let f4 = q.next_fence();
+        q.push(PendingSinkOp::AppendAfterRefill {
+            node: 30,
+            text: "x".into(),
+            min_fence: f4,
+        });
+        q.push(PendingSinkOp::Keystroke {
+            node: 30,
+            window: nsh_core::ROOT_ID,
+            stroke: Some(bs),
+            modifiers: Modifiers::default(),
+            unicode: 0,
+            caps_lock: None,
+            key_text: String::new(),
+            key_focus: kf,
+            repeat: false,
+        });
+        assert!(q.pop_ready().is_none());
+        q.on_fence_completed(f4);
+        assert_eq!(
+            q.pop_ready(),
+            Some(PendingSinkOp::AppendAfterRefill {
+                node: 30,
+                text: "x".into(),
+                min_fence: f4,
+            })
+        );
+        assert_eq!(
+            q.pop_ready(),
+            Some(PendingSinkOp::Keystroke {
+                node: 30,
+                window: nsh_core::ROOT_ID,
+                stroke: Some(bs),
+                modifiers: Modifiers::default(),
+                unicode: 0,
+                caps_lock: None,
+                key_text: String::new(),
+                key_focus: kf,
+                repeat: false,
+            })
+        );
+
+        // 3. Tokenized ClipboardPaste fence gates trailing Change("y") and prevents a stale
+        //    paste_id A from releasing newer paste_id B (Round-13 #7 & Round-14 #7/#9):
+        q.push(PendingSinkOp::Backspace {
+            node: 40,
+            window: nsh_core::ROOT_ID,
+        });
+        q.push(PendingSinkOp::ClipboardPaste { node: 40 });
+        q.push(PendingSinkOp::Change {
+            node: 40,
+            text: "y".into(),
+        });
+        assert_eq!(
+            q.pop_ready(),
+            Some(PendingSinkOp::Backspace {
+                node: 40,
+                window: nsh_core::ROOT_ID,
+            })
+        );
+        assert_eq!(
+            q.pop_ready(),
+            Some(PendingSinkOp::ClipboardPaste { node: 40 })
+        );
+        let pid_a = q.arm_clipboard_paste(40);
+        let pid_b = q.arm_clipboard_paste(40);
+        assert_ne!(pid_a, pid_b);
+        assert!(q.has_pending(40));
+        assert!(
+            q.pop_ready().is_none(),
+            "Change('y') must stay blocked while ClipboardPaste is in flight"
+        );
+        assert!(!q.take_clipboard_paste(40, 0));
+        assert!(q.take_clipboard_paste(40, pid_a));
+        assert!(
+            q.is_awaiting_clipboard_paste(40),
+            "stale paste_id A must NOT release newer paste_id B"
+        );
+        assert!(q.pop_ready().is_none());
+        assert!(q.take_clipboard_paste(40, pid_b));
+        assert!(!q.take_clipboard_paste(40, pid_b));
+        assert_eq!(
+            q.pop_ready(),
+            Some(PendingSinkOp::Change {
+                node: 40,
+                text: "y".into(),
+            })
+        );
+
+        // 4. AwaitArkTsPaste barrier serializes hardware Keystroke & AppendAfterRefill behind
+        //    in-flight ArkTS async paste (Round-14 #5 & #6), and cancels cleanly on failure:
+        q.push(PendingSinkOp::AwaitArkTsPaste { node: 45, token: 1 });
+        q.push(PendingSinkOp::Keystroke {
+            node: 45,
+            window: nsh_core::ROOT_ID,
+            stroke: Some(bs),
+            modifiers: Modifiers::default(),
+            unicode: 0,
+            caps_lock: None,
+            key_text: String::new(),
+            key_focus: kf,
+            repeat: false,
+        });
+        assert!(q.has_pending(45));
+        assert!(q.pop_ready().is_none());
+        assert!(q.resolve_arkts_paste(
+            45,
+            1,
+            PendingSinkOp::Paste {
+                node: 45,
+                event: Box::new(nsh_core::PasteEvent::new("Z")),
+            }
+        ));
+        assert_eq!(
+            q.pop_ready(),
+            Some(PendingSinkOp::Paste {
+                node: 45,
+                event: Box::new(nsh_core::PasteEvent::new("Z")),
+            })
+        );
+        assert_eq!(
+            q.pop_ready(),
+            Some(PendingSinkOp::Keystroke {
+                node: 45,
+                window: nsh_core::ROOT_ID,
+                stroke: Some(bs),
+                modifiers: Modifiers::default(),
+                unicode: 0,
+                caps_lock: None,
+                key_text: String::new(),
+                key_focus: kf,
+                repeat: false,
+            })
+        );
+        q.push(PendingSinkOp::AwaitArkTsPaste { node: 45, token: 2 });
+        assert!(q.cancel_arkts_paste(45, 2));
+        assert!(!q.has_pending(45));
+
+        // 5. Superseded intermediate Change("x") detection before Change("") + DeleteToDocStart (Round-13 Finding #3):
+        q.push(PendingSinkOp::Change {
+            node: 50,
+            text: "x".into(),
+        });
+        q.push(PendingSinkOp::Change {
+            node: 50,
+            text: String::new(),
+        });
+        q.push(PendingSinkOp::DeleteToDocStart {
+            node: 50,
+            window: nsh_core::ROOT_ID,
+        });
+        let first = q.pop_ready();
+        assert!(matches!(
+            first,
+            Some(PendingSinkOp::Change { node: 50, .. })
+        ));
+        assert!(q.has_later_text_mutation_for_node(50, true));
+        let second = q.pop_ready();
+        assert!(matches!(
+            second,
+            Some(PendingSinkOp::Change { node: 50, .. })
+        ));
+        // Only DeleteToDocStart remains: empty Change("") may sync count to ArkTS while preserving undo snapshot.
+        assert!(!q.has_later_text_mutation_for_node(50, false));
+        assert!(q.has_later_text_mutation_for_node(50, true));
+        assert!(matches!(
+            q.pop_ready(),
+            Some(PendingSinkOp::DeleteToDocStart { node: 50, .. })
+        ));
+
+        // 6. Round-14 Finding #8: persistent active_refill_prefix survives InputPasteCancelled
+        //    across drain calls so trailing Change("👍y") prepends "👍" -> "👍👍y"!
+        let state = std::cell::RefCell::new(State::default());
+        let refilled = std::cell::RefCell::new(Some("👍".to_owned()));
+        let mut emitted: Vec<String> = Vec::new();
+        let f5 = q.next_fence();
+        q.push(PendingSinkOp::AppendAfterRefill {
+            node: 60,
+            text: "👍".into(),
+            min_fence: f5,
+        });
+        q.push(PendingSinkOp::ClipboardPaste { node: 60 });
+        q.push(PendingSinkOp::Change {
+            node: 60,
+            text: "👍y".into(),
+        });
+        q.on_fence_completed(f5);
+        // Drain pass 1: AppendAfterRefill sees ClipboardPaste behind it (sync_ui = false),
+        // persists active_refill_prefix = Some("👍"), then ClipboardPaste arms paste_id and pauses.
+        assert!(matches!(
+            q.pop_ready(),
+            Some(PendingSinkOp::AppendAfterRefill { node: 60, .. })
+        ));
+        let sync_ui = !q.has_later_text_mutation_for_node(60, true);
+        assert!(!sync_ui);
+        let prefix = commit_append_after_refill(&state, &refilled, "👍", |next, _| {
+            emitted.push(next);
+        });
+        let mut active_prefix = (!prefix.is_empty() && !sync_ui).then_some(prefix);
+        assert_eq!(active_prefix.as_deref(), Some("👍"));
+        assert_eq!(
+            q.pop_ready(),
+            Some(PendingSinkOp::ClipboardPaste { node: 60 })
+        );
+        let pid = q.arm_clipboard_paste(60);
+        assert!(q.pop_ready().is_none());
+        // Paste cancelled -> active_prefix MUST remain Some("👍") for Drain pass 2!
+        assert!(q.take_clipboard_paste(60, pid));
+        if let Some(PendingSinkOp::Change { node: 60, text }) = q.pop_ready() {
+            let adjusted = match active_prefix.take() {
+                Some(p) => format!("{p}{text}"),
+                None => text,
+            };
+            commit_deferred_sink_change(&state, adjusted, |next, _| {
+                emitted.push(next);
+            });
+        }
+        assert_eq!(active_prefix, None);
+        assert_eq!(emitted, vec!["👍👍".to_owned(), "👍👍y".to_owned()]);
+
+        // 7. Strict surface-wide chronological FIFO (Round-15 Fix #5) & queued effective_composing (#6):
+        let f6 = q.next_fence();
+        q.arm_keymap_fence(70, f6);
+        q.push(PendingSinkOp::Backspace {
+            node: 70,
+            window: nsh_core::ROOT_ID,
+        });
+        q.push(PendingSinkOp::Focus { node: 80 });
+        q.push(PendingSinkOp::Composition {
+            node: 80,
+            composing: true,
+            text: "ni".into(),
+            start: 0,
+            end: 2,
+        });
+        assert!(q.has_any_pending());
+        assert!(q.effective_composing(80, false));
+        assert!(!q.effective_composing(70, false));
+        // Focus(80) must NOT jump ahead of blocked Backspace(70)!
+        assert!(q.pop_ready().is_none());
+        // Retiring node 70 clears node 70 and unblocks Focus(80) -> Composition(80) in exact order.
+        q.clear_node(70);
+        assert!(q.has_any_pending());
+        assert_eq!(q.pop_ready(), Some(PendingSinkOp::Focus { node: 80 }));
+        assert!(matches!(
+            q.pop_ready(),
+            Some(PendingSinkOp::Composition {
+                node: 80,
+                composing: true,
+                ..
+            })
+        ));
+        assert!(!q.has_any_pending());
+
+        // Focus/Blur on another node also wait for an in-flight clipboard paste on node 70.
+        let pid70 = q.arm_clipboard_paste(70);
+        q.push(PendingSinkOp::Focus { node: 80 });
+        assert!(q.has_any_pending());
+        assert!(q.pop_ready().is_none());
+        assert!(q.take_clipboard_paste(70, pid70));
+        assert_eq!(q.pop_ready(), Some(PendingSinkOp::Focus { node: 80 }));
+        assert!(!q.has_any_pending());
+    }
+
+    #[test]
+    fn desktop_focus_transfer_skips_premature_composition_end_for_hidden_sink() {
+        // Composing hidden sink receiving focus(false): let ArkTS reconcile before blur.
+        assert_eq!(
+            focus_transfer_composition_ends(Some(10), Some(10), true),
+            (false, false)
+        );
+        // Non-sink composing <Input>: end composition immediately.
+        assert_eq!(
+            focus_transfer_composition_ends(Some(10), Some(10), false),
+            (true, false)
+        );
+        // Orphaned composing node different from prev_input: still end composition immediately.
+        assert_eq!(
+            focus_transfer_composition_ends(Some(20), Some(10), true),
+            (true, false)
+        );
+        // Non-sink focused <Input> without native_composing recorded: still check end_composition.
+        assert_eq!(
+            focus_transfer_composition_ends(Some(10), None, false),
+            (false, true)
+        );
+        // Focused hidden sink without native_composing recorded: skip premature end_composition.
+        assert_eq!(
+            focus_transfer_composition_ends(Some(10), None, true),
+            (false, false)
+        );
     }
 }

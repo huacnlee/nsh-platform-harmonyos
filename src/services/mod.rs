@@ -3,6 +3,7 @@ pub(crate) mod audio;
 #[cfg_attr(not(feature = "clipboard"), path = "clipboard_stub.rs")]
 pub(crate) mod clipboard;
 pub(crate) mod desktop;
+pub(crate) mod dialog_policy;
 pub(crate) mod dialogs;
 pub(crate) mod executor;
 pub(crate) mod net;

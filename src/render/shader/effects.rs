@@ -1154,7 +1154,7 @@ impl Effects {
         }
     }
 
-    pub(super) fn transition(&self, id: NodeId, duration: Duration) {
+    pub(super) fn transition(&self, id: NodeId, duration: Duration, reverse: bool) {
         let views = self.views.borrow();
         let Some(state) = views.get(&id) else {
             return;
@@ -1168,9 +1168,22 @@ impl Effects {
         {
             #[cfg(feature = "dev")]
             if !duration.is_zero() {
-                state.transition_until.set(Some(Instant::now() + duration));
+                if reverse {
+                    let now = Instant::now();
+                    let remaining = state
+                        .transition_until
+                        .get()
+                        .map(|until| until.saturating_duration_since(now))
+                        .unwrap_or(Duration::ZERO);
+                    let next = duration.saturating_sub(remaining);
+                    state
+                        .transition_until
+                        .set((!next.is_zero()).then_some(now + next));
+                } else {
+                    state.transition_until.set(Some(Instant::now() + duration));
+                }
             }
-            composite.shader_transition(id, duration);
+            composite.shader_transition(id, duration, reverse);
             for modal in self.modals.borrow().iter().filter_map(Weak::upgrade) {
                 if modal
                     .modal_screen_layers
@@ -1180,7 +1193,7 @@ impl Effects {
                     && let Some(wrapper) = modal.wrapper.borrow().as_ref()
                     && let Some(output) = wrapper.composite.borrow().as_ref()
                 {
-                    output.shader_transition(id, duration);
+                    output.shader_transition(id, duration, reverse);
                 }
             }
             drop(views);

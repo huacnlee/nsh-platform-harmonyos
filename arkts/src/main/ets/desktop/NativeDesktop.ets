@@ -61,6 +61,7 @@ interface WireCommand extends TrayCommand {
   transparent?: boolean;
   backdrop?: string;
   shadow?: boolean;
+  capture?: boolean;
   action?: string;
   mode?: string;
   x?: number;
@@ -2542,6 +2543,14 @@ class SubWindowHost {
         } catch {}
       }
     }
+
+    if (cmd.capture !== undefined) {
+      try {
+        await sub.setWindowPrivacyMode(!cmd.capture);
+      } catch (error) {
+        console.warn(`[NSH] subwindow setWindowPrivacyMode(${!cmd.capture}) failed: ${String(error)}`);
+      }
+    }
   }
 
   private refreshWindowProps(): void {
@@ -4120,6 +4129,16 @@ export class NativeDesktop {
     if (cmd.shadow !== undefined) {
       try {
         this.mainWindow.setWindowShadowEnabled(cmd.shadow).catch((): void => {});
+      } catch {}
+    }
+
+    if (cmd.capture !== undefined) {
+      try {
+        this.mainWindow
+          .setWindowPrivacyMode(!cmd.capture)
+          .catch((error: Object): void => {
+            console.warn(`[NSH] mainWindow setWindowPrivacyMode(${!cmd.capture}) failed: ${String(error)}`);
+          });
       } catch {}
     }
   }

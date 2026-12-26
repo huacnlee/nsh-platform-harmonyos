@@ -143,6 +143,30 @@ impl BatchMotion {
     }
 }
 
+/// A shared frame clips its children even when it does not scale them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FrameContent {
+    pub(crate) scale: Option<(f32, nsh_core::Point<Points>)>,
+}
+
+impl FrameContent {
+    /// ArkUI applies a transform around the child's own origin. Compensate
+    /// for that origin so the whole group scales around the parent's corner.
+    pub(crate) fn child_matrix(
+        scale: f32,
+        offset: nsh_core::Point<Points>,
+        frame: Rect,
+        origin: [f32; 3],
+    ) -> nsh_core::Matrix {
+        use nsh_core::{Matrix, TransformKind as K};
+        let dx = offset.x.0 + (frame.x + origin[0]) * (scale - 1.0);
+        let dy = offset.y.0 + (frame.y + origin[1]) * (scale - 1.0);
+        Matrix::of(K::Scale, scale as f64)
+            .mul(&Matrix::of(K::TranslateX, dx as f64))
+            .mul(&Matrix::of(K::TranslateY, dy as f64))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Live {
     inner: transition::Live,
@@ -216,6 +240,20 @@ impl Live {
 
     pub(crate) fn frame_target(&self) -> Option<Rect> {
         self.inner.frame_target().map(Rect::from)
+    }
+
+    pub(crate) fn follow_content(
+        &mut self,
+        resize: nsh_core::SharedResize,
+        size: nsh_core::Size<Points>,
+    ) {
+        self.inner.follow_content(resize, size);
+    }
+
+    pub(crate) fn frame_content(&self, frame: Rect) -> Option<FrameContent> {
+        self.inner.clips_content().then(|| FrameContent {
+            scale: self.inner.content_scale(Bounds::from(frame).size),
+        })
     }
 
     pub(crate) fn target_style(&self) -> Option<&ViewStyle> {
@@ -686,6 +724,28 @@ mod tests {
         assert_eq!(frame, start);
         assert_eq!(animated_moves, 1);
         assert_eq!(live.frame_target(), Some(target));
+    }
+
+    #[test]
+    fn shared_content_follows_the_moving_frame_and_resets() {
+        let start = Rect::from(bounds(0.0, 0.0, 100.0, 80.0));
+        let end = Rect::from(bounds(0.0, 0.0, 200.0, 200.0));
+        let animation = LayoutAnimation {
+            update: Some(LayoutTransition::new(nsh_core::LayoutCurve::Linear, 100.0)),
+            ..Default::default()
+        };
+        let mut live = Live::default();
+        assert!(live.frame(start, end, Some(&animation)));
+        live.follow_content(nsh_core::SharedResize::Scale, Bounds::from(end).size);
+        let (scale, at) = live.frame_content(start).unwrap().scale.unwrap();
+        assert_eq!((scale, at.x.0, at.y.0), (0.5, 0.0, -10.0));
+        let child = Rect::from(bounds(10.0, 20.0, 40.0, 20.0));
+        let m = FrameContent::child_matrix(scale, at, child, [20.0, 10.0, 0.0]);
+        assert_eq!((m.0[0], m.0[5], m.0[12], m.0[13]), (0.5, 0.5, -15.0, -25.0));
+        live.follow_content(nsh_core::SharedResize::Clip, Bounds::from(end).size);
+        assert_eq!(live.frame_content(start).unwrap().scale, None);
+        assert!(!live.frame(start, end, None));
+        assert!(live.frame_content(end).is_none());
     }
 
     #[test]

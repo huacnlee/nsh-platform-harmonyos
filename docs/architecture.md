@@ -125,15 +125,19 @@ Features:
   thread.
 - **Controls and media** (`src/input/`, `src/scroll/`, `src/media/`, `src/interop/`): `Input` uses the system
   `TextInput` / `TextArea` BuilderNode; `Scroll` and `List` use native ArkUI `Scroll` (with on-demand `Refresh`);
-  `WebView` uses `ArkWeb`; `Video` uses a C `XComponent` surface and an `AVPlayer` worker.
-- **Alerts and action sheets** (`src/services/dialogs.rs`): Rust calls the bound window's
-  `UIContext.showAlertDialog` / `showActionSheet` through N-API. ArkUI owns the entire layout, typography, colors,
-  accessibility and animations; NSH does not build nodes or apply theme overrides. Actions keep their original
-  indices; the first cancel action of a sheet becomes its system footer. ArkUI has no destructive button role,
-  so destructive actions use the standard system appearance too. The queue advances after `onDidDisappear`.
-  These system APIs expose no programmatic close operation: a displayed dialog belongs to its window and can
-  outlive a surface reload/disposal until the user dismisses it or the window closes. Surface retirement
-  invalidates its callbacks and queued requests; an orphaned dialog always permits system-back dismissal.
+  `WebView` uses `ArkWeb`; `Video` uses a C `XComponent` surface and an `AVPlayer` worker. Focused non-native custom
+  views that listen with `onTextInput` attach an OpenHarmony InputMethodFramework (`@ohos.inputMethod`, `NativeIme.ets`)
+  session on focus so IME-composed text (`onCompositionChange` / `onTextInput`) and soft-keyboard editing keys work
+  alongside direct hardware keystrokes, yielding IMF ownership automatically when focus moves to a native `Input`.
+- **Alerts and action sheets** (`src/services/dialogs.rs`, `src/services/dialog_policy.rs`, `arkts/.../NativeAlerts.ets`):
+  Rust presents alerts through `UIContext.getPromptAction().openCustomDialog` (`AlertDialogV2` / `CustomContentDialogV2`,
+  with a scrollable fallback above 4 buttons) and action sheets through `UIContext.openBindSheet` (`showClose: false`,
+  scrollable action list, separated cancel card). Default-themed apps keep native ArkUI styling; custom `Command::Tokens`
+  themes map surface, text, primary (with WCAG 3:1 contrast guard) and destructive accents. Input alerts (`input`) focus
+  and apply `selectAll` / caret placement, enforce `required`, and submit the last `"default"` action on Return; alerts
+  without an input place initial focus on the last `"default"` (else `"cancel"`, never `"destructive"`) button. The
+  queue advances after `onDidDisappear`, and native dialogs support programmatic closing (`closeCustomDialog` /
+  `closeBindSheet`) as well as surface retirement cleanup.
   Device tests resolve system buttons from `uitest dumpLayout`, then inject real input in screen pixels.
 - **Navigation** (`src/navigation/`): on phones and tablets (`Os::Android`), HarmonyOS is a native-header platform, as iOS and Android: each `Screen` draws its own
   bar (back button, title) and places only the `headerLeft` / `headerTitle` / `headerRight` items in it; a screen's
@@ -148,3 +152,9 @@ Features:
   accessibility; no additional navigation state or retained page picture is needed.
 - **Hit areas**: `hitSlop` and overflowing children widen `NODE_RESPONSE_REGION`, whose width and height are
   percentages of the node's size (`100` is the node itself), not ratios.
+
+## Platform limitations
+
+- **Hardware surfaces inside texture exports**: Embedded separate hardware surfaces (`Video` / `ArkWeb`
+  `XComponent`s) inside GPU texture exports or `Scene` captures depend on system surface composition support and
+  must be checked on the target OS.

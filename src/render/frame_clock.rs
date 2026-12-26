@@ -1,6 +1,8 @@
 //! Maps native VSync timestamps into the animator's elapsed-time domain. The
 //! first frame anchors the domains; callback delivery latency cannot stretch
 //! subsequent animation frames. Input between frames uses the elapsed clock.
+use std::time::Duration;
+
 #[derive(Default)]
 pub(crate) struct FrameClock {
     anchor: Option<(u64, f64)>,
@@ -48,6 +50,92 @@ impl GraphClock {
     }
     pub(crate) fn release(&mut self) {
         self.holds = self.holds.saturating_sub(1);
+    }
+}
+
+/// Drift-free frame-rate limiter for time-driven shaders (`ShaderLayer::frame_rate`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ShaderCadence {
+    next: f64,
+}
+
+impl ShaderCadence {
+    pub(crate) fn due(&self, elapsed: Duration) -> bool {
+        // Display timestamps round fractional periods to whole nanoseconds.
+        elapsed.as_secs_f64() + 1e-9 >= self.next
+    }
+
+    pub(crate) fn submitted(&mut self, elapsed: Duration, hz: f32, changed: bool) {
+        if !hz.is_finite() || hz <= 0.0 {
+            return;
+        }
+        // Advance from the deadline so 60 Hz on a 144 Hz display alternates
+        // two and three ticks. Rebase after a change or a missed interval so
+        // stalled frames never trigger a catch-up burst.
+        let time = elapsed.as_secs_f64();
+        let step = f64::from(hz).recip();
+        if changed || time >= self.next + step {
+            self.next = time;
+        }
+        self.next += step;
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.next = 0.0;
+    }
+}
+
+/// A shader run anchors on its first display frame. Reversing keeps its
+/// current position and traverses only the remaining fraction of the run.
+#[derive(Clone, Copy)]
+pub(crate) struct ShaderRun {
+    start: Option<Duration>,
+    duration: Duration,
+    position: f32,
+    pub(crate) backwards: bool,
+}
+
+impl ShaderRun {
+    pub(crate) fn new(duration: Duration, backwards: bool) -> Self {
+        Self {
+            start: None,
+            duration,
+            position: if backwards { 1.0 } else { 0.0 },
+            backwards,
+        }
+    }
+
+    pub(crate) fn anchor(&mut self, now: Duration) {
+        self.start.get_or_insert(now);
+    }
+
+    pub(crate) fn reverse(&mut self, now: Duration, duration: Duration) {
+        self.position = self.progress(now);
+        self.start = Some(now);
+        self.duration = duration;
+        self.backwards = !self.backwards;
+    }
+
+    pub(crate) fn progress(self, now: Duration) -> f32 {
+        let delta = if self.duration.is_zero() {
+            1.0
+        } else {
+            now.saturating_sub(self.start.unwrap_or(now)).as_secs_f32()
+                / self.duration.as_secs_f32()
+        };
+        if self.backwards {
+            (self.position - delta).max(0.0)
+        } else {
+            (self.position + delta).min(1.0)
+        }
+    }
+
+    pub(crate) fn finished(self, progress: f32) -> bool {
+        if self.backwards {
+            progress <= 0.0
+        } else {
+            progress >= 1.0
+        }
     }
 }
 
@@ -113,6 +201,44 @@ impl<T> Active<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shader_cadence_paces_without_drift_or_catchup_burst() {
+        let mut cadence = ShaderCadence::default();
+        let ms = Duration::from_millis;
+        // First frame at t=0 is immediately due.
+        assert!(cadence.due(ms(0)));
+        cadence.submitted(ms(0), 10.0, true);
+        // 10 Hz => 100 ms interval.
+        assert!(!cadence.due(ms(50)));
+        assert!(!cadence.due(ms(99)));
+        assert!(cadence.due(ms(100)));
+        cadence.submitted(ms(100), 10.0, false);
+        assert!(!cadence.due(ms(199)));
+        assert!(cadence.due(ms(200)));
+        // After a long stall (1000 ms), rebase instead of bursting catch-up frames.
+        cadence.submitted(ms(1000), 10.0, false);
+        assert!(!cadence.due(ms(1050)));
+        assert!(cadence.due(ms(1100)));
+        // Reset makes the next frame immediately due.
+        cadence.reset();
+        assert!(cadence.due(ms(0)));
+    }
+    #[test]
+    fn shader_reverses_at_the_displayed_fraction_without_restarting() {
+        let ms = Duration::from_millis;
+        let mut run = ShaderRun::new(ms(200), false);
+        assert_eq!(run.progress(ms(500)), 0.0);
+        run.anchor(ms(500));
+        run.reverse(ms(550), ms(200));
+        assert_eq!(run.progress(ms(550)), 0.25);
+        assert_eq!(run.progress(ms(575)), 0.125);
+        assert!(run.finished(run.progress(ms(600))));
+        run.reverse(ms(575), ms(200));
+        assert_eq!(run.progress(ms(600)), 0.25);
+        assert!(run.finished(run.progress(ms(750))));
+        assert_eq!(ShaderRun::new(ms(0), true).progress(ms(0)), 0.0);
+    }
     #[test]
     fn a_root_handoff_resumes_from_the_last_visible_animation_frame() {
         let mut clock = GraphClock::default();

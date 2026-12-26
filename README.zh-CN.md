@@ -21,8 +21,8 @@ NSH 的 Gallery 运行在 OpenHarmony 7.0（API 26）模拟器上。
 
 ## 使用
 
-这个平台是一个提供 `harmonyos` target 的 [nshm](https://nsh.dev/docs/nshm#platform-nshm)。它跟随 NSH 的正式发布版本（`0.10`），
-使用对应的[正式版](https://nsh.dev/docs/installation) `nsh`（`0.10`）即可。在应用目录里执行：
+这个平台是一个提供 `harmonyos` target 的 [nshm](https://nsh.dev/docs/nshm#platform-nshm)。它跟随 NSH 的正式发布版本（`0.11`），
+使用对应的[正式版](https://nsh.dev/docs/installation) `nsh`（`0.11`）即可。在应用目录里执行：
 
 ```sh
 nsh add nsh-platform-harmonyos
@@ -73,7 +73,9 @@ nsh test examples/testing --target harmonyos --device <ID> --junit .nsh/results.
 ```
 
 直接复用导入 `nsh/test` 的 `*.test.tsx` / `*.test.ts` 用例。可以指定文件或目录，
-`--filter NAME` 按名称筛选，`--trace` 输出挂载批次，`--uinput-display auto|always|never`
+`--filter NAME` 可重复传入，用例名称包含任意一个筛选词就会运行。`--retry N` 最多重试失败用例 N 次，
+`--bail [N]` 在所有文件中累计失败 N 次后停止，省略 N 时首次失败就停止。
+`--trace` 输出挂载批次，`--uinput-display auto|always|never`
 （或环境变量 `NSH_HARMONYOS_UINPUT_DISPLAY`）控制是否向 `uinput` 传递 `-D <displayId>`
 （默认 `auto`：单屏省略 `-D`，多屏自动探测设备能力）。指定应用入口时，从标准输入读取步骤，
 可直接使用 `app` 和 `expect`。
@@ -171,11 +173,15 @@ CLI 写出的是标准的 Stage 模型应用：`EntryAbility` 加载 `pages/Inde
 - 后端支持视图和装饰、文字、图片、canvas、shader 视图、滚动视图和带下拉刷新的列表、文本输入、手势和 responder
   系统、原生动画图、带鸿蒙标题栏的导航栈、模态和 sheet、弹出层、视频、网页、无障碍、签名包，以及 `nsh dev`（特性 `dev`），并在 `2in1`/PC
   桌面设备上支持多窗口、应用菜单和状态栏托盘。
-- NSH `0.10.0` 已在 HarmonyOS API 26 的 `2in1` 真机和手机模拟器上回归。
+- NSH `0.11.0` 已在 HarmonyOS API 26 上通过 `examples/testing` 的全部 21 项回归测试（`2in1` 真机及 Phone 兼容模式验证）。
+
+### 平台限制
+
+- **纹理导出中的独立硬件 Surface**：GPU 纹理导出或 `Scene` 合成中嵌套独立硬件 Surface（`Video` / `ArkWeb` 的 `XComponent`）的表现取决于系统层 Surface 合成支持。
 
 ## 跟进 NSH
 
-这个平台针对 crates.io 上发布的 NSH `0.10` 系列 crate 构建（如需测试本地 NSH 仓库，可以在 `Cargo.toml` 里临时添加
+这个平台针对 crates.io 上发布的 NSH `0.11` 系列 crate 构建（如需测试本地 NSH 仓库，可以在 `Cargo.toml` 里临时添加
 `[patch.crates-io]` 指向本地路径）。mount item、文本引擎和事件都是 NSH 的协议，会随版本增长；新版 NSH 可能加入这个后端还没处理的
 mount item，在处理之前会被跳过（`render/mount.rs`）。
 

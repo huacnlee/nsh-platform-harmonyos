@@ -96,22 +96,21 @@ fn render(frame: u64) -> Vec<u8> {
     let w = WIDTH as usize;
     let h = HEIGHT as usize;
     let marker = (frame as usize * 8) % w;
-    let mut pixels = vec![0u8; w * h * 4];
+    // Rows repeat within each band. Compute the two scanlines once per frame.
+    let mut bars = Vec::with_capacity(w * 4);
+    let mut ramp = Vec::with_capacity(w * 4);
+    for x in 0..w {
+        let (r, g, b) = if x.abs_diff(marker) < 6 {
+            (255, 255, 255)
+        } else {
+            BARS[x * BARS.len() / w]
+        };
+        bars.extend_from_slice(&[r, g, b, 255]);
+        ramp.extend_from_slice(&[220, 40, 40, (x * 255 / w) as u8]);
+    }
+    let mut pixels = Vec::with_capacity(w * h * 4);
     for y in 0..h {
-        for x in 0..w {
-            let i = (y * w + x) * 4;
-            let (r, g, b, a) = if y < h * 2 / 3 {
-                let (r, g, b) = BARS[x * BARS.len() / w];
-                if x.abs_diff(marker) < 6 {
-                    (255, 255, 255, 255)
-                } else {
-                    (r, g, b, 255)
-                }
-            } else {
-                (220, 40, 40, (x * 255 / w) as u8)
-            };
-            pixels[i..i + 4].copy_from_slice(&[r, g, b, a]);
-        }
+        pixels.extend_from_slice(if y < h * 2 / 3 { &bars } else { &ramp });
     }
     pixels
 }

@@ -639,6 +639,86 @@ pub(crate) fn outline(style: &ViewStyle, size: Size, spread: f32) -> Path {
     path
 }
 
+/// Paints `style`'s background color and `backgroundImage` gradients clipped to
+/// `mask`'s glyph alpha (`backgroundClip: "text"`), beneath the text itself.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_background_clip_text(
+    canvas: &Canvas,
+    style: &ViewStyle,
+    size: Size,
+    scale: f32,
+    tx: f32,
+    ty: f32,
+    raster_scale: f32,
+    mask: &mut crate::text::typography::GlyphMask,
+) {
+    if size.width <= 0.0 || size.height <= 0.0 {
+        return;
+    }
+    let images = style
+        .effects
+        .as_ref()
+        .map_or(&[][..], |effects| effects.background_images.as_slice());
+    let has_bg = !style.background_color.is_transparent();
+    if !has_bg && images.is_empty() {
+        return;
+    }
+    let (sx, sy) = pixel_scale(size, scale);
+    let box_rect = Rect::new(0.0, 0.0, size.width * sx, size.height * sy);
+    let border_rrect = border_drawing_round_rect(style, size, 0.0);
+    let vp_rect = Rect::new(0.0, 0.0, size.width, size.height);
+
+    canvas.save_layer(Some(&box_rect), None);
+    canvas.save();
+    canvas.scale(sx, sy);
+    if has_bg {
+        let mut brush = Brush::new();
+        brush.set_anti_alias(true);
+        brush.set_color(argb(style.background_color));
+        canvas.attach_brush(&brush);
+        if let Some(rrect) = &border_rrect {
+            canvas.draw_round_rect(rrect);
+        } else {
+            canvas.draw_rect(&vp_rect);
+        }
+        canvas.detach_brush();
+    }
+    for g in images.iter().rev() {
+        let brush = gradient(g, size);
+        canvas.attach_brush(&brush);
+        if let Some(rrect) = &border_rrect {
+            canvas.draw_round_rect(rrect);
+        } else {
+            canvas.draw_rect(&vp_rect);
+        }
+        canvas.detach_brush();
+    }
+    canvas.restore();
+
+    let mut dst_in = Brush::new();
+    dst_in.set_blend_mode(ohos_drawing_binding::BlendMode::DstIn);
+    canvas.save_layer(Some(&box_rect), Some(&dst_in));
+    let scale_mismatch = (scale - raster_scale).abs() > f32::EPSILON;
+    let needs_save = tx != 0.0 || ty != 0.0 || scale_mismatch;
+    if needs_save {
+        canvas.save();
+        if tx != 0.0 || ty != 0.0 {
+            canvas.translate(tx, ty);
+        }
+        if scale_mismatch {
+            canvas.scale(scale / raster_scale, scale / raster_scale);
+        }
+    }
+    if let Err(error) = mask.draw(canvas) {
+        log::warn!("OHOS text mask draw: {error}");
+    }
+    if needs_save {
+        canvas.restore();
+    }
+    canvas.restore();
+    canvas.restore();
+}
+
 /// Paints a plain `<View>` / `<Text>` box directly onto `Scene`'s bitmap canvas,
 /// avoiding offscreen `BuilderNode(RENDER_TYPE_TEXTURE)` + `SurfaceImage` swapchains.
 pub(crate) fn draw_direct_box(
