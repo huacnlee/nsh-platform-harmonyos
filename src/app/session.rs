@@ -916,6 +916,22 @@ impl Services {
         });
     }
 
+    pub(crate) fn notify_custom_ime_retry(&self) {
+        if self.check().is_err() {
+            return;
+        }
+        let target = self
+            .custom_ime
+            .lock()
+            .unwrap()
+            .owner_route()
+            .and_then(Weak::upgrade)
+            .filter(|route| route.live.load(Ordering::Acquire));
+        if let Some(route) = target {
+            route.send(Message::RetryCustomIme);
+        }
+    }
+
     pub(crate) fn clear_custom_ime_if_token_matches(
         &self,
         surface_id: usize,

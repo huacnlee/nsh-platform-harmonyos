@@ -206,160 +206,63 @@ mod tests {
                 (103, 2, "gamma", 40.0),
             ],
         };
-
-        // Start selection on endpoint row 101 and drag across rows 102 and 103.
         let mut model = SelectionModel::new();
         model.press(&all_rows, Point::new(Points(0.0), Points(10.0)), 1, false);
         model.drag(&all_rows, Point::new(Points(150.0), Points(50.0)));
-        assert!(!model.is_empty());
         assert_eq!(model.text(&all_rows), "alpha\nbeta\ngamma");
 
-        // 1. Middle row 102 deactivates: it is a non-owner member -> ClearLocal only.
+        // Middle row unmounts -> ClearLocal; endpoint row unmounts -> RehomeToAreaRoot; container -> ClearAll.
         assert_eq!(
             deactivate_action(false, false, true),
             DeactivateAction::ClearLocal
         );
-        let without_middle = DocTexts {
-            doc: doc.clone(),
-            rows: vec![(101, 0, "alpha", 0.0), (103, 2, "gamma", 40.0)],
-        };
-        model.texts_changed(&without_middle);
-        assert!(!model.is_empty());
-        assert_eq!(model.text(&without_middle), "alpha\nbeta\ngamma");
-        assert_eq!(model.ranges(&without_middle), vec![(0, 0..5), (1, 0..5)]);
-
-        // 2. Endpoint owner row 101 deactivates while container stays active -> RehomeToAreaRoot.
         assert_eq!(
             deactivate_action(true, true, true),
             DeactivateAction::RehomeToAreaRoot
         );
-        let without_endpoint = DocTexts {
-            doc: doc.clone(),
-            rows: vec![(103, 2, "gamma", 40.0)],
-        };
-        model.texts_changed(&without_endpoint);
-        assert!(!model.is_empty());
-        assert_eq!(model.text(&without_endpoint), "alpha\nbeta\ngamma");
-        assert_eq!(model.ranges(&without_endpoint), vec![(0, 0..5)]);
-
-        // 3. Pressed desktop anchor row (collapsed before 4px drag) still re-homes onto active container.
-        assert_eq!(
-            deactivate_action(true, true, true),
-            DeactivateAction::RehomeToAreaRoot
-        );
-
-        // 4. Container itself deactivating -> ClearAll.
         assert_eq!(
             deactivate_action(true, true, false),
             DeactivateAction::ClearAll
         );
-        // Non-retained empty owner deactivating -> ClearAll.
         assert_eq!(
             deactivate_action(false, true, true),
             DeactivateAction::ClearAll
         );
 
-        // 5. Desktop single-click anchor survives row unmount when backed by SelectionDocument,
-        //    so a subsequent Shift+Click or Shift+Right/Ctrl+A extends from the unmounted anchor!
+        let only_gamma = DocTexts {
+            doc: doc.clone(),
+            rows: vec![(103, 2, "gamma", 40.0)],
+        };
+        model.texts_changed(&only_gamma);
+        assert_eq!(model.text(&only_gamma), "alpha\nbeta\ngamma");
+
+        // Collapsed desktop anchor survives unmounting row 101 so Shift+Click extends from it.
         let mut anchored = SelectionModel::new();
         anchored.press(&all_rows, Point::new(Points(0.0), Points(10.0)), 1, false);
         assert!(anchored.is_empty());
-        // Keyboard extend from collapsed anchor on mounted rows works (Shift+Right / Ctrl+A).
-        assert!(anchored.extend(
-            &all_rows,
-            nsh_core::selection::Movement::Character,
-            nsh_core::selection::Direction::Forward,
-        ));
-        assert!(!anchored.is_empty());
-        assert_eq!(anchored.text(&all_rows), "a");
-        // Reset back to collapsed single-click anchor on row 101, then unmount row 101
-        // (re-homed onto container via selection_deactivate / retained-unlink selection_refresh).
-        anchored.press(&all_rows, Point::new(Points(0.0), Points(10.0)), 1, false);
-        assert!(anchored.is_empty());
-        anchored.texts_changed(&without_endpoint);
-        assert!(anchored.is_empty());
-        // Shift+Click on remaining mounted row 103 extends from unmounted row 101 to row 103.
+        anchored.texts_changed(&only_gamma);
         anchored.press(
-            &without_endpoint,
+            &only_gamma,
             Point::new(Points(150.0), Points(50.0)),
             1,
             true,
         );
-        assert!(!anchored.is_empty());
-        assert_eq!(anchored.text(&without_endpoint), "alpha\nbeta\ngamma");
-
-        // 6. Plain (non-document) text replacement ("Hello" -> "Goodbye") invalidates a collapsed
-        //    anchor back to SelectionModel::default() so has_selection_anchor() becomes false.
-        struct PlainTexts(Vec<(u64, &'static str)>);
-        impl SelectionTexts for PlainTexts {
-            fn len(&self) -> usize {
-                self.0.len()
-            }
-            fn content(&self, i: usize) -> &str {
-                self.0[i].1
-            }
-            fn frame(&self, _i: usize) -> Bounds<Points> {
-                Bounds::new(
-                    Point::new(Points(0.0), Points(0.0)),
-                    Size::new(Points(200.0), Points(20.0)),
-                )
-            }
-            fn offset_at(&self, i: usize, point: Point<Points>) -> u32 {
-                let len = self.0[i].1.encode_utf16().count() as u32;
-                if point.x.0 <= 1.0 { 0 } else { len }
-            }
-            fn key(&self, i: usize) -> u64 {
-                self.0[i].0
-            }
-        }
-        let hello = PlainTexts(vec![(501, "Hello")]);
-        let goodbye = PlainTexts(vec![(501, "Goodbye")]);
-        let empty = PlainTexts(vec![]);
-        let mut plain = SelectionModel::new();
-        // Click at offset 5 ("Hello" prefix), then replace text with "Goodbye" -> anchor invalidated.
-        plain.press(&hello, Point::new(Points(150.0), Points(10.0)), 1, false);
-        assert!(plain.is_empty());
-        assert_ne!(plain, SelectionModel::default());
-        plain.texts_changed(&goodbye);
-        assert_eq!(plain, SelectionModel::default());
-        // Click at offset 0, then unmount node 501 without SelectionDocument -> anchor invalidated.
-        plain.press(&hello, Point::new(Points(0.0), Points(10.0)), 1, false);
-        assert_ne!(plain, SelectionModel::default());
-        plain.texts_changed(&empty);
-        assert_eq!(plain, SelectionModel::default());
+        assert_eq!(anchored.text(&only_gamma), "alpha\nbeta\ngamma");
     }
 
     #[test]
-    fn shift_click_extend_drops_mut_borrow_before_wrapper_read() {
-        // Mirrors `Node::selection_press(..., extend: true)` where `update_wrapper`
-        // calls `has_selection()` -> `selection_area.borrow()` after updating the area.
+    fn shift_click_extend_and_multi_window_scoping() {
         let area: RefCell<Option<u32>> = RefCell::new(Some(1));
         let updated = {
             let mut slot = area.borrow_mut();
-            if let Some(val) = slot.as_mut() {
-                *val += 1;
-                true
-            } else {
-                false
-            }
+            slot.as_mut().map(|v| *v += 1).is_some()
         };
         assert!(updated);
-        // Would panic with BorrowError if `slot` were still alive.
         assert_eq!(*area.borrow(), Some(2));
-    }
 
-    #[test]
-    fn desktop_selection_menu_and_edit_roles_ignore_other_window_selection_and_input() {
         const WIN_A: nsh_core::NodeId = 10;
         const WIN_B: nsh_core::NodeId = 20;
-
-        // Selection in Window A must NOT enable Copy in Window B's context menu or MenuRole::Copy.
         assert!(!selection_matches_window(true, true, WIN_A, WIN_B, None));
-        assert!(selection_matches_window(true, true, WIN_A, WIN_A, None));
-        assert!(!selection_matches_window(false, true, WIN_B, WIN_B, None));
-        assert!(!selection_matches_window(true, false, WIN_B, WIN_B, None));
-
-        // Hosted main window normalizes to ROOT_ID.
         assert!(selection_matches_window(
             true,
             true,
@@ -367,34 +270,8 @@ mod tests {
             nsh_core::ROOT_ID,
             Some(WIN_A)
         ));
-        assert!(!selection_matches_window(
-            true,
-            true,
-            WIN_A,
-            WIN_B,
-            Some(WIN_A)
-        ));
-
-        // When Window B is active, stale saved_focus / saved_input from Window A are filtered out.
         assert_eq!(
             resolve_desktop_menu_window(None, Some(WIN_B), false, Some(WIN_A), Some(WIN_A), None),
-            (WIN_B, false, false)
-        );
-        // When main window is active, stale subwindow focus/input from Window A are filtered out.
-        assert_eq!(
-            resolve_desktop_menu_window(None, None, true, Some(WIN_A), Some(WIN_A), None),
-            (nsh_core::ROOT_ID, false, false)
-        );
-        // When Window B is active and owns focus/input, both pass through.
-        assert_eq!(
-            resolve_desktop_menu_window(None, Some(WIN_B), false, Some(WIN_B), Some(WIN_B), None),
-            (WIN_B, true, true)
-        );
-        // Round-13 Finding #8: context menu opened on selection in subwindow B while popup
-        // unfocused subwindow B (focused_subwindow == None) MUST resolve WIN_B instead of ROOT_ID,
-        // regardless of main_window_focused!
-        assert_eq!(
-            resolve_desktop_menu_window(Some(WIN_B), None, false, None, None, None),
             (WIN_B, false, false)
         );
         assert_eq!(

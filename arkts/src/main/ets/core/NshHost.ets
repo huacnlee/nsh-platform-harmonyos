@@ -332,7 +332,6 @@ class ComponentRuntimeContext implements NshRuntimeContext {
   private readonly ui: UIContext;
   private readonly mod: NshNativeModule;
   private active: boolean = true;
-  private desktopMode: boolean = false;
   private themeColorMode: ThemeColorMode = ThemeColorMode.SYSTEM;
   private focusHandler?: (componentId: string) => boolean;
   private editorFocusHandler?: (focused: boolean) => void;
@@ -352,14 +351,6 @@ class ComponentRuntimeContext implements NshRuntimeContext {
 
   setColorMode(colorMode: ThemeColorMode): void {
     this.themeColorMode = colorMode;
-  }
-
-  isDesktop(): boolean {
-    return this.desktopMode;
-  }
-
-  setDesktop(desktop: boolean): void {
-    this.desktopMode = desktop;
   }
 
   setFocusHandler(handler?: (componentId: string) => boolean): void {
@@ -1004,7 +995,6 @@ class HostSession {
         },
       );
       this.customIme.setHostActive(lifecycle === "active");
-      this.runtimeContext.setDesktop(this.isDesktop);
       this.runtimeContext.setEditorFocusHandler((focused: boolean): void => {
         this.customIme.setNativeEditorFocused(focused);
       });

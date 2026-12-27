@@ -246,7 +246,7 @@ export class CustomImeController {
       if (!isCurrent() || !Number.isFinite(length)) {
         return;
       }
-      const count = Math.min(0x7fffffff, Math.trunc(length));
+      const count = Math.min(128, Math.trunc(length));
       if (count > 0) {
         this.emit(capturedToken, capturedNodeId, "delete-left", "", count);
       }
@@ -255,7 +255,7 @@ export class CustomImeController {
       if (!isCurrent() || !Number.isFinite(length)) {
         return;
       }
-      const count = Math.min(0x7fffffff, Math.trunc(length));
+      const count = Math.min(128, Math.trunc(length));
       if (count > 0) {
         this.emit(capturedToken, capturedNodeId, "delete-right", "", count);
       }
@@ -440,12 +440,13 @@ export class CustomImeController {
       windowId: windowId > 0 ? windowId : undefined,
     };
 
+    const hadNativeSession = this.nativeSessionActive;
     try {
-      this.nativeSessionSeq += 1;
-      this.nativeSessionActive = true;
       this.controller
         .attach(command.showKeyboard === true, config)
         .then((): void => {
+          this.nativeSessionSeq += 1;
+          this.nativeSessionActive = true;
           if (
             this.closed ||
             !this.isHostActive() ||
@@ -463,17 +464,19 @@ export class CustomImeController {
               this.lastCursor = undefined;
               this.unbindPreviewListeners();
               if (!this.isNativeTextOwnerActive()) {
-                this.nativeSessionSeq += 1;
-                this.nativeSessionActive = true;
                 this.detachNativeSession();
+              } else {
+                this.nativeSessionSeq += 1;
+                this.nativeSessionActive = false;
               }
               this.emit(token, nodeId, "attach-failed", "", 0);
             } else if (!this.isNativeTextOwnerActive() && this.activeNodeId === 0) {
               // If we were blurred while attach() was in flight (and no native
               // editor or input alert took over), release the newly attached IMF session.
-              this.nativeSessionSeq += 1;
-              this.nativeSessionActive = true;
               this.detachNativeSession();
+            } else if (this.isNativeTextOwnerActive()) {
+              this.nativeSessionSeq += 1;
+              this.nativeSessionActive = false;
             }
             return;
           }
@@ -511,7 +514,9 @@ export class CustomImeController {
             this.lastCursorKey = "";
             this.lastCursor = undefined;
             this.unbindPreviewListeners();
-            this.detachNativeSession();
+            if (hadNativeSession) {
+              this.detachNativeSession();
+            }
             this.emit(token, nodeId, "attach-failed", "", 0);
           }
         });
@@ -526,7 +531,9 @@ export class CustomImeController {
         this.lastCursorKey = "";
         this.lastCursor = undefined;
         this.unbindPreviewListeners();
-        this.detachNativeSession();
+        if (hadNativeSession) {
+          this.detachNativeSession();
+        }
         this.emit(token, nodeId, "attach-failed", "", 0);
       }
     }
@@ -577,6 +584,7 @@ export class CustomImeController {
   }
 
   detach(abandon: boolean, notifyDetached: boolean = false): void {
+    const wasAttached = this.attached;
     const wasActive = this.attached || this.attaching;
     const hadNativeSession = this.nativeSessionActive;
     const prevToken = this.activeToken;
@@ -595,7 +603,7 @@ export class CustomImeController {
     if (abandon || this.isNativeTextOwnerActive()) {
       this.nativeSessionSeq += 1;
       this.nativeSessionActive = false;
-    } else if (wasActive || hadNativeSession) {
+    } else if (wasAttached || hadNativeSession) {
       this.nativeSessionActive = true;
       this.detachNativeSession();
     }

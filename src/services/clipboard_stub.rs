@@ -75,21 +75,12 @@ impl Clipboard {
     pub(crate) fn paste_to_input(
         &self,
         _host: Arc<Services>,
-        route: Weak<Dispatcher>,
-        node_id: u32,
+        _route: Weak<Dispatcher>,
+        _node_id: u32,
         _report_only: bool,
         _paste_max_size: Option<u64>,
         _expected_edit_gen: u64,
-        paste_id: u64,
     ) -> napi_ohos::Result<()> {
-        if let Some(route) = route.upgrade()
-            && route.live.load(Ordering::Acquire)
-        {
-            route.send(Message::InputPasteCancelled {
-                id: node_id,
-                paste_id,
-            });
-        }
         Ok(())
     }
 
@@ -98,21 +89,12 @@ impl Clipboard {
     pub(crate) fn paste_to_input_for_test(
         &self,
         _host: Arc<Services>,
-        route: Weak<Dispatcher>,
-        node_id: u32,
+        _route: Weak<Dispatcher>,
+        _node_id: u32,
         _report_only: bool,
         _paste_max_size: Option<u64>,
         _expected_edit_gen: u64,
-        paste_id: u64,
     ) -> napi_ohos::Result<()> {
-        if let Some(route) = route.upgrade()
-            && route.live.load(Ordering::Acquire)
-        {
-            route.send(Message::InputPasteCancelled {
-                id: node_id,
-                paste_id,
-            });
-        }
         Ok(())
     }
 }

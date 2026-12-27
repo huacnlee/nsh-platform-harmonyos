@@ -342,6 +342,7 @@ impl Touches {
                 root.host.claim_custom_ime_surface(surface_id, &route);
                 if let Some(focused) = root.key_focus.borrow().upgrade()
                     && !root.host.is_custom_ime_attached(surface_id, focused.id)
+                    && route.keyboard.lock().unwrap().custom_ime_attach_failed != Some(focused.id)
                 {
                     root.sync_custom_ime();
                 }
@@ -1003,7 +1004,10 @@ impl Touches {
             .as_ref()
             .is_some_and(|node| Self::keeps_selection_target(node, root))
         {
-            root.clear_text_selection()?;
+            target
+                .as_deref()
+                .unwrap_or(root)
+                .clear_visible_text_selection()?;
         }
         Ok(false)
     }
@@ -1177,7 +1181,10 @@ impl Touches {
                     .as_ref()
                     .is_some_and(|node| Self::keeps_selection_target(node, root))
                 {
-                    root.clear_text_selection()?;
+                    target
+                        .as_deref()
+                        .unwrap_or(root)
+                        .clear_visible_text_selection()?;
                 }
             }
         }

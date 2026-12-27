@@ -305,7 +305,6 @@ impl Clipboard {
         report_only: bool,
         paste_max_size: Option<u64>,
         expected_edit_gen: u64,
-        paste_id: u64,
     ) -> napi_ohos::Result<()> {
         self.enqueue(move || {
             let fallback_host = Arc::clone(&host);
@@ -315,7 +314,6 @@ impl Clipboard {
                 report_only,
                 paste_max_size,
                 expected_edit_gen,
-                paste_id,
             };
             read_with_fallback(
                 &host,
@@ -341,7 +339,6 @@ impl Clipboard {
         report_only: bool,
         paste_max_size: Option<u64>,
         expected_edit_gen: u64,
-        paste_id: u64,
     ) -> napi_ohos::Result<()> {
         let cached = Arc::clone(&self.dev_last_copied);
         self.enqueue(move || {
@@ -350,10 +347,6 @@ impl Clipboard {
                 return;
             };
             let Ok(board) = Pasteboard::try_new() else {
-                dispatcher.send(Message::InputPasteCancelled {
-                    id: node_id,
-                    paste_id,
-                });
                 return;
             };
             let target = crate::services::system::PasteTarget {
@@ -361,7 +354,6 @@ impl Clipboard {
                 report_only,
                 paste_max_size,
                 expected_edit_gen,
-                paste_id,
             };
             if board.has_data()
                 && let Ok(mut data) = board.data()
@@ -386,12 +378,6 @@ impl Clipboard {
                     image_too_large: None,
                     report_only,
                     expected_edit_gen,
-                    paste_id,
-                });
-            } else {
-                dispatcher.send(Message::InputPasteCancelled {
-                    id: node_id,
-                    paste_id,
                 });
             }
         })
@@ -458,12 +444,6 @@ fn send_input_paste_from_udmf(
             image_too_large,
             report_only: target.report_only,
             expected_edit_gen: target.expected_edit_gen,
-            paste_id: target.paste_id,
-        });
-    } else {
-        d.send(Message::InputPasteCancelled {
-            id: target.node_id,
-            paste_id: target.paste_id,
         });
     }
 }
@@ -550,12 +530,6 @@ fn read_with_fallback(
         return;
     };
     if !precheck(&board, &dispatcher) {
-        if let Some(target) = paste {
-            dispatcher.send(Message::InputPasteCancelled {
-                id: target.node_id,
-                paste_id: target.paste_id,
-            });
-        }
         return;
     }
     match board.data() {

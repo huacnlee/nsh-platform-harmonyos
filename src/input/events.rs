@@ -675,6 +675,12 @@ impl Interaction {
                                             && !owner
                                                 .host
                                                 .is_custom_ime_attached(surface_id, focused.id)
+                                            && route
+                                                .keyboard
+                                                .lock()
+                                                .unwrap()
+                                                .custom_ime_attach_failed
+                                                != Some(focused.id)
                                         {
                                             owner.sync_custom_ime();
                                         }
@@ -966,22 +972,9 @@ impl Interaction {
             &old_props.accessibility,
             &props.accessibility,
         )?;
-        let value_text_changed = old_props
-            .accessibility
-            .value
-            .as_ref()
-            .and_then(|v| v.text.as_deref())
-            != props
-                .accessibility
-                .value
-                .as_ref()
-                .and_then(|v| v.text.as_deref());
         let disabled = props.accessibility.state.disabled;
         let native_id = props.native_id.clone();
         *self.props.borrow_mut() = props;
-        if value_text_changed {
-            owner.note_custom_ime_subtree_content_change();
-        }
         if let Some(scroll) = owner.scroll.borrow().as_ref() {
             owner
                 .scroll_watchers

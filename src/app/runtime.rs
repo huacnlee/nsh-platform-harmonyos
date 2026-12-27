@@ -115,9 +115,7 @@ pub(crate) enum Message {
     KeyboardBlurSettled(u64),
     InputFocusChanged,
     CustomIme(crate::app::session::CustomImeEvent),
-    CustomImeDeleteStep(u64),
-    CustomImeDrainQueue,
-    DrainPendingSinkOps(u64),
+    RetryCustomIme,
     ReconcileNavigation,
     FlushScrollLayout(nsh_core::NodeId),
     InputPaste {
@@ -130,11 +128,6 @@ pub(crate) enum Message {
         image_too_large: Option<u64>,
         report_only: bool,
         expected_edit_gen: u64,
-        paste_id: u64,
-    },
-    InputPasteCancelled {
-        id: nsh_core::NodeId,
-        paste_id: u64,
     },
     DialogResult {
         id: u32,
@@ -605,26 +598,19 @@ impl State {
                 self.request_frame()?;
             }
             Message::InputFocusChanged => {
-                self.mounter.as_ref().unwrap().keyboard_focus_changed()?;
+                let mounter = self.mounter.as_ref().unwrap();
+                mounter.keyboard_focus_changed()?;
+                mounter.retry_custom_ime();
                 self.request_frame()?;
             }
             Message::CustomIme(event) => {
                 self.mounter.as_ref().unwrap().handle_custom_ime(event);
                 self.request_frame()?;
             }
-            Message::CustomImeDeleteStep(seq) => {
-                self.mounter.as_ref().unwrap().step_custom_ime_delete(seq);
-                self.request_frame()?;
-            }
-            Message::CustomImeDrainQueue => {
-                self.mounter.as_ref().unwrap().drain_custom_ime_queue();
-                self.request_frame()?;
-            }
-            Message::DrainPendingSinkOps(seq) => {
-                let mounter = self.mounter.as_ref().unwrap();
-                mounter.drain_pending_sink_ops((seq > 0).then_some(seq));
-                mounter.flush_arkui()?;
-                self.request_frame()?;
+            Message::RetryCustomIme => {
+                if let Some(mounter) = self.mounter.as_ref() {
+                    mounter.retry_custom_ime();
+                }
             }
             Message::FlushScrollLayout(id) => {
                 self.mounter.as_ref().unwrap().flush_scroll_layout(id)?
@@ -639,7 +625,6 @@ impl State {
                 image_too_large,
                 report_only,
                 expected_edit_gen,
-                paste_id,
             } => {
                 let mounter = self.mounter.as_ref().unwrap();
                 mounter.input_paste(
@@ -652,16 +637,8 @@ impl State {
                     image_too_large,
                     report_only,
                     expected_edit_gen,
-                    paste_id,
                 )?;
                 mounter.flush_arkui()?;
-                self.request_frame()?;
-            }
-            Message::InputPasteCancelled { id, paste_id } => {
-                let mounter = self.mounter.as_ref().unwrap();
-                mounter.input_paste_cancelled(id, paste_id);
-                mounter.flush_arkui()?;
-                self.request_frame()?;
             }
             Message::ReconcileNavigation => {
                 let mounter = self.mounter.as_mut().unwrap();
@@ -675,7 +652,8 @@ impl State {
                     .unwrap()
                     .dialog_result(id, index, value)?;
                 if let Some(mounter) = self.mounter.as_ref() {
-                    mounter.sync_custom_ime();
+                    mounter.retry_custom_ime();
+                    mounter.host.notify_custom_ime_retry();
                 }
             }
             Message::HostEnvironment(changes) => self.update_environment(changes)?,
@@ -747,10 +725,12 @@ impl State {
                             {
                                 mounter.request_desktop_focus();
                             }
-                            if let Some(mounter) = &self.mounter
-                                && (became_focused || visible_changed)
-                            {
-                                mounter.sync_custom_ime();
+                            if let Some(mounter) = &self.mounter {
+                                if became_focused || (visible_changed && state.visible) {
+                                    mounter.retry_custom_ime();
+                                } else if visible_changed {
+                                    mounter.sync_custom_ime();
+                                }
                             }
                         }
                     }
@@ -976,13 +956,6 @@ impl State {
             && has_visible_surface
             && self.environment.lifecycle != nsh_engine::Lifecycle::Background
     }
-    fn begin_ui_callback(&self) {
-        if let Some(mounter) = &self.mounter {
-            mounter
-                .custom_ime_turn_budget
-                .set(crate::input::custom_ime::CUSTOM_IME_DELETE_CHUNK);
-        }
-    }
     fn is_main_surface_visible(&self) -> bool {
         self.engine.is_some()
             && self.attached
@@ -1124,7 +1097,7 @@ impl State {
                 if environment.lifecycle != nsh_engine::Lifecycle::Active {
                     mounter.cancel_custom_ime();
                 } else {
-                    mounter.sync_custom_ime();
+                    mounter.retry_custom_ime();
                 }
             }
         }
@@ -1927,7 +1900,6 @@ impl Runtime {
                 .build_threadsafe_function::<()>()
                 .callee_handled::<false>()
                 .build_callback(move |_| {
-                    let mut budget_reset = false;
                     for pass in 0..4 {
                         let messages = {
                             let mut inbox = drain_inbox.lock().unwrap_or_else(|e| e.into_inner());
@@ -1954,10 +1926,6 @@ impl Runtime {
                                     }
                                     return true;
                                 };
-                                if !budget_reset {
-                                    budget_reset = true;
-                                    state.begin_ui_callback();
-                                }
                                 for msg in messages {
                                     if let Err(error) = state.receive(msg) {
                                         state.report(error.to_string());
@@ -2123,9 +2091,6 @@ impl Runtime {
             assets: booted.assets.clone(),
             components,
             touches: RefCell::default(),
-            custom_ime_delete: RefCell::default(),
-            custom_ime_content_rev: Cell::new(0),
-            custom_ime_turn_budget: Cell::new(crate::input::custom_ime::CUSTOM_IME_DELETE_CHUNK),
             canvas_bytes: Rc::new(Cell::new(0)),
             active_canvases: RefCell::default(),
             fonts: booted.fonts.clone(),
@@ -2318,7 +2283,7 @@ impl Runtime {
                 }
             }
             if custom_ime_active {
-                mounter.sync_custom_ime();
+                mounter.retry_custom_ime();
             }
         }
         state.update_back();
@@ -2345,7 +2310,7 @@ impl Runtime {
                 }
                 mounter.cancel_custom_ime();
             } else {
-                mounter.sync_custom_ime();
+                mounter.retry_custom_ime();
             }
             res
         } else {

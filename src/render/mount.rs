@@ -138,11 +138,6 @@ pub(crate) struct UiContext {
     pub(crate) assets: Arc<dyn crate::services::assets::StreamAssets>,
     pub(crate) components: crate::interop::component::Components,
     pub(crate) touches: crate::input::touch::State,
-    pub(crate) custom_ime_delete: std::cell::RefCell<
-        crate::input::custom_ime::CustomImeDeleteController<crate::app::session::CustomImeEvent>,
-    >,
-    pub(crate) custom_ime_content_rev: std::cell::Cell<u64>,
-    pub(crate) custom_ime_turn_budget: std::cell::Cell<i32>,
     pub(crate) fonts: Arc<std::sync::Mutex<crate::text::fonts::Fonts>>,
     pub(crate) canvas_bytes: Rc<std::cell::Cell<usize>>,
     pub(crate) active_canvases: std::cell::RefCell<Vec<std::rc::Weak<Node>>>,
@@ -576,591 +571,24 @@ impl Mounter {
             root.sync_custom_ime();
         }
     }
+    pub(crate) fn retry_custom_ime(&self) {
+        if let Ok(root) = self.node(nsh_core::ROOT_ID) {
+            root.clear_custom_ime_attach_failed();
+            root.sync_custom_ime();
+        }
+    }
     pub(crate) fn cancel_custom_ime(&self) {
         if let Ok(root) = self.node(nsh_core::ROOT_ID) {
             root.cancel_custom_ime();
-        } else {
-            self.custom_ime_delete.borrow_mut().cancel();
-            if let Some(route) = self.dispatcher.upgrade() {
-                let surface_id = crate::app::session::dispatcher_surface_id(&route);
-                self.host.sync_custom_ime_detach(surface_id, false);
-            }
+        } else if let Some(route) = self.dispatcher.upgrade() {
+            let surface_id = crate::app::session::dispatcher_surface_id(&route);
+            self.host.sync_custom_ime_detach(surface_id, false);
         }
     }
     pub(crate) fn handle_custom_ime(&self, event: crate::app::session::CustomImeEvent) {
-        if event.kind == "attach-failed" {
-            self.custom_ime_delete
-                .borrow_mut()
-                .cancel_for_token(event.token);
-            if let Ok(root) = self.node(nsh_core::ROOT_ID) {
-                root.handle_custom_ime(event);
-            }
-            return;
+        if let Ok(root) = self.node(nsh_core::ROOT_ID) {
+            root.handle_custom_ime(event);
         }
-        let Ok(root) = self.node(nsh_core::ROOT_ID) else {
-            return;
-        };
-        let Some(route) = self.dispatcher.upgrade() else {
-            return;
-        };
-        let surface_id = crate::app::session::dispatcher_surface_id(&route);
-        if !crate::input::keyboard::is_surface_custom_ime_active(root, &route)
-            || !self
-                .host
-                .is_custom_ime_token_active(surface_id, event.token, event.node_id)
-        {
-            return;
-        }
-        let is_delete = event.kind == "delete-left" || event.kind == "delete-right";
-        let immediate = {
-            let mut ctrl = self.custom_ime_delete.borrow_mut();
-            if is_delete && event.count > 0 && self.custom_ime_turn_budget.get() <= 0 {
-                ctrl.enqueue_for_token(event.token, event);
-                None
-            } else {
-                ctrl.enqueue_if_active_for(event.token, event)
-            }
-        };
-        if let Some(event) = immediate {
-            self.dispatch_custom_ime_now(event);
-        } else if !self.custom_ime_delete.borrow().is_active() {
-            self.schedule_custom_ime_drain();
-        }
-    }
-    pub(crate) fn step_custom_ime_delete(&self, seq: u64) {
-        let turn_budget = self.custom_ime_turn_budget.get();
-        if turn_budget <= 0 {
-            if self.custom_ime_delete.borrow().has_pending_seq(seq) {
-                self.schedule_custom_ime_delete_step(seq);
-            } else if !self.custom_ime_delete.borrow().is_active()
-                && self.custom_ime_delete.borrow().has_queued()
-            {
-                self.schedule_custom_ime_drain();
-            }
-            return;
-        }
-        let Some((pending, chunk)) = self.custom_ime_delete.borrow_mut().prepare_step(
-            seq,
-            self.custom_ime_content_rev.get(),
-            turn_budget,
-        ) else {
-            if !self.custom_ime_delete.borrow().is_active()
-                && self.custom_ime_delete.borrow().has_queued()
-            {
-                self.drain_custom_ime_queue();
-            }
-            return;
-        };
-        let Ok(root) = self.node(nsh_core::ROOT_ID) else {
-            self.custom_ime_delete.borrow_mut().cancel();
-            return;
-        };
-        let Some((dispatched, stopped_early)) = root.dispatch_custom_ime_delete_chunk(
-            pending.token,
-            pending.node_id,
-            pending.forward,
-            chunk,
-        ) else {
-            self.custom_ime_delete.borrow_mut().cancel();
-            return;
-        };
-        self.custom_ime_turn_budget
-            .set((self.custom_ime_turn_budget.get() - dispatched).max(0));
-        if let Some(next_seq) =
-            self.custom_ime_delete
-                .borrow_mut()
-                .finish_step(seq, dispatched, stopped_early)
-        {
-            self.schedule_custom_ime_delete_step(next_seq);
-        } else if self.custom_ime_delete.borrow().has_queued() {
-            self.drain_custom_ime_queue();
-        }
-    }
-    fn dispatch_custom_ime_now(&self, event: crate::app::session::CustomImeEvent) {
-        let Ok(root) = self.node(nsh_core::ROOT_ID) else {
-            return;
-        };
-        if event.kind == "delete-left" || event.kind == "delete-right" {
-            if event.count <= 0 {
-                return;
-            }
-            let budget = self.custom_ime_turn_budget.get();
-            if budget <= 0 {
-                self.custom_ime_delete
-                    .borrow_mut()
-                    .enqueue_for_token(event.token, event);
-                self.schedule_custom_ime_drain();
-                return;
-            }
-            let forward = event.kind == "delete-right";
-            let chunk = event
-                .count
-                .min(budget)
-                .min(crate::input::custom_ime::CUSTOM_IME_DELETE_CHUNK);
-            let Some((dispatched, stopped_early)) =
-                root.dispatch_custom_ime_delete_chunk(event.token, event.node_id, forward, chunk)
-            else {
-                return;
-            };
-            self.custom_ime_turn_budget
-                .set((self.custom_ime_turn_budget.get() - dispatched).max(0));
-            let remaining = (event.count - dispatched).max(0);
-            if !stopped_early
-                && remaining > 0
-                && let Some(seq) = self.custom_ime_delete.borrow_mut().start_delete(
-                    event.token,
-                    event.node_id,
-                    forward,
-                    dispatched,
-                    remaining,
-                    self.custom_ime_content_rev.get(),
-                )
-            {
-                self.schedule_custom_ime_delete_step(seq);
-            }
-            return;
-        }
-        root.handle_custom_ime(event);
-    }
-    pub(crate) fn drain_custom_ime_queue(&self) {
-        self.custom_ime_delete.borrow_mut().begin_drain();
-        while !self.custom_ime_delete.borrow().is_active() {
-            let defer_delete = {
-                let ctrl = self.custom_ime_delete.borrow();
-                let Some(front) = ctrl.peek_front() else {
-                    break;
-                };
-                (front.kind == "delete-left" || front.kind == "delete-right")
-                    && front.count > 0
-                    && self.custom_ime_turn_budget.get() <= 0
-            };
-            if defer_delete {
-                self.schedule_custom_ime_drain();
-                break;
-            }
-            let next = self.custom_ime_delete.borrow_mut().pop_front();
-            let Some(event) = next else {
-                break;
-            };
-            self.dispatch_custom_ime_now(event);
-        }
-    }
-    fn schedule_custom_ime_drain(&self) {
-        if !self.custom_ime_delete.borrow_mut().mark_drain_scheduled() {
-            return;
-        }
-        let weak_route = self.dispatcher.clone();
-        self.control.flush(move |_| {
-            if let Some(route) = weak_route.upgrade()
-                && route.live.load(std::sync::atomic::Ordering::Acquire)
-            {
-                route.send(crate::app::runtime::Message::CustomImeDrainQueue);
-            }
-        });
-    }
-    pub(crate) fn drain_pending_sink_ops(&self, completed_fence: Option<u64>) {
-        use crate::input::editor_state::PendingSinkOp;
-        use nsh_core::keymap::{Key, Keystroke, Modifiers};
-        let Some(dispatcher) = self.dispatcher.upgrade() else {
-            return;
-        };
-        if let Some(seq) = completed_fence {
-            dispatcher
-                .keyboard
-                .lock()
-                .unwrap()
-                .sink_queue
-                .on_fence_completed(seq);
-        }
-        let mut touched_nodes: Vec<NodeId> = Vec::new();
-        loop {
-            let (op, map, hosted_main_window, has_later_any_mutation, has_later_value_mutation) = {
-                let mut snapshot = dispatcher.keyboard.lock().unwrap();
-                let Some(op) = snapshot.sink_queue.pop_ready() else {
-                    break;
-                };
-                let node = op.node_id();
-                let later_any = snapshot
-                    .sink_queue
-                    .has_later_text_mutation_for_node(node, true);
-                let later_value = snapshot
-                    .sink_queue
-                    .has_later_text_mutation_for_node(node, false);
-                (
-                    op,
-                    snapshot.map.clone(),
-                    snapshot.hosted_main_window,
-                    later_any,
-                    later_value,
-                )
-            };
-            let op_node = op.node_id();
-            if !touched_nodes.contains(&op_node) {
-                touched_nodes.push(op_node);
-            }
-            let resolve_window = |window: NodeId| {
-                if window == nsh_core::ROOT_ID {
-                    hosted_main_window.unwrap_or(nsh_core::ROOT_ID)
-                } else {
-                    window
-                }
-            };
-            let clear_refill_prefix = |node: NodeId| {
-                if let Ok(target) = self.node(node)
-                    && let Some(input) = target.input.borrow().as_ref()
-                {
-                    input.clear_active_refill_prefix();
-                }
-            };
-            let maybe_bump_append = |node: NodeId| {
-                let seq = {
-                    let mut snapshot = dispatcher.keyboard.lock().unwrap();
-                    if snapshot.sink_queue.has_append_for_node(node) {
-                        let seq = snapshot.sink_queue.next_fence();
-                        snapshot.sink_queue.bump_append_fence_for_node(node, seq);
-                        Some(seq)
-                    } else {
-                        None
-                    }
-                };
-                if let Some(seq) = seq {
-                    let weak_route = self.dispatcher.clone();
-                    self.control.flush(move |_| {
-                        if let Some(route) = weak_route.upgrade()
-                            && route.live.load(std::sync::atomic::Ordering::Acquire)
-                        {
-                            route.send(crate::app::runtime::Message::DrainPendingSinkOps(seq));
-                        }
-                    });
-                }
-            };
-            match op {
-                PendingSinkOp::Backspace { node, window } => {
-                    clear_refill_prefix(node);
-                    let matched = map.find_in(
-                        resolve_window(window),
-                        Keystroke {
-                            key: Key::Backspace,
-                            modifiers: Modifiers::default(),
-                        },
-                        true,
-                        false,
-                    );
-                    if let Some(id) = matched.fired() {
-                        self.control.dispatch_event(
-                            nsh_core::ROOT_ID,
-                            nsh_core::EventKind::KeyCommand,
-                            nsh_core::EventPayload::Value(nsh_core::PayloadValue::Number(
-                                id as f64,
-                            )),
-                        );
-                    } else if let Ok(target) = self.node(node) {
-                        target.emit(
-                            nsh_core::EventKind::KeyPress,
-                            nsh_core::EventPayload::Map(vec![(
-                                "key",
-                                nsh_core::PayloadValue::Str("Backspace".to_owned()),
-                            )]),
-                        );
-                    }
-                    maybe_bump_append(node);
-                }
-                PendingSinkOp::DeleteToDocStart { node, window } => {
-                    clear_refill_prefix(node);
-                    let kw = resolve_window(window);
-                    let select = map.find_in(
-                        kw,
-                        Keystroke {
-                            key: Key::Home,
-                            modifiers: Modifiers {
-                                ctrl: true,
-                                shift: true,
-                                ..Modifiers::default()
-                            },
-                        },
-                        true,
-                        false,
-                    );
-                    let delete = map.find_in(
-                        kw,
-                        Keystroke {
-                            key: Key::Backspace,
-                            modifiers: Modifiers::default(),
-                        },
-                        true,
-                        false,
-                    );
-                    if let Some(id) = select.fired() {
-                        self.control.dispatch_event(
-                            nsh_core::ROOT_ID,
-                            nsh_core::EventKind::KeyCommand,
-                            nsh_core::EventPayload::Value(nsh_core::PayloadValue::Number(
-                                id as f64,
-                            )),
-                        );
-                        if let Some(del) = delete.fired() {
-                            self.control.dispatch_event(
-                                nsh_core::ROOT_ID,
-                                nsh_core::EventKind::KeyCommand,
-                                nsh_core::EventPayload::Value(nsh_core::PayloadValue::Number(
-                                    del as f64,
-                                )),
-                            );
-                        } else if let Ok(target) = self.node(node) {
-                            target.emit(
-                                nsh_core::EventKind::KeyPress,
-                                nsh_core::EventPayload::Map(vec![(
-                                    "key",
-                                    nsh_core::PayloadValue::Str("Backspace".to_owned()),
-                                )]),
-                            );
-                        }
-                    }
-                    maybe_bump_append(node);
-                }
-                PendingSinkOp::Undo { node, window } => {
-                    clear_refill_prefix(node);
-                    let matched = map.find_in(
-                        resolve_window(window),
-                        Keystroke {
-                            key: Key::Char('z'),
-                            modifiers: Modifiers {
-                                ctrl: true,
-                                ..Modifiers::default()
-                            },
-                        },
-                        true,
-                        false,
-                    );
-                    if let Some(id) = matched.fired() {
-                        self.control.dispatch_event(
-                            nsh_core::ROOT_ID,
-                            nsh_core::EventKind::KeyCommand,
-                            nsh_core::EventPayload::Value(nsh_core::PayloadValue::Number(
-                                id as f64,
-                            )),
-                        );
-                    }
-                    maybe_bump_append(node);
-                }
-                PendingSinkOp::Keystroke {
-                    node,
-                    window,
-                    stroke,
-                    modifiers,
-                    unicode,
-                    caps_lock,
-                    key_text,
-                    key_focus,
-                    repeat,
-                } => {
-                    if dispatcher.keyboard.lock().unwrap().composing {
-                        continue;
-                    }
-                    let kw = resolve_window(window);
-                    let matched = stroke.map_or(nsh_core::keymap::KeyMatch::None, |s| {
-                        map.find_with(kw, s, key_focus, repeat)
-                    });
-                    let mut fired_any = false;
-                    let mut consumed_any = matched.consumed();
-                    if let Some(id) = matched.fired() {
-                        fired_any = true;
-                        self.control.dispatch_event(
-                            nsh_core::ROOT_ID,
-                            nsh_core::EventKind::KeyCommand,
-                            nsh_core::EventPayload::Value(nsh_core::PayloadValue::Number(
-                                id as f64,
-                            )),
-                        );
-                    }
-                    if !matched.consumed()
-                        && let Some((typed_match, text)) =
-                            crate::input::intercept::match_typed_keymap(
-                                &map,
-                                matched,
-                                kw,
-                                stroke.map(|s| s.key),
-                                unicode,
-                                modifiers,
-                                caps_lock,
-                                (!key_text.is_empty()).then_some(key_text.as_str()),
-                                key_focus,
-                                repeat,
-                            )
-                    {
-                        consumed_any |= typed_match.consumed();
-                        if let Some(id) = typed_match.fired() {
-                            fired_any = true;
-                            self.control.dispatch_event(
-                                nsh_core::ROOT_ID,
-                                nsh_core::EventKind::KeyCommand,
-                                nsh_core::keymap::typed_payload(id, &text),
-                            );
-                        }
-                    }
-                    if fired_any && consumed_any {
-                        clear_refill_prefix(node);
-                        maybe_bump_append(node);
-                    }
-                }
-                PendingSinkOp::AppendAfterRefill { node, text, .. } => {
-                    if let Ok(target) = self.node(node)
-                        && let Some(input) = target.input.borrow().as_ref()
-                    {
-                        input.drain_append_after_refill(text, !has_later_any_mutation);
-                    }
-                }
-                PendingSinkOp::SinkReplace {
-                    node,
-                    key,
-                    start,
-                    end,
-                } => {
-                    if let Ok(target) = self.node(node) {
-                        let shift = target
-                            .input
-                            .borrow()
-                            .as_ref()
-                            .map_or(0, |input| input.active_refill_prefix_utf16_len());
-                        target.emit(
-                            nsh_core::EventKind::KeyPress,
-                            nsh_core::EventPayload::Map(vec![
-                                ("key", nsh_core::PayloadValue::Str(key)),
-                                (
-                                    "start",
-                                    nsh_core::PayloadValue::Number((start + shift) as f64),
-                                ),
-                                ("end", nsh_core::PayloadValue::Number((end + shift) as f64)),
-                            ]),
-                        );
-                    }
-                }
-                PendingSinkOp::Key { node, key } => {
-                    if let Ok(target) = self.node(node) {
-                        target.emit(
-                            nsh_core::EventKind::KeyPress,
-                            nsh_core::EventPayload::Map(vec![(
-                                "key",
-                                nsh_core::PayloadValue::Str(key),
-                            )]),
-                        );
-                    }
-                }
-                PendingSinkOp::Change { node, text } => {
-                    if let Ok(target) = self.node(node)
-                        && let Some(input) = target.input.borrow().as_ref()
-                    {
-                        let adjusted = match input.active_refill_prefix() {
-                            Some(prefix) => format!("{prefix}{text}"),
-                            None => text,
-                        };
-                        let sync_ui = if adjusted.is_empty() {
-                            !has_later_value_mutation
-                        } else {
-                            !has_later_any_mutation
-                        };
-                        input.drain_change(adjusted, sync_ui);
-                    }
-                }
-                PendingSinkOp::Composition {
-                    node,
-                    composing,
-                    text,
-                    start,
-                    end,
-                } => {
-                    if let Ok(target) = self.node(node)
-                        && let Some(input) = target.input.borrow().as_ref()
-                    {
-                        input.drain_composition(composing, text, start, end);
-                    }
-                }
-                PendingSinkOp::Submit { node, newline } => {
-                    if let Ok(target) = self.node(node)
-                        && let Some(input) = target.input.borrow().as_ref()
-                    {
-                        input.drain_submit(newline);
-                    }
-                }
-                PendingSinkOp::EditAction { node, action } => {
-                    if let Ok(target) = self.node(node) {
-                        target.emit(
-                            nsh_core::EventKind::EditAction,
-                            nsh_core::EventPayload::Map(vec![(
-                                "action",
-                                nsh_core::PayloadValue::Str(action),
-                            )]),
-                        );
-                    }
-                }
-                PendingSinkOp::Paste { node, event } => {
-                    clear_refill_prefix(node);
-                    if let Ok(target) = self.node(node) {
-                        target.emit(
-                            nsh_core::EventKind::Paste,
-                            nsh_core::EventPayload::Paste(event),
-                        );
-                    }
-                    maybe_bump_append(node);
-                }
-                PendingSinkOp::AwaitArkTsPaste { .. } => {}
-                PendingSinkOp::ClipboardPaste { node } => {
-                    if let Ok(target) = self.node(node)
-                        && let Some(input) = target.input.borrow().as_ref()
-                    {
-                        let _ = input.paste_from_clipboard();
-                    }
-                }
-                #[cfg(feature = "dev")]
-                PendingSinkOp::ClipboardPasteForTest { node } => {
-                    if let Ok(target) = self.node(node)
-                        && let Some(input) = target.input.borrow().as_ref()
-                    {
-                        let _ = input.paste_from_clipboard_for_test();
-                    }
-                }
-                PendingSinkOp::Focus { node } => {
-                    if let Ok(target) = self.node(node)
-                        && let Some(input) = target.input.borrow().as_ref()
-                    {
-                        input.drain_focus();
-                    }
-                }
-                PendingSinkOp::Blur { node } => {
-                    if let Ok(target) = self.node(node)
-                        && let Some(input) = target.input.borrow().as_ref()
-                    {
-                        input.drain_blur();
-                    }
-                }
-            }
-        }
-        for node in touched_nodes {
-            let has_pending = dispatcher
-                .keyboard
-                .lock()
-                .unwrap()
-                .sink_queue
-                .has_pending(node);
-            if !has_pending
-                && let Ok(target) = self.node(node)
-                && let Some(input) = target.input.borrow().as_ref()
-                && input.take_pending_ui_sync()
-            {
-                input.flush_deferred_ui_sync();
-            }
-        }
-    }
-
-    fn schedule_custom_ime_delete_step(&self, seq: u64) {
-        let weak_route = self.dispatcher.clone();
-        self.control.flush(move |_| {
-            if let Some(route) = weak_route.upgrade()
-                && route.live.load(std::sync::atomic::Ordering::Acquire)
-            {
-                route.send(crate::app::runtime::Message::CustomImeDeleteStep(seq));
-            }
-        });
     }
     fn back_fallback(&mut self) -> Result<()> {
         self.route_back(false)
@@ -2461,8 +1889,10 @@ impl Mounter {
                             let surface_id = crate::app::session::dispatcher_surface_id(&route);
                             self.host.claim_custom_ime_surface(surface_id, &route);
                         }
+                        self.retry_custom_ime();
+                    } else {
+                        self.sync_custom_ime();
                     }
-                    self.sync_custom_ime();
                 }
             }
             DesktopEvent::SubWindowTitleBar { window_id, edges } => {
@@ -2697,7 +2127,7 @@ impl Mounter {
                         match role {
                             MenuRole::Paste => {
                                 if let Some(input) = node.input.borrow().as_ref() {
-                                    input.request_clipboard_paste()?;
+                                    input.paste_from_clipboard()?;
                                 }
                                 return Ok(());
                             }
@@ -2889,7 +2319,7 @@ impl Mounter {
                                 return Ok(());
                             }
                             MenuRole::Paste => {
-                                input.request_clipboard_paste()?;
+                                input.paste_from_clipboard()?;
                                 return Ok(());
                             }
                             MenuRole::Copy | MenuRole::Cut | MenuRole::Undo | MenuRole::Redo => {
@@ -3001,38 +2431,18 @@ impl Mounter {
             return;
         }
         if stale_other_window_focus && let Some(route) = self.dispatcher.upgrade() {
-            let (prev_input, prev_composing) = {
+            let prev_input = {
                 let mut keyboard = route.keyboard.lock().unwrap();
                 let prev_input = keyboard.input.take();
-                let prev_composing = keyboard.native_composing.take();
+                keyboard.native_composing = None;
                 keyboard.focused = None;
                 keyboard.sync_composing();
-                (prev_input, prev_composing)
+                prev_input
             };
-            let prev_input_is_sink = prev_input
-                .and_then(|id| self.node(id).ok())
-                .and_then(|node| node.input.borrow().as_ref().map(|i| i.is_ime_cursor_sink()))
-                .unwrap_or(false);
-            let (end_composing, end_prev_input) =
-                crate::input::editor_state::focus_transfer_composition_ends(
-                    prev_input,
-                    prev_composing,
-                    prev_input_is_sink,
-                );
-            if end_composing
-                && let Some(comp_id) = prev_composing
-                && let Ok(node) = self.node(comp_id)
-                && let Some(input) = node.input.borrow().as_ref()
-            {
-                input.end_composition_for_focus_transfer();
-            }
             if let Some(input_id) = prev_input
                 && let Ok(node) = self.node(input_id)
                 && let Some(input) = node.input.borrow().as_ref()
             {
-                if end_prev_input {
-                    input.end_composition_for_focus_transfer();
-                }
                 let _ = input.focus(false);
             }
             if prev_input.is_some() {
@@ -3762,6 +3172,7 @@ impl Mounter {
         let mut nav_shader_configured = false;
         let mut batch_created_ids: Vec<NodeId> = Vec::new();
         let mut stale_values: Vec<NodeId> = Vec::new();
+        let mut deferred_custom_focus: Option<NodeId> = None;
         self.batches += 1;
         let items = batch.items.len();
         let mut queue: std::collections::VecDeque<MountItem> = batch.items.into();
@@ -3821,7 +3232,6 @@ impl Mounter {
                         let node = self.node(id)?;
                         if let Some(canvas) = node.canvas.borrow().as_ref() {
                             canvas.set(drawing)?;
-                            node.note_custom_ime_subtree_content_change();
                             if node.scene_active() {
                                 node.invalidate_scene();
                             }
@@ -3965,7 +3375,6 @@ impl Mounter {
                         parent.accessibility_state.changed(parent);
                         node.parent.set(Some(parent.id));
                         *node.parent_node.borrow_mut() = Rc::downgrade(parent);
-                        parent.note_custom_ime_subtree_content_change();
                         if node.parent_content_scale().is_some() {
                             Self::attribute(node.refresh_content_transform());
                         }
@@ -4025,9 +3434,6 @@ impl Mounter {
                         }
                     }
                     MountItem::Remove { id } => {
-                        if let Ok(node) = self.node(id) {
-                            node.note_custom_ime_subtree_content_change();
-                        }
                         if motion.is_created_in_batch(id) {
                             let node = self.node(id)?;
                             if node.live.borrow_mut().take().is_some() {
@@ -4048,8 +3454,8 @@ impl Mounter {
                         }
                     }
                     MountItem::Delete { id } => {
-                        if let Ok(node) = self.node(id) {
-                            node.note_custom_ime_subtree_content_change();
+                        if deferred_custom_focus == Some(id) {
+                            deferred_custom_focus = None;
                         }
                         self.uncreated_scroll_content.remove(&id);
                         if motion.note_deleted(id) {
@@ -4105,20 +3511,10 @@ impl Mounter {
                                 .0
                                 .downcast_ref::<NativeText>()
                                 .ok_or(Error::Unsupported("foreign text layout"))?;
-                            let prev_text = node
-                                .raster
-                                .borrow()
-                                .as_ref()
-                                .and_then(|r| r.0.downcast_ref::<NativeText>())
-                                .map(|t| t.text.clone());
-                            let text_changed = prev_text.as_deref() != Some(raster.text.as_ref());
                             let shown: Arc<str> = Arc::from(raster.source.visible_text());
                             node.accessibility_state.text(node, &shown);
                             node.text(raster, content.into(), layout.clone())?;
                             node.interaction.text(node, &shown)?;
-                            if text_changed {
-                                node.note_custom_ime_subtree_content_change();
-                            }
                             if node.scene_active() {
                                 node.invalidate_scene();
                             }
@@ -4481,6 +3877,7 @@ impl Mounter {
                             }
                         }
                         Command::Blur if id == nsh_core::ROOT_ID => {
+                            deferred_custom_focus = None;
                             for node in self.nodes.values() {
                                 if let Some(input) = node.input.borrow().as_ref() {
                                     input.focus(false)?;
@@ -4494,16 +3891,31 @@ impl Mounter {
                             }
                         }
                         Command::Focus | Command::FocusInPlace | Command::Blur => {
+                            let want_focus = !matches!(command, Command::Blur);
                             if let Some(web) = self.node(id)?.web.borrow().as_ref() {
+                                if want_focus {
+                                    deferred_custom_focus = None;
+                                }
                                 web.command(command)?;
                             } else if let Some(input) = self.node(id)?.input.borrow().as_ref() {
-                                input.focus(!matches!(command, Command::Blur))?;
+                                if want_focus {
+                                    deferred_custom_focus = None;
+                                }
+                                input.focus(want_focus)?;
                             } else {
                                 let node = self.node(id)?.clone();
-                                let want_focus = !matches!(command, Command::Blur);
-                                let accepted = node.interaction.command_focus(&node, want_focus)?;
-                                if want_focus && accepted {
-                                    node.request_custom_ime_keyboard();
+                                if want_focus {
+                                    deferred_custom_focus = None;
+                                    if node.interaction.command_focus(&node, true)? {
+                                        node.request_custom_ime_keyboard();
+                                    } else {
+                                        deferred_custom_focus = Some(id);
+                                    }
+                                } else {
+                                    if deferred_custom_focus == Some(id) {
+                                        deferred_custom_focus = None;
+                                    }
+                                    let _ = node.interaction.command_focus(&node, false)?;
                                 }
                             }
                         }
@@ -4790,6 +4202,15 @@ impl Mounter {
                 && node.mount_parent.borrow().strong_count() > 0
             {
                 Self::attribute(node.flush_deferred_native());
+            }
+        }
+        if let Some(id) = deferred_custom_focus
+            && let Ok(node) = self.node(id).cloned()
+        {
+            match node.interaction.command_focus(&node, true) {
+                Ok(true) => node.request_custom_ime_keyboard(),
+                Ok(false) => {}
+                Err(err) => Self::attribute(Err(err)),
             }
         }
         for node in self.nodes.values() {
@@ -5119,20 +4540,8 @@ impl Mounter {
         image_too_large: Option<u64>,
         report_only: bool,
         expected_edit_gen: u64,
-        paste_id: u64,
     ) -> Result<()> {
-        let was_fenced = self.dispatcher.upgrade().is_some_and(|route| {
-            route
-                .keyboard
-                .lock()
-                .unwrap()
-                .sink_queue
-                .take_clipboard_paste(id, paste_id)
-        });
-        if paste_id != 0 && !was_fenced {
-            return Ok(());
-        }
-        let result = if let Some(node) = self.nodes.get(&id)
+        if let Some(node) = self.nodes.get(&id)
             && let Some(input) = node.input.borrow().as_ref()
         {
             input.complete_paste(
@@ -5144,41 +4553,9 @@ impl Mounter {
                 image_too_large,
                 report_only,
                 expected_edit_gen,
-                was_fenced,
-            )
-        } else {
-            Ok(())
-        };
-        if was_fenced {
-            self.drain_pending_sink_ops(None);
+            )?;
         }
-        result
-    }
-
-    pub(crate) fn input_paste_cancelled(&self, id: NodeId, paste_id: u64) {
-        let (was_fenced, node_pending, any_pending) =
-            self.dispatcher
-                .upgrade()
-                .map_or((false, false, false), |route| {
-                    let mut snapshot = route.keyboard.lock().unwrap();
-                    let was = snapshot.sink_queue.take_clipboard_paste(id, paste_id);
-                    (
-                        was,
-                        snapshot.sink_queue.has_pending(id),
-                        snapshot.sink_queue.has_any_pending(),
-                    )
-                });
-        if was_fenced {
-            if any_pending {
-                self.drain_pending_sink_ops(None);
-            }
-            if !node_pending
-                && let Some(node) = self.nodes.get(&id)
-                && let Some(input) = node.input.borrow().as_ref()
-            {
-                input.flush_deferred_ui_sync();
-            }
-        }
+        Ok(())
     }
 
     pub(crate) fn close(&mut self) -> Result<()> {

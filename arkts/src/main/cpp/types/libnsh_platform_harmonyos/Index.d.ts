@@ -96,7 +96,6 @@ export interface EditorReceipt {
 
 export interface EditorSettings {
   belowViewport: boolean
-  desktop: boolean
   targetId: number
   windowId?: number
   multiline: boolean

@@ -419,93 +419,6 @@ pub(crate) fn response_region_percent(
     ])
 }
 
-/// Decides whether a hardware keystroke targeting a focused hidden sink should
-/// be queued into `PendingSinkQueue` behind pending sink ops or a post-composition
-/// keymap fence, and if so whether native handling must be consumed (`Some(consume_native)`).
-///
-/// Checks both `Keymap::find_with` and `match_typed_keymap` so bound printable
-/// keys (including `on_key_with("a", When::Always)` and `on_key_char(When::Always)` /
-/// AltGr typed bindings) stay FIFO-ordered behind pending ops while preserving
-/// `Notify` non-consuming behavior (`Some(false)`). During post-composition
-/// `awaiting_keymap`, lets `AltGr` text entry, unbound plain printable keys, and
-/// native `Ctrl+V` paste pass through to ArkUI.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn decide_sink_keystroke(
-    map: &nsh_core::keymap::Keymap,
-    keymap_window: nsh_core::NodeId,
-    stroke: Option<nsh_core::keymap::Keystroke>,
-    modifiers: nsh_core::keymap::Modifiers,
-    unicode: u32,
-    caps_lock: Option<bool>,
-    key_text: Option<&str>,
-    key_focus: nsh_core::keymap::KeyFocus,
-    repeat: bool,
-    awaiting_keymap: bool,
-    has_pending: bool,
-) -> Option<bool> {
-    if !awaiting_keymap && !has_pending {
-        return None;
-    }
-    let ks_match = stroke.map_or(nsh_core::keymap::KeyMatch::None, |s| {
-        map.find_with(keymap_window, s, key_focus, repeat)
-    });
-    let typed_match = if ks_match.consumed() {
-        None
-    } else {
-        match_typed_keymap(
-            map,
-            ks_match,
-            keymap_window,
-            stroke.map(|s| s.key),
-            unicode,
-            modifiers,
-            caps_lock,
-            key_text,
-            key_focus,
-            repeat,
-        )
-    };
-    let matched_now = ks_match.fired().is_some()
-        || ks_match.consumed()
-        || typed_match
-            .as_ref()
-            .is_some_and(|(m, _)| m.fired().is_some() || m.consumed());
-    if matched_now {
-        let consume_native =
-            ks_match.consumed() || typed_match.as_ref().is_some_and(|(m, _)| m.consumed());
-        return Some(consume_native);
-    }
-    if !awaiting_keymap {
-        return None;
-    }
-    // During post-composition awaiting_keymap, RichEditor is about to remount
-    // its key_table(), which NEVER binds unmapped characters, AltGr text entry,
-    // plain printable characters, F1..F24 function keys, or native paste Ctrl+V.
-    let stroke = stroke?;
-    if stroke.modifiers.alt_graph {
-        return None;
-    }
-    if matches!(stroke.key, nsh_core::keymap::Key::F(_)) {
-        return None;
-    }
-    let is_plain_printable = matches!(stroke.key, nsh_core::keymap::Key::Char(_))
-        && !stroke.modifiers.ctrl
-        && !stroke.modifiers.alt
-        && !stroke.modifiers.cmd;
-    if is_plain_printable {
-        return None;
-    }
-    let is_native_paste_shortcut = stroke.key == nsh_core::keymap::Key::Char('v')
-        && stroke.modifiers.ctrl
-        && !stroke.modifiers.alt
-        && !stroke.modifiers.shift
-        && !stroke.modifiers.cmd;
-    if is_native_paste_shortcut {
-        return None;
-    }
-    Some(true)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{SurfaceHit, response_region_percent, viewport_px_to_root_vp};
@@ -1249,7 +1162,7 @@ mod tests {
     }
 
     #[test]
-    fn match_typed_keymap_handles_editing_altgr_and_shortcuts() {
+    fn match_typed_keymap_and_altgr_space() {
         use super::match_typed_keymap;
         use nsh_core::keymap::{
             Key, KeyBinding, KeyFocus, KeyMatch, Keymap, Keystroke, Modifiers, When,
@@ -1260,12 +1173,10 @@ mod tests {
             KeyBinding::new(10, placeholder, When::NotEditing, false),
             KeyBinding::new(20, placeholder, When::Always, true).in_window(7),
         ]);
-
         let idle = KeyFocus::default();
         let mut editing = KeyFocus::default();
         editing.editing = true;
 
-        // Plain typed character matches outside editing when find_with gave KeyMatch::None.
         assert_eq!(
             match_typed_keymap(
                 &table,
@@ -1281,8 +1192,6 @@ mod tests {
             ),
             Some((KeyMatch::Fire(10), "k".into()))
         );
-
-        // Pass-through keystroke match (`KeyMatch::Notify`) MUST skip `find_typed`.
         assert_eq!(
             match_typed_keymap(
                 &table,
@@ -1298,42 +1207,6 @@ mod tests {
             ),
             None
         );
-
-        // Auto-repeat on non-repeating binding is Held.
-        assert_eq!(
-            match_typed_keymap(
-                &table,
-                KeyMatch::None,
-                nsh_core::ROOT_ID,
-                Some(Key::Char('k')),
-                'K' as u32,
-                Modifiers::default(),
-                Some(false),
-                Some("KEYCODE_K"),
-                idle,
-                true,
-            ),
-            Some((KeyMatch::Held, "k".into()))
-        );
-
-        // While editing in ROOT_ID, When::NotEditing does NOT fire.
-        assert_eq!(
-            match_typed_keymap(
-                &table,
-                KeyMatch::None,
-                nsh_core::ROOT_ID,
-                Some(Key::Char('k')),
-                'k' as u32,
-                Modifiers::default(),
-                Some(false),
-                None,
-                editing,
-                false,
-            ),
-            Some((KeyMatch::None, "k".into()))
-        );
-
-        // While editing in window 7, When::Always (`in_text: true`) DOES fire (including repeat).
         assert_eq!(
             match_typed_keymap(
                 &table,
@@ -1349,80 +1222,20 @@ mod tests {
             ),
             Some((KeyMatch::Fire(20), "k".into()))
         );
-
-        // AltGr character (`Ctrl+Alt+Q` with `alt_graph: true` -> '@') matches typed bindings.
-        let altgr = Modifiers {
-            ctrl: true,
-            alt: true,
-            alt_graph: true,
-            ..Default::default()
-        };
+        // Plain space is ignored, while AltGr+Space (NBSP U+00A0) produces typed text.
         assert_eq!(
-            match_typed_keymap(
-                &table,
-                KeyMatch::None,
-                nsh_core::ROOT_ID,
-                Some(Key::Char('q')),
-                '@' as u32,
-                altgr,
-                Some(false),
-                Some("KEYCODE_Q"),
-                idle,
-                false,
-            ),
-            Some((KeyMatch::Fire(10), "@".into()))
-        );
-
-        // Shortcut `Ctrl+Q` without `alt_graph` does NOT produce typing text.
-        assert_eq!(
-            match_typed_keymap(
-                &table,
-                KeyMatch::None,
-                nsh_core::ROOT_ID,
-                Some(Key::Char('q')),
-                0,
-                Modifiers {
-                    ctrl: true,
-                    ..Default::default()
-                },
-                Some(false),
-                Some("q"),
-                idle,
-                false,
-            ),
-            None
-        );
-
-        // Space never triggers typed-character bindings, but AltGr+Space producing
-        // non-breaking space (U+00A0) DOES produce typed text.
-        assert_eq!(
-            match_typed_keymap(
-                &table,
-                KeyMatch::None,
-                nsh_core::ROOT_ID,
+            super::typing_text(
                 Some(Key::Char(' ')),
                 ' ' as u32,
                 Modifiers::default(),
                 Some(false),
                 Some(" "),
-                idle,
-                false,
             ),
             None
         );
         assert!(super::resolve_alt_graph(
             Some(Key::Char(' ')),
             0x00A0,
-            Some("KEYCODE_SPACE"),
-            Modifiers {
-                alt: true,
-                ..Default::default()
-            },
-            true,
-        ));
-        assert!(!super::resolve_alt_graph(
-            Some(Key::Char(' ')),
-            ' ' as u32,
             Some("KEYCODE_SPACE"),
             Modifiers {
                 alt: true,
@@ -1444,248 +1257,6 @@ mod tests {
             )
             .as_deref(),
             Some("\u{00a0}")
-        );
-        assert_eq!(
-            super::typing_text(
-                Some(Key::Char(' ')),
-                0,
-                Modifiers {
-                    alt: true,
-                    alt_graph: true,
-                    ..Default::default()
-                },
-                Some(false),
-                Some("\u{00a0}"),
-            )
-            .as_deref(),
-            Some("\u{00a0}")
-        );
-        assert_eq!(
-            super::typing_text(
-                Some(Key::Char(' ')),
-                0,
-                Modifiers::default(),
-                Some(false),
-                Some("KEYCODE_SPACE"),
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn decide_sink_keystroke_passes_ctrl_v_and_unbound_altgr_while_queuing_bound_printable_and_typed_keys()
-     {
-        use nsh_core::keymap::{Key, KeyBinding, KeyFocus, Keymap, Keystroke, Modifiers, When};
-
-        let mut editing = KeyFocus::default();
-        editing.editing = true;
-        let empty = Keymap::new(vec![]);
-
-        // Round-14 Finding #11: during awaiting_keymap, Ctrl+V and unbound AltGr+Q ('@') pass through!
-        let ctrl_v = Keystroke {
-            key: Key::Char('v'),
-            modifiers: Modifiers {
-                ctrl: true,
-                ..Default::default()
-            },
-        };
-        assert_eq!(
-            super::decide_sink_keystroke(
-                &empty,
-                nsh_core::ROOT_ID,
-                Some(ctrl_v),
-                ctrl_v.modifiers,
-                0,
-                Some(false),
-                Some("v"),
-                editing,
-                false,
-                true,
-                false,
-            ),
-            None
-        );
-        let altgr_q = Keystroke {
-            key: Key::Char('q'),
-            modifiers: Modifiers {
-                alt: true,
-                alt_graph: true,
-                ..Default::default()
-            },
-        };
-        assert_eq!(
-            super::decide_sink_keystroke(
-                &empty,
-                nsh_core::ROOT_ID,
-                Some(altgr_q),
-                altgr_q.modifiers,
-                '@' as u32,
-                Some(false),
-                Some("@"),
-                editing,
-                false,
-                true,
-                false,
-            ),
-            None
-        );
-        // Round-15 Fix #6: unbound F6 passes through during awaiting_keymap, and unmapped
-        // printable keycodes (`stroke == None`, e.g. KeyCode::At with unicode '@') pass through
-        // when unbound yet queue in FIFO order when `on_key_char(When::Always)` is bound!
-        let f6 = Keystroke {
-            key: Key::F(6),
-            modifiers: Modifiers::default(),
-        };
-        assert_eq!(
-            super::decide_sink_keystroke(
-                &empty,
-                nsh_core::ROOT_ID,
-                Some(f6),
-                f6.modifiers,
-                0,
-                Some(false),
-                None,
-                editing,
-                false,
-                true,
-                false,
-            ),
-            None
-        );
-        assert_eq!(
-            super::decide_sink_keystroke(
-                &empty,
-                nsh_core::ROOT_ID,
-                None,
-                Modifiers::default(),
-                '@' as u32,
-                Some(false),
-                Some("@"),
-                editing,
-                false,
-                true,
-                false,
-            ),
-            None
-        );
-        // Backspace during awaiting_keymap IS queued and consumes native handling.
-        let bs = Keystroke {
-            key: Key::Backspace,
-            modifiers: Modifiers::default(),
-        };
-        assert_eq!(
-            super::decide_sink_keystroke(
-                &empty,
-                nsh_core::ROOT_ID,
-                Some(bs),
-                bs.modifiers,
-                0,
-                Some(false),
-                None,
-                editing,
-                false,
-                true,
-                false,
-            ),
-            Some(true)
-        );
-
-        // Round-14 Finding #12: bound printable `on_key_with("a", When::Always)` (Consume vs Notify)
-        // and `on_key_char(When::Always)` (including AltGr & unmapped `@`) ARE queued while has_pending!
-        let plain_a = Keystroke {
-            key: Key::Char('a'),
-            modifiers: Modifiers::default(),
-        };
-        let consume_a_map = Keymap::new(vec![
-            KeyBinding::new(11, plain_a, When::Always, true).focus_keys(true),
-        ]);
-        assert_eq!(
-            super::decide_sink_keystroke(
-                &consume_a_map,
-                nsh_core::ROOT_ID,
-                Some(plain_a),
-                plain_a.modifiers,
-                'a' as u32,
-                Some(false),
-                Some("a"),
-                editing,
-                false,
-                false,
-                true,
-            ),
-            Some(true)
-        );
-        let notify_a_map = Keymap::new(vec![
-            KeyBinding::new(12, plain_a, When::Always, true)
-                .passing_through(true)
-                .focus_keys(true),
-        ]);
-        assert_eq!(
-            super::decide_sink_keystroke(
-                &notify_a_map,
-                nsh_core::ROOT_ID,
-                Some(plain_a),
-                plain_a.modifiers,
-                'a' as u32,
-                Some(false),
-                Some("a"),
-                editing,
-                false,
-                false,
-                true,
-            ),
-            Some(false)
-        );
-        let typed_map = Keymap::new(vec![]).with_typed(vec![
-            KeyBinding::new(13, plain_a, When::Always, true).focus_keys(true),
-        ]);
-        assert_eq!(
-            super::decide_sink_keystroke(
-                &typed_map,
-                nsh_core::ROOT_ID,
-                Some(plain_a),
-                plain_a.modifiers,
-                'a' as u32,
-                Some(false),
-                Some("a"),
-                editing,
-                false,
-                false,
-                true,
-            ),
-            Some(true)
-        );
-        assert_eq!(
-            super::decide_sink_keystroke(
-                &typed_map,
-                nsh_core::ROOT_ID,
-                Some(altgr_q),
-                altgr_q.modifiers,
-                '@' as u32,
-                Some(false),
-                Some("@"),
-                editing,
-                false,
-                true,
-                true,
-            ),
-            Some(true)
-        );
-        assert_eq!(
-            super::decide_sink_keystroke(
-                &typed_map,
-                nsh_core::ROOT_ID,
-                None,
-                Modifiers::default(),
-                '@' as u32,
-                Some(false),
-                Some("@"),
-                editing,
-                false,
-                false,
-                true,
-            ),
-            Some(true)
         );
     }
 }

@@ -127,7 +127,8 @@ impl Node {
                 area_root.id != self.id
                     && area_root.active.get()
                     && !area_root.pending_delete.get()
-                    && area_root.visible_in_tree()
+                    && !area_root.is_leaving()
+                    && !area_root.retained.get()
                     && (area_root.selectable() || area_root.interaction.selectable_view())
             })
     }
@@ -163,7 +164,12 @@ impl Node {
         Ok(area_root)
     }
     pub(crate) fn selection_refresh(&self) -> Result<()> {
-        if !self.visible_in_tree() || !(self.selectable() || self.interaction.selectable_view()) {
+        if !self.active.get()
+            || self.pending_delete.get()
+            || self.is_leaving()
+            || self.retained.get()
+            || !(self.selectable() || self.interaction.selectable_view())
+        {
             let keep_anchor = self.has_selection()
                 || (self.selection.desktop.get() && self.has_selection_anchor())
                 || self.has_active_selection_gesture();
@@ -172,6 +178,11 @@ impl Node {
                 return area_root.selection_refresh();
             }
             return self.selection_clear();
+        }
+        if !self.visible_in_tree() {
+            // Preserve selection across covered navigation screens; only hide the
+            // native floating menu until this screen returns to the top.
+            return self.update_wrapper();
         }
         if let Some(area) = self.selection_area.borrow_mut().as_mut() {
             area.update(self, |_, _, _| {})?;
@@ -196,6 +207,27 @@ impl Node {
             .and_then(|n| n.upgrade());
         if let Some(old) = old {
             old.selection_clear()?;
+        }
+        Ok(())
+    }
+    pub(crate) fn clear_visible_text_selection(&self) -> Result<()> {
+        let old = self
+            .selected_text
+            .borrow()
+            .as_ref()
+            .and_then(|n| n.upgrade());
+        let Some(old) = old else {
+            return Ok(());
+        };
+        let hosted_main = self
+            .dispatcher
+            .upgrade()
+            .and_then(|route| route.keyboard.lock().unwrap().hosted_main_window);
+        if old.visible_in_tree()
+            && super::state::normalize_desktop_window(old.key_window_id(), hosted_main)
+                == super::state::normalize_desktop_window(self.key_window_id(), hosted_main)
+        {
+            self.clear_text_selection()?;
         }
         Ok(())
     }

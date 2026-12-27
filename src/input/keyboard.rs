@@ -30,7 +30,6 @@ impl crate::render::node::Node {
                 && is_custom_text_input_target(root, &route, &focused)
             {
                 let surface_id = crate::app::session::dispatcher_surface_id(&route);
-                root.custom_ime_delete.borrow_mut().cancel();
                 end_custom_ime_composition(root, &route, None);
                 route.keyboard.lock().unwrap().custom_ime_dismissed = Some(focused.id);
                 root.host.sync_custom_ime_detach(surface_id, false);
@@ -131,7 +130,7 @@ pub(crate) struct Snapshot {
     pub(crate) custom_ime_composing_token: u64,
     pub(crate) custom_ime_preview: String,
     pub(crate) custom_ime_dismissed: Option<NodeId>,
-    pub(crate) sink_queue: crate::input::editor_state::PendingSinkQueue,
+    pub(crate) custom_ime_attach_failed: Option<NodeId>,
 }
 impl Snapshot {
     pub(crate) fn keymap_window(&self, window: NodeId) -> NodeId {
@@ -176,7 +175,7 @@ impl Default for Snapshot {
             custom_ime_composing_token: 0,
             custom_ime_preview: String::new(),
             custom_ime_dismissed: None,
-            sink_queue: Default::default(),
+            custom_ime_attach_failed: None,
         }
     }
 }
@@ -501,38 +500,14 @@ impl KeyboardWindow {
                 .as_ref()
                 .is_some_and(|node| !node.is_descendant_of(modal.id))
         });
-        let (composing, snapshot_editing, active_sink_id) = {
+        let (composing, snapshot_editing) = {
             let snapshot = route.keyboard.lock().unwrap();
             let editing_in_window = snapshot.focused.is_some_and(|id| {
                 owner
                     .node_by_id(id)
                     .is_none_or(|node| node.key_window_id() == window)
             });
-            let sink_id = focus
-                .as_ref()
-                .map(|n| n.id)
-                .or(snapshot.input)
-                .or(snapshot.focused)
-                .filter(|&id| {
-                    owner.node_by_id(id).is_some_and(|node| {
-                        node.visible_in_tree()
-                            && node.key_window_id() == window
-                            && node
-                                .input
-                                .borrow()
-                                .as_ref()
-                                .is_some_and(|i| i.is_ime_cursor_sink())
-                    })
-                });
-            let composing = if let Some(sink_id) = sink_id {
-                snapshot
-                    .sink_queue
-                    .effective_composing(sink_id, snapshot.native_composing == Some(sink_id))
-                    || snapshot.custom_ime_composing.is_some()
-            } else {
-                snapshot.composing
-            };
-            (composing, editing_in_window, sink_id)
+            (snapshot.composing, editing_in_window)
         };
         let editing = input.from_editor
             || (!covered
@@ -638,23 +613,6 @@ impl KeyboardWindow {
         let alt_released_alone = held.track_alt_alone(action, code, held_before);
 
         if action == 2 {
-            let mut released_down_consumed: Option<bool> = None;
-            if !covered
-                && !composing
-                && raw_target.is_none()
-                && let Some(sink_id) = active_sink_id
-                && {
-                    let snapshot = route.keyboard.lock().unwrap();
-                    snapshot.sink_queue.has_pending(sink_id)
-                        || snapshot.sink_queue.is_awaiting_keymap(sink_id)
-                }
-            {
-                let down_consumed = held.release(code);
-                if down_consumed {
-                    return (true, true);
-                }
-                released_down_consumed = Some(false);
-            }
             let (mut observes, mut captures) = (false, false);
             if !composing && let Some(target) = &raw_target {
                 walk_keyboard_ancestors(
@@ -679,7 +637,7 @@ impl KeyboardWindow {
                     captures = false;
                 }
             }
-            let down_consumed = released_down_consumed.unwrap_or_else(|| held.release(code));
+            let down_consumed = held.release(code);
             if alt_released_alone && !captures && window == nsh_core::ROOT_ID {
                 let snapshot = route.keyboard.lock().unwrap();
                 if snapshot.desktop
@@ -721,54 +679,10 @@ impl KeyboardWindow {
                     | N::ScrollLock
             );
 
-            // 0. Queue hardware keystrokes targeting a focused hidden sink behind any
-            //    pending sink ops or post-composition keymap fence so they cannot overtake
-            //    `AppendAfterRefill` / `Backspace` / async paste or fire underlying app shortcuts.
-            let mut queued_on_sink = false;
-            if !covered
-                && !is_modifier_or_lock
-                && let Some(sink_id) = active_sink_id
-            {
-                let mut snapshot = route.keyboard.lock().unwrap();
-                let keymap_window = snapshot.keymap_window(window);
-                let awaiting = snapshot.sink_queue.is_awaiting_keymap(sink_id);
-                let pending = snapshot.sink_queue.has_pending(sink_id);
-                if let Some(consume_native) = crate::input::intercept::decide_sink_keystroke(
-                    &snapshot.map,
-                    keymap_window,
-                    stroke,
-                    modifiers,
-                    input.unicode,
-                    input.caps_lock,
-                    (!input.key_text.is_empty()).then_some(input.key_text),
-                    key_focus,
-                    repeat,
-                    awaiting,
-                    pending,
-                ) {
-                    snapshot.sink_queue.push(
-                        crate::input::editor_state::PendingSinkOp::Keystroke {
-                            node: sink_id,
-                            window,
-                            stroke,
-                            modifiers,
-                            unicode: input.unicode,
-                            caps_lock: input.caps_lock,
-                            key_text: input.key_text.to_owned(),
-                            key_focus,
-                            repeat,
-                        },
-                    );
-                    queued_on_sink = true;
-                    handled = true;
-                    consumed = consume_native;
-                }
-            }
-
             // 1. App/system bindings (`Keymap::find_with`, menu bar toggles, text selection).
             let mut keystroke_match = nsh_core::keymap::KeyMatch::None;
             let mut fired_key_command: Option<u32> = None;
-            if !queued_on_sink && let Some(stroke) = stroke {
+            if let Some(stroke) = stroke {
                 let snapshot = route.keyboard.lock().unwrap();
                 let (window_selection, window_selection_anchor) =
                     selection_for_window(snapshot.selection, snapshot.selection_anchor, |id| {
@@ -897,7 +811,7 @@ impl KeyboardWindow {
                 );
             }
 
-            if !queued_on_sink && !consumed && !is_modifier_or_lock {
+            if !consumed && !is_modifier_or_lock {
                 let typed = {
                     let snapshot = route.keyboard.lock().unwrap();
                     let keymap_window = snapshot.keymap_window(window);
@@ -1389,6 +1303,20 @@ pub(crate) fn is_surface_custom_ime_active(
 }
 
 impl crate::render::node::Node {
+    pub(crate) fn clear_custom_ime_attach_failed(&self) {
+        let mut root_rc = self.parent_node.borrow().upgrade();
+        while let Some(parent) = root_rc
+            .as_ref()
+            .and_then(|node| node.parent_node.borrow().upgrade())
+        {
+            root_rc = Some(parent);
+        }
+        let root = root_rc.as_deref().unwrap_or(self);
+        if let Some(route) = root.dispatcher.upgrade() {
+            route.keyboard.lock().unwrap().custom_ime_attach_failed = None;
+        }
+    }
+
     pub(crate) fn sync_custom_ime(&self) {
         let mut root_rc = self.parent_node.borrow().upgrade();
         while let Some(parent) = root_rc
@@ -1403,28 +1331,43 @@ impl crate::render::node::Node {
         };
         let surface_id = crate::app::session::dispatcher_surface_id(&route);
         if !is_surface_custom_ime_active(root, &route) {
-            root.custom_ime_delete.borrow_mut().cancel();
             end_custom_ime_composition(root, &route, None);
             root.host.sync_custom_ime_detach(surface_id, false);
             return;
         }
         let focused = root.key_focus.borrow().upgrade();
-        crate::input::custom_ime::sync_dismissed(
-            &mut route.keyboard.lock().unwrap().custom_ime_dismissed,
-            focused.as_ref().map(|node| node.id),
-        );
+        let focused_id = focused.as_ref().map(|node| node.id);
+        {
+            let mut keyboard = route.keyboard.lock().unwrap();
+            crate::input::custom_ime::sync_dismissed(
+                &mut keyboard.custom_ime_dismissed,
+                focused_id,
+            );
+            crate::input::custom_ime::sync_attach_failed(
+                &mut keyboard.custom_ime_attach_failed,
+                focused_id,
+            );
+        }
         if let Some(node) = focused.as_ref()
             && is_custom_text_input_target(root, &route, node)
         {
-            let suppressed = crate::input::custom_ime::is_dismissed_suppressed(
-                root.platform.get().os.is_desktop(),
-                route.keyboard.lock().unwrap().custom_ime_dismissed,
-                node.id,
-            );
+            let (suppressed, attach_failed) = {
+                let keyboard = route.keyboard.lock().unwrap();
+                (
+                    crate::input::custom_ime::is_dismissed_suppressed(
+                        root.platform.get().os.is_desktop(),
+                        keyboard.custom_ime_dismissed,
+                        node.id,
+                    ),
+                    keyboard.custom_ime_attach_failed == Some(node.id),
+                )
+            };
             if suppressed {
-                root.custom_ime_delete.borrow_mut().cancel();
                 end_custom_ime_composition(root, &route, None);
                 root.host.sync_custom_ime_detach(surface_id, false);
+                return;
+            }
+            if attach_failed {
                 return;
             }
             let stale = route
@@ -1452,9 +1395,6 @@ impl crate::render::node::Node {
                 show_keyboard,
                 [left, top, 1, 1],
             ) {
-                root.custom_ime_delete
-                    .borrow_mut()
-                    .cancel_unless_token(new_token);
                 let stale_token = {
                     let keyboard = route.keyboard.lock().unwrap();
                     keyboard.custom_ime_composing.is_some()
@@ -1465,7 +1405,6 @@ impl crate::render::node::Node {
                 }
             }
         } else {
-            root.custom_ime_delete.borrow_mut().cancel();
             end_custom_ime_composition(root, &route, None);
             let abandon = focused.as_ref().is_some_and(|node| native_owns(node));
             root.host.sync_custom_ime_detach(surface_id, abandon);
@@ -1481,7 +1420,6 @@ impl crate::render::node::Node {
             root_rc = Some(parent);
         }
         let root = root_rc.as_deref().unwrap_or(self);
-        root.custom_ime_delete.borrow_mut().cancel();
         if let Some(route) = root.dispatcher.upgrade() {
             let surface_id = crate::app::session::dispatcher_surface_id(&route);
             end_custom_ime_composition(root, &route, None);
@@ -1501,6 +1439,15 @@ impl crate::render::node::Node {
         let Some(route) = root.dispatcher.upgrade() else {
             return;
         };
+        {
+            let mut keyboard = route.keyboard.lock().unwrap();
+            if keyboard.custom_ime_dismissed == Some(self.id) {
+                keyboard.custom_ime_dismissed = None;
+            }
+            if keyboard.custom_ime_attach_failed == Some(self.id) {
+                keyboard.custom_ime_attach_failed = None;
+            }
+        }
         if !is_surface_custom_ime_active(root, &route) {
             return;
         }
@@ -1510,12 +1457,6 @@ impl crate::render::node::Node {
         if !is_focused_target {
             return;
         }
-        {
-            let mut keyboard = route.keyboard.lock().unwrap();
-            if keyboard.custom_ime_dismissed == Some(self.id) {
-                keyboard.custom_ime_dismissed = None;
-            }
-        }
         let surface_id = crate::app::session::dispatcher_surface_id(&route);
         let was_attached = root.host.is_custom_ime_attached(surface_id, self.id);
         root.host.claim_custom_ime_surface(surface_id, &route);
@@ -1523,70 +1464,6 @@ impl crate::render::node::Node {
         if !root.platform.get().os.is_desktop() && was_attached {
             root.host.show_custom_ime_keyboard(surface_id, self.id);
         }
-    }
-
-    /// Dispatches up to `count` synthetic Backspace (`!forward`) or ForwardDel
-    /// (`forward`) keys for an active custom-IME attachment. Returns `None` if
-    /// the surface, attachment token, or focus target is no longer valid, or
-    /// `Some((dispatched, stopped_early))` otherwise.
-    pub(crate) fn dispatch_custom_ime_delete_chunk(
-        self: &std::rc::Rc<Self>,
-        token: u64,
-        node_id: NodeId,
-        forward: bool,
-        count: i32,
-    ) -> Option<(i32, bool)> {
-        if count <= 0 {
-            return Some((0, false));
-        }
-        let route = self.dispatcher.upgrade()?;
-        let surface_id = crate::app::session::dispatcher_surface_id(&route);
-        if !is_surface_custom_ime_active(self, &route)
-            || !self
-                .host
-                .is_custom_ime_token_active(surface_id, token, node_id)
-        {
-            return None;
-        }
-        if crate::input::custom_ime::is_dismissed_suppressed(
-            self.platform.get().os.is_desktop(),
-            route.keyboard.lock().unwrap().custom_ime_dismissed,
-            node_id,
-        ) {
-            return None;
-        }
-        let focused = self.key_focus.borrow().upgrade()?;
-        if focused.id != node_id || !is_custom_text_input_target(self, &route, &focused) {
-            return None;
-        }
-        let window_id = focused.key_window_id();
-        let key_owner = if window_id == nsh_core::ROOT_ID {
-            self.clone()
-        } else {
-            self.node_by_id(window_id).unwrap_or_else(|| self.clone())
-        };
-        let code = if forward { N::ForwardDel } else { N::Del };
-        let mut dispatched = 0;
-        for _ in 0..count {
-            if self
-                .key_focus
-                .borrow()
-                .upgrade()
-                .is_none_or(|n| n.id != focused.id)
-                || !is_surface_custom_ime_active(self, &route)
-                || !self
-                    .host
-                    .is_custom_ime_token_active(surface_id, token, node_id)
-            {
-                return Some((dispatched, true));
-            }
-            let handled = self.host.ime_synthetic_key(code, &route, &key_owner);
-            dispatched += 1;
-            if !handled {
-                return Some((dispatched, true));
-            }
-        }
-        Some((dispatched, false))
     }
 
     pub(crate) fn handle_custom_ime(
@@ -1598,14 +1475,14 @@ impl crate::render::node::Node {
         };
         let surface_id = crate::app::session::dispatcher_surface_id(&route);
         if event.kind == "attach-failed" {
-            self.custom_ime_delete
-                .borrow_mut()
-                .cancel_for_token(event.token);
             let cleared_slot =
                 self.host
                     .clear_custom_ime_if_token_matches(surface_id, event.token, event.node_id);
             let matches_composing = {
-                let keyboard = route.keyboard.lock().unwrap();
+                let mut keyboard = route.keyboard.lock().unwrap();
+                if cleared_slot {
+                    keyboard.custom_ime_attach_failed = Some(event.node_id);
+                }
                 keyboard.custom_ime_composing == Some(event.node_id)
                     && keyboard.custom_ime_composing_token == event.token
             };
@@ -1615,7 +1492,6 @@ impl crate::render::node::Node {
             return;
         }
         if !is_surface_custom_ime_active(self, &route) {
-            self.custom_ime_delete.borrow_mut().cancel();
             end_custom_ime_composition(self, &route, None);
             return;
         }
@@ -1634,8 +1510,14 @@ impl crate::render::node::Node {
             return;
         }
         if event.kind == "finish-preview" {
-            route.keyboard.lock().unwrap().custom_ime_preview.clear();
-            if !event.text.is_empty()
+            let prev_preview =
+                std::mem::take(&mut route.keyboard.lock().unwrap().custom_ime_preview);
+            let committed = if !event.text.is_empty() {
+                event.text
+            } else {
+                prev_preview
+            };
+            if !committed.is_empty()
                 && let Some(focused) = self.key_focus.borrow().upgrade()
                 && focused.id == event.node_id
                 && is_custom_text_input_target(self, &route, &focused)
@@ -1649,7 +1531,7 @@ impl crate::render::node::Node {
                     nsh_core::EventKind::TextInput,
                     nsh_core::EventPayload::Map(vec![(
                         "text",
-                        nsh_core::PayloadValue::Str(event.text),
+                        nsh_core::PayloadValue::Str(committed),
                     )]),
                 );
             }
@@ -1710,6 +1592,42 @@ impl crate::render::node::Node {
                             ("text", nsh_core::PayloadValue::Str(event.text)),
                         ]),
                     );
+                }
+            }
+            "delete-left" | "delete-right" => {
+                let count = event.count.clamp(0, 128);
+                if count <= 0 {
+                    return;
+                }
+                let window_id = focused.key_window_id();
+                let key_owner = if window_id == nsh_core::ROOT_ID {
+                    self.clone()
+                } else {
+                    self.node_by_id(window_id).unwrap_or_else(|| self.clone())
+                };
+                let code = if event.kind == "delete-right" {
+                    N::ForwardDel
+                } else {
+                    N::Del
+                };
+                for _ in 0..count {
+                    if self
+                        .key_focus
+                        .borrow()
+                        .upgrade()
+                        .is_none_or(|n| n.id != focused.id)
+                        || !is_surface_custom_ime_active(self, &route)
+                        || !self.host.is_custom_ime_token_active(
+                            surface_id,
+                            event.token,
+                            event.node_id,
+                        )
+                    {
+                        break;
+                    }
+                    if !self.host.ime_synthetic_key(code, &route, &key_owner) {
+                        break;
+                    }
                 }
             }
             "enter" | "move-cursor" => {
