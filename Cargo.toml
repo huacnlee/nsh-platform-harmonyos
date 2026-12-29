@@ -73,7 +73,15 @@ gpu = ["dep:nsh-gpu", "dep:ash"]
 updater = ["nsh-engine/updater"]
 # Registers the HarmonyOS HMS speech recognizer with `nsh-extra`'s `speech`
 # module when an app enables `nsh-extra`'s `speech` feature.
-speech = ["dep:nsh-extra"]
+speech = ["dep:nsh-extra", "nsh-extra/speech"]
+# Registers the HarmonyOS LocationKit backend with `nsh-extra`'s `location`
+# module when an app enables `nsh-extra`'s `location` feature.
+location = [
+  "dep:nsh-extra",
+  "nsh-extra/location",
+  "dep:ohos-ability-access-control-binding",
+  "dep:ohos-location-binding",
+]
 # The large parts of `nsh/base`, as NSH's Android and iOS backends name them.
 # An app that imports one the library was built without fails at the import,
 # naming it.
@@ -151,7 +159,7 @@ getrandom = { workspace = true, features = ["std"] }
 nsh-package = { workspace = true, optional = true }
 nsh-dev = { workspace = true, features = ["client"], optional = true }
 nsh-testing = { workspace = true, features = ["agent"], optional = true }
-nsh-extra = { workspace = true, features = ["speech"], optional = true }
+nsh-extra = { workspace = true, optional = true }
 nsh-gpu = { workspace = true, optional = true }
 ash = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
@@ -161,7 +169,9 @@ napi-ohos.workspace = true
 napi-derive-ohos.workspace = true
 tokio = { workspace = true, features = ["rt", "time"] }
 ohos-arkui-binding = { workspace = true, features = ["image", "udmf"] }
+ohos-ability-access-control-binding = { workspace = true, optional = true }
 ohos-accessibility-binding = { workspace = true, optional = true }
+ohos-location-binding = { workspace = true, optional = true }
 ohos-device-binding.workspace = true
 ohos-display-binding.workspace = true
 ohos-drawing-binding.workspace = true
@@ -263,7 +273,9 @@ napi-ohos = { version = "1.2", default-features = false, features = ["napi8", "s
 napi-derive-ohos = "1.2"
 napi-build-ohos = "1.2"
 ohos-arkui-binding = { version = "0.6.8", default-features = false, features = ["napi", "drawing", "xcomponent", "api-20"] }
+ohos-ability-access-control-binding = { version = "0.1.4", default-features = false }
 ohos-accessibility-binding = { version = "0.2.1", default-features = false, features = ["api-20"] }
+ohos-location-binding = { version = "0.1.0", default-features = false, features = ["api-20"] }
 ohos-display-binding = { version = "0.2.1", default-features = false, features = ["api-20"] }
 ohos-device-binding = { version = "0.1.0", default-features = false }
 ohos-drawing-binding = { version = "0.2.11", default-features = false, features = ["api-20"] }

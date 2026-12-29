@@ -84,6 +84,9 @@ pub(crate) struct HostInit {
     #[allow(dead_code)]
     pub share_available: Option<bool>,
     pub speech_available: Option<bool>,
+    pub location_available: Option<bool>,
+    pub location_asked: Option<bool>,
+    pub location_status: Option<String>,
     pub sdk_api_version: i32,
     pub device_type: String,
     pub cache_dir: String,
@@ -263,6 +266,8 @@ type WindowAreas = ([AvoidArea; 3], AvoidArea, Vec<AvoidRect>);
 pub(crate) struct Services {
     id: u32,
     active: AtomicBool,
+    #[cfg_attr(not(feature = "location"), allow(dead_code))]
+    location_available: bool,
     appearance: std::sync::atomic::AtomicU8,
     orientations: std::sync::atomic::AtomicU8,
     pixel_ratio: AtomicU32,
@@ -324,6 +329,11 @@ impl Drop for LoadPermit {
 impl Services {
     pub(crate) fn session_id(&self) -> u32 {
         self.id
+    }
+
+    #[cfg(feature = "location")]
+    pub(crate) fn is_location_available(&self) -> bool {
+        self.location_available
     }
 
     pub(crate) fn max_refresh_rate(&self) -> u32 {
@@ -1433,9 +1443,13 @@ impl Services {
         };
         let (queue, receiver) = mpsc::sync_channel(256);
         let speech_available = init.speech_available.unwrap_or(false);
+        let location_available = init.location_available.unwrap_or(false);
+        let location_asked = init.location_asked.unwrap_or(false);
+        let location_status = init.location_status.clone();
         let services = Arc::new(Self {
             id,
             active: AtomicBool::new(true),
+            location_available,
             appearance: std::sync::atomic::AtomicU8::new(0),
             orientations: std::sync::atomic::AtomicU8::new(0),
             pixel_ratio: AtomicU32::new((init.pixel_ratio as f32).to_bits()),
@@ -1573,6 +1587,7 @@ impl Services {
         }
         HAS_CREATED_SESSION.store(true, Ordering::Release);
         crate::services::speech::on_session_created(speech_available);
+        crate::services::location::on_session_created(location_asked, location_status);
         Ok(id)
     }
 
@@ -1668,6 +1683,7 @@ impl Services {
             self.open_urls.lock().unwrap().clear();
             self.picks.lock().unwrap().clear();
             crate::services::speech::on_session_closed(self.id);
+            crate::services::location::on_session_closed(self.id);
             crate::extensions::on_session_closed(self.id);
             self.broadcast(|| Message::HostClosed);
             let _ = self.queue.try_send(Operation::Stop);

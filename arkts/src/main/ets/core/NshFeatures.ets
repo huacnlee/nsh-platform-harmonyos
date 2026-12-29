@@ -2,6 +2,7 @@ import { common, Want } from "@kit.AbilityKit";
 import { UIContext } from "@ohos.arkui.UIContext";
 import { NativeClipboard } from "../features/NativeClipboard";
 import { NativeEditors, syncActiveEditorImeCursor } from "../features/NativeEditors";
+import { NativeLocation } from "../features/NativeLocation";
 import {
   NativeNotifications,
   onNotificationWant as handleNotificationWant,
@@ -17,6 +18,7 @@ import {
 import {
   ClipboardDriver,
   EditorsDriver,
+  LocationDriver,
   NativeTrayHost,
   NotificationsDriver,
   PickerDriver,
@@ -62,6 +64,10 @@ export function createShare(): ShareDriver | undefined {
 
 export function createSpeech(context: common.UIAbilityContext): SpeechDriver | undefined {
   return new NativeSpeech(context);
+}
+
+export function createLocation(context: common.UIAbilityContext): LocationDriver | undefined {
+  return new NativeLocation(context);
 }
 
 export function createPicker(): PickerDriver | undefined {

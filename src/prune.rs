@@ -156,6 +156,8 @@ pub(crate) struct HostFeatures {
     pub(crate) webview: bool,
     /// Speech recognition (`NativeSpeech.ets`, `HmsSpeechProvider.ets`).
     pub(crate) speech: bool,
+    /// Device location permission bridge (`NativeLocation.ets`).
+    pub(crate) location: bool,
     /// System notifications (`NativeNotifications.ets`).
     pub(crate) notifications: bool,
     /// Photo/file pickers and file open/save dialogs (`NativePicker.ets`).
@@ -185,6 +187,7 @@ impl HostFeatures {
             editors: true,
             webview: true,
             speech: true,
+            location: true,
             notifications: true,
             picker: true,
             share: true,
@@ -201,6 +204,7 @@ impl HostFeatures {
             editors: false,
             webview: false,
             speech: false,
+            location: false,
             notifications: false,
             picker: false,
             share: false,
@@ -699,6 +703,9 @@ impl Plan {
         {
             host.speech = true;
         }
+        if imported_has(uses, "nsh-extra", |n| n == "Location") {
+            host.location = true;
+        }
         if uses.imports.contains_key("nsh/share")
             || imported_has(uses, "nsh", |n| n == "Share")
             || imported_has(uses, "nsh-extra", |n| n == "Share")
@@ -907,13 +914,14 @@ impl Plan {
         }
         if self.full_backend {
             let mut host = HostFeatures::all();
-            // `speech` and `share` require explicit `nsh-extra` Cargo features
-            // or external providers, so even full-backend builds omit their HMS
-            // providers and microphone/share wrappers unless configured.
+            // `speech`, `location`, and `share` require explicit `nsh-extra` Cargo
+            // features or external providers, so even full-backend builds omit their
+            // HMS providers and permission wrappers unless configured.
             host.speech = crate_meta.speech_enabled
                 || providers.speech.is_some()
                 || providers.all.is_some()
                 || keep.iter().any(|f| f == "speech");
+            host.location = crate_meta.location_enabled || keep.iter().any(|f| f == "location");
             host.share = crate_meta.share_enabled
                 || providers.share.is_some()
                 || providers.all.is_some()
@@ -927,6 +935,9 @@ impl Plan {
 
         if crate_meta.speech_enabled || providers.speech.is_some() || providers.all.is_some() {
             self.host.speech = true;
+        }
+        if crate_meta.location_enabled {
+            self.host.location = true;
         }
         if crate_meta.share_enabled || providers.share.is_some() || providers.all.is_some() {
             self.host.share = true;
@@ -1116,6 +1127,9 @@ fn apply_direct_keep_features(
             }
             "speech" => {
                 host.speech = true;
+            }
+            "location" => {
+                host.location = true;
             }
             "share" => {
                 host.share = true;
@@ -1763,5 +1777,52 @@ mod tests {
         assert!(bare_keep_gpu.backend_features().contains(&"shader"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn location_host_feature_tracks_imports_keep_crate_meta_and_dev() {
+        let bare = analyze_code(
+            r#"import { element, mount } from "nsh:rt"; mount(() => element("view"));"#,
+        );
+        assert!(!bare.host.location);
+
+        let imported = analyze_code(r#"import { Location } from "nsh-extra"; Location.current();"#);
+        assert!(imported.host.location);
+
+        let kept = Plan::for_rust_app(None, &["location".into()]);
+        assert!(kept.host.location);
+
+        let mut from_crate = Plan::for_rust_app(None, &[]);
+        assert!(!from_crate.host.location);
+        let mut loc_meta = ModuleMeta::default();
+        loc_meta.location_enabled = true;
+        from_crate.resolve_host_features(
+            &DeclaredCapabilities::default(),
+            &loc_meta,
+            &PlatformProviders::default(),
+            &[],
+            false,
+        );
+        assert!(from_crate.host.location);
+
+        let mut full_pruned = Plan::full();
+        full_pruned.resolve_host_features(
+            &DeclaredCapabilities::default(),
+            &ModuleMeta::default(),
+            &PlatformProviders::default(),
+            &[],
+            false,
+        );
+        assert!(!full_pruned.host.location);
+
+        let mut full_dev = Plan::full();
+        full_dev.resolve_host_features(
+            &DeclaredCapabilities::default(),
+            &ModuleMeta::default(),
+            &PlatformProviders::default(),
+            &[],
+            true,
+        );
+        assert!(full_dev.host.location);
     }
 }

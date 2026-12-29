@@ -884,6 +884,10 @@ fn build_permissions_and_strings(
                     strings
                         .entry("nsh_microphone_reason".to_owned())
                         .or_insert_with(|| "Recognize speech in the Native Shell app.".to_owned());
+                } else if reason == "$string:nsh_location_reason" {
+                    strings
+                        .entry("nsh_location_reason".to_owned())
+                        .or_insert_with(|| "The app shows where you are.".to_owned());
                 }
                 reason
             } else {
@@ -2807,6 +2811,7 @@ fn write_arkts_package(
             "src/main/ets/features/NativeEditors.ets" => !host.editors,
             "src/main/ets/features/NativeWebViews.ets" => !host.webview,
             "src/main/ets/features/NativeSpeech.ets" => !host.speech,
+            "src/main/ets/features/NativeLocation.ets" => !host.location,
             "src/main/ets/features/NativeNotifications.ets" => !host.notifications,
             "src/main/ets/features/NativePicker.ets" => !host.picker,
             "src/main/ets/features/NativeShare.ets" => !host.share,
@@ -2992,6 +2997,9 @@ fn render_nsh_features(host: HostFeatures) -> String {
             "import { NativeEditors, syncActiveEditorImeCursor } from \"../features/NativeEditors\";\n",
         );
     }
+    if host.location {
+        imports.push_str("import { NativeLocation } from \"../features/NativeLocation\";\n");
+    }
     if host.notifications {
         imports.push_str(concat!(
             "import {\n",
@@ -3024,6 +3032,7 @@ fn render_nsh_features(host: HostFeatures) -> String {
         "import {\n",
         "  ClipboardDriver,\n",
         "  EditorsDriver,\n",
+        "  LocationDriver,\n",
         "  NativeTrayHost,\n",
         "  NotificationsDriver,\n",
         "  PickerDriver,\n",
@@ -3125,6 +3134,19 @@ fn render_nsh_features(host: HostFeatures) -> String {
     } else {
         body.push_str(concat!(
             "export function createSpeech(_context: common.UIAbilityContext): SpeechDriver | undefined {\n",
+            "  return undefined;\n",
+            "}\n\n",
+        ));
+    }
+    if host.location {
+        body.push_str(concat!(
+            "export function createLocation(context: common.UIAbilityContext): LocationDriver | undefined {\n",
+            "  return new NativeLocation(context);\n",
+            "}\n\n",
+        ));
+    } else {
+        body.push_str(concat!(
+            "export function createLocation(_context: common.UIAbilityContext): LocationDriver | undefined {\n",
             "  return undefined;\n",
             "}\n\n",
         ));
@@ -4581,6 +4603,33 @@ mod tests {
             }])
         );
 
+        // Location crate referencing `$string:nsh_location_reason` emits it on demand.
+        let mut location_meta = HarmonyMeta::default();
+        for name in [
+            "ohos.permission.APPROXIMATELY_LOCATION",
+            "ohos.permission.LOCATION",
+        ] {
+            location_meta.permissions.push(Permission {
+                name: name.to_owned(),
+                reason: Some("$string:nsh_location_reason".to_owned()),
+                localized_reasons: BTreeMap::new(),
+                used_scene: Some(UsedScene {
+                    abilities: vec!["EntryAbility".to_owned()],
+                    when: "inuse".to_owned(),
+                }),
+            });
+        }
+        let (_, location_strings_raw, _) =
+            build_permissions_and_strings(&location_meta, false, false, false);
+        let location_strings: Value = serde_json::from_str(&location_strings_raw.unwrap()).unwrap();
+        assert_eq!(
+            location_strings,
+            json!([{
+                "name": "nsh_location_reason",
+                "value": "The app shows where you are."
+            }])
+        );
+
         // Both microphone and camera declared, with custom camera reason in `harmonyos.permissions`.
         let (perms, strings) = render(json!({
             "capabilities": { "webview": { "hosts": ["*"], "media": ["microphone", "camera"] } },
@@ -5460,6 +5509,7 @@ mod tests {
         assert!(editors_src.contains("TextInput("));
         assert!(!nsh_ets.join("features/NativeWebViews.ets").exists());
         assert!(!nsh_ets.join("features/NativeSpeech.ets").exists());
+        assert!(!nsh_ets.join("features/NativeLocation.ets").exists());
         assert!(!nsh_ets.join("features/NativeNotifications.ets").exists());
         assert!(!nsh_ets.join("features/NativePicker.ets").exists());
         assert!(!nsh_ets.join("features/NativeShare.ets").exists());
@@ -5509,6 +5559,10 @@ mod tests {
             "initializeWebEngine",
             "ohos.permission.MICROPHONE",
             "ohos.permission.CAMERA",
+            "ohos.permission.APPROXIMATELY_LOCATION",
+            "ohos.permission.LOCATION",
+            "SystemCapability.Location.Location.Core",
+            "@ohos.geoLocationManager",
             "@ohos.multimedia.audio",
             "@ohos.notificationManager",
             "@kit.MediaLibraryKit",
@@ -5636,6 +5690,35 @@ mod tests {
         assert!(providers.contains("new UnsupportedTrashProvider()"));
         assert!(providers.contains("new UnsupportedSpeechProvider()"));
         assert!(providers.contains("new UnsupportedTrayProvider()"));
+
+        // 4. Selective `location` capability emits `NativeLocation.ets` with zero HMS imports.
+        write(
+            &out,
+            &config,
+            &Contents {
+                arch: Arch::Arm64,
+                library: &library,
+                build: &build,
+                release: true,
+                runtime_os: RuntimeOs::OpenHarmony,
+                min_api: ApiLevel::Api20,
+                compile_api: MIN_API,
+                host_features: HostFeatures {
+                    location: true,
+                    ..HostFeatures::none()
+                },
+            },
+        )
+        .unwrap();
+        let loc_ets = fs::read_to_string(nsh_ets.join("features/NativeLocation.ets")).unwrap();
+        assert!(loc_ets.contains("ohos.permission.APPROXIMATELY_LOCATION"));
+        assert!(loc_ets.contains("ohos.permission.LOCATION"));
+        assert!(loc_ets.contains("SystemCapability.Location.Location.Core"));
+        assert!(loc_ets.contains("@ohos.geoLocationManager"));
+        assert!(!loc_ets.contains("@hms."));
+        let features_ets = fs::read_to_string(nsh_ets.join("core/NshFeatures.ets")).unwrap();
+        assert!(features_ets.contains("new NativeLocation(context)"));
+        assert!(!nsh_ets.join("features/NativeSpeech.ets").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

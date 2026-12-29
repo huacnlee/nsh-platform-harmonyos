@@ -159,6 +159,9 @@ export interface HostCommand {
 export interface HostInit {
   shareAvailable?: boolean
   speechAvailable?: boolean
+  locationAvailable?: boolean
+  locationAsked?: boolean
+  locationStatus?: string
   sdkApiVersion: number
   deviceType: string
   cacheDir: string
@@ -558,6 +561,12 @@ export declare function nshEditorKeyEvent(targetId: number, event: EditorKeyEven
 export declare function nshEditorPlanEdit(targetId: number, current: string, start: number, end: number, inserted: string, normalizePaste: boolean): EditorPlannedEdit
 
 export declare function nshEditorPlanReplace(targetId: number, previous: string, candidate: string): EditorPlannedEdit
+
+export declare function nshLocationEnabledEvent(sessionId: number, enabled: boolean): void
+
+export declare function nshLocationPermissionEvent(sessionId: number, key: number, asked: boolean, prompted: boolean, status?: string | undefined | null): void
+
+export declare function nshLocationStatusEvent(sessionId: number, status?: string | undefined | null): void
 
 export declare function nshMemoryPressure(sessionId: number, level: number): void
 

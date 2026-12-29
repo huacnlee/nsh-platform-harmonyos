@@ -351,6 +351,33 @@ pub(crate) fn nsh_speech_event(
 }
 
 #[napi]
+pub(crate) fn nsh_location_permission_event(
+    session_id: u32,
+    key: u32,
+    asked: bool,
+    prompted: bool,
+    status: Option<String>,
+) {
+    if crate::app::session::get(session_id).is_ok() {
+        crate::services::location::handle_permission_event(key, asked, prompted, status);
+    }
+}
+
+#[napi]
+pub(crate) fn nsh_location_status_event(session_id: u32, status: Option<String>) {
+    if crate::app::session::get(session_id).is_ok() {
+        crate::services::location::handle_status_event(status);
+    }
+}
+
+#[napi]
+pub(crate) fn nsh_location_enabled_event(session_id: u32, enabled: bool) {
+    if crate::app::session::get(session_id).is_ok() {
+        crate::services::location::handle_enabled_event(enabled);
+    }
+}
+
+#[napi]
 pub(crate) fn nsh_desktop_event(session_id: u32, kind: String, payload: String) {
     if let Ok(host) = crate::app::session::get(session_id) {
         host.handle_desktop_event(&kind, &payload);

@@ -21,6 +21,7 @@ import {
   EditorKeyEventPayload,
   EditorPlannedEdit,
   EditorReceipt,
+  LocationDriver,
   MenuActionPayload,
   NshRuntimeContext,
   PickedDescriptor,
@@ -39,7 +40,7 @@ import { createFrameSource, FrameCallbacks, FrameRequest } from "./NativeFrames"
 import { NativeAlertKeyboardMetrics, NativeAlertOptions, showNativeAlert } from "./NativeAlerts";
 import { CustomImeController } from "./NativeIme";
 import { isDesktopDevice, NativeDesktop } from "../desktop/NativeDesktop";
-import { createPicker, createSpeech } from "./NshFeatures";
+import { createLocation, createPicker, createSpeech } from "./NshFeatures";
 import { getPlatformProviders } from "../providers/PlatformProviders";
 import { startAbilityForResult } from "./NativeExtensions";
 import { NativeSystem } from "./NativeSystem";
@@ -93,6 +94,9 @@ interface AvoidAreaPayload {
 interface HostInitPayload {
   shareAvailable: boolean;
   speechAvailable: boolean;
+  locationAvailable: boolean;
+  locationAsked: boolean;
+  locationStatus?: string;
   sdkApiVersion: number;
   deviceType: string;
   cacheDir: string;
@@ -150,6 +154,15 @@ interface NshNativeModule {
   nshCloseSession(sessionId: number): void;
   nshServiceEvent(sessionId: number, key: number, event: SystemReply): void;
   nshSpeechEvent(sessionId: number, key: number, event: SpeechReply): void;
+  nshLocationPermissionEvent(
+    sessionId: number,
+    key: number,
+    asked: boolean,
+    prompted: boolean,
+    status?: string,
+  ): void;
+  nshLocationStatusEvent(sessionId: number, status?: string): void;
+  nshLocationEnabledEvent(sessionId: number, enabled: boolean): void;
   nshDesktopEvent(sessionId: number, kind: string, payload: string): void;
   nshCustomImeEvent(
     sessionId: number,
@@ -647,6 +660,7 @@ class HostSession {
   private readonly runtimeContext: ComponentRuntimeContext;
   private readonly system: NativeSystem;
   private readonly speech?: SpeechDriver;
+  private readonly location?: LocationDriver;
   private readonly picker?: PickerDriver;
   private readonly desktop?: NativeDesktop;
   private readonly customIme: CustomImeController;
@@ -925,10 +939,15 @@ class HostSession {
     this.lastLanguage = language;
     this.fontId = config?.fontId ?? "";
     const platformProviders = getPlatformProviders();
+    const location = createLocation(abilityContext);
+    this.location = location;
     this.sessionId = mod.nshCreateSession(
       {
         shareAvailable: platformProviders.share.isAvailable(),
         speechAvailable: platformProviders.speech.isAvailable(),
+        locationAvailable: location?.isAvailable() ?? false,
+        locationAsked: location?.wasAsked() ?? false,
+        locationStatus: location?.queryStatus(),
         sdkApiVersion: deviceInfo.sdkApiVersion,
         deviceType: deviceInfo.deviceType ?? "phone",
         cacheDir: abilityContext.cacheDir,
@@ -1052,11 +1071,28 @@ class HostSession {
       this.bindWindowListeners();
       this.subscribeLifecycleListeners();
       this.subscribeAccessibility();
+      this.location?.observeEnabledChange((enabled: boolean): void => {
+        if (!this.closed) {
+          try {
+            this.mod.nshLocationEnabledEvent(this.sessionId, enabled);
+          } catch {}
+        }
+      });
+      this.location?.observeStatusChange?.((status?: string): void => {
+        if (!this.closed) {
+          try {
+            this.mod.nshLocationStatusEvent(this.sessionId, status);
+          } catch {}
+        }
+      });
       this.syncWindowMetrics();
     } catch (error) {
       this.closed = true;
       try {
         this.desktop?.close();
+      } catch {}
+      try {
+        this.location?.close();
       } catch {}
       try {
         system?.close();
@@ -1128,6 +1164,11 @@ class HostSession {
     this.customIme.setHostActive(lifecycle === "active");
     if (lifecycle !== "active") {
       this.customIme.detach(false);
+    }
+    if (lifecycle === "active" && this.location !== undefined) {
+      try {
+        this.mod.nshLocationStatusEvent(this.sessionId, this.location.queryStatus());
+      } catch {}
     }
     try {
       this.mod.nshSetLifecycle(this.sessionId, lifecycle);
@@ -1206,6 +1247,7 @@ class HostSession {
     }
     this.desktop?.close();
     this.speech?.close();
+    this.location?.close();
     this.system.close();
     try {
       this.updateCursor("auto");
@@ -1689,6 +1731,35 @@ class HostSession {
       this.speech
         ?.stop(command.openId ?? 0, true)
         .catch((error: Error) => console.error(`NSH speech abort: ${error}`));
+      return;
+    }
+    if (command.kind === "location-request-permission") {
+      const key = command.openId ?? 0;
+      if (this.location) {
+        this.location
+          .requestPermission(
+            key,
+            (asked: boolean, prompted: boolean, status?: string): void => {
+              if (!this.closed) {
+                this.mod.nshLocationPermissionEvent(this.sessionId, key, asked, prompted, status);
+              }
+            },
+          )
+          .catch((error: Error): void => {
+            console.error(`NSH location permission: ${error}`);
+            if (!this.closed) {
+              this.mod.nshLocationPermissionEvent(
+                this.sessionId,
+                key,
+                this.location?.wasAsked() ?? false,
+                false,
+                this.location?.queryStatus(),
+              );
+            }
+          });
+      } else if (!this.closed) {
+        this.mod.nshLocationPermissionEvent(this.sessionId, key, false, false, undefined);
+      }
       return;
     }
     if (command.kind === "desktop") {

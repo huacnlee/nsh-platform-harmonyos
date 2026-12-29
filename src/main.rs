@@ -550,6 +550,7 @@ fn package(
     );
     let extra = runner::ExtraFeatures {
         speech: crate_meta.speech_enabled,
+        location: crate_meta.location_enabled,
         extra_local_dir: crate_meta.extra_local_dir.clone(),
         cap_primitives_dir: crate_meta
             .cap_primitives_dir

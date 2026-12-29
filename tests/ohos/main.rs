@@ -145,6 +145,10 @@ mod net;
 #[allow(dead_code)]
 mod speech;
 
+#[path = "../../src/services/location/core.rs"]
+#[allow(dead_code)]
+mod location;
+
 mod services {
     pub(crate) use super::desktop;
 }
@@ -2546,5 +2550,284 @@ function sliceBetween(src, from, until) {
 });
 "#,
         );
+    }
+
+    #[test]
+    fn arkts_native_location_contracts() {
+        run_node_script(
+            "NativeLocation.ets contract test",
+            r#"
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const { stripTypeScriptTypes } = require('node:module');
+
+(async () => {
+  const src = fs.readFileSync('arkts/src/main/ets/features/NativeLocation.ets', 'utf8');
+  assert.equal(src.includes('@hms.'), false, 'NativeLocation.ets must not import @hms.*');
+
+  const stripped = stripTypeScriptTypes(
+    src
+      .replace(/^import\b[\s\S]*?;\s*$/gm, '')
+      .replace(/export class NativeLocation implements LocationDriver/, 'class NativeLocation'),
+  );
+  const loadClass = (deps) => new Function(
+    'abilityAccessCtrl', 'bundleManager', 'preferences', 'geoLocationManager', 'canIUse',
+    stripped + '\nreturn NativeLocation;',
+  )(deps.abilityAccessCtrl, deps.bundleManager, deps.preferences, deps.geoLocationManager, deps.canIUse);
+
+  const PermissionStatus = { DENIED: -1, GRANTED: 0, NOT_DETERMINED: 1, INVALID: 2, RESTRICTED: 3 };
+  const store = new Map();
+  let flushes = 0;
+  const makePrefs = () => ({
+    getPreferencesSync: (_ctx, opts) => {
+      assert.equal(opts.name, 'nsh-location');
+      return {
+        getSync: (k, def) => (store.has(k) ? store.get(k) : def),
+        putSync: (k, v) => store.set(k, v),
+        flush: async () => { flushes += 1; },
+      };
+    },
+  });
+  let switchListeners = [];
+  const makeGeo = () => ({
+    on: (ev, cb) => { assert.equal(ev, 'locationEnabledChange'); switchListeners.push(cb); },
+    off: (ev, cb) => {
+      assert.equal(ev, 'locationEnabledChange');
+      switchListeners = switchListeners.filter((f) => f !== cb);
+    },
+  });
+
+  // 1. Unavailable when SysCap is false.
+  let reqDetails = [{ name: 'ohos.permission.APPROXIMATELY_LOCATION' }];
+  let syscap = false;
+  const NoSysCap = loadClass({
+    abilityAccessCtrl: { PermissionStatus, createAtManager: () => { throw new Error('unexpected'); } },
+    bundleManager: {
+      BundleFlag: { GET_BUNDLE_INFO_WITH_REQUESTED_PERMISSION: 0x10 },
+      getBundleInfoForSelfSync: () => ({ reqPermissionDetails: reqDetails }),
+    },
+    preferences: makePrefs(),
+    geoLocationManager: makeGeo(),
+    canIUse: (cap) => cap === 'SystemCapability.Location.Location.Core' && syscap,
+  });
+  const locNoSysCap = new NoSysCap({});
+  assert.equal(locNoSysCap.isAvailable(), false);
+  assert.equal(locNoSysCap.wasAsked(), false);
+  assert.equal(locNoSysCap.queryStatus(), undefined);
+
+  // 2. Unavailable when SysCap is true but manifest has no APPROXIMATELY_LOCATION
+  //    (even if precise LOCATION alone is declared).
+  syscap = true;
+  reqDetails = [{ name: 'ohos.permission.LOCATION' }];
+  const locPreciseOnly = new NoSysCap({});
+  assert.equal(locPreciseOnly.isAvailable(), false);
+
+  // 3. Available when declared (even in reverse order); requests APPROXIMATELY_LOCATION first,
+  //    coalesces concurrent prompts, persists asked=true, and reports authoritative status.
+  reqDetails = [
+    { name: 'ohos.permission.LOCATION' },
+    { name: 'ohos.permission.APPROXIMATELY_LOCATION' },
+  ];
+  let promptCalls = 0;
+  let lastRequested = null;
+  let releasePrompt = null;
+  let nextAuthResults = [0, 0];
+  let throwOnPrompt = false;
+  let permOnCalls = 0;
+  let permOffCalls = 0;
+  const permListeners = new Set();
+  const permStatusMap = new Map([
+    ['ohos.permission.APPROXIMATELY_LOCATION', PermissionStatus.NOT_DETERMINED],
+    ['ohos.permission.LOCATION', PermissionStatus.INVALID],
+  ]);
+  const LiveLocation = loadClass({
+    abilityAccessCtrl: {
+      PermissionStatus,
+      createAtManager: () => ({
+        getSelfPermissionStatus: (perm) => permStatusMap.get(perm) ?? PermissionStatus.INVALID,
+        on: (event, perms, cb) => {
+          if (event === 'selfPermissionStateChange' && perms.includes('ohos.permission.APPROXIMATELY_LOCATION')) {
+            permOnCalls += 1;
+            permListeners.add(cb);
+          }
+        },
+        off: (event, perms, cb) => {
+          if (event === 'selfPermissionStateChange' && perms.includes('ohos.permission.APPROXIMATELY_LOCATION')) {
+            permOffCalls += 1;
+            permListeners.delete(cb);
+          }
+        },
+        requestPermissionsFromUser: (_ctx, perms) => {
+          promptCalls += 1;
+          lastRequested = perms;
+          if (throwOnPrompt) {
+            return Promise.reject(new Error('ability not in foreground'));
+          }
+          return new Promise((resolve) => {
+            releasePrompt = () => resolve({ authResults: nextAuthResults });
+          });
+        },
+      }),
+    },
+    bundleManager: {
+      BundleFlag: { GET_BUNDLE_INFO_WITH_REQUESTED_PERMISSION: 0x10 },
+      getBundleInfoForSelfSync: () => ({ reqPermissionDetails: reqDetails }),
+    },
+    preferences: makePrefs(),
+    geoLocationManager: makeGeo(),
+    canIUse: (cap) => cap === 'SystemCapability.Location.Location.Core',
+  });
+  const loc = new LiveLocation({});
+  assert.equal(loc.isAvailable(), true);
+  assert.equal(loc.wasAsked(), false);
+  assert.equal(loc.queryStatus(), 'notDetermined');
+
+  // Invalid authResults=[2, 2] must NOT set asked=true and reports prompted=false.
+  nextAuthResults = [2, 2];
+  const invalidReplies = [];
+  const pInvalid = loc.requestPermission(10, (asked, prompted, status) => invalidReplies.push([asked, prompted, status]));
+  releasePrompt();
+  await pInvalid;
+  assert.deepEqual(invalidReplies, [[false, false, 'notDetermined']]);
+  assert.equal(loc.wasAsked(), false);
+  assert.equal(store.has('asked'), false);
+
+  // Thrown prompt reports prompted=false and preserves asked=false.
+  throwOnPrompt = true;
+  const thrownReplies = [];
+  await loc.requestPermission(11, (asked, prompted, status) => thrownReplies.push([asked, prompted, status]));
+  assert.deepEqual(thrownReplies, [[false, false, 'notDetermined']]);
+  assert.equal(loc.wasAsked(), false);
+  throwOnPrompt = false;
+
+  // Normal grant coalesces concurrent calls and persists asked=true.
+  promptCalls = 0;
+  nextAuthResults = [0, 0];
+  const replies = [];
+  const p1 = loc.requestPermission(1, (asked, prompted, status) => replies.push([1, asked, prompted, status]));
+  const p2 = loc.requestPermission(2, (asked, prompted, status) => replies.push([2, asked, prompted, status]));
+  assert.equal(promptCalls, 1);
+  assert.deepEqual(lastRequested, [
+    'ohos.permission.APPROXIMATELY_LOCATION',
+    'ohos.permission.LOCATION',
+  ]);
+  permStatusMap.set('ohos.permission.APPROXIMATELY_LOCATION', PermissionStatus.GRANTED);
+  permStatusMap.set('ohos.permission.LOCATION', PermissionStatus.GRANTED);
+  releasePrompt();
+  await Promise.all([p1, p2]);
+  assert.deepEqual(replies, [
+    [1, true, true, 'granted'],
+    [2, true, true, 'granted'],
+  ]);
+  assert.equal(loc.wasAsked(), true);
+  assert.equal(store.get('asked'), true);
+  assert.equal(flushes, 1);
+
+  // 4. Authoritative NOT_DETERMINED ("Ask each time") overrides sticky asked=true.
+  permStatusMap.set('ohos.permission.APPROXIMATELY_LOCATION', PermissionStatus.NOT_DETERMINED);
+  const locReloaded = new LiveLocation({});
+  assert.equal(locReloaded.wasAsked(), true);
+  assert.equal(locReloaded.queryStatus(), 'notDetermined');
+  assert.equal(locReloaded.wasAsked(), false);
+  assert.equal(store.get('asked'), false);
+
+  // 5. DENIED APPROXIMATELY_LOCATION reports "denied" even if LOCATION is NOT_DETERMINED.
+  permStatusMap.set('ohos.permission.APPROXIMATELY_LOCATION', PermissionStatus.DENIED);
+  permStatusMap.set('ohos.permission.LOCATION', PermissionStatus.NOT_DETERMINED);
+  assert.equal(locReloaded.queryStatus(), 'denied');
+
+  // 6. Post-prompt NOT_DETERMINED ("Ask each time") keeps asked=false without redundant flush.
+  permStatusMap.set('ohos.permission.APPROXIMATELY_LOCATION', PermissionStatus.NOT_DETERMINED);
+  const flushesBefore = flushes;
+  nextAuthResults = [-1, -1];
+  const askEachReplies = [];
+  const pAskEach = locReloaded.requestPermission(12, (asked, prompted, status) =>
+    askEachReplies.push([asked, prompted, status]),
+  );
+  releasePrompt();
+  await pAskEach;
+  assert.deepEqual(askEachReplies, [[false, true, 'notDetermined']]);
+  assert.equal(locReloaded.wasAsked(), false);
+  assert.equal(flushes, flushesBefore);
+
+  // 7. Shared module-level selfPermissionStateChange listener across 2 windows (PC 2in1).
+  const locWin2 = new LiveLocation({});
+  const statusEvents1 = [];
+  const statusEvents2 = [];
+  locReloaded.observeStatusChange((s) => statusEvents1.push(s));
+  locWin2.observeStatusChange((s) => statusEvents2.push(s));
+  assert.equal(permOnCalls, 1, 'second window must share single selfPermissionStateChange listener');
+  permStatusMap.set('ohos.permission.APPROXIMATELY_LOCATION', PermissionStatus.GRANTED);
+  for (const cb of [...permListeners]) {
+    cb({ permissionName: 'ohos.permission.APPROXIMATELY_LOCATION' });
+  }
+  assert.deepEqual(statusEvents1, ['granted']);
+  assert.deepEqual(statusEvents2, ['granted']);
+
+  // 8. locationEnabledChange subscription forwards updates and unsubscribes on close.
+  const enabledEvents = [];
+  locReloaded.observeEnabledChange((enabled) => enabledEvents.push(enabled));
+  assert.equal(switchListeners.length, 1);
+  switchListeners[0](false);
+  switchListeners[0](true);
+  assert.deepEqual(enabledEvents, [false, true]);
+  locReloaded.close();
+  assert.equal(switchListeners.length, 0);
+  assert.equal(permOffCalls, 0, 'listener stays active while second window is alive');
+  locWin2.close();
+  assert.equal(permOffCalls, 1, 'listener unregisters once last window closes');
+
+  // 6. Closing suppresses reply after in-flight prompt finishes.
+  const locClosed = new LiveLocation({});
+  const closedReplies = [];
+  const p3 = locClosed.requestPermission(3, (asked, prompted) => closedReplies.push([asked, prompted]));
+  locClosed.close();
+  releasePrompt();
+  await p3;
+  assert.deepEqual(closedReplies, []);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#,
+        );
+    }
+
+    #[test]
+    fn location_service_uses_safe_ohos_location_binding_without_ffi_or_unsafe() {
+        let loc_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/services/location");
+        assert!(
+            !loc_dir.join("ffi.rs").exists(),
+            "src/services/location/ffi.rs must not exist; use ohos-location-binding"
+        );
+
+        let mod_rs = fs::read_to_string(loc_dir.join("mod.rs")).expect("read location/mod.rs");
+        assert!(
+            mod_rs.contains("ohos_location_binding"),
+            "src/services/location/mod.rs must use ohos_location_binding"
+        );
+
+        for entry in fs::read_dir(&loc_dir).expect("read src/services/location") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+                continue;
+            }
+            let src = fs::read_to_string(&path).expect("read location rs file");
+            for forbidden in [
+                "unsafe",
+                "extern \"C\"",
+                "ohos_location_sys",
+                "Arc::into_raw",
+                "Arc::from_raw",
+                "*mut ",
+                "*const ",
+            ] {
+                assert!(
+                    !src.contains(forbidden),
+                    "{} must not contain `{forbidden}`",
+                    path.display()
+                );
+            }
+        }
     }
 }

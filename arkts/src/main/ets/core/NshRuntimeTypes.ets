@@ -380,6 +380,19 @@ export interface SpeechDriver {
   close(): void;
 }
 
+export interface LocationDriver {
+  isAvailable(): boolean;
+  wasAsked(): boolean;
+  queryStatus(): string | undefined;
+  observeEnabledChange(onChange: (enabled: boolean) => void): void;
+  observeStatusChange?(onChange: (status?: string) => void): void;
+  requestPermission(
+    key: number,
+    reply: (asked: boolean, prompted: boolean, status?: string) => void,
+  ): Promise<void>;
+  close(): void;
+}
+
 export interface PickerDriver {
   pickImages(
     limit: number,

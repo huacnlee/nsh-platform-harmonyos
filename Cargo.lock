@@ -3039,6 +3039,7 @@ dependencies = [
  "nsh-platform-ios",
  "objc2",
  "objc2-core-foundation",
+ "objc2-core-location",
  "objc2-foundation",
  "objc2-ui-kit",
  "tokio",
@@ -3204,6 +3205,7 @@ dependencies = [
  "nsh-package",
  "nsh-testing",
  "nsh-updater",
+ "ohos-ability-access-control-binding",
  "ohos-accessibility-binding",
  "ohos-arkui-binding",
  "ohos-audio-binding",
@@ -3213,6 +3215,7 @@ dependencies = [
  "ohos-drawing-binding",
  "ohos-hilog-binding",
  "ohos-image-native-binding",
+ "ohos-location-binding",
  "ohos-multi-modal-input-binding",
  "ohos-native-image-binding",
  "ohos-native-window-binding",
@@ -3411,6 +3414,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-core-location"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca347214e24bc973fc025fd0d36ebb179ff30536ed1f80252706db19ee452009"
+dependencies = [
+ "objc2",
+ "objc2-foundation",
+]
+
+[[package]]
 name = "objc2-core-text"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3501,6 +3514,21 @@ dependencies = [
  "objc2-foundation",
  "objc2-quartz-core",
 ]
+
+[[package]]
+name = "ohos-ability-access-control-binding"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3511b3b4ca1fbc3c84aa8c1c81eb50c70c53048c12d304f941ba036b40e87cd2"
+dependencies = [
+ "ohos-ability-access-control-sys",
+]
+
+[[package]]
+name = "ohos-ability-access-control-sys"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d492fc7f920025eda09e813c817783edf90591f3a743a070eae7fa3b058f5dd8"
 
 [[package]]
 name = "ohos-accessibility-binding"
@@ -3737,6 +3765,22 @@ dependencies = [
  "napi-sys-ohos",
  "ohos-resource-manager-sys",
 ]
+
+[[package]]
+name = "ohos-location-binding"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc020e44ada406ed6713ca6db4ff5ad7c2da260ca0930fff8ddf7482b0111c40"
+dependencies = [
+ "ohos-enum-derive",
+ "ohos-location-sys",
+]
+
+[[package]]
+name = "ohos-location-sys"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e204083b27232ee898301950ee4e047d4d9c2c8da1a3fbed4716c0e755045c8"
 
 [[package]]
 name = "ohos-multi-modal-input-binding"

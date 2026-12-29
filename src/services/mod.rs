@@ -6,6 +6,7 @@ pub(crate) mod desktop;
 pub(crate) mod dialog_policy;
 pub(crate) mod dialogs;
 pub(crate) mod executor;
+pub(crate) mod location;
 pub(crate) mod net;
 pub(crate) mod network_monitor;
 pub(crate) mod speech;

@@ -238,6 +238,8 @@ pub(crate) struct ModuleMeta {
     pub(crate) meta: HarmonyMeta,
     /// Whether `nsh-extra` is resolved with its `speech` feature enabled.
     pub(crate) speech_enabled: bool,
+    /// Whether `nsh-extra` is resolved with its `location` feature enabled.
+    pub(crate) location_enabled: bool,
     /// Whether `nsh-extra` is resolved with its `share` feature enabled.
     pub(crate) share_enabled: bool,
     /// Local path checkout of `nsh-extra` resolved in Pass 1 metadata (if any),
@@ -421,6 +423,10 @@ impl ModuleMeta {
             if is_extra_speech {
                 collected.speech_enabled = true;
             }
+            let is_extra_location = name == "nsh-extra" && enabled.contains(&"location");
+            if is_extra_location {
+                collected.location_enabled = true;
+            }
             if name == "nsh-extra" && enabled.contains(&"share") {
                 collected.share_enabled = true;
             }
@@ -517,6 +523,79 @@ impl ModuleMeta {
                  (or add a matching `[patch.crates-io]` entry).",
                 extra_packages.len(),
             );
+        }
+        if collected.location_enabled {
+            // Apply location permission defaults after collecting all crates so a crate
+            // sorting before `nsh-extra` with bare `"LOCATION"` never suppresses mandatory
+            // `reason` / `usedScene` attributes, and `APPROXIMATELY_LOCATION` precedes `LOCATION`.
+            let default_scene = || UsedScene {
+                abilities: vec!["EntryAbility".to_owned()],
+                when: "inuse".to_owned(),
+            };
+            match collected
+                .meta
+                .permissions
+                .iter_mut()
+                .find(|p| p.name == "ohos.permission.APPROXIMATELY_LOCATION")
+            {
+                None => {
+                    let perm = Permission {
+                        name: "ohos.permission.APPROXIMATELY_LOCATION".to_owned(),
+                        reason: Some("$string:nsh_location_reason".to_owned()),
+                        localized_reasons: BTreeMap::new(),
+                        used_scene: Some(default_scene()),
+                    };
+                    collected.owners.insert(
+                        "harmonyos.permissions.ohos.permission.APPROXIMATELY_LOCATION".to_owned(),
+                        "nsh-extra".to_owned(),
+                    );
+                    if let Some(loc_idx) = collected
+                        .meta
+                        .permissions
+                        .iter()
+                        .position(|p| p.name == "ohos.permission.LOCATION")
+                    {
+                        collected.meta.permissions.insert(loc_idx, perm);
+                    } else {
+                        collected.meta.permissions.push(perm);
+                    }
+                }
+                Some(existing) => {
+                    if existing.reason.is_none() {
+                        existing.reason = Some("$string:nsh_location_reason".to_owned());
+                    }
+                    if existing.used_scene.is_none() {
+                        existing.used_scene = Some(default_scene());
+                    }
+                }
+            }
+            match collected
+                .meta
+                .permissions
+                .iter_mut()
+                .find(|p| p.name == "ohos.permission.LOCATION")
+            {
+                None => {
+                    collected.owners.insert(
+                        "harmonyos.permissions.ohos.permission.LOCATION".to_owned(),
+                        "nsh-extra".to_owned(),
+                    );
+                    collected.meta.permissions.push(Permission {
+                        name: "ohos.permission.LOCATION".to_owned(),
+                        reason: Some("$string:nsh_location_reason".to_owned()),
+                        localized_reasons: BTreeMap::new(),
+                        used_scene: Some(default_scene()),
+                    });
+                }
+                Some(existing) => {
+                    if existing.reason.is_none() {
+                        existing.reason = Some("$string:nsh_location_reason".to_owned());
+                    }
+                    if existing.used_scene.is_none() {
+                        existing.used_scene = Some(default_scene());
+                    }
+                }
+            }
         }
         Ok((collected, warnings))
     }
@@ -1093,7 +1172,10 @@ impl ModuleMeta {
         };
         validate_resource_name(key).with_context(|| format!("{owner}: {at} `{scope}`"))?;
         if key == "app_name"
-            || (!is_app && (key == "nsh_microphone_reason" || key.starts_with("nsh_perm_")))
+            || (!is_app
+                && (key == "nsh_microphone_reason"
+                    || key == "nsh_location_reason"
+                    || key.starts_with("nsh_perm_")))
         {
             bail!("{owner}: {at} `{scope}.{key}` is a key NSH sets itself");
         }
@@ -1988,16 +2070,18 @@ mod tests {
         .unwrap();
         assert_eq!(off.meta, HarmonyMeta::default());
         assert!(!off.speech_enabled);
+        assert!(!off.location_enabled);
 
         let (speech, warnings) = ModuleMeta::from_metadata(&metadata(&[(
             "nsh-extra",
             "/work/nsh-extra/Cargo.toml",
-            extra,
+            extra.clone(),
             &["speech"],
         )]))
         .unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(speech.speech_enabled);
+        assert!(!speech.location_enabled);
         let mic = speech
             .meta
             .permissions
@@ -2012,6 +2096,39 @@ mod tests {
                 when: "inuse".into(),
             })
         );
+
+        let (location, warnings) = ModuleMeta::from_metadata(&metadata(&[(
+            "nsh-extra",
+            "/work/nsh-extra/Cargo.toml",
+            extra,
+            &["location"],
+        )]))
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!location.speech_enabled);
+        assert!(location.location_enabled);
+        assert_eq!(
+            location
+                .meta
+                .permissions
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "ohos.permission.APPROXIMATELY_LOCATION",
+                "ohos.permission.LOCATION",
+            ]
+        );
+        for perm in &location.meta.permissions {
+            assert_eq!(perm.reason.as_deref(), Some("$string:nsh_location_reason"));
+            assert_eq!(
+                perm.used_scene,
+                Some(UsedScene {
+                    abilities: vec!["EntryAbility".into()],
+                    when: "inuse".into(),
+                })
+            );
+        }
     }
 
     #[test]
@@ -2092,6 +2209,7 @@ mod tests {
         );
         assert!(run(json!({ "strings": { "app_name": "hack" } })).is_err());
         assert!(run(json!({ "strings": { "nsh_microphone_reason": "hack" } })).is_err());
+        assert!(run(json!({ "strings": { "nsh_location_reason": "hack" } })).is_err());
         assert!(run(json!({ "permissions": ["bad perm!"] })).is_err());
         assert!(run(json!({ "permissions": [{ "name": "CAMERA", "when": "never" }] })).is_err());
         assert!(run(json!({ "querySchemes": ["123bad"] })).is_err());
@@ -2651,5 +2769,82 @@ querySchemes = ["ShouldNotMerge"]
         assert!(err.contains("2 copies of `nsh-extra`"), "{err}");
         assert!(err.contains("0.11.0 (path)"), "{err}");
         assert!(err.contains("0.11.0 (registry+"), "{err}");
+    }
+
+    #[test]
+    fn location_permission_defaults_are_order_independent() {
+        // Crate sorting alphabetically before `nsh-extra` with bare `"LOCATION"` still gets
+        // mandatory `reason` and `usedScene`, and `APPROXIMATELY_LOCATION` precedes `LOCATION`.
+        let (meta, warnings) = ModuleMeta::from_metadata(&metadata(&[
+            (
+                "aaa-maps",
+                "/work/aaa-maps/Cargo.toml",
+                json!({ "nsh": { "harmonyos": { "permissions": ["LOCATION"] } } }),
+                &[],
+            ),
+            (
+                "nsh-extra",
+                "/work/nsh-extra/Cargo.toml",
+                Value::Null,
+                &["location"],
+            ),
+        ]))
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(meta.location_enabled);
+        assert_eq!(meta.extra_local_dir, Some(PathBuf::from("/work/nsh-extra")));
+        assert_eq!(
+            meta.meta
+                .permissions
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "ohos.permission.APPROXIMATELY_LOCATION",
+                "ohos.permission.LOCATION",
+            ]
+        );
+        for perm in &meta.meta.permissions {
+            assert_eq!(perm.reason.as_deref(), Some("$string:nsh_location_reason"));
+            assert_eq!(
+                perm.used_scene,
+                Some(UsedScene {
+                    abilities: vec!["EntryAbility".into()],
+                    when: "inuse".into(),
+                })
+            );
+        }
+
+        // Crate sorting after `nsh-extra` with a custom reason preserves it without clashing.
+        let (custom, warnings) = ModuleMeta::from_metadata(&metadata(&[
+            (
+                "nsh-extra",
+                "/work/nsh-extra/Cargo.toml",
+                Value::Null,
+                &["location"],
+            ),
+            (
+                "zzz-maps",
+                "/work/zzz-maps/Cargo.toml",
+                json!({
+                    "nsh": {
+                        "harmonyos": {
+                            "permissions": [{ "name": "LOCATION", "reason": "Track route." }]
+                        }
+                    }
+                }),
+                &[],
+            ),
+        ]))
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let loc = custom
+            .meta
+            .permissions
+            .iter()
+            .find(|p| p.name == "ohos.permission.LOCATION")
+            .unwrap();
+        assert_eq!(loc.reason.as_deref(), Some("Track route."));
+        assert!(custom.clashes.is_empty());
     }
 }
