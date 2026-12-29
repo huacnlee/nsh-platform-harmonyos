@@ -3,6 +3,7 @@ import { deviceInfo } from "@kit.BasicServicesKit";
 import { FrameNode, NodeContent } from "@ohos.arkui.node";
 import { UIContext } from "@ohos.arkui.UIContext";
 import { type WireMenuItem } from "../desktop/DesktopMenuUtils";
+import { type NshShareAnchor } from "../providers/PlatformProviderTypes";
 
 export interface EditorSettings {
   belowViewport?: boolean;
@@ -418,6 +419,7 @@ export interface ShareDriver {
     key: number,
     request: SystemRequest,
     live: () => boolean,
+    anchor?: NshShareAnchor,
   ): Promise<SystemReply>;
   cancel(key: number): void;
   close(): void;

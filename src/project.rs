@@ -2962,6 +2962,7 @@ fn render_platform_providers(runtime_os: RuntimeOs, host: HostFeatures) -> Strin
             "  NshPushListener,\n",
             "  NshPushMessage,\n",
             "  NshPushProvider,\n",
+            "  NshShareAnchor,\n",
             "  NshShareProvider,\n",
             "  NshShareRequest,\n",
             "  NshShareResult,\n",
@@ -2999,6 +3000,7 @@ fn render_platform_providers(runtime_os: RuntimeOs, host: HostFeatures) -> Strin
             "  NshPushListener,\n",
             "  NshPushMessage,\n",
             "  NshPushProvider,\n",
+            "  NshShareAnchor,\n",
             "  NshShareProvider,\n",
             "  NshShareRequest,\n",
             "  NshShareResult,\n",
@@ -5132,6 +5134,8 @@ mod tests {
             "{filtered_stage}"
         );
 
+        // When all configured provider slots are pruned and system_quit is off,
+        // neither EntryAbilityStage.ets nor module.json5 srcEntry is emitted.
         let pruned_all_out = dir.join("out-ohos-pruned-all");
         write(
             &pruned_all_out,

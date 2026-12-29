@@ -12,5 +12,6 @@ pub(crate) mod net;
 pub(crate) mod network_monitor;
 pub(crate) mod photos;
 pub(crate) mod push;
+pub(crate) mod share;
 pub(crate) mod speech;
 pub(crate) mod system;

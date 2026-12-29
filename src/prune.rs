@@ -2135,4 +2135,29 @@ mod tests {
         );
         assert!(permitted.host.push);
     }
+
+    #[test]
+    fn share_keep_and_crate_meta_enable_share_without_speech() {
+        let kept_rust = Plan::for_rust_app(None, &["share".into()]);
+        assert!(kept_rust.backend_features().is_empty());
+        assert!(kept_rust.host.share);
+        assert!(!kept_rust.host.speech);
+
+        let kept_full = Plan::full_with_gpu_hints(None, &[], &["share".into()]);
+        assert_eq!(kept_full.backend_features(), vec!["backend"]);
+
+        let mut from_meta = Plan::for_rust_app(None, &[]);
+        assert!(!from_meta.host.share);
+        let mut meta = ModuleMeta::default();
+        meta.share_enabled = true;
+        from_meta.resolve_host_features(
+            &DeclaredCapabilities::unrestricted(),
+            &meta,
+            &PlatformProviders::default(),
+            &[],
+            false,
+        );
+        assert!(from_meta.host.share);
+        assert!(!from_meta.host.speech);
+    }
 }

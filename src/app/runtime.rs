@@ -1402,6 +1402,7 @@ pub(crate) struct App {
     #[cfg(feature = "dev")]
     pub(crate) testing: Option<Arc<crate::app::testing::Session>>,
     pub(crate) owner: std::sync::Weak<crate::app::surface::Queue>,
+    pub(crate) surface_id: u32,
     pub(crate) app: nsh_engine::App,
     pub(crate) assets: Arc<dyn crate::services::assets::StreamAssets>,
     pub(crate) chunks: Option<Arc<crate::app::chunks::ResourceChunks>>,
@@ -1425,6 +1426,7 @@ impl App {
             #[cfg(feature = "dev")]
             testing: None,
             owner: std::sync::Weak::new(),
+            surface_id: 0,
             app: app.into(),
             assets,
             chunks: None,
@@ -1599,7 +1601,9 @@ impl BootedEngine {
             cache: config.cache.clone(),
             storage,
             clock: Default::default(),
-            context: Default::default(),
+            context: nsh_core::element::EngineContext::default().with(
+                crate::app::session::EngineOwner::new(&config.host, app.surface_id),
+            ),
             pinned: Default::default(),
             clipboard: None,
             host: config.channel.clone(),
@@ -2404,6 +2408,13 @@ impl Runtime {
             .map_or(crate::input::intercept::SurfaceHit::Miss, |mounter| {
                 mounter.hit_app(point_px)
             })
+    }
+    pub(crate) fn node_window_bounds(
+        &self,
+        id: nsh_core::NodeId,
+    ) -> Option<crate::app::session::AvoidRect> {
+        let state = self.state.try_borrow().ok()?;
+        state.mounter.as_ref()?.node_window_bounds(id)
     }
     pub(crate) fn is_running(&self) -> bool {
         self._dispatcher

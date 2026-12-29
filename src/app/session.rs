@@ -81,7 +81,6 @@ pub(crate) struct AvoidArea {
 #[napi(object)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HostInit {
-    #[allow(dead_code)]
     pub share_available: Option<bool>,
     pub speech_available: Option<bool>,
     pub location_available: Option<bool>,
@@ -122,6 +121,7 @@ pub(crate) struct HostCommand {
     pub text: Option<String>,
     pub announcement: Option<String>,
     pub element_id: Option<i64>,
+    pub surface_id: Option<u32>,
     pub custom_id: Option<String>,
     pub window_id: Option<u32>,
     pub open_id: Option<u32>,
@@ -145,6 +145,36 @@ pub(crate) struct CustomImeEvent {
 
 pub(crate) fn dispatcher_surface_id(route: &Arc<Dispatcher>) -> usize {
     Arc::as_ptr(route) as usize
+}
+
+/// Host session and surface ownership attached to each engine's [`nsh_core::element::EngineContext`].
+///
+/// Holds only a `Weak<Services>` so keeping the owner inside `EngineConfig`
+/// never extends a closed host session's lifetime.
+pub(crate) struct EngineOwner {
+    host: Weak<Services>,
+    surface_id: u32,
+}
+
+impl EngineOwner {
+    pub(crate) fn new(host: &Arc<Services>, surface_id: u32) -> Self {
+        Self {
+            host: Arc::downgrade(host),
+            surface_id,
+        }
+    }
+
+    #[cfg_attr(not(feature = "share"), allow(dead_code))]
+    pub(crate) fn host(&self) -> Option<Arc<Services>> {
+        let host = self.host.upgrade()?;
+        host.check().ok()?;
+        Some(host)
+    }
+
+    #[cfg_attr(not(feature = "share"), allow(dead_code))]
+    pub(crate) fn surface_id(&self) -> Option<u32> {
+        (self.surface_id != 0).then_some(self.surface_id)
+    }
 }
 
 pub(crate) fn get(session_id: u32) -> Result<Arc<Services>> {
@@ -277,6 +307,47 @@ pub(crate) fn resolve_context(
     })
 }
 
+pub(crate) fn query_node_window_bounds(
+    session_id: u32,
+    node_id: nsh_core::NodeId,
+    surface_id: Option<u32>,
+) -> Option<AvoidRect> {
+    let services = get(session_id).ok()?;
+    if !services.is_foreground() {
+        return None;
+    }
+    let selected = services.selected.lock().unwrap().clone();
+    UI_SESSIONS.with(|sessions| {
+        let sessions = sessions.borrow();
+        let slot = sessions.get(&session_id)?;
+        if let Some(surface_id) = surface_id {
+            // Never cross into another surface when the caller identified its
+            // originating surface, so colliding `NodeId`s cannot anchor in the
+            // wrong view.
+            return slot
+                .surfaces
+                .iter()
+                .rev()
+                .find(|s| s.id() == surface_id)
+                .and_then(|s| s.node_window_bounds(node_id));
+        }
+        if let Some(bounds) = slot
+            .surfaces
+            .iter()
+            .rev()
+            .filter(|s| s.is_selected(&selected))
+            .find_map(|s| s.node_window_bounds(node_id))
+        {
+            return Some(bounds);
+        }
+        slot.surfaces
+            .iter()
+            .rev()
+            .filter(|s| !s.is_selected(&selected))
+            .find_map(|s| s.node_window_bounds(node_id))
+    })
+}
+
 pub(crate) fn close_ui_session(session_id: u32) {
     let ui_session = UI_SESSIONS.with(|sessions| sessions.borrow_mut().remove(&session_id));
     SESSIONS.lock().unwrap().remove(&session_id);
@@ -320,6 +391,8 @@ pub(crate) struct Services {
     photos_available: bool,
     #[cfg_attr(not(feature = "push"), allow(dead_code))]
     push_available: bool,
+    #[cfg_attr(not(feature = "share"), allow(dead_code))]
+    share_available: bool,
     appearance: std::sync::atomic::AtomicU8,
     orientations: std::sync::atomic::AtomicU8,
     pixel_ratio: AtomicU32,
@@ -403,6 +476,11 @@ impl Services {
     #[cfg_attr(not(feature = "push"), allow(dead_code))]
     pub(crate) fn is_push_available(&self) -> bool {
         self.push_available
+    }
+
+    #[cfg_attr(not(feature = "share"), allow(dead_code))]
+    pub(crate) fn is_share_available(&self) -> bool {
+        self.share_available
     }
 
     pub(crate) fn max_refresh_rate(&self) -> u32 {
@@ -1511,6 +1589,7 @@ impl Services {
             Vec::new()
         };
         let (queue, receiver) = mpsc::sync_channel(256);
+        let share_available = init.share_available.unwrap_or(false);
         let speech_available = init.speech_available.unwrap_or(false);
         let location_available = init.location_available.unwrap_or(false);
         let location_asked = init.location_asked.unwrap_or(false);
@@ -1525,6 +1604,7 @@ impl Services {
             location_available,
             photos_available,
             push_available,
+            share_available,
             appearance: std::sync::atomic::AtomicU8::new(0),
             orientations: std::sync::atomic::AtomicU8::new(0),
             pixel_ratio: AtomicU32::new((init.pixel_ratio as f32).to_bits()),
@@ -1667,6 +1747,7 @@ impl Services {
         crate::services::camera::on_session_created();
         crate::services::photos::on_session_created(&services, photos_available, photos_asked);
         crate::services::push::on_session_created(push_available);
+        crate::services::share::on_session_created();
         Ok(id)
     }
 
@@ -1766,6 +1847,7 @@ impl Services {
             crate::services::camera::on_session_closed(self.id);
             crate::services::photos::on_session_closed(self.id);
             crate::services::push::on_session_closed(self.id);
+            crate::services::share::on_session_closed(self.id);
             crate::extensions::on_session_closed(self.id);
             self.broadcast(|| Message::HostClosed);
             let _ = self.queue.try_send(Operation::Stop);

@@ -36,6 +36,7 @@ import {
   PushDriver,
   PushEventPayload,
   PushEventReply,
+  ShareDriver,
   SpeechDriver,
   SpeechReply,
   SystemReply,
@@ -56,12 +57,50 @@ import {
   createPhotos,
   createPicker,
   createPush,
+  createShare,
   createSpeech,
   isCameraPickerAvailable,
 } from "./NshFeatures";
-import { getPlatformProviders } from "../providers/PlatformProviders";
+import { getPlatformProviders, type NshShareAnchor } from "../providers/PlatformProviders";
 import { startAbilityForResult } from "./NativeExtensions";
 import { NativeSystem } from "./NativeSystem";
+
+interface ShareErrorCarrier {
+  code?: number | string;
+  message?: string;
+}
+
+function formatShareError(error: Object | undefined | null): string {
+  if (error === undefined || error === null) {
+    return String(error);
+  }
+  if (error instanceof Error) {
+    const carrier = error as ShareErrorCarrier;
+    if (typeof carrier.code === "number" && Number.isFinite(carrier.code) && error.message) {
+      return `${carrier.code}: ${error.message}`;
+    }
+    return error.message || String(error);
+  }
+  if (typeof error === "object") {
+    const carrier = error as ShareErrorCarrier;
+    const code =
+      typeof carrier.code === "number" && Number.isFinite(carrier.code) ? carrier.code : undefined;
+    const message =
+      typeof carrier.message === "string" && carrier.message.length > 0
+        ? carrier.message
+        : undefined;
+    if (code !== undefined && message !== undefined) {
+      return `${code}: ${message}`;
+    }
+    if (code !== undefined) {
+      return `code ${code}`;
+    }
+    if (message !== undefined) {
+      return message;
+    }
+  }
+  return String(error);
+}
 
 interface HostPastedFileFdEntry {
   fd?: number;
@@ -148,6 +187,7 @@ interface HostCommandPayload {
   text?: string;
   announcement?: string;
   elementId?: number;
+  surfaceId?: number;
   customId?: string;
   windowId?: number;
   openId?: number;
@@ -211,6 +251,12 @@ interface NshNativeModule {
   nshPhotosSyncState(sessionId: number, asked?: boolean, observing?: boolean): void;
   nshPhotosChangeEvent(sessionId: number): void;
   nshPushEvent(event: PushEventPayload): PushEventReply;
+  nshShareEvent(sessionId: number, key: number, event: SystemReply): void;
+  nshQueryNodeWindowBounds(
+    sessionId: number,
+    nodeId: number,
+    surfaceId?: number,
+  ): AvoidRectPayload | null | undefined;
   nshDesktopEvent(sessionId: number, kind: string, payload: string): void;
   nshCustomImeEvent(
     sessionId: number,
@@ -707,6 +753,8 @@ class HostSession {
   private readonly windowId: number;
   private readonly runtimeContext: ComponentRuntimeContext;
   private readonly system: NativeSystem;
+  private readonly share?: ShareDriver;
+  private readonly activeShares: Set<number> = new Set();
   private readonly speech?: SpeechDriver;
   private readonly location?: LocationDriver;
   private readonly camera?: CameraDriver;
@@ -990,6 +1038,8 @@ class HostSession {
     this.lastLanguage = language;
     this.fontId = config?.fontId ?? "";
     const platformProviders = getPlatformProviders();
+    const share = createShare();
+    this.share = share;
     const location = createLocation(abilityContext);
     this.location = location;
     let photos: PhotosDriver | undefined = undefined;
@@ -1025,7 +1075,7 @@ class HostSession {
     try {
       this.sessionId = mod.nshCreateSession(
         {
-          shareAvailable: platformProviders.share.isAvailable(),
+          shareAvailable: share !== undefined && platformProviders.share.isAvailable(),
           speechAvailable: platformProviders.speech.isAvailable(),
           locationAvailable: location?.isAvailable() ?? false,
           locationAsked: location?.wasAsked() ?? false,
@@ -1077,6 +1127,9 @@ class HostSession {
           this.queryWindowDisplayId(platformWindowId),
       );
     } catch (error) {
+      try {
+        share?.close();
+      } catch {}
       try {
         location?.close();
       } catch {}
@@ -1188,6 +1241,13 @@ class HostSession {
       this.syncWindowMetrics();
     } catch (error) {
       this.closed = true;
+      this.activeShares.clear();
+      try {
+        this.share?.close();
+      } catch {}
+      try {
+        this.speech?.close();
+      } catch {}
       try {
         this.desktop?.close();
       } catch {}
@@ -1356,13 +1416,31 @@ class HostSession {
         this.abilityContext.eventHub.off("nsh.notificationPress", this.onNotificationPress);
       } catch {}
     }
-    this.desktop?.close();
-    this.speech?.close();
-    this.location?.close();
-    this.camera?.close();
-    this.photos?.close();
-    this.push?.close();
-    this.system.close();
+    try {
+      this.desktop?.close();
+    } catch {}
+    this.activeShares.clear();
+    try {
+      this.share?.close();
+    } catch {}
+    try {
+      this.speech?.close();
+    } catch {}
+    try {
+      this.location?.close();
+    } catch {}
+    try {
+      this.camera?.close();
+    } catch {}
+    try {
+      this.photos?.close();
+    } catch {}
+    try {
+      this.push?.close();
+    } catch {}
+    try {
+      this.system.close();
+    } catch {}
     try {
       this.updateCursor("auto");
     } catch {}
@@ -1822,6 +1900,82 @@ class HostSession {
     }
     if (command.kind === "system-cancel") {
       this.system.cancel(command.openId ?? 0);
+      return;
+    }
+    if (command.kind === "share-show") {
+      const key = command.openId ?? 0;
+      const sendReply = (reply: SystemReply): void => {
+        if (!this.closed && this.activeShares.delete(key)) {
+          try {
+            this.mod.nshShareEvent(this.sessionId, key, reply);
+          } catch {}
+        }
+      };
+      if (!this.share) {
+        if (!this.closed) {
+          try {
+            this.mod.nshShareEvent(this.sessionId, key, {
+              phase: "unavailable",
+              error: "this platform has no share sheet",
+              code: "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM",
+            });
+          } catch {}
+        }
+        return;
+      }
+      let anchor: NshShareAnchor | undefined = undefined;
+      if (command.elementId !== undefined && command.elementId > 0) {
+        try {
+          const rect = this.mod.nshQueryNodeWindowBounds(
+            this.sessionId,
+            command.elementId,
+            command.surfaceId,
+          );
+          if (rect !== undefined && rect !== null) {
+            anchor = {
+              x: rect.left,
+              y: rect.top,
+              width: rect.width,
+              height: rect.height,
+            };
+          }
+        } catch {}
+      }
+      this.activeShares.add(key);
+      this.share
+        .show(
+          this.abilityContext,
+          key,
+          command.system ?? { op: "share" },
+          (): boolean => !this.closed && this.activeShares.has(key),
+          anchor,
+        )
+        .then((reply: SystemReply): void => sendReply(reply))
+        .catch((error: Object): void => {
+          const carrier = error as ShareErrorCarrier;
+          const numericCode =
+            typeof carrier?.code === "number" && Number.isFinite(carrier.code)
+              ? carrier.code
+              : undefined;
+          const stringCode =
+            typeof carrier?.code === "string" && carrier.code.length > 0
+              ? carrier.code
+              : undefined;
+          sendReply({
+            error: formatShareError(error),
+            code:
+              stringCode ??
+              (numericCode === 801 ? "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM" : "ERR_NSH_HOST_ERROR"),
+          });
+        });
+      return;
+    }
+    if (command.kind === "share-cancel") {
+      const key = command.openId ?? 0;
+      this.activeShares.delete(key);
+      try {
+        this.share?.cancel(key);
+      } catch {}
       return;
     }
     if (command.kind === "speech-start") {

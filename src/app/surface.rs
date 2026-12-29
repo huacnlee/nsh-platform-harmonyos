@@ -40,14 +40,51 @@ use crate::{
 };
 
 pub(crate) type Queue = ThreadsafeFunction<Message, (), (), Status, false>;
+
+static NEXT_SURFACE_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+fn next_surface_id() -> u32 {
+    loop {
+        let current = NEXT_SURFACE_ID.load(Ordering::Relaxed);
+        let next = if current == u32::MAX { 1 } else { current + 1 };
+        if NEXT_SURFACE_ID
+            .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return current;
+        }
+    }
+}
+
 pub(crate) struct LifecycleRoute {
+    id: u32,
     state: Weak<RefCell<State>>,
     queue: std::sync::Weak<Queue>,
     disposed: Weak<Cell<bool>>,
 }
 impl LifecycleRoute {
+    pub(crate) fn id(&self) -> u32 {
+        self.id
+    }
     pub(crate) fn is_alive(&self) -> bool {
         self.state.strong_count() > 0 && !self.disposed.upgrade().is_some_and(|d| d.get())
+    }
+    pub(crate) fn is_selected(&self, selected: &std::sync::Weak<Queue>) -> bool {
+        selected.strong_count() > 0 && std::sync::Weak::ptr_eq(&self.queue, selected)
+    }
+    pub(crate) fn node_window_bounds(
+        &self,
+        id: nsh_core::NodeId,
+    ) -> Option<crate::app::session::AvoidRect> {
+        if self.disposed.upgrade().is_some_and(|d| d.get()) {
+            return None;
+        }
+        let state = self.state.upgrade()?;
+        let state = state.try_borrow().ok()?;
+        if state.disposed.get() || !state.attached || !state.visible {
+            return None;
+        }
+        state.phase.runtime()?.node_window_bounds(id)
     }
     pub(crate) fn dispose(&self) -> Result<()> {
         if let Some(disposed) = self.disposed.upgrade() {
@@ -237,6 +274,7 @@ impl SurfacePhase {
 }
 
 struct State {
+    surface_id: u32,
     viewport: Option<NativeNode>,
     viewport_mounted: bool,
     config: Option<Config>,
@@ -712,6 +750,7 @@ impl State {
         }
         let granted = self.config()?.policy.granted.clone();
         app.owner = self.queue.clone();
+        app.surface_id = self.surface_id;
         #[cfg(feature = "dev")]
         {
             app.testing = self.dev.as_ref().and_then(|dev| dev.testing.clone());
@@ -1132,7 +1171,9 @@ impl NshSurface {
         let errors = Errors::default();
         let disposed = Rc::new(Cell::new(false));
         let host_slot = Rc::new(RefCell::new(Some(host.clone())));
+        let surface_id = next_surface_id();
         let state = Rc::new(RefCell::new(State {
+            surface_id,
             content: Some(content),
             viewport: Some(viewport),
             viewport_mounted: false,
@@ -1321,6 +1362,7 @@ impl NshSurface {
             Ok(queue)
         })()?;
         host.register_surface(LifecycleRoute {
+            id: surface_id,
             state: Rc::downgrade(&state),
             queue: Arc::downgrade(&queue),
             disposed: Rc::downgrade(&disposed),

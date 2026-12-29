@@ -1,12 +1,11 @@
 import { common, wantConstant } from "@kit.AbilityKit";
 import { fileUri } from "@kit.CoreFileKit";
 import { UIContext } from "@ohos.arkui.UIContext";
-import { createClipboard, createNotifications, createPicker, createShare } from "./NshFeatures";
+import { createClipboard, createNotifications, createPicker } from "./NshFeatures";
 import {
   ClipboardDriver,
   NotificationsDriver,
   PickerDriver,
-  ShareDriver,
   SystemReply,
   SystemRequest,
 } from "./NshRuntimeTypes";
@@ -18,7 +17,6 @@ export class NativeSystem {
   private readonly context: common.UIAbilityContext;
   private readonly clipboard?: ClipboardDriver;
   private readonly notifications?: NotificationsDriver;
-  private readonly share?: ShareDriver;
   private readonly picker?: PickerDriver;
   private readonly reply: (key: number, event: SystemReply) => void;
   private active: Set<number> = new Set();
@@ -32,7 +30,6 @@ export class NativeSystem {
     this.context = context;
     this.clipboard = createClipboard(ui);
     this.notifications = createNotifications(context);
-    this.share = createShare();
     this.picker = createPicker();
     this.reply = reply;
   }
@@ -74,17 +71,6 @@ export class NativeSystem {
                 () => !this.closed && this.active.has(key),
               )
             : { has: false },
-        );
-      } else if (request.op === "share") {
-        reply(
-          this.share
-            ? await this.share.show(
-                this.context,
-                key,
-                request,
-                () => !this.closed && this.active.has(key),
-              )
-            : { error: "share is disabled in this build" },
         );
       } else if (request.op === "notification-permission") {
         reply(
@@ -203,7 +189,6 @@ export class NativeSystem {
     this.active.delete(key);
   }
   cancel(key: number): void {
-    this.share?.cancel(key);
     this.active.delete(key);
     this.clipboard?.cancel(key);
     if (this.listening === key) {
@@ -216,6 +201,5 @@ export class NativeSystem {
     this.active.clear();
     this.clipboard?.close();
     this.notifications?.close();
-    this.share?.close();
   }
 }

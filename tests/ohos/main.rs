@@ -161,6 +161,10 @@ mod photos;
 #[allow(dead_code)]
 mod push;
 
+#[path = "../../src/services/share/registry.rs"]
+#[allow(dead_code)]
+mod share;
+
 mod services {
     pub(crate) use super::desktop;
 }
@@ -4274,6 +4278,434 @@ const stripImportsAndExports = (src) =>
   } finally {
     console.warn = origWarn2;
   }
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#,
+        );
+    }
+
+    #[test]
+    fn arkts_share_provider_and_native_share_contracts() {
+        run_node_script(
+            "ArkTS share provider and NativeShare contract test",
+            r#"
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const { stripTypeScriptTypes } = require('node:module');
+
+function stripImportsAndExports(src) {
+  return src
+    .replace(/^import\s+[\s\S]*?from\s+["'][^"']+["'];\s*$/gm, '')
+    .replace(/^export\s+(?=(?:class|function|const|let|interface|type)\b)/gm, '');
+}
+
+(async () => {
+  const hmsSrc = fs.readFileSync('arkts/src/main/ets/providers/HmsShareProvider.ets', 'utf8');
+  const nativeShareSrc = fs.readFileSync('arkts/src/main/ets/features/NativeShare.ets', 'utf8');
+  const hostSrc = fs.readFileSync('arkts/src/main/ets/core/NshHost.ets', 'utf8');
+
+  const hmsExecutable = stripTypeScriptTypes(
+    stripImportsAndExports(hmsSrc).replace(
+      'await import("@hms.collaboration.systemShare")',
+      'await loadSystemShare()',
+    ),
+  );
+  const nativeShareExecutable = stripTypeScriptTypes(stripImportsAndExports(nativeShareSrc));
+  const formatStart = hostSrc.indexOf('interface ShareErrorCarrier');
+  const formatEnd = hostSrc.indexOf('interface HostPastedFileFdEntry');
+  assert.ok(formatStart >= 0 && formatEnd > formatStart);
+  const formatErrorExecutable = stripTypeScriptTypes(hostSrc.slice(formatStart, formatEnd));
+
+  const deviceInfo = { sdkApiVersion: 20, deviceType: 'phone' };
+  let hasShareCap = true;
+  const canIUse = (cap) => cap === 'SystemCapability.Collaboration.SystemShare' && hasShareCap;
+  const utdMap = new Map([
+    ['.png', 'general.png'],
+    ['.jpg', 'general.jpeg'],
+    ['.mp4', 'general.mpeg-4'],
+    ['.pdf', 'com.adobe.pdf'],
+    ['.txt', 'general.plain-text'],
+    ['.custompic', 'com.acme.custom-pic'],
+    ['.empty', ''],
+  ]);
+  const uniformTypeDescriptor = {
+    UniformDataType: {
+      FILE: 'general.file',
+      IMAGE: 'general.image',
+      VIDEO: 'general.video',
+      HYPERLINK: 'general.hyperlink',
+      PLAIN_TEXT: 'general.plain-text',
+    },
+    getUniformDataTypeByFilenameExtension(ext) {
+      if (ext === '.boom') {
+        throw new Error('utd lookup error');
+      }
+      return utdMap.has(ext) ? utdMap.get(ext) : 'flex.unknown';
+    },
+    getTypeDescriptor(utd) {
+      if (utd === 'general.png' || utd === 'general.jpeg' || utd === 'com.acme.custom-pic') {
+        return { belongsTo: (t) => t === 'general.image' };
+      }
+      if (utd === 'general.mpeg-4') {
+        return { belongsTo: (t) => t === 'general.video' };
+      }
+      return { belongsTo: () => false };
+    },
+  };
+  const fileUri = { getUriFromPath: (p) => 'file://com.example.app' + p };
+
+  let lastWindowImpl = async () => ({
+    getWindowProperties: () => ({ windowRect: { left: 0, top: 0, width: 1920, height: 1080 } }),
+  });
+  const windowMod = { getLastWindow: (ctx) => lastWindowImpl(ctx) };
+
+  let nextShowBehavior = null;
+  const recordedShows = [];
+  class FakeSharedData {
+    constructor(first) {
+      this.records = [first];
+    }
+    addRecord(rec) {
+      this.records.push(rec);
+    }
+    getRecords() {
+      return this.records;
+    }
+  }
+  let nextOnError = null;
+  let nextSyncShowError = null;
+  class FakeShareController {
+    constructor(data) {
+      this.data = data;
+      this.listeners = new Map();
+    }
+    on(event, cb) {
+      if (nextOnError && event === 'dismiss') {
+        const err = nextOnError;
+        nextOnError = null;
+        throw err;
+      }
+      this.listeners.set(event, cb);
+    }
+    off(event, cb) {
+      if (this.listeners.get(event) === cb) {
+        this.listeners.delete(event);
+      }
+    }
+    show(ctx, options) {
+      if (nextSyncShowError) {
+        const err = nextSyncShowError;
+        nextSyncShowError = null;
+        throw err;
+      }
+      return (async () => {
+        const entry = {
+          records: this.data.getRecords(),
+          options,
+          controller: this,
+        };
+        recordedShows.push(entry);
+        if (nextShowBehavior) {
+          await nextShowBehavior(entry);
+        }
+      })();
+    }
+  }
+  let importHook = null;
+  const loadSystemShare = async () => {
+    if (importHook) {
+      await importHook();
+    }
+    return {
+      default: {
+        SharedData: FakeSharedData,
+        ShareController: FakeShareController,
+        SelectionMode: { SINGLE: 0, BATCH: 1 },
+        SharePreviewMode: { DEFAULT: 0, DETAIL: 1 },
+      },
+    };
+  };
+
+  const HmsShareProvider = new Function(
+    'uniformTypeDescriptor',
+    'window',
+    'deviceInfo',
+    'fileUri',
+    'canIUse',
+    'loadSystemShare',
+    hmsExecutable + '\nreturn HmsShareProvider;',
+  )(uniformTypeDescriptor, windowMod, deviceInfo, fileUri, canIUse, loadSystemShare);
+
+  let activeProvider = new HmsShareProvider();
+  const NativeShare = new Function(
+    'getPlatformProviders',
+    nativeShareExecutable + '\nreturn NativeShare;',
+  )(() => ({ share: activeProvider }));
+
+  const formatShareError = new Function(formatErrorExecutable + '\nreturn formatShareError;')();
+
+  // 1. Availability checks API >= 18 and SystemShare SysCap.
+  assert.equal(activeProvider.isAvailable(), true);
+  deviceInfo.sdkApiVersion = 17;
+  assert.equal(activeProvider.isAvailable(), false);
+  deviceInfo.sdkApiVersion = 20;
+  hasShareCap = false;
+  assert.equal(activeProvider.isAvailable(), false);
+  hasShareCap = true;
+  assert.equal(activeProvider.isAvailable(), true);
+
+  const shareDriver = new NativeShare();
+  const ctx = {
+    windowStage: {
+      getMainWindowSync: () => ({
+        getWindowProperties: () => ({ windowRect: { left: 0, top: 0, width: 1200, height: 800 } }),
+      }),
+    },
+  };
+
+  // 2. Non-file link-only -> HYPERLINK, phone omits anchor when none provided, normalizes target name.
+  nextShowBehavior = async (entry) => {
+    entry.controller.listeners.get('shareCompleted')({
+      targetAbilityInfo: { name: '  SystemShare_CopyToPasteboard  ' },
+    });
+  };
+  const linkRes = await shareDriver.show(
+    ctx,
+    1,
+    { op: 'share', uri: 'https://example.com', title: 'Example' },
+    () => true,
+  );
+  assert.deepEqual(linkRes, {
+    phase: 'shared',
+    text: 'SystemShare_CopyToPasteboard',
+    error: undefined,
+  });
+  assert.deepEqual(recordedShows.at(-1).records, [
+    { utd: 'general.hyperlink', content: 'https://example.com', title: 'Example' },
+  ]);
+  assert.equal(recordedShows.at(-1).options.previewMode, 0);
+  assert.equal(recordedShows.at(-1).options.selectionMode, 0);
+  assert.equal(recordedShows.at(-1).options.anchor, undefined);
+
+  // 3. Non-file text + URL -> PLAIN_TEXT with newline; empty targetAbilityInfo.name -> undefined.
+  nextShowBehavior = async (entry) => {
+    entry.controller.listeners.get('shareCompleted')({
+      targetAbilityInfo: { name: '   ' },
+    });
+  };
+  const textUrlRes = await shareDriver.show(
+    ctx,
+    2,
+    { op: 'share', text: 'Check this', uri: 'https://example.com', title: 'Greeting' },
+    () => true,
+  );
+  assert.equal(textUrlRes.phase, 'shared');
+  assert.equal(textUrlRes.text, undefined);
+  assert.deepEqual(recordedShows.at(-1).records, [
+    { utd: 'general.plain-text', content: 'Check this\nhttps://example.com', title: 'Greeting' },
+  ]);
+
+  // 4. Visual media batch (uppercase extension + custom belongsTo UTD + video) -> DETAIL + BATCH.
+  // Title and description attach ONLY to record 0 so large batches stay under HMS's 200 KB IPC cap.
+  nextShowBehavior = async (entry) => {
+    entry.controller.listeners.get('dismiss')();
+  };
+  const mediaRes = await shareDriver.show(
+    ctx,
+    3,
+    {
+      op: 'share',
+      paths: ['/data/PHOTO.PNG', '/data/clip.mp4', '/data/art.custompic'],
+      title: 'Trip',
+      text: 'Album',
+    },
+    () => true,
+    { x: 100.4, y: 200.6, width: 44.2, height: 32.8 },
+  );
+  assert.equal(mediaRes.phase, 'dismissed');
+  const mediaCall = recordedShows.at(-1);
+  assert.equal(mediaCall.options.selectionMode, 1);
+  assert.equal(mediaCall.options.previewMode, 1);
+  assert.deepEqual(mediaCall.options.anchor, {
+    windowOffset: { x: 100, y: 201 },
+    size: { width: 44, height: 33 },
+  });
+  assert.deepEqual(
+    mediaCall.records.map((r) => [r.utd, r.uri, r.title, r.description]),
+    [
+      ['general.png', 'file://com.example.app/data/PHOTO.PNG', 'Trip', 'Album'],
+      ['general.mpeg-4', 'file://com.example.app/data/clip.mp4', undefined, undefined],
+      ['com.acme.custom-pic', 'file://com.example.app/data/art.custompic', undefined, undefined],
+    ],
+  );
+
+  // 5. Mixed files + extensionless/dotfile/throwing UTD fallback -> general.file & DEFAULT preview.
+  await shareDriver.show(
+    ctx,
+    4,
+    {
+      op: 'share',
+      paths: [
+        '/data/dir.v1/README',
+        '/data/.hidden',
+        '/data/trailing.',
+        '/data/err.boom',
+        '/data/doc.pdf',
+      ],
+    },
+    () => true,
+  );
+  const mixedCall = recordedShows.at(-1);
+  assert.equal(mixedCall.options.selectionMode, 1);
+  assert.equal(mixedCall.options.previewMode, 0);
+  assert.deepEqual(
+    mixedCall.records.map((r) => r.utd),
+    ['general.file', 'general.file', 'general.file', 'general.file', 'com.adobe.pdf'],
+  );
+
+  // 6. 2-in-1 and tablet center anchor fallback prefers windowStage.getMainWindowSync() FIRST
+  //    (so a small child subwindow returned by getLastWindow does not skew the center), and
+  //    falls back to window.getLastWindow when windowStage is unavailable.
+  deviceInfo.deviceType = '2in1';
+  lastWindowImpl = async () => ({
+    getWindowProperties: () => ({ windowRect: { left: 0, top: 0, width: 300, height: 200 } }),
+  });
+  await shareDriver.show(ctx, 5, { op: 'share', text: 'Desktop share' }, () => true);
+  assert.deepEqual(recordedShows.at(-1).options.anchor, {
+    windowOffset: { x: 600, y: 400 },
+    size: { width: 0, height: 0 },
+  });
+
+  deviceInfo.deviceType = 'tablet';
+  lastWindowImpl = async () => ({
+    getWindowProperties: () => ({ windowRect: { left: 0, top: 0, width: 1920, height: 1080 } }),
+  });
+  await shareDriver.show({}, 6, { op: 'share', text: 'Tablet share' }, () => true);
+  assert.deepEqual(recordedShows.at(-1).options.anchor, {
+    windowOffset: { x: 960, y: 540 },
+    size: { width: 0, height: 0 },
+  });
+  deviceInfo.deviceType = 'phone';
+
+  // 7. Mid-show cancellation via NativeShare.cancel(key) resolves dismissed and unregisters listeners.
+  let openController = null;
+  nextShowBehavior = async (entry) => {
+    openController = entry.controller;
+  };
+  const pendingPromise = shareDriver.show(ctx, 7, { op: 'share', text: 'Wait' }, () => true);
+  await new Promise((r) => setImmediate(r));
+  assert.ok(openController && openController.listeners.size === 2);
+  shareDriver.cancel(7);
+  const cancelRes = await pendingPromise;
+  assert.equal(cancelRes.phase, 'dismissed');
+  assert.equal(openController.listeners.size, 0);
+
+  // 8. Pre-show cancellation while awaiting dynamic import skips controller.show completely.
+  const countBeforeCancelled = recordedShows.length;
+  let alive = true;
+  importHook = async () => { alive = false; };
+  const preCancelRes = await shareDriver.show(
+    ctx,
+    8,
+    { op: 'share', text: 'Cancelled early' },
+    () => alive,
+  );
+  importHook = null;
+  assert.equal(preCancelRes.phase, 'dismissed');
+  assert.equal(recordedShows.length, countBeforeCancelled);
+
+  // 9. Error propagation from controller.show rejection, synchronous throw in controller.on/show,
+  //    and BusinessError formatting.
+  nextShowBehavior = async () => {
+    const err = new Error('IPC data is oversized');
+    err.code = 1003702002;
+    throw err;
+  };
+  await assert.rejects(
+    () => shareDriver.show(ctx, 9, { op: 'share', text: 'Too big' }, () => true),
+    /IPC data is oversized/,
+  );
+  nextShowBehavior = null;
+  nextOnError = new Error('sync listener error');
+  await assert.rejects(
+    () => shareDriver.show(ctx, 91, { op: 'share', text: 'Listener throw' }, () => true),
+    /sync listener error/,
+  );
+  nextSyncShowError = new Error('sync show error');
+  await assert.rejects(
+    () => shareDriver.show(ctx, 92, { op: 'share', text: 'Sync show throw' }, () => true),
+    /sync show error/,
+  );
+  assert.equal(formatShareError({ code: 801, message: 'Capability not supported' }), '801: Capability not supported');
+  assert.equal(formatShareError(new Error('plain failure')), 'plain failure');
+
+  // 10. Custom provider override forwards anchor & error/code cleanly, and throwing cancel()
+  //     callbacks never break NativeShare.cancel / NativeShare.close or `!live()` cleanup.
+  const customCalls = [];
+  activeProvider = {
+    isAvailable: () => true,
+    async show(_ctx, req, _live, onCancel) {
+      customCalls.push(req);
+      onCancel?.(() => {});
+      return { phase: 'shared', text: 'custom.target' };
+    },
+  };
+  const customRes = await shareDriver.show(
+    ctx,
+    10,
+    { op: 'share', text: 'Custom', title: 'T' },
+    () => true,
+    { x: 10, y: 20, width: 30, height: 40 },
+  );
+  assert.deepEqual(customCalls[0].anchor, { x: 10, y: 20, width: 30, height: 40 });
+  assert.equal(customRes.phase, 'shared');
+  assert.equal(customRes.text, 'custom.target');
+
+  let secondCancelRan = false;
+  let settleThrowingA = null;
+  let settleThrowingB = null;
+  activeProvider = {
+    isAvailable: () => true,
+    show(_ctx, req, _live, onCancel) {
+      return new Promise((resolve) => {
+        if (req.text === 'throw-dead') {
+          onCancel?.(() => { throw new Error('dead cancel threw'); });
+          resolve({ phase: 'dismissed' });
+          return;
+        }
+        if (req.text === 'throw-cancel') {
+          settleThrowingA = resolve;
+          onCancel?.(() => {
+            resolve({ phase: 'dismissed' });
+            throw new Error('cancel callback threw');
+          });
+          return;
+        }
+        settleThrowingB = resolve;
+        onCancel?.(() => {
+          secondCancelRan = true;
+          resolve({ phase: 'dismissed' });
+        });
+      });
+    },
+  };
+  const deadRes = await shareDriver.show(ctx, 11, { op: 'share', text: 'throw-dead' }, () => false);
+  assert.equal(deadRes.phase, 'dismissed');
+
+  const pThrowA = shareDriver.show(ctx, 12, { op: 'share', text: 'throw-cancel' }, () => true);
+  shareDriver.cancel(12);
+  assert.equal((await pThrowA).phase, 'dismissed');
+
+  const pCloseA = shareDriver.show(ctx, 13, { op: 'share', text: 'throw-cancel' }, () => true);
+  const pCloseB = shareDriver.show(ctx, 14, { op: 'share', text: 'clean-cancel' }, () => true);
+  shareDriver.close();
+  assert.equal(secondCancelRan, true);
+  assert.equal((await pCloseA).phase, 'dismissed');
+  assert.equal((await pCloseB).phase, 'dismissed');
+  void settleThrowingA;
+  void settleThrowingB;
 })().catch((err) => {
   console.error(err);
   process.exit(1);

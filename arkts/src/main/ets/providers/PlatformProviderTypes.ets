@@ -2,11 +2,19 @@ import { common, UIAbility } from "@kit.AbilityKit";
 import { emitter } from "@kit.BasicServicesKit";
 import { image } from "@kit.ImageKit";
 
+export interface NshShareAnchor {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface NshShareRequest {
   paths?: string[];
   text?: string;
   uri?: string;
   title?: string;
+  anchor?: NshShareAnchor;
 }
 
 export interface NshShareResult {

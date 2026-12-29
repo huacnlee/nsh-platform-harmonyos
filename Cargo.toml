@@ -91,6 +91,9 @@ photos = ["dep:nsh-extra", "nsh-extra/photos", "dep:ohos-ability-access-control-
 # Registers the HarmonyOS push provider with `nsh-extra`'s `push` module
 # when an app enables `nsh-extra`'s `push` feature.
 push = ["dep:nsh-extra", "nsh-extra/push"]
+# Registers the HarmonyOS share sheet with `nsh-extra`'s `share` module when
+# an app enables `nsh-extra`'s `share` feature.
+share = ["dep:nsh-extra", "nsh-extra/share"]
 # The large parts of `nsh/base`, as NSH's Android and iOS backends name them.
 # An app that imports one the library was built without fails at the import,
 # naming it.
@@ -176,7 +179,7 @@ nsh-engine.workspace = true
 nsh-base.workspace = true
 napi-ohos.workspace = true
 napi-derive-ohos.workspace = true
-tokio = { workspace = true, features = ["rt", "time"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 ohos-arkui-binding = { workspace = true, features = ["image", "udmf"] }
 ohos-ability-access-control-binding = { workspace = true, optional = true }
 ohos-accessibility-binding = { workspace = true, optional = true }

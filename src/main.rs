@@ -554,6 +554,7 @@ fn package(
         camera: crate_meta.camera_enabled,
         photos: crate_meta.photos_enabled,
         push: crate_meta.push_enabled,
+        share: crate_meta.share_enabled || config.features.iter().any(|f| f == "share"),
         extra_local_dir: crate_meta.extra_local_dir.clone(),
         cap_primitives_dir: crate_meta
             .cap_primitives_dir

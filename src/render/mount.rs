@@ -256,6 +256,37 @@ impl std::ops::Deref for Mounter {
 }
 
 impl Mounter {
+    pub(crate) fn node_window_bounds(&self, id: NodeId) -> Option<crate::app::session::AvoidRect> {
+        let node = self.nodes.get(&id)?;
+        if !node.active.get() || node.pending_delete.get() || !node.visible_in_tree() {
+            return None;
+        }
+        let mounted = node.mounted();
+        let native = mounted.try_borrow().ok()?;
+        if !native.is_owned() {
+            return None;
+        }
+        let origin = native
+            .position_with_translate_in_window()
+            .or_else(|_| native.layout_position_in_window())
+            .ok()?;
+        let frame = node.frame.get();
+        let scale = node.effective_scale();
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        let width = (frame.width * scale).round();
+        let height = (frame.height * scale).round();
+        if !width.is_finite() || !height.is_finite() {
+            return None;
+        }
+        Some(crate::app::session::AvoidRect {
+            left: origin.x,
+            top: origin.y,
+            width: (width as i32).max(0),
+            height: (height as i32).max(0),
+        })
+    }
     pub(crate) fn batch_count(&self) -> u64 {
         self.batches
     }

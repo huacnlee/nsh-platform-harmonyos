@@ -364,6 +364,19 @@ pub(crate) fn nsh_location_permission_event(
 }
 
 #[napi]
+pub(crate) fn nsh_share_event(
+    session_id: u32,
+    key: u32,
+    mut value: crate::services::system::SystemEvent,
+) {
+    let _pasted_files =
+        crate::input::editor_state::PastedFilesPayload::new(value.pasted_files.take());
+    if crate::app::session::get(session_id).is_ok() {
+        crate::services::share::handle_event(session_id, key, value);
+    }
+}
+
+#[napi]
 pub(crate) fn nsh_location_status_event(session_id: u32, status: Option<String>) {
     if crate::app::session::get(session_id).is_ok() {
         crate::services::location::handle_status_event(status);
@@ -462,6 +475,15 @@ pub(crate) fn nsh_push_event(
     event: crate::services::push::PushEventPayload,
 ) -> crate::services::push::PushEventReply {
     crate::services::push::handle_event(event)
+}
+
+#[napi]
+pub(crate) fn nsh_query_node_window_bounds(
+    session_id: u32,
+    node_id: u32,
+    surface_id: Option<u32>,
+) -> Option<crate::app::session::AvoidRect> {
+    crate::app::session::query_node_window_bounds(session_id, node_id, surface_id)
 }
 
 #[napi]

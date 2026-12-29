@@ -151,6 +151,7 @@ pub(crate) struct ExtraFeatures {
     pub(crate) camera: bool,
     pub(crate) photos: bool,
     pub(crate) push: bool,
+    pub(crate) share: bool,
     /// Local path checkout of `nsh-extra` resolved in Pass 1 metadata (for example
     /// from a Rust-root app) that must be patched into `[patch.crates-io]` so the
     /// backend and app share one `nsh-extra` instance.
@@ -162,7 +163,7 @@ pub(crate) struct ExtraFeatures {
 
 impl ExtraFeatures {
     pub(crate) const fn any_feature(&self) -> bool {
-        self.speech || self.location || self.camera || self.photos || self.push
+        self.speech || self.location || self.camera || self.photos || self.push || self.share
     }
 
     pub(crate) fn needs_rewrite(&self) -> bool {
@@ -204,6 +205,9 @@ fn backend_spec(
     }
     if extra.push && !enabled.contains(&"push") {
         enabled.push("push");
+    }
+    if extra.share && !enabled.contains(&"share") {
+        enabled.push("share");
     }
     if plan.has_gpu() && !enabled.contains(&"gpu") {
         enabled.push("gpu");
@@ -1886,6 +1890,7 @@ mod tests {
                 camera: true,
                 photos: true,
                 push: true,
+                share: false,
                 ..Default::default()
             },
             ApiLevel::Api20,
@@ -1907,6 +1912,92 @@ mod tests {
             Path::new("/src/nsh/crates/nsh-core").with_file_name("nsh-extra")
         );
         assert!(dev_manifest.contains(&expected_extra), "{dev_manifest}");
+
+        write(
+            &dir.join("runner-share"),
+            App::Rust(&app),
+            &rust_plan,
+            false,
+            ExtraFeatures {
+                speech: false,
+                share: true,
+                ..Default::default()
+            },
+            ApiLevel::Api20,
+        )
+        .unwrap();
+        let share_manifest =
+            fs::read_to_string(dir.join("runner-share").join("Cargo.toml")).unwrap();
+        assert!(
+            share_manifest.contains("features = [\"share\"]"),
+            "{share_manifest}"
+        );
+        assert!(!share_manifest.contains("\"speech\""), "{share_manifest}");
+        assert!(share_manifest.contains(&expected_extra), "{share_manifest}");
+
+        let keep_share_plan = Plan::for_rust_app(None, &["share".into()]);
+        write(
+            &dir.join("runner-keep-share-pass1"),
+            App::Rust(&app),
+            &keep_share_plan,
+            false,
+            ExtraFeatures::default(),
+            ApiLevel::Api20,
+        )
+        .unwrap();
+        let keep_share_pass1 =
+            fs::read_to_string(dir.join("runner-keep-share-pass1").join("Cargo.toml")).unwrap();
+        assert!(
+            !keep_share_pass1.contains("\"share\""),
+            "Pass 1 must not pull crates.io nsh-extra before ModuleMeta discovers local path:\n{keep_share_pass1}"
+        );
+        write(
+            &dir.join("runner-keep-share"),
+            App::Rust(&app),
+            &keep_share_plan,
+            false,
+            ExtraFeatures {
+                share: true,
+                ..ExtraFeatures::default()
+            },
+            ApiLevel::Api20,
+        )
+        .unwrap();
+        let keep_share_manifest =
+            fs::read_to_string(dir.join("runner-keep-share").join("Cargo.toml")).unwrap();
+        assert!(
+            keep_share_manifest.contains("features = [\"share\"]"),
+            "{keep_share_manifest}"
+        );
+        assert!(
+            !keep_share_manifest.contains("\"speech\""),
+            "{keep_share_manifest}"
+        );
+        assert!(
+            keep_share_manifest.contains(&expected_extra),
+            "{keep_share_manifest}"
+        );
+
+        write(
+            &dir.join("runner-both-extra"),
+            App::Rust(&app),
+            &rust_plan,
+            false,
+            ExtraFeatures {
+                speech: true,
+                share: true,
+                ..Default::default()
+            },
+            ApiLevel::Api20,
+        )
+        .unwrap();
+        let both_manifest =
+            fs::read_to_string(dir.join("runner-both-extra").join("Cargo.toml")).unwrap();
+        assert!(
+            both_manifest.contains("features = [\"speech\", \"share\"]"),
+            "{both_manifest}"
+        );
+        assert_eq!(both_manifest.matches("nsh-extra =").count(), 1);
 
         let full = Plan::full();
         write(

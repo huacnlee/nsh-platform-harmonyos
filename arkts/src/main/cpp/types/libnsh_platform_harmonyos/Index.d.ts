@@ -147,6 +147,7 @@ export interface HostCommand {
   text?: string
   announcement?: string
   elementId?: number
+  surfaceId?: number
   customId?: string
   windowId?: number
   openId?: number
@@ -634,6 +635,8 @@ export declare function nshPickImagesResult(sessionId: number, pickId: number, f
 
 export declare function nshPushEvent(event: PushEventPayload): PushEventReply
 
+export declare function nshQueryNodeWindowBounds(sessionId: number, nodeId: number, surfaceId?: number | undefined | null): AvoidRect | null
+
 export declare function nshRegisterSessionBinder(sdkApiVersion: number, binder: (uiContext: object) => number, alerts?: (options: object) => () => void): void
 
 export declare function nshReportHostError(sessionId: number, message: string): void
@@ -645,6 +648,8 @@ export declare function nshRunUiTask(sessionId: number, taskId: number, uiContex
 export declare function nshServiceEvent(sessionId: number, key: number, value: SystemEvent): void
 
 export declare function nshSetLifecycle(sessionId: number, lifecycle: string): void
+
+export declare function nshShareEvent(sessionId: number, key: number, value: SystemEvent): void
 
 export declare function nshSpeechEvent(sessionId: number, key: number, value: SystemEvent): void
 

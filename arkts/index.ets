@@ -34,6 +34,7 @@ export {
   NshPushListener,
   NshPushMessage,
   NshPushProvider,
+  NshShareAnchor,
   NshShareProvider,
   NshShareRequest,
   NshShareResult,
