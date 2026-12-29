@@ -150,6 +150,7 @@ pub(crate) struct ExtraFeatures {
     pub(crate) location: bool,
     pub(crate) camera: bool,
     pub(crate) photos: bool,
+    pub(crate) push: bool,
     /// Local path checkout of `nsh-extra` resolved in Pass 1 metadata (for example
     /// from a Rust-root app) that must be patched into `[patch.crates-io]` so the
     /// backend and app share one `nsh-extra` instance.
@@ -161,7 +162,7 @@ pub(crate) struct ExtraFeatures {
 
 impl ExtraFeatures {
     pub(crate) const fn any_feature(&self) -> bool {
-        self.speech || self.location || self.camera || self.photos
+        self.speech || self.location || self.camera || self.photos || self.push
     }
 
     pub(crate) fn needs_rewrite(&self) -> bool {
@@ -200,6 +201,9 @@ fn backend_spec(
     }
     if extra.photos && !enabled.contains(&"photos") {
         enabled.push("photos");
+    }
+    if extra.push && !enabled.contains(&"push") {
+        enabled.push("push");
     }
     if plan.has_gpu() && !enabled.contains(&"gpu") {
         enabled.push("gpu");
@@ -1881,6 +1885,7 @@ mod tests {
                 location: true,
                 camera: true,
                 photos: true,
+                push: true,
                 ..Default::default()
             },
             ApiLevel::Api20,
@@ -1888,7 +1893,7 @@ mod tests {
         .unwrap();
         let dev_manifest = fs::read_to_string(dir.join("runner-dev").join("Cargo.toml")).unwrap();
         assert!(dev_manifest.contains(
-            "features = [\"backend\", \"dev\", \"speech\", \"location\", \"camera\", \"photos\"]"
+            "features = [\"backend\", \"dev\", \"speech\", \"location\", \"camera\", \"photos\", \"push\"]"
         ));
         let dev_lib = fs::read_to_string(dir.join("runner-dev").join("lib.rs")).unwrap();
         assert!(dev_lib.contains("backend::app!(nsh_rust_app::ui_sets, nsh_rust_app::root)"));

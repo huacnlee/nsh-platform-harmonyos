@@ -33,6 +33,9 @@ import {
   PhotosRecentReply,
   PickedDescriptor,
   PickerDriver,
+  PushDriver,
+  PushEventPayload,
+  PushEventReply,
   SpeechDriver,
   SpeechReply,
   SystemReply,
@@ -52,6 +55,7 @@ import {
   createLocation,
   createPhotos,
   createPicker,
+  createPush,
   createSpeech,
   isCameraPickerAvailable,
 } from "./NshFeatures";
@@ -114,6 +118,7 @@ interface HostInitPayload {
   cameraPickerAvailable: boolean;
   photosAvailable: boolean;
   photosAsked: boolean;
+  pushAvailable: boolean;
   sdkApiVersion: number;
   deviceType: string;
   cacheDir: string;
@@ -205,6 +210,7 @@ interface NshNativeModule {
   nshPhotosReadResult(sessionId: number, requestId: number, reply: PhotosReadReply): void;
   nshPhotosSyncState(sessionId: number, asked?: boolean, observing?: boolean): void;
   nshPhotosChangeEvent(sessionId: number): void;
+  nshPushEvent(event: PushEventPayload): PushEventReply;
   nshDesktopEvent(sessionId: number, kind: string, payload: string): void;
   nshCustomImeEvent(
     sessionId: number,
@@ -705,6 +711,7 @@ class HostSession {
   private readonly location?: LocationDriver;
   private readonly camera?: CameraDriver;
   private readonly photos?: PhotosDriver;
+  private readonly push?: PushDriver;
   private readonly picker?: PickerDriver;
   private readonly desktop?: NativeDesktop;
   private readonly customIme: CustomImeController;
@@ -1006,6 +1013,15 @@ class HostSession {
       );
     } catch {}
     this.photos = photos;
+    const push = createPush(abilityContext);
+    let pushAvailable = false;
+    if (push !== undefined) {
+      try {
+        pushAvailable = platformProviders.push.isAvailable() === true;
+      } catch {
+        pushAvailable = false;
+      }
+    }
     try {
       this.sessionId = mod.nshCreateSession(
         {
@@ -1017,6 +1033,7 @@ class HostSession {
           cameraPickerAvailable: isCameraPickerAvailable(),
           photosAvailable: photos?.isAvailable() ?? false,
           photosAsked: photos?.hasAsked() ?? false,
+          pushAvailable,
           sdkApiVersion: deviceInfo.sdkApiVersion,
           deviceType: deviceInfo.deviceType ?? "phone",
           cacheDir: abilityContext.cacheDir,
@@ -1066,6 +1083,9 @@ class HostSession {
       try {
         photos?.close();
       } catch {}
+      try {
+        push?.close();
+      } catch {}
       throw error instanceof Error ? error : new Error(String(error));
     }
 
@@ -1081,6 +1101,7 @@ class HostSession {
       this.system = system;
       this.speech = createSpeech(abilityContext);
       this.camera = createCamera(abilityContext);
+      this.push = push;
       this.picker = createPicker();
       this.isDesktop = isDesktopDevice(deviceInfo.deviceType);
       this.customIme = new CustomImeController(
@@ -1175,6 +1196,12 @@ class HostSession {
       } catch {}
       try {
         this.photos?.close();
+      } catch {}
+      try {
+        this.speech?.close();
+      } catch {}
+      try {
+        push?.close();
       } catch {}
       try {
         system?.close();
@@ -1334,6 +1361,7 @@ class HostSession {
     this.location?.close();
     this.camera?.close();
     this.photos?.close();
+    this.push?.close();
     this.system.close();
     try {
       this.updateCursor("auto");
@@ -1749,6 +1777,10 @@ class HostSession {
   }
 
   private handleHostCommand(command: HostCommandPayload): void {
+    if (command.kind === "push-background-complete") {
+      this.push?.completeBackground(command.openId ?? 0, command.text ?? "noData");
+      return;
+    }
     if (this.closed) {
       return;
     }
@@ -2072,6 +2104,21 @@ class HostSession {
           errorKind: "unavailable",
           errorMessage: "there is no photo library to read here",
         });
+      }
+      return;
+    }
+    if (command.kind === "push-register") {
+      if (this.push) {
+        this.push
+          .register()
+          .catch((error: Error) => console.error(`NSH push register: ${error}`));
+      } else if (!this.closed) {
+        try {
+          this.mod.nshPushEvent({
+            kind: "registration-error",
+            error: "push service is unavailable",
+          });
+        } catch {}
       }
       return;
     }

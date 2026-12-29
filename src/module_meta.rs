@@ -91,7 +91,7 @@ pub(crate) enum OhpmDep {
 /// External HAR / SDK module specifiers (`"pkg"` for default export or
 /// `"pkg#exportName"` for a named export) that implement NSH platform provider
 /// interfaces (`NshPlatformProviders`, `NshShareProvider`, `NshTrashProvider`,
-/// `NshSpeechProvider`, `NshTrayProvider`).
+/// `NshSpeechProvider`, `NshTrayProvider`, `NshPushProvider`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct PlatformProviders {
     /// Unified module specifier exporting `NshPlatformProviders`.
@@ -104,6 +104,8 @@ pub(crate) struct PlatformProviders {
     pub(crate) speech: Option<String>,
     /// Module specifier for `NshTrayProvider`.
     pub(crate) tray: Option<String>,
+    /// Module specifier for `NshPushProvider`.
+    pub(crate) push: Option<String>,
     /// Slots populated from crate metadata rather than the app's `nsh.json`,
     /// so `EntryAbilityStage` registers crate defaults before app-level overrides.
     pub(crate) crate_slots: BTreeSet<String>,
@@ -116,6 +118,7 @@ impl PlatformProviders {
             && self.trash.is_none()
             && self.speech.is_none()
             && self.tray.is_none()
+            && self.push.is_none()
     }
 
     pub(crate) fn get(&self, slot: &str) -> Option<&str> {
@@ -125,6 +128,7 @@ impl PlatformProviders {
             "trash" => self.trash.as_deref(),
             "speech" => self.speech.as_deref(),
             "tray" => self.tray.as_deref(),
+            "push" => self.push.as_deref(),
             _ => None,
         }
     }
@@ -136,6 +140,7 @@ impl PlatformProviders {
             "trash" => self.trash = Some(value),
             "speech" => self.speech = Some(value),
             "tray" => self.tray = Some(value),
+            "push" => self.push = Some(value),
             _ => unreachable!("invalid provider slot: {slot}"),
         }
     }
@@ -166,7 +171,7 @@ pub(crate) struct HarmonyMeta {
     /// Ability / extensionAbility `.ets` source files to stage into
     /// `entry/src/main/<rel_path>` (keyed by normalized `ets/...` path).
     pub(crate) ability_sources: BTreeMap<String, PathBuf>,
-    /// External HAR / SDK provider modules for share, trash, speech, and tray.
+    /// External HAR / SDK provider modules for share, trash, speech, tray, and push.
     pub(crate) providers: PlatformProviders,
 }
 
@@ -246,6 +251,8 @@ pub(crate) struct ModuleMeta {
     pub(crate) photos_enabled: bool,
     /// Whether `nsh-extra` is resolved with its `share` feature enabled.
     pub(crate) share_enabled: bool,
+    /// Whether `nsh-extra` is resolved with its `push` feature enabled.
+    pub(crate) push_enabled: bool,
     /// Local path checkout of `nsh-extra` resolved in Pass 1 metadata (if any),
     /// forwarded into the runner's `[patch.crates-io]` so the backend and app
     /// unify onto one `nsh-extra` crate instance.
@@ -443,6 +450,9 @@ impl ModuleMeta {
             }
             if name == "nsh-extra" && enabled.contains(&"share") {
                 collected.share_enabled = true;
+            }
+            if name == "nsh-extra" && enabled.contains(&"push") {
+                collected.push_enabled = true;
             }
             if name == "nsh-gpu" {
                 collected.crate_features.gpu = true;
@@ -722,7 +732,7 @@ impl ModuleMeta {
                 .entry(dest.clone())
                 .or_insert_with(|| src.clone());
         }
-        for slot in ["all", "share", "trash", "speech", "tray"] {
+        for slot in ["all", "share", "trash", "speech", "tray", "push"] {
             let clashed = self
                 .clashes
                 .iter()
@@ -1263,9 +1273,12 @@ impl ModuleMeta {
             )
         })?;
         for (slot, raw) in table {
-            if !matches!(slot.as_str(), "all" | "share" | "trash" | "speech" | "tray") {
+            if !matches!(
+                slot.as_str(),
+                "all" | "share" | "trash" | "speech" | "tray" | "push"
+            ) {
                 bail!(
-                    "{owner}: {at} `harmonyos.{field}`: unknown capability `{slot}` (expected `all`, `share`, `trash`, `speech`, or `tray`)"
+                    "{owner}: {at} `harmonyos.{field}`: unknown capability `{slot}` (expected `all`, `share`, `trash`, `speech`, `tray`, or `push`)"
                 );
             }
             let raw_str = raw.as_str().with_context(|| {
@@ -2111,6 +2124,7 @@ mod tests {
         assert!(!off.location_enabled);
         assert!(!off.camera_enabled);
         assert!(!off.photos_enabled);
+        assert!(!off.push_enabled);
 
         // Real `nsh-extra` `camera` declares no HarmonyOS permission (system cameraPicker
         // runs out-of-process without requiring `ohos.permission.CAMERA`).
@@ -2126,6 +2140,17 @@ mod tests {
         assert!(!cam_no_perm.speech_enabled);
         assert!(cam_no_perm.meta.permissions.is_empty());
 
+        let (push, warnings) = ModuleMeta::from_metadata(&metadata(&[(
+            "nsh-extra",
+            "/work/nsh-extra/Cargo.toml",
+            extra.clone(),
+            &["push"],
+        )]))
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(push.push_enabled);
+        assert!(!push.speech_enabled);
+
         let (speech, warnings) = ModuleMeta::from_metadata(&metadata(&[(
             "nsh-extra",
             "/work/nsh-extra/Cargo.toml",
@@ -2138,6 +2163,7 @@ mod tests {
         assert!(!speech.location_enabled);
         assert!(!speech.camera_enabled);
         assert!(!speech.photos_enabled);
+        assert!(!speech.push_enabled);
         let mic = speech
             .meta
             .permissions
@@ -2546,7 +2572,8 @@ mod tests {
                 "harmonyos": {
                     "providers": {
                         "share": "@app/ohos-share",
-                        "tray": "@app/ohos-tray"
+                        "tray": "@app/ohos-tray",
+                        "push": "@app/ohos-push#pushProvider"
                     }
                 }
             }),
@@ -2557,6 +2584,10 @@ mod tests {
         assert_eq!(app.providers.trash.as_deref(), Some("@acme/ohos-trash"));
         assert_eq!(app.providers.speech.as_deref(), Some("@other/ohos-speech"));
         assert_eq!(app.providers.tray.as_deref(), Some("@app/ohos-tray"));
+        assert_eq!(
+            app.providers.push.as_deref(),
+            Some("@app/ohos-push#pushProvider")
+        );
 
         // Unified `provider` string in nsh.json also settles per-slot clashes,
         // and `#default` normalizes to default import while named exports stay intact.
@@ -2588,6 +2619,7 @@ mod tests {
             unified_app.providers.trash.as_deref(),
             Some("@acme/ohos-trash")
         );
+        assert_eq!(unified_app.providers.push, None);
         assert!(unified_app.providers.crate_slots.contains("trash"));
         assert!(!unified_app.providers.crate_slots.contains("speech"));
 
@@ -2930,13 +2962,14 @@ querySchemes = ["ShouldNotMerge"]
             ],
             "resolve": {
                 "nodes": [
-                    { "id": "path+file:///work/nsh-extra#0.11.0", "features": ["speech"] },
+                    { "id": "path+file:///work/nsh-extra#0.11.0", "features": ["speech", "push"] },
                     { "id": "registry+crates-io#cap-primitives@4.0.3", "features": [] }
                 ]
             }
         });
         let (meta, _) = ModuleMeta::from_metadata(&single).unwrap();
         assert!(meta.speech_enabled);
+        assert!(meta.push_enabled);
         assert_eq!(meta.extra_local_dir, Some(PathBuf::from("/work/nsh-extra")));
         assert_eq!(
             meta.cap_primitives_dir,

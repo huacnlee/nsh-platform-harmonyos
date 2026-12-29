@@ -458,6 +458,13 @@ pub(crate) fn nsh_photos_change_event(session_id: u32) {
 }
 
 #[napi]
+pub(crate) fn nsh_push_event(
+    event: crate::services::push::PushEventPayload,
+) -> crate::services::push::PushEventReply {
+    crate::services::push::handle_event(event)
+}
+
+#[napi]
 pub(crate) fn nsh_desktop_event(session_id: u32, kind: String, payload: String) {
     if let Ok(host) = crate::app::session::get(session_id) {
         host.handle_desktop_event(&kind, &payload);

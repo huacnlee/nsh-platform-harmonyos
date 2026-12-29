@@ -162,6 +162,8 @@ pub(crate) struct HostFeatures {
     pub(crate) camera: bool,
     /// Photo library access (`NativePhotos.ets`).
     pub(crate) photos: bool,
+    /// Remote push notifications (`NativePush.ets`, `HmsPushProvider.ets`).
+    pub(crate) push: bool,
     /// System notifications (`NativeNotifications.ets`).
     pub(crate) notifications: bool,
     /// Photo/file pickers and file open/save dialogs (`NativePicker.ets`).
@@ -194,6 +196,7 @@ impl HostFeatures {
             location: true,
             camera: true,
             photos: true,
+            push: true,
             notifications: true,
             picker: true,
             share: true,
@@ -213,6 +216,7 @@ impl HostFeatures {
             location: false,
             camera: false,
             photos: false,
+            push: false,
             notifications: false,
             picker: false,
             share: false,
@@ -729,6 +733,9 @@ impl Plan {
         {
             host.share = true;
         }
+        if imported_has(uses, "nsh-extra", |n| n == "Push") {
+            host.push = true;
+        }
         if hints.uses_input || imported_has(uses, nsh_base::SPECIFIER, |n| n == "Input") {
             host.editors = true;
             ui_clipboard = true;
@@ -927,13 +934,15 @@ impl Plan {
     ) -> bool {
         if dev {
             self.host = HostFeatures::all();
+            self.host.push =
+                crate_meta.push_enabled && (!declared.declared || declared.notifications);
             return false;
         }
         if self.full_backend {
             let mut host = HostFeatures::all();
-            // `speech`, `location`, `camera`, `photos`, and `share` require explicit `nsh-extra` Cargo
-            // features or external providers, so even full-backend builds omit their
-            // HMS providers and permission wrappers unless configured.
+            // `speech`, `location`, `camera`, `photos`, `push`, and `share` require explicit
+            // `nsh-extra` Cargo features or external providers, so even full-backend builds omit
+            // their HMS providers and permission wrappers unless configured.
             host.speech = crate_meta.speech_enabled
                 || providers.speech.is_some()
                 || providers.all.is_some()
@@ -945,6 +954,7 @@ impl Plan {
                 || keep.iter().any(|f| f == "share");
             host.camera = crate_meta.camera_enabled || keep.iter().any(|f| f == "camera");
             host.photos = crate_meta.photos_enabled || keep.iter().any(|f| f == "photos");
+            host.push = crate_meta.push_enabled;
             if declared.declared {
                 apply_declared_ceilings(&mut host, declared, false);
             }
@@ -967,6 +977,10 @@ impl Plan {
         if crate_meta.share_enabled || providers.share.is_some() || providers.all.is_some() {
             self.host.share = true;
         }
+        // `Push` only exists when `nsh-extra` is linked with feature `push`;
+        // without it, omit `NativePush.ets` so `createPush()` stays undefined
+        // and never reports push available to Rust.
+        self.host.push = crate_meta.push_enabled;
         if providers.tray.is_some() || providers.all.is_some() {
             self.host.tray = true;
         }
@@ -1069,6 +1083,7 @@ fn apply_declared_ceilings(
     }
     if !declared.notifications {
         host.notifications = false;
+        host.push = false;
     }
     if !declared.picker {
         host.picker = false;
@@ -1165,6 +1180,9 @@ fn apply_direct_keep_features(
             }
             "share" => {
                 host.share = true;
+            }
+            "push" => {
+                host.push = true;
             }
             "notifications" | "notification" => {
                 host.notifications = true;
@@ -1978,5 +1996,143 @@ mod tests {
             false,
         );
         assert!(!full_denied.host.photos);
+    }
+
+    #[test]
+    fn push_host_feature_follows_extra_import_providers_keep_and_notifications_ceiling() {
+        let bare = analyze_code(
+            r#"import { element, mount } from "nsh:rt"; mount(() => element("view"));"#,
+        );
+        assert!(!bare.host.push);
+
+        let extra_import = analyze_code(r#"import { Push } from "nsh-extra"; Push.available();"#);
+        assert!(extra_import.host.push);
+
+        // Full-backend builds still omit `push` unless explicitly enabled via
+        // `nsh-extra/push`, external provider, or `keep`.
+        let mut full = Plan::full();
+        full.resolve_host_features(
+            &DeclaredCapabilities::unrestricted(),
+            &ModuleMeta::default(),
+            &PlatformProviders::default(),
+            &[],
+            false,
+        );
+        assert!(!full.host.push);
+
+        let mut push_meta = ModuleMeta::default();
+        push_meta.push_enabled = true;
+
+        let mut full_extra = Plan::full();
+        full_extra.resolve_host_features(
+            &DeclaredCapabilities::unrestricted(),
+            &push_meta,
+            &PlatformProviders::default(),
+            &[],
+            false,
+        );
+        assert!(full_extra.host.push);
+
+        // Without `nsh-extra/push` in the resolved Cargo graph, `resolve_host_features`
+        // keeps `host.push` off even if `providers.push`, `providers.all`, or `keep: ["push"]`
+        // is present so `createPush()` never reports push available without `nsh-extra/push`.
+        let mut without_crate = bare.clone();
+        without_crate.resolve_host_features(
+            &DeclaredCapabilities::unrestricted(),
+            &ModuleMeta::default(),
+            &PlatformProviders {
+                push: Some("@acme/push".into()),
+                ..PlatformProviders::default()
+            },
+            &["push".into()],
+            false,
+        );
+        assert!(!without_crate.host.push);
+
+        // When `nsh-extra/push` IS present, `providers.push` / `keep` preserves `host.push`.
+        let mut with_crate_and_provider = bare.clone();
+        with_crate_and_provider.resolve_host_features(
+            &DeclaredCapabilities::unrestricted(),
+            &push_meta,
+            &PlatformProviders {
+                push: Some("@acme/push".into()),
+                ..PlatformProviders::default()
+            },
+            &[],
+            false,
+        );
+        assert!(with_crate_and_provider.host.push);
+
+        // Explicit `keep: ["push"]` sets initial `host.push` before crate resolution.
+        let mut uses = NativeUse::default();
+        uses.add(
+            r#"import { element, mount } from "nsh:rt"; mount(() => element("view"));"#,
+            |s| !s.starts_with('.'),
+        );
+        let kept = Plan::from_native_use_with_keep(&uses, false, &["push".into()]);
+        assert!(kept.host.push);
+
+        // Declared `capabilities` without `notifications: true` enforces ceiling on `push`.
+        let denied = DeclaredCapabilities::from_json(&serde_json::json!({
+            "capabilities": { "clipboard": true }
+        }));
+        let mut gated = extra_import.clone();
+        gated.resolve_host_features(
+            &denied,
+            &push_meta,
+            &PlatformProviders {
+                push: Some("@acme/push".into()),
+                ..PlatformProviders::default()
+            },
+            &["push".into()],
+            false,
+        );
+        assert!(!gated.host.push);
+        assert!(!gated.host.notifications);
+
+        // `dev` mode must NOT leak `host.push` into apps without `nsh-extra/push`.
+        let mut dev_without_crate = bare.clone();
+        dev_without_crate.resolve_host_features(
+            &DeclaredCapabilities::unrestricted(),
+            &ModuleMeta::default(),
+            &PlatformProviders::default(),
+            &[],
+            true,
+        );
+        assert!(!dev_without_crate.host.push);
+
+        let mut dev_with_crate = bare.clone();
+        dev_with_crate.resolve_host_features(
+            &DeclaredCapabilities::unrestricted(),
+            &push_meta,
+            &PlatformProviders::default(),
+            &[],
+            true,
+        );
+        assert!(dev_with_crate.host.push);
+
+        let mut dev_denied_cap = bare.clone();
+        dev_denied_cap.resolve_host_features(
+            &denied,
+            &push_meta,
+            &PlatformProviders::default(),
+            &[],
+            true,
+        );
+        assert!(!dev_denied_cap.host.push);
+
+        // Declared `capabilities.notifications: true` preserves `push`.
+        let allowed = DeclaredCapabilities::from_json(&serde_json::json!({
+            "capabilities": { "notifications": true }
+        }));
+        let mut permitted = extra_import;
+        permitted.resolve_host_features(
+            &allowed,
+            &push_meta,
+            &PlatformProviders::default(),
+            &[],
+            false,
+        );
+        assert!(permitted.host.push);
     }
 }

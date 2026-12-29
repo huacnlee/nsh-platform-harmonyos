@@ -157,6 +157,10 @@ mod camera;
 #[allow(dead_code)]
 mod photos;
 
+#[path = "../../src/services/push/core.rs"]
+#[allow(dead_code)]
+mod push;
+
 mod services {
     pub(crate) use super::desktop;
 }
@@ -3722,6 +3726,554 @@ const loadModule = new Function(
   assert.equal(helperReleases, releasesBeforeClose + 1, 'helper.release must run once in-flight query settles');
   registerCalls.at(-1).cb({ type: 0, uris: [], extraUris: [] });
   assert.equal(changeEvents, 1, 'late change callback after close must be ignored');
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#,
+        );
+    }
+
+    #[test]
+    fn arkts_push_providers_and_native_push_contracts() {
+        run_node_script(
+            "ArkTS push providers and NativePush contracts",
+            r#"
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const { stripTypeScriptTypes } = require('node:module');
+
+const readEts = (rel) => fs.readFileSync('arkts/src/main/ets/' + rel + '.ets', 'utf8');
+const stripImportsAndExports = (src) =>
+  src
+    .replace(/^import\s[\s\S]*?;\s*$/gm, '')
+    .replace(/^export\s+\{[\s\S]*?\};\s*$/gm, '')
+    .replace(/^export\s+(?=(?:async\s+)?(?:function|class|const|interface|type)\b)/gm, '');
+
+(async () => {
+  const typesSrc = readEts('providers/PlatformProviderTypes');
+  const hmsSrc = readEts('providers/HmsPushProvider');
+  const providersSrc = readEts('providers/PlatformProviders');
+  const nativePushSrc = readEts('features/NativePush');
+
+  // Verify HmsPushProvider uses a static import of `@hms.core.push.pushService`
+  // (never `import(...)` or storing the namespace as an object, avoiding arkts-no-ns-as-obj).
+  assert.ok(
+    hmsSrc.includes('import pushService from "@hms.core.push.pushService";'),
+    'HmsPushProvider must statically import pushService',
+  );
+  assert.equal(hmsSrc.includes('import("@hms.core.push.pushService")'), false);
+  assert.equal(hmsSrc.includes('kit.default'), false);
+
+  // 1. UnsupportedPushProvider: unavailable and rejects clearly on OpenHarmony.
+  const UnsupportedPushProvider = new Function(
+    stripTypeScriptTypes(stripImportsAndExports(typesSrc)) + '\nreturn UnsupportedPushProvider;',
+  )();
+  const unsupported = new UnsupportedPushProvider();
+  assert.equal(unsupported.isAvailable(), false);
+  await assert.rejects(
+    () => unsupported.getToken(),
+    /pushService is not supported on OpenHarmony/,
+  );
+
+  // 2. HmsPushProvider: SysCap check, synchronous onCreate registration, multi-ability
+  //    ownership handoff (with 1000900005 tolerance), foreground local notification
+  //    presentation, and off("tokenUpdate") cleanup.
+  let syscapEnabled = false;
+  let tokenResult = 'hms-token-112-chars';
+  let tokenError = null;
+  let duplicateOnSecondRegister = false;
+  let publishReject = false;
+  const pushCalls = [];
+  const publishedNotifications = [];
+  const tokenCallbacks = new Map();
+  let activeDefaultCb = null;
+  let activeBackgroundCb = null;
+  const mockPushService = {
+    getToken: async () => {
+      pushCalls.push(['getToken']);
+      if (tokenError) {
+        throw tokenError;
+      }
+      return tokenResult;
+    },
+    on: (type, ability, cb) => {
+      pushCalls.push(['on', type, ability.name]);
+      tokenCallbacks.set(ability.name, cb);
+    },
+    off: (type, cb) => {
+      let matched = false;
+      for (const [k, v] of tokenCallbacks.entries()) {
+        if (v === cb) {
+          tokenCallbacks.delete(k);
+          matched = true;
+        }
+      }
+      pushCalls.push(['off', type, matched]);
+    },
+    receiveMessage: (pushType, ability, cb) => {
+      pushCalls.push(['receiveMessage', pushType, ability.name]);
+      if (duplicateOnSecondRegister) {
+        const err = new Error('duplicate');
+        err.code = 1000900005;
+        throw err;
+      }
+      if (pushType === 'DEFAULT') {
+        activeDefaultCb = cb;
+      } else if (pushType === 'BACKGROUND') {
+        activeBackgroundCb = cb;
+      }
+    },
+  };
+  const mockNotificationManager = {
+    SlotType: { SERVICE_INFORMATION: 2, CONTENT_INFORMATION: 3, OTHER_TYPES: 0xffff },
+    ContentType: { NOTIFICATION_CONTENT_BASIC_TEXT: 0 },
+    publish: async (req) => {
+      if (publishReject) {
+        throw new Error('notification disabled');
+      }
+      publishedNotifications.push(req);
+    },
+  };
+
+  const mockDeviceInfo = { sdkApiVersion: 23 };
+  const mockWantAgent = {
+    OperationType: { START_ABILITY: 2 },
+    WantAgentFlags: { UPDATE_PRESENT_FLAG: 1 },
+    getWantAgent: async (info) => ({ mockWantAgentFor: info.wants[0] }),
+  };
+
+  const { HmsPushProvider, extractHmsPushMessage } = new Function(
+    'canIUse',
+    'deviceInfo',
+    'pushService',
+    'notificationManager',
+    'wantAgent',
+    stripTypeScriptTypes(stripImportsAndExports(hmsSrc)) +
+      '\nreturn { HmsPushProvider, extractHmsPushMessage };',
+  )(
+    (cap) => cap === 'SystemCapability.Push.PushService' && syscapEnabled,
+    mockDeviceInfo,
+    mockPushService,
+    mockNotificationManager,
+    mockWantAgent,
+  );
+
+  // Payload extraction covers HMS ALERT, title/body, unset notifyId (-1), and plain text.
+  const alertJson = JSON.stringify({
+    notification: { notifyId: 77, group: 'chat-a', title: 'Hello', body: 'World' },
+    data: 'extra',
+  });
+  assert.deepEqual(extractHmsPushMessage({ type: 'ALERT', data: alertJson }), {
+    id: '77',
+    threadId: 'chat-a',
+    title: 'Hello',
+    body: 'World',
+    payload: alertJson,
+  });
+  const imJson = JSON.stringify({ notification: { notifyId: -1 }, msgId: 'msg-9', threadId: 't-1' });
+  assert.deepEqual(extractHmsPushMessage({ type: 'IM', data: imJson }), {
+    id: 'msg-9',
+    threadId: 't-1',
+    title: undefined,
+    body: undefined,
+    payload: imJson,
+  });
+  assert.deepEqual(
+    extractHmsPushMessage({ type: 'BACKGROUND', data: 'non-json-payload' }),
+    { id: undefined, threadId: undefined, title: undefined, body: undefined, payload: 'non-json-payload' },
+  );
+
+  const hms = new HmsPushProvider();
+  assert.equal(hms.isAvailable(), false);
+  await assert.rejects(() => hms.getToken(), /pushService is not supported on this device/);
+  const noopCleanup = hms.attachAbility({ name: 'EntryAbility' });
+  noopCleanup();
+  assert.equal(pushCalls.length, 0);
+
+  syscapEnabled = true;
+  assert.equal(hms.isAvailable(), true);
+  assert.equal(await hms.getToken(), 'hms-token-112-chars');
+
+  const received = [];
+  let presentationToReturn = { banner: true, list: true, sound: true, badge: true };
+  hms.setListener({
+    onToken: (tok) => received.push(['token', tok]),
+    onNotification: (msg) => {
+      received.push(['notification', msg]);
+      return presentationToReturn;
+    },
+    onBackground: (msg, done) => {
+      received.push(['background', msg]);
+      done('newData');
+    },
+  });
+  const abilityA = {
+    name: 'AbilityA',
+    context: {
+      abilityInfo: { bundleName: 'com.example.push', name: 'EntryAbility' },
+      applicationInfo: { labelId: 1 },
+      resourceManager: { getStringSync: () => 'TestApp' },
+    },
+  };
+  const abilityB = { name: 'AbilityB' };
+
+  // Synchronous registration during UIAbility.onCreate (no await needed!).
+  const cleanupA = hms.attachAbility(abilityA);
+  assert.deepEqual(pushCalls.slice(1), [
+    ['on', 'tokenUpdate', 'AbilityA'],
+    ['receiveMessage', 'DEFAULT', 'AbilityA'],
+    ['receiveMessage', 'BACKGROUND', 'AbilityA'],
+  ]);
+
+  // Second ability attaches: registers its own tokenUpdate without redundant receiveMessage calls.
+  const cleanupB = hms.attachAbility(abilityB);
+  assert.deepEqual(pushCalls.slice(4), [['on', 'tokenUpdate', 'AbilityB']]);
+
+  // Foreground notification with banner=true publishes via SERVICE_INFORMATION + badgeNumber + wantAgent,
+  // and keeps title/body private (not exposed on public NshPushMessage).
+  tokenCallbacks.get('AbilityA')('refreshed-token');
+  activeDefaultCb({
+    type: 'ALERT',
+    data: JSON.stringify({ notification: { notifyId: 12, threadId: 'room-1', title: 'Hi', body: 'There' } }),
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(received[1][1].title, undefined);
+  assert.equal(received[1][1].body, undefined);
+  assert.equal(publishedNotifications.length, 1);
+  assert.equal(publishedNotifications[0].id, 12);
+  assert.equal(publishedNotifications[0].label, '12');
+  assert.equal(publishedNotifications[0].groupName, 'room-1');
+  assert.equal(publishedNotifications[0].notificationSlotType, 2);
+  assert.equal(publishedNotifications[0].badgeNumber, 1);
+  assert.equal(publishedNotifications[0].notificationFlags, undefined);
+  assert.deepEqual(publishedNotifications[0].content.normal, { title: 'Hi', text: 'There' });
+  assert.deepEqual(publishedNotifications[0].wantAgent, {
+    mockWantAgentFor: {
+      bundleName: 'com.example.push',
+      abilityName: 'EntryAbility',
+      parameters: {
+        'nsh.pushNotification': '12',
+        'nsh.pushPayload': JSON.stringify({ notification: { notifyId: 12, threadId: 'room-1', title: 'Hi', body: 'There' } }),
+      },
+    },
+  });
+
+  // Banner with sound=false and badge=false sets notificationFlags on API 23+ and omits badgeNumber.
+  presentationToReturn = { banner: true, list: true, sound: false, badge: false };
+  activeDefaultCb({
+    type: 'ALERT',
+    data: JSON.stringify({ notification: { title: 'SilentBanner', body: 'No sound' } }),
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(publishedNotifications.length, 2);
+  assert.equal(publishedNotifications[1].notificationSlotType, 2);
+  assert.equal(publishedNotifications[1].badgeNumber, undefined);
+  assert.deepEqual(publishedNotifications[1].notificationFlags, {
+    soundEnabled: 2,
+    vibrationEnabled: 2,
+  });
+
+  // Title-only and body-only payloads populate both normal.title and normal.text (avoiding 401).
+  presentationToReturn = { banner: true, list: true, sound: true, badge: true };
+  activeDefaultCb({
+    type: 'ALERT',
+    data: JSON.stringify({ notification: { title: 'TitleOnly' } }),
+  });
+  activeDefaultCb({
+    type: 'ALERT',
+    data: JSON.stringify({ notification: { body: 'BodyOnly' } }),
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(publishedNotifications.length, 4);
+  assert.deepEqual(publishedNotifications[2].content.normal, { title: 'TitleOnly', text: ' ' });
+  assert.deepEqual(publishedNotifications[3].content.normal, { title: 'TestApp', text: 'BodyOnly' });
+
+  // Foreground notification with banner=false, list=true publishes via CONTENT_INFORMATION.
+  presentationToReturn = { banner: false, list: true, sound: false, badge: false };
+  activeDefaultCb({
+    type: 'ALERT',
+    data: JSON.stringify({ notification: { title: 'Quiet', body: 'List only' } }),
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(publishedNotifications.length, 5);
+  assert.equal(publishedNotifications[4].notificationSlotType, 3);
+  assert.equal(publishedNotifications[4].badgeNumber, undefined);
+
+  // Foreground notification with banner=false, list=false does NOT publish locally.
+  presentationToReturn = { banner: false, list: false, sound: true, badge: true };
+  activeDefaultCb({
+    type: 'ALERT',
+    data: JSON.stringify({ notification: { title: 'Suppressed', body: 'Hidden' } }),
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(publishedNotifications.length, 5);
+
+  // Destroying AbilityA transfers process receiver ownership to surviving AbilityB even when
+  // HMS throws 1000900005 (duplicate registration) because the process callback remains active.
+  const origWarn = console.warn;
+  const warnings = [];
+  console.warn = (...args) => warnings.push(args.join(' '));
+  try {
+    duplicateOnSecondRegister = true;
+    cleanupA();
+    assert.equal(warnings.length, 0, '1000900005 during owner handoff must be silent: ' + JSON.stringify(warnings));
+    assert.equal(tokenCallbacks.has('AbilityA'), false);
+    assert.equal(tokenCallbacks.has('AbilityB'), true);
+
+    const beforeHandoff = received.length;
+    presentationToReturn = { banner: false, list: false, sound: false, badge: false };
+    activeDefaultCb({ type: 'ALERT', data: '{"afterHandoff":true}' });
+    activeBackgroundCb({ type: 'BACKGROUND', data: '{"sync":2}' });
+    assert.equal(received.length, beforeHandoff + 2); // surviving AbilityB still forwards DEFAULT & BACKGROUND
+
+    // Publish failure logs warning cleanly without crashing.
+    publishReject = true;
+    presentationToReturn = { banner: true, list: true, sound: true, badge: true };
+    activeDefaultCb({ type: 'ALERT', data: JSON.stringify({ notification: { title: 'Err', body: 'Test' } }) });
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(warnings.length, 1);
+    publishReject = false;
+
+    // Destroying surviving AbilityB stops forwarding completely.
+    const beforeOrphan = received.length;
+    cleanupB();
+    assert.equal(tokenCallbacks.size, 0);
+    activeDefaultCb({ type: 'ALERT', data: '{"orphan":true}' });
+    assert.equal(received.length, beforeOrphan);
+  } finally {
+    console.warn = origWarn;
+  }
+
+  // 3. PlatformProviders + NativePush: registerPlatformProviders({ push }), setListener retry
+  //    after throw (F11), throwing isAvailable (F16), coalesced getToken & stale error
+  //    suppression after onToken (F13), and process-wide background completions (F18).
+  class StubProvider {}
+  const providersApi = new Function(
+    'HmsPushProvider',
+    'HmsShareProvider',
+    'HmsSpeechProvider',
+    'HmsTrashProvider',
+    'HmsTrayProvider',
+    stripTypeScriptTypes(
+      stripImportsAndExports(typesSrc) + '\n' + stripImportsAndExports(providersSrc),
+    ) + '\nreturn { registerPlatformProviders, getPlatformProviders, UnsupportedPushProvider };',
+  )(HmsPushProvider, StubProvider, StubProvider, StubProvider, StubProvider);
+
+  assert.ok(providersApi.getPlatformProviders().push instanceof HmsPushProvider);
+
+  const nativeEvents = [];
+  let nextCompletionId = 100;
+  let notificationPresentation = { banner: false, list: true, sound: false, badge: true };
+  let returnCompletionId = true;
+  const mockNativeMod = {
+    nshPushEvent: (ev) => {
+      nativeEvents.push(ev);
+      if (ev.kind === 'notification') {
+        return { ...notificationPresentation };
+      }
+      if (ev.kind === 'background') {
+        return {
+          banner: true,
+          list: true,
+          sound: true,
+          badge: true,
+          completionId: returnCompletionId ? nextCompletionId++ : undefined,
+        };
+      }
+      return { banner: true, list: true, sound: true, badge: true };
+    },
+  };
+
+  class MockAbilityLifecycleCallback {}
+  const nativePushApi = new Function(
+    'AbilityLifecycleCallback',
+    'getPlatformProviders',
+    'loadNativeModule',
+    stripTypeScriptTypes(stripImportsAndExports(nativePushSrc)) +
+      '\nreturn { NativePush, onPushAbilityCreate, completePushBackground };',
+  )(MockAbilityLifecycleCallback, providersApi.getPlatformProviders, () => mockNativeMod);
+
+  let boundListener = undefined;
+  let setListenerThrowOnce = true;
+  let attachCount = 0;
+  let detachCount = 0;
+  let customAvailable = true;
+  let throwOnIsAvailable = false;
+  let getTokenCalls = 0;
+  let customTokenImpl = async () => 'custom-push-token-1';
+  const customPush = {
+    isAvailable: () => {
+      if (throwOnIsAvailable) {
+        throw new Error('provider availability check crashed');
+      }
+      return customAvailable;
+    },
+    getToken: async (ctx) => {
+      getTokenCalls += 1;
+      return customTokenImpl(ctx);
+    },
+    setListener: (listener) => {
+      if (listener !== undefined && setListenerThrowOnce) {
+        setListenerThrowOnce = false;
+        throw new Error('transient setListener failure');
+      }
+      boundListener = listener;
+    },
+    attachAbility: (_ability) => {
+      attachCount += 1;
+      return () => {
+        detachCount += 1;
+      };
+    },
+  };
+  providersApi.registerPlatformProviders({ push: customPush });
+  assert.equal(providersApi.getPlatformProviders().push, customPush);
+
+  const origWarn2 = console.warn;
+  const nativePushWarnings = [];
+  console.warn = (...args) => nativePushWarnings.push(args.join(' '));
+  try {
+    let registeredLifecycleListener = null;
+    const ability = {
+      id: 'entry',
+      context: {
+        getApplicationContext: () => ({
+          on: (event, cb) => {
+            if (event === 'abilityLifecycle') {
+              registeredLifecycleListener = cb;
+            }
+          },
+        }),
+      },
+    };
+    // F11: first setListener throws -> listenerBoundProvider remains unset; next call retries & binds!
+    nativePushApi.onPushAbilityCreate(ability);
+    assert.equal(boundListener, undefined);
+    assert.equal(attachCount, 1);
+    assert.ok(registeredLifecycleListener !== null, 'onPushAbilityCreate must register abilityLifecycle listener');
+
+    const pushDriver = new nativePushApi.NativePush({ abilityInfo: { name: 'EntryAbility' } });
+    assert.ok(boundListener !== undefined, 'setListener should retry and succeed after initial throw');
+
+    // (a) F13: overlapping register() calls coalesce into a single getToken() call.
+    let resolveCoalesced = null;
+    customTokenImpl = () => new Promise((r) => { resolveCoalesced = r; });
+    const regA = pushDriver.register();
+    const regB = pushDriver.register();
+    assert.equal(regA, regB);
+    assert.equal(getTokenCalls, 1);
+    resolveCoalesced('custom-push-token-1');
+    await regA;
+    assert.deepEqual(nativeEvents[0], { kind: 'token', token: 'custom-push-token-1' });
+
+    // (b) F13: stale getToken() failure is ignored if a valid onToken arrived after register() started.
+    let rejectStale = null;
+    customTokenImpl = () => new Promise((_r, rej) => { rejectStale = rej; });
+    const regStale = pushDriver.register();
+    boundListener.onToken('fresh-update-token');
+    rejectStale(new Error('stale timeout'));
+    await regStale;
+    assert.deepEqual(nativeEvents[1], { kind: 'token', token: 'fresh-update-token' });
+    assert.equal(nativeEvents.length, 2, 'stale error must not emit registration-error after fresh token');
+
+    // (c) register() empty/whitespace token -> registration-error.
+    customTokenImpl = async () => '   ';
+    await pushDriver.register();
+    assert.deepEqual(nativeEvents[2], {
+      kind: 'registration-error',
+      error: 'push provider returned an empty token',
+    });
+
+    // (d) register() BusinessError -> formatted "code: message".
+    customTokenImpl = async () => {
+      const err = new Error('Push rights are not activated.');
+      err.code = 1000900012;
+      throw err;
+    };
+    await pushDriver.register();
+    assert.deepEqual(nativeEvents[3], {
+      kind: 'registration-error',
+      error: '1000900012: Push rights are not activated.',
+    });
+
+    // (e) F16: throwing isAvailable() emits registration-error instead of rejecting unhandled.
+    throwOnIsAvailable = true;
+    await pushDriver.register();
+    throwOnIsAvailable = false;
+    assert.deepEqual(nativeEvents[4], {
+      kind: 'registration-error',
+      error: 'provider availability check crashed',
+    });
+
+    // (f) Coalesced register() after mid-flight onToken still emits registration-error if getToken rejects.
+    customAvailable = true;
+    let rejectStuck = null;
+    customTokenImpl = () => new Promise((_res, rej) => { rejectStuck = rej; });
+    const regFirst = pushDriver.register();
+    boundListener.onToken('mid-flight-token');
+    const regCoalesced = pushDriver.register();
+    rejectStuck({ code: 1000900010, message: 'retry failed' });
+    await Promise.all([regFirst, regCoalesced]);
+    assert.deepEqual(nativeEvents.at(-1), {
+      kind: 'registration-error',
+      error: '1000900010: retry failed',
+    });
+
+    // (g) register() when unavailable -> registration-error without calling getToken.
+    const callsBefore = getTokenCalls;
+    customAvailable = false;
+    await pushDriver.register();
+    assert.equal(getTokenCalls, callsBefore);
+    assert.deepEqual(nativeEvents.at(-1), {
+      kind: 'registration-error',
+      error: 'push service is unavailable',
+    });
+
+    // (g) Foreground notification returns presentation decided by Rust.
+    const pres = boundListener.onNotification({
+      id: 'n-7',
+      threadId: 'dm-4',
+      payload: '{"title":"Ping"}',
+    });
+    assert.deepEqual(pres, { banner: false, list: true, sound: false, badge: true });
+
+    // (h) F18: background completions stay process-wide across window close and still deliver real result.
+    const bgResults = [];
+    boundListener.onBackground({ threadId: 'sync-1', payload: '{"job":1}' }, (r) =>
+      bgResults.push(r),
+    );
+    pushDriver.close();
+    // Window closed while ability is still attached: setListener stays bound AND pending bg callback stays alive!
+    assert.ok(boundListener !== undefined);
+    assert.equal(bgResults.length, 0);
+    nativePushApi.completePushBackground(100, 'newData');
+    nativePushApi.completePushBackground(100, 'failed'); // idempotent
+    assert.deepEqual(bgResults, ['newData']);
+
+    // (i) Background delivery with no completionId completes immediately with "noData".
+    returnCompletionId = false;
+    boundListener.onBackground({ payload: '{"job":2}' }, (r) => bgResults.push(r));
+    assert.deepEqual(bgResults, ['newData', 'noData']);
+    returnCompletionId = true;
+
+    // (j) Destroying the last attached ability via ApplicationContext lifecycle callback
+    // detaches setListener once no NativePush instance remains.
+    registeredLifecycleListener.onAbilityDestroy(ability);
+    assert.equal(detachCount, 1);
+    assert.equal(boundListener, undefined);
+
+    // (k) Creating NativePush while push is available but no ability is attached logs a warning once.
+    customAvailable = true;
+    const warnsBefore = nativePushWarnings.length;
+    const unattached = new nativePushApi.NativePush({ abilityInfo: { name: 'EmbedAbility' } });
+    unattached.close();
+    assert.equal(nativePushWarnings.length, warnsBefore + 1);
+    assert.match(nativePushWarnings.at(-1), /onPushAbilityCreate/);
+  } finally {
+    console.warn = origWarn2;
+  }
 })().catch((err) => {
   console.error(err);
   process.exit(1);

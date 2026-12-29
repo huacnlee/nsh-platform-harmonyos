@@ -1382,11 +1382,17 @@ fn ability_skills_value(
     schemes: &[String],
     links: &[nsh_core::url_scheme::WebLink],
     file_types: &[nsh_core::file_type::FileType],
+    push: bool,
 ) -> anyhow::Result<(Value, FileTypeArtifacts)> {
     let mut skills = vec![json!({
         "entities": ["entity.system.home"],
         "actions": ["action.system.home"],
     })];
+    if push {
+        skills.push(json!({
+            "actions": ["action.ohos.push.listener"],
+        }));
+    }
     if !schemes.is_empty() {
         let uris: Vec<Value> = schemes.iter().map(|s| json!({ "scheme": s })).collect();
         skills.push(json!({
@@ -1644,6 +1650,25 @@ fn stage_launch_screen(
     })
 }
 
+fn ability_declares_action(ability: &Map<String, Value>, target_action: &str) -> bool {
+    ability
+        .get("skills")
+        .and_then(Value::as_array)
+        .is_some_and(|skills| {
+            skills.iter().any(|skill| {
+                skill
+                    .get("actions")
+                    .and_then(Value::as_array)
+                    .is_some_and(|actions| {
+                        actions
+                            .iter()
+                            .any(|action| action.as_str() == Some(target_action))
+                    })
+            })
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_abilities(
     bundle_id: &str,
     schemes: &[String],
@@ -1652,8 +1677,19 @@ fn build_abilities(
     harmonyos: &HarmonyMeta,
     app_icon_ref: &str,
     start_window_icon_ref: &str,
-) -> anyhow::Result<(String, FileTypeArtifacts)> {
-    let (skills, file_artifacts) = ability_skills_value(bundle_id, schemes, links, file_types)?;
+    push: bool,
+) -> anyhow::Result<(String, FileTypeArtifacts, bool)> {
+    let custom_push_listener = harmonyos
+        .abilities
+        .iter()
+        .any(|ability| ability_declares_action(ability, "action.ohos.push.listener"));
+    let (skills, file_artifacts) = ability_skills_value(
+        bundle_id,
+        schemes,
+        links,
+        file_types,
+        push && !custom_push_listener,
+    )?;
     let mut entry = json!({
         "name": "EntryAbility",
         "srcEntry": "./ets/entryability/EntryAbility.ets",
@@ -1680,7 +1716,11 @@ fn build_abilities(
             .or_insert_with(|| Value::String("$color:start_window_background".to_owned()));
         abilities.push(Value::Object(obj));
     }
-    Ok((indent_json(&Value::Array(abilities), 4), file_artifacts))
+    Ok((
+        indent_json(&Value::Array(abilities), 4),
+        file_artifacts,
+        custom_push_listener,
+    ))
 }
 
 fn build_module_extras(
@@ -1871,18 +1911,19 @@ fn validate_ohpm_dependencies(harmonyos: &HarmonyMeta) -> anyhow::Result<()> {
 /// Keeps only custom provider slots whose host capability is active in `host`.
 ///
 /// The unified `provider` (`all`) registration is retained whenever at least
-/// one pluggable provider slot (`share`, `trash`, `speech`, `tray`) is active.
+/// one pluggable provider slot (`share`, `trash`, `speech`, `tray`, `push`) is active.
 fn effective_platform_providers(
     providers: &PlatformProviders,
     host: HostFeatures,
 ) -> PlatformProviders {
-    let any_slot = host.share || host.trash || host.speech || host.tray;
+    let any_slot = host.share || host.trash || host.speech || host.tray || host.push;
     let mut filtered = PlatformProviders {
         all: any_slot.then(|| providers.all.clone()).flatten(),
         share: host.share.then(|| providers.share.clone()).flatten(),
         trash: host.trash.then(|| providers.trash.clone()).flatten(),
         speech: host.speech.then(|| providers.speech.clone()).flatten(),
         tray: host.tray.then(|| providers.tray.clone()).flatten(),
+        push: host.push.then(|| providers.push.clone()).flatten(),
         crate_slots: BTreeSet::new(),
     };
     filtered.crate_slots = providers
@@ -1902,7 +1943,7 @@ fn validate_platform_providers(
     harmonyos: &HarmonyMeta,
     runtime_os: RuntimeOs,
 ) -> anyhow::Result<()> {
-    for slot in ["all", "share", "trash", "speech", "tray"] {
+    for slot in ["all", "share", "trash", "speech", "tray", "push"] {
         let Some(spec) = harmonyos.providers.get(slot) else {
             continue;
         };
@@ -2091,7 +2132,7 @@ pub(crate) fn write(
     let staged_icon = stage_app_icon(config.icon.as_ref())?;
     let staged_launch =
         stage_launch_screen(config.launch_screen.as_ref(), config.appearance.as_deref())?;
-    let (abilities, file_artifacts) = build_abilities(
+    let (abilities, file_artifacts, custom_push_listener) = build_abilities(
         &config.id,
         &config.schemes,
         &config.links,
@@ -2099,6 +2140,7 @@ pub(crate) fn write(
         &config.harmonyos,
         staged_icon.app_icon_ref,
         staged_launch.start_window_icon_ref,
+        contents.host_features.push,
     )?;
     validate_ohpm_dependencies(&config.harmonyos)?;
     validate_platform_providers(&config.harmonyos, contents.runtime_os)?;
@@ -2227,6 +2269,17 @@ pub(crate) fn write(
     } else {
         ""
     };
+    let entry_handles_push = contents.host_features.push && !custom_push_listener;
+    let push_ability_import = if entry_handles_push {
+        "\n  onPushAbilityCreate,"
+    } else {
+        ""
+    };
+    let on_push_ability_create = if entry_handles_push {
+        "\n    onPushAbilityCreate(this);"
+    } else {
+        ""
+    };
 
     let substitutions = [
         ("{{bundleName}}", json_text(&config.id)),
@@ -2243,6 +2296,8 @@ pub(crate) fn write(
         ("{{requestPermissions}}", request_permissions),
         ("{{webViewImport}}", web_view_import.to_owned()),
         ("{{prepareWebEngine}}", prepare_web_engine.to_owned()),
+        ("{{pushAbilityImport}}", push_ability_import.to_owned()),
+        ("{{onPushAbilityCreate}}", on_push_ability_create.to_owned()),
         ("{{bundleResource}}", bundle_resource.to_owned()),
         ("{{abilities}}", abilities),
         ("{{moduleExtras}}", module_extras),
@@ -2815,10 +2870,12 @@ fn write_arkts_package(
             "src/main/ets/features/NativeLocation.ets" => !host.location,
             "src/main/ets/features/NativeCamera.ets" => !host.camera,
             "src/main/ets/features/NativePhotos.ets" => !host.photos,
+            "src/main/ets/features/NativePush.ets" => !host.push,
             "src/main/ets/features/NativeNotifications.ets" => !host.notifications,
             "src/main/ets/features/NativePicker.ets" => !host.picker,
             "src/main/ets/features/NativeShare.ets" => !host.share,
             "src/main/ets/features/NativeTray.ets" => !host.tray,
+            "src/main/ets/providers/HmsPushProvider.ets" => !is_harmonyos || !host.push,
             "src/main/ets/providers/HmsShareProvider.ets" => !is_harmonyos || !host.share,
             "src/main/ets/providers/HmsTrashProvider.ets" => !is_harmonyos || !host.trash,
             "src/main/ets/providers/HmsSpeechProvider.ets" => !is_harmonyos || !host.speech,
@@ -2851,8 +2908,12 @@ fn render_platform_providers(runtime_os: RuntimeOs, host: HostFeatures) -> Strin
     let use_trash = is_harmonyos && host.trash;
     let use_speech = is_harmonyos && host.speech;
     let use_tray = is_harmonyos && host.tray;
+    let use_push = is_harmonyos && host.push;
 
     let mut hms_imports = String::new();
+    if use_push {
+        hms_imports.push_str("import { HmsPushProvider } from \"./HmsPushProvider\";\n");
+    }
     if use_share {
         hms_imports.push_str("import { HmsShareProvider } from \"./HmsShareProvider\";\n");
     }
@@ -2886,12 +2947,21 @@ fn render_platform_providers(runtime_os: RuntimeOs, host: HostFeatures) -> Strin
     } else {
         "new UnsupportedTrayProvider()"
     };
+    let push_ctor = if use_push {
+        "new HmsPushProvider()"
+    } else {
+        "new UnsupportedPushProvider()"
+    };
 
     format!(
         "{hms_imports}{}",
         concat!(
             "import {\n",
             "  NshPlatformProviders,\n",
+            "  NshPushForegroundPresentation,\n",
+            "  NshPushListener,\n",
+            "  NshPushMessage,\n",
+            "  NshPushProvider,\n",
             "  NshShareProvider,\n",
             "  NshShareRequest,\n",
             "  NshShareResult,\n",
@@ -2915,6 +2985,7 @@ fn render_platform_providers(runtime_os: RuntimeOs, host: HostFeatures) -> Strin
             "  NshTrayQuickOperation,\n",
             "  NshTraySubMenuItem,\n",
             "  ResolvedPlatformProviders,\n",
+            "  UnsupportedPushProvider,\n",
             "  UnsupportedShareProvider,\n",
             "  UnsupportedSpeechProvider,\n",
             "  UnsupportedTrashProvider,\n",
@@ -2924,6 +2995,10 @@ fn render_platform_providers(runtime_os: RuntimeOs, host: HostFeatures) -> Strin
             "\n",
             "export {\n",
             "  NshPlatformProviders,\n",
+            "  NshPushForegroundPresentation,\n",
+            "  NshPushListener,\n",
+            "  NshPushMessage,\n",
+            "  NshPushProvider,\n",
             "  NshShareProvider,\n",
             "  NshShareRequest,\n",
             "  NshShareResult,\n",
@@ -2947,6 +3022,7 @@ fn render_platform_providers(runtime_os: RuntimeOs, host: HostFeatures) -> Strin
             "  NshTrayQuickOperation,\n",
             "  NshTraySubMenuItem,\n",
             "  ResolvedPlatformProviders,\n",
+            "  UnsupportedPushProvider,\n",
             "  UnsupportedShareProvider,\n",
             "  UnsupportedSpeechProvider,\n",
             "  UnsupportedTrashProvider,\n",
@@ -2956,7 +3032,7 @@ fn render_platform_providers(runtime_os: RuntimeOs, host: HostFeatures) -> Strin
             "\n",
         ),
     ) + &format!(
-        "const defaultProviders: ResolvedPlatformProviders = {{\n  share: {share_ctor},\n  trash: {trash_ctor},\n  speech: {speech_ctor},\n  tray: {tray_ctor},\n}};\n\n",
+        "const defaultProviders: ResolvedPlatformProviders = {{\n  share: {share_ctor},\n  trash: {trash_ctor},\n  speech: {speech_ctor},\n  tray: {tray_ctor},\n  push: {push_ctor},\n}};\n\n",
     ) + concat!(
         "const customProviders: NshPlatformProviders = {};\n",
         "\n",
@@ -2973,6 +3049,9 @@ fn render_platform_providers(runtime_os: RuntimeOs, host: HostFeatures) -> Strin
         "  if (providers.tray !== undefined) {\n",
         "    customProviders.tray = providers.tray;\n",
         "  }\n",
+        "  if (providers.push !== undefined) {\n",
+        "    customProviders.push = providers.push;\n",
+        "  }\n",
         "}\n",
         "\n",
         "export function getPlatformProviders(): ResolvedPlatformProviders {\n",
@@ -2981,6 +3060,7 @@ fn render_platform_providers(runtime_os: RuntimeOs, host: HostFeatures) -> Strin
         "    trash: customProviders.trash ?? defaultProviders.trash,\n",
         "    speech: customProviders.speech ?? defaultProviders.speech,\n",
         "    tray: customProviders.tray ?? defaultProviders.tray,\n",
+        "    push: customProviders.push ?? defaultProviders.push,\n",
         "  };\n",
         "}\n",
     )
@@ -2989,7 +3069,7 @@ fn render_platform_providers(runtime_os: RuntimeOs, host: HostFeatures) -> Strin
 fn render_nsh_features(host: HostFeatures) -> String {
     let clipboard = host.clipboard || host.editors;
     let mut imports = String::from(concat!(
-        "import { common, Want } from \"@kit.AbilityKit\";\n",
+        "import { common, UIAbility, Want } from \"@kit.AbilityKit\";\n",
         "import { UIContext } from \"@ohos.arkui.UIContext\";\n",
     ));
     if clipboard {
@@ -3013,6 +3093,14 @@ fn render_nsh_features(host: HostFeatures) -> String {
     }
     if host.picker {
         imports.push_str("import { NativePicker } from \"../features/NativePicker\";\n");
+    }
+    if host.push {
+        imports.push_str(concat!(
+            "import {\n",
+            "  NativePush,\n",
+            "  onPushAbilityCreate as handlePushAbilityCreate,\n",
+            "} from \"../features/NativePush\";\n",
+        ));
     }
     if host.share {
         imports.push_str("import { NativeShare } from \"../features/NativeShare\";\n");
@@ -3052,6 +3140,7 @@ fn render_nsh_features(host: HostFeatures) -> String {
         "  NotificationsDriver,\n",
         "  PhotosDriver,\n",
         "  PickerDriver,\n",
+        "  PushDriver,\n",
         "  ShareDriver,\n",
         "  SpeechDriver,\n",
         "  TrayDriver,\n",
@@ -3126,6 +3215,23 @@ fn render_nsh_features(host: HostFeatures) -> String {
             "  return undefined;\n",
             "}\n\n",
             "export function onNotificationWant(_want: Want, _context?: common.UIAbilityContext): void {}\n\n",
+        ));
+    }
+    if host.push {
+        body.push_str(concat!(
+            "export function createPush(context: common.UIAbilityContext): PushDriver | undefined {\n",
+            "  return new NativePush(context);\n",
+            "}\n\n",
+            "export function onPushAbilityCreate(ability: UIAbility): void {\n",
+            "  handlePushAbilityCreate(ability);\n",
+            "}\n\n",
+        ));
+    } else {
+        body.push_str(concat!(
+            "export function createPush(_context: common.UIAbilityContext): PushDriver | undefined {\n",
+            "  return undefined;\n",
+            "}\n\n",
+            "export function onPushAbilityCreate(_ability: UIAbility): void {}\n\n",
         ));
     }
     if host.share {
@@ -3306,8 +3412,9 @@ fn format_provider_import(local_ident: &str, spec: &str) -> String {
 }
 
 /// Renders `entry/src/main/ets/entryabilitystage/EntryAbilityStage.ets` when
-/// `harmonyos.provider` / `harmonyos.providers` is configured or desktop system
-/// quit interception (`AbilityStage.onPrepareTerminationAsync`) is enabled.
+/// any active (non-pruned) `harmonyos.provider` / `harmonyos.providers` slot is
+/// configured or desktop system quit interception
+/// (`AbilityStage.onPrepareTerminationAsync`) is enabled.
 ///
 /// Running registration inside `AbilityStage.onCreate()` guarantees providers
 /// are installed once per module load before `EntryAbility` or any custom
@@ -3342,7 +3449,7 @@ fn render_entry_ability_stage(providers: &PlatformProviders, system_quit: bool) 
         let all_from_crate = providers.crate_slots.contains("all");
         let mut crate_slot_fields = String::new();
         let mut app_slot_fields = String::new();
-        for slot in ["share", "trash", "speech", "tray"] {
+        for slot in ["share", "trash", "speech", "tray", "push"] {
             if let Some(spec) = providers.get(slot) {
                 let local_ident = format!("provider_{slot}");
                 imports.push_str(&format_provider_import(&local_ident, spec));
@@ -4782,6 +4889,8 @@ mod tests {
         assert!(ohos_providers_ets.contains("new UnsupportedTrashProvider()"));
         assert!(ohos_providers_ets.contains("new UnsupportedSpeechProvider()"));
         assert!(ohos_providers_ets.contains("new UnsupportedTrayProvider()"));
+        assert!(ohos_providers_ets.contains("new UnsupportedPushProvider()"));
+        assert!(!ohos_ets.join("providers/HmsPushProvider.ets").exists());
         assert!(
             fs::read_to_string(ohos_ets.join("providers/PlatformProviderTypes.ets"))
                 .unwrap()
@@ -4859,7 +4968,8 @@ mod tests {
                     "provider": "@acme/ohos-provider",
                     "providers": {
                         "trash": "@acme/ohos-provider#customTrash",
-                        "speech": "@vendor.ai.speech"
+                        "speech": "@vendor.ai.speech",
+                        "push": "@acme/ohos-provider#customPush"
                     }
                 }
             }),
@@ -4915,9 +5025,14 @@ mod tests {
                 .contains("import { customTrash as provider_trash } from \"@acme/ohos-provider\";")
         );
         assert!(stage_source.contains("import provider_speech from \"@vendor.ai.speech\";"));
+        assert!(
+            stage_source
+                .contains("import { customPush as provider_push } from \"@acme/ohos-provider\";")
+        );
         assert!(stage_source.contains("registerPlatformProviders(provider_all);"));
         assert!(stage_source.contains("trash: provider_trash,"));
         assert!(stage_source.contains("speech: provider_speech,"));
+        assert!(stage_source.contains("push: provider_push,"));
         let entry_pkg: Value = serde_json::from_str(
             &fs::read_to_string(join_all(&ohos_ext, ["entry", "oh-package.json5"])).unwrap(),
         )
@@ -5137,6 +5252,7 @@ mod tests {
         assert!(hmos_providers.contains("new HmsTrashProvider()"));
         assert!(hmos_providers.contains("new HmsSpeechProvider()"));
         assert!(hmos_providers.contains("new HmsTrayProvider()"));
+        assert!(hmos_providers.contains("new HmsPushProvider()"));
         assert!(!hmos_ets.join("DefaultPlatformProviders.ets").exists());
         assert!(
             fs::read_to_string(hmos_ets.join("providers/HmsShareProvider.ets"))
@@ -5157,6 +5273,51 @@ mod tests {
             fs::read_to_string(hmos_ets.join("providers/HmsTrayProvider.ets"))
                 .unwrap()
                 .contains("@hms.pcService.statusBarManager")
+        );
+        assert!(
+            fs::read_to_string(hmos_ets.join("providers/HmsPushProvider.ets"))
+                .unwrap()
+                .contains("@hms.core.push.pushService")
+        );
+        assert!(hmos_ets.join("features/NativePush.ets").exists());
+        let hmos_entry_ability = fs::read_to_string(join_all(
+            &hmos_out,
+            [
+                "entry",
+                "src",
+                "main",
+                "ets",
+                "entryability",
+                "EntryAbility.ets",
+            ],
+        ))
+        .unwrap();
+        assert!(
+            hmos_entry_ability.contains("onPushAbilityCreate(this);"),
+            "{hmos_entry_ability}"
+        );
+        assert!(
+            !hmos_entry_ability.contains("onPushAbilityDestroy"),
+            "{hmos_entry_ability}"
+        );
+        let hmos_module: Value = serde_json::from_str(
+            &fs::read_to_string(join_all(
+                &hmos_out,
+                ["entry", "src", "main", "module.json5"],
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let skills = hmos_module["module"]["abilities"][0]["skills"]
+            .as_array()
+            .unwrap();
+        assert!(
+            skills.iter().any(|skill| {
+                skill["actions"]
+                    .as_array()
+                    .is_some_and(|actions| actions.iter().any(|a| a == "action.ohos.push.listener"))
+            }),
+            "{skills:?}"
         );
 
         let _ = fs::remove_dir_all(&dir);
@@ -5568,10 +5729,12 @@ mod tests {
         assert!(!nsh_ets.join("features/NativeLocation.ets").exists());
         assert!(!nsh_ets.join("features/NativeCamera.ets").exists());
         assert!(!nsh_ets.join("features/NativePhotos.ets").exists());
+        assert!(!nsh_ets.join("features/NativePush.ets").exists());
         assert!(!nsh_ets.join("features/NativeNotifications.ets").exists());
         assert!(!nsh_ets.join("features/NativePicker.ets").exists());
         assert!(!nsh_ets.join("features/NativeShare.ets").exists());
         assert!(!nsh_ets.join("features/NativeTray.ets").exists());
+        assert!(!nsh_ets.join("providers/HmsPushProvider.ets").exists());
         assert!(!nsh_ets.join("providers/HmsShareProvider.ets").exists());
         assert!(!nsh_ets.join("providers/HmsSpeechProvider.ets").exists());
         assert!(!nsh_ets.join("providers/HmsTrashProvider.ets").exists());
@@ -5597,6 +5760,7 @@ mod tests {
 
         assert!(!nsh_ets.join("features").exists());
         for omitted in [
+            "providers/HmsPushProvider.ets",
             "providers/HmsShareProvider.ets",
             "providers/HmsSpeechProvider.ets",
             "providers/HmsTrashProvider.ets",
@@ -5654,10 +5818,47 @@ mod tests {
         ))
         .unwrap();
         assert!(!pruned_index.contains("prepareWebEngine"), "{pruned_index}");
+        let pruned_entry_ability = fs::read_to_string(join_all(
+            &out,
+            [
+                "entry",
+                "src",
+                "main",
+                "ets",
+                "entryability",
+                "EntryAbility.ets",
+            ],
+        ))
+        .unwrap();
+        assert!(
+            !pruned_entry_ability.contains("onPushAbilityCreate"),
+            "{pruned_entry_ability}"
+        );
+        assert!(
+            !pruned_entry_ability.contains("onPushAbilityDestroy"),
+            "{pruned_entry_ability}"
+        );
+        let pruned_module: Value = serde_json::from_str(
+            &fs::read_to_string(join_all(&out, ["entry", "src", "main", "module.json5"])).unwrap(),
+        )
+        .unwrap();
+        let pruned_skills = pruned_module["module"]["abilities"][0]["skills"]
+            .as_array()
+            .unwrap();
+        assert!(
+            !pruned_skills.iter().any(|skill| {
+                skill["actions"]
+                    .as_array()
+                    .is_some_and(|actions| actions.iter().any(|a| a == "action.ohos.push.listener"))
+            }),
+            "{pruned_skills:?}"
+        );
         let pruned_providers =
             fs::read_to_string(nsh_ets.join("providers/PlatformProviders.ets")).unwrap();
         assert!(pruned_providers.contains("new UnsupportedShareProvider()"));
+        assert!(pruned_providers.contains("new UnsupportedPushProvider()"));
         assert!(!pruned_providers.contains("HmsShareProvider"));
+        assert!(!pruned_providers.contains("HmsPushProvider"));
         let entry_strings_path = join_all(
             &out,
             [
@@ -5753,6 +5954,9 @@ mod tests {
         assert!(providers.contains("new UnsupportedTrashProvider()"));
         assert!(providers.contains("new UnsupportedSpeechProvider()"));
         assert!(providers.contains("new UnsupportedTrayProvider()"));
+        assert!(providers.contains("new UnsupportedPushProvider()"));
+        assert!(!nsh_ets.join("providers/HmsPushProvider.ets").exists());
+        assert!(!nsh_ets.join("features/NativePush.ets").exists());
 
         // 4. Selective `location` capability emits `NativeLocation.ets` with zero HMS imports.
         write(
@@ -6842,6 +7046,289 @@ mod tests {
                     && s["value"] == "Allow access to your recent photos."
             }),
             "{strings_json}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rendered_platform_providers_and_features_match_static_arkts_sources() {
+        let static_providers = fs::read_to_string(join_all(
+            Path::new(env!("CARGO_MANIFEST_DIR")),
+            [
+                "arkts",
+                "src",
+                "main",
+                "ets",
+                "providers",
+                "PlatformProviders.ets",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(
+            render_platform_providers(RuntimeOs::HarmonyOs, HostFeatures::all()),
+            static_providers
+        );
+
+        let static_features = fs::read_to_string(join_all(
+            Path::new(env!("CARGO_MANIFEST_DIR")),
+            ["arkts", "src", "main", "ets", "core", "NshFeatures.ets"],
+        ))
+        .unwrap();
+        assert_eq!(render_nsh_features(HostFeatures::all()), static_features);
+    }
+
+    #[test]
+    fn openharmony_rejects_hms_providers_prunes_inactive_stage_slots_and_respects_custom_push_ability()
+     {
+        let dir = test_temp_dir("push-provider-guards");
+        let app_root = dir.join("app");
+        let build = dir.join("build");
+        let library = dir.join("libnsh_platform_harmonyos.so");
+        let har_dir = app_root.join("ohos-provider");
+        fs::create_dir_all(&har_dir).unwrap();
+        fs::write(
+            har_dir.join("oh-package.json5"),
+            r#"{ "name": "@acme/ohos-provider", "version": "1.0.0", "main": "index.ets" }"#,
+        )
+        .unwrap();
+        fs::write(har_dir.join("index.ets"), "export default {};\n").unwrap();
+        fs::create_dir_all(&build).unwrap();
+        fs::write(&library, b"so").unwrap();
+
+        // 1. OpenHarmony rejects `@hms.*` provider specifiers.
+        let hms_on_ohos = AppConfig::from_json(
+            &app_root,
+            &json!({
+                "name": "BadHms",
+                "id": "com.example.badhms",
+                "harmonyos": {
+                    "providers": {
+                        "push": "@hms.core.push.pushService"
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        let err = write(
+            &dir.join("out-bad-hms"),
+            &hms_on_ohos,
+            &Contents {
+                arch: Arch::Arm64,
+                library: &library,
+                build: &build,
+                release: true,
+                runtime_os: RuntimeOs::OpenHarmony,
+                min_api: ApiLevel::Api20,
+                compile_api: MIN_API,
+                host_features: HostFeatures::all(),
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("harmonyos.providers.push")
+                && err.contains("@hms.core.push.pushService")
+                && err.contains("--runtime-os openharmony"),
+            "{err}"
+        );
+
+        // 2. Pruned provider slots are omitted from EntryAbilityStage.ets (and when no
+        //    active slot or system_quit remains, EntryAbilityStage.ets + srcEntry are omitted).
+        let custom_push_cfg = AppConfig::from_json(
+            &app_root,
+            &json!({
+                "name": "PrunedPush",
+                "id": "com.example.prunedpush",
+                "harmonyos": {
+                    "dependencies": {
+                        "@acme/ohos-provider": "file:./ohos-provider"
+                    },
+                    "providers": {
+                        "push": "@acme/ohos-provider#customPush",
+                        "share": "@acme/ohos-provider#customShare"
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        let partial_out = dir.join("out-partial");
+        write(
+            &partial_out,
+            &custom_push_cfg,
+            &Contents {
+                arch: Arch::Arm64,
+                library: &library,
+                build: &build,
+                release: true,
+                runtime_os: RuntimeOs::OpenHarmony,
+                min_api: ApiLevel::Api20,
+                compile_api: MIN_API,
+                host_features: HostFeatures {
+                    share: true,
+                    push: false,
+                    ..HostFeatures::none()
+                },
+            },
+        )
+        .unwrap();
+        let partial_stage = fs::read_to_string(join_all(
+            &partial_out,
+            [
+                "entry",
+                "src",
+                "main",
+                "ets",
+                "entryabilitystage",
+                "EntryAbilityStage.ets",
+            ],
+        ))
+        .unwrap();
+        assert!(partial_stage.contains("provider_share"), "{partial_stage}");
+        assert!(!partial_stage.contains("provider_push"), "{partial_stage}");
+
+        let all_pruned_out = dir.join("out-all-pruned");
+        write(
+            &all_pruned_out,
+            &custom_push_cfg,
+            &Contents {
+                arch: Arch::Arm64,
+                library: &library,
+                build: &build,
+                release: true,
+                runtime_os: RuntimeOs::OpenHarmony,
+                min_api: ApiLevel::Api20,
+                compile_api: MIN_API,
+                host_features: HostFeatures::none(),
+            },
+        )
+        .unwrap();
+        assert!(
+            !join_all(
+                &all_pruned_out,
+                [
+                    "entry",
+                    "src",
+                    "main",
+                    "ets",
+                    "entryabilitystage",
+                    "EntryAbilityStage.ets",
+                ]
+            )
+            .exists()
+        );
+        let all_pruned_mod: Value = serde_json::from_str(
+            &fs::read_to_string(join_all(
+                &all_pruned_out,
+                ["entry", "src", "main", "module.json5"],
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(all_pruned_mod["module"].get("srcEntry").is_none());
+
+        // 3. When a custom ability already declares `action.ohos.push.listener`,
+        //    EntryAbility omits the duplicate skill.
+        let custom_ability_cfg = AppConfig::from_json(
+            &app_root,
+            &json!({
+                "name": "CustomPushAbility",
+                "id": "com.example.custompushability",
+                "harmonyos": {
+                    "abilities": [{
+                        "name": "PushListenerAbility",
+                        "srcEntry": "./ets/push/PushListenerAbility.ets",
+                        "skills": [{ "actions": ["action.ohos.push.listener"] }]
+                    }]
+                }
+            }),
+        )
+        .unwrap();
+        let custom_ab_out = dir.join("out-custom-ability");
+        write(
+            &custom_ab_out,
+            &custom_ability_cfg,
+            &Contents {
+                arch: Arch::Arm64,
+                library: &library,
+                build: &build,
+                release: true,
+                runtime_os: RuntimeOs::HarmonyOs,
+                min_api: ApiLevel::Api20,
+                compile_api: MIN_API,
+                host_features: HostFeatures {
+                    push: true,
+                    ..HostFeatures::none()
+                },
+            },
+        )
+        .unwrap();
+        let custom_ab_mod: Value = serde_json::from_str(
+            &fs::read_to_string(join_all(
+                &custom_ab_out,
+                ["entry", "src", "main", "module.json5"],
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let entry_skills = custom_ab_mod["module"]["abilities"][0]["skills"]
+            .as_array()
+            .unwrap();
+        assert!(
+            !entry_skills.iter().any(|skill| {
+                skill["actions"]
+                    .as_array()
+                    .is_some_and(|actions| actions.iter().any(|a| a == "action.ohos.push.listener"))
+            }),
+            "{entry_skills:?}"
+        );
+        let listener_skills = custom_ab_mod["module"]["abilities"][1]["skills"]
+            .as_array()
+            .unwrap();
+        assert!(listener_skills.iter().any(|skill| {
+            skill["actions"]
+                .as_array()
+                .is_some_and(|actions| actions.iter().any(|a| a == "action.ohos.push.listener"))
+        }));
+        let entry_ability_ets = fs::read_to_string(join_all(
+            &custom_ab_out,
+            [
+                "entry",
+                "src",
+                "main",
+                "ets",
+                "entryability",
+                "EntryAbility.ets",
+            ],
+        ))
+        .unwrap();
+        assert!(
+            !entry_ability_ets.contains("onPushAbilityCreate")
+                && !entry_ability_ets.contains("onPushAbilityDestroy"),
+            "EntryAbility.ets must not attach push hooks when a custom push listener ability exists:\n{entry_ability_ets}"
+        );
+
+        // App-level unified `provider` must register AFTER crate-provided slots (so app wins
+        // when both provide a slot while preserving crate slots the app does not export),
+        // and BEFORE app-level per-slot overrides.
+        let mut mixed = PlatformProviders {
+            all: Some("@app/all".to_owned()),
+            trash: Some("@crate/trash".to_owned()),
+            push: Some("@crate/push".to_owned()),
+            speech: Some("@app/speech".to_owned()),
+            ..Default::default()
+        };
+        mixed.crate_slots.insert("trash".to_owned());
+        mixed.crate_slots.insert("push".to_owned());
+        let stage = render_entry_ability_stage(&mixed, false).unwrap();
+        let crate_idx = stage.find("trash: provider_trash").unwrap();
+        let app_all_idx = stage
+            .find("registerPlatformProviders(provider_all);")
+            .unwrap();
+        let app_slot_idx = stage.find("speech: provider_speech").unwrap();
+        assert!(
+            crate_idx < app_all_idx && app_all_idx < app_slot_idx,
+            "unexpected provider registration order:\n{stage}"
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -90,6 +90,7 @@ pub(crate) struct HostInit {
     pub camera_picker_available: Option<bool>,
     pub photos_available: Option<bool>,
     pub photos_asked: Option<bool>,
+    pub push_available: Option<bool>,
     pub sdk_api_version: i32,
     pub device_type: String,
     pub cache_dir: String,
@@ -204,6 +205,50 @@ pub(crate) fn any_active_session(
     Err(true)
 }
 
+#[cfg_attr(not(feature = "push"), allow(dead_code))]
+pub(crate) fn any_session_push_available() -> bool {
+    let mut sessions = SESSIONS.lock().unwrap();
+    sessions.retain(|_, weak| weak.strong_count() > 0);
+    sessions.values().any(|weak| {
+        weak.upgrade()
+            .is_some_and(|host| host.check().is_ok() && host.is_push_available())
+    })
+}
+
+/// Resolves a live host session whose push provider is available, preferring
+/// the newest active window, then any foreground window, then any live session.
+#[cfg_attr(not(feature = "push"), allow(dead_code))]
+pub(crate) fn any_push_session() -> Option<Arc<Services>> {
+    let live: Vec<(u32, Arc<Services>)> = {
+        let mut sessions = SESSIONS.lock().unwrap();
+        sessions.retain(|_, weak| weak.strong_count() > 0);
+        sessions
+            .iter()
+            .filter_map(|(&id, weak)| {
+                let host = weak.upgrade()?;
+                (host.check().is_ok() && host.is_push_available()).then_some((id, host))
+            })
+            .collect()
+    };
+    if let Some((_, host)) = live
+        .iter()
+        .filter(|(_, host)| host.is_active_window())
+        .max_by_key(|(id, _)| *id)
+    {
+        return Some(host.clone());
+    }
+    if let Some((_, host)) = live
+        .iter()
+        .filter(|(_, host)| host.is_foreground())
+        .max_by_key(|(id, _)| *id)
+    {
+        return Some(host.clone());
+    }
+    live.into_iter()
+        .max_by_key(|(id, _)| *id)
+        .map(|(_, host)| host)
+}
+
 /// Resolves an explicit window or the sole active UI session. Multiple active
 /// windows require a context so a package never reads another Ability's resources.
 #[cfg(feature = "js")]
@@ -273,6 +318,8 @@ pub(crate) struct Services {
     location_available: bool,
     #[cfg_attr(not(feature = "photos"), allow(dead_code))]
     photos_available: bool,
+    #[cfg_attr(not(feature = "push"), allow(dead_code))]
+    push_available: bool,
     appearance: std::sync::atomic::AtomicU8,
     orientations: std::sync::atomic::AtomicU8,
     pixel_ratio: AtomicU32,
@@ -351,6 +398,11 @@ impl Services {
     #[cfg_attr(not(feature = "photos"), allow(dead_code))]
     pub(crate) fn is_photos_available(&self) -> bool {
         self.photos_available
+    }
+
+    #[cfg_attr(not(feature = "push"), allow(dead_code))]
+    pub(crate) fn is_push_available(&self) -> bool {
+        self.push_available
     }
 
     pub(crate) fn max_refresh_rate(&self) -> u32 {
@@ -1466,11 +1518,13 @@ impl Services {
         let camera_picker_available = init.camera_picker_available.unwrap_or(false);
         let photos_available = init.photos_available.unwrap_or(false);
         let photos_asked = init.photos_asked.unwrap_or(false);
+        let push_available = init.push_available.unwrap_or(false);
         let services = Arc::new(Self {
             id,
             active: AtomicBool::new(true),
             location_available,
             photos_available,
+            push_available,
             appearance: std::sync::atomic::AtomicU8::new(0),
             orientations: std::sync::atomic::AtomicU8::new(0),
             pixel_ratio: AtomicU32::new((init.pixel_ratio as f32).to_bits()),
@@ -1612,6 +1666,7 @@ impl Services {
         crate::services::location::on_session_created(location_asked, location_status);
         crate::services::camera::on_session_created();
         crate::services::photos::on_session_created(&services, photos_available, photos_asked);
+        crate::services::push::on_session_created(push_available);
         Ok(id)
     }
 
@@ -1710,6 +1765,7 @@ impl Services {
             crate::services::location::on_session_closed(self.id);
             crate::services::camera::on_session_closed(self.id);
             crate::services::photos::on_session_closed(self.id);
+            crate::services::push::on_session_closed(self.id);
             crate::extensions::on_session_closed(self.id);
             self.broadcast(|| Message::HostClosed);
             let _ = self.queue.try_send(Operation::Stop);

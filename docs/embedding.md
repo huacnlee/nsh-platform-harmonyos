@@ -280,15 +280,16 @@ Otherwise use the LAN address `nsh dev` prints.
 ## Ability setup
 
 - **Standard `UIAbility`.** `@nsh/harmonyos` attaches automatically to the active `UIContext`, `UIAbilityContext` and window lifecycle when a surface is created—your `EntryAbility` stays a standard `UIAbility` (`extends UIAbility`) with no custom base class required.
+- **Remote push (`nsh-extra` feature `push`).** Call `onPushAbilityCreate(this)` from your `UIAbility.onCreate()` and add `"action.ohos.push.listener"` to that ability's `skills` `"actions"` in `module.json5` so Push Kit can register token and message listeners before any window loads; cleanup on `onDestroy` is automatic via `ApplicationContext` lifecycle callbacks.
 - **Back button.** System back targets the active `NshSurface` (dialogs and modals first, then `BackHandler` listeners, then navigation stacks) before falling back to the Ability. When showing multiple surfaces (for example in tabs), call `surface.activate()` on the active surface.
 - **Keyboard and safe area.** `@nsh/harmonyos` observes system bar, cutout and keyboard avoid areas automatically and reports only the portion overlapping each `NshSurface`. `Input` uses the system `TextInput` / `TextArea` and scrolls the focused field clear of the keyboard.
 - **Lifecycle.** Detaching a `ContentSlot` keeps the surface and its running VM alive; re-mounting it reattaches the native tree. Call `surface.stop()` to clear the running app while keeping the surface, or `surface.dispose()` when the page or component permanently disappears.
 
 ## OpenHarmony platform providers
 
-When `@nsh/harmonyos` is generated with `--runtime-os harmonyos`, it bundles only the HMS providers required by the app's enabled capabilities — share (`@hms.collaboration.systemShare`), move-to-trash (`@hms.filemanagement.fileManagerService`), speech recognition (`@hms.ai.speechRecognizer`) and the desktop status-bar tray (`@hms.pcService.statusBarManager`) — while the full `arkts/` package includes all four.
+When `@nsh/harmonyos` is generated with `--runtime-os harmonyos`, it bundles only the HMS providers required by the app's enabled capabilities — share (`@hms.collaboration.systemShare`), move-to-trash (`@hms.filemanagement.fileManagerService`), speech recognition (`@hms.ai.speechRecognizer`), desktop status-bar tray (`@hms.pcService.statusBarManager`) and remote push (`@hms.core.push.pushService`) — while the full `arkts/` package includes all five.
 
-When generated with `--runtime-os openharmony`, `@hms.*` imports are omitted so the module compiles against the public OpenHarmony SDK, and those four capabilities default to unsupported at runtime unless the host registers custom providers before creating a surface (for example in `AbilityStage.onCreate()`):
+When generated with `--runtime-os openharmony`, `@hms.*` imports are omitted so the module compiles against the public OpenHarmony SDK, and those five capabilities default to unsupported at runtime unless the host registers custom providers before creating a surface (for example in `AbilityStage.onCreate()`):
 
 ```ts
 import { AbilityStage } from '@kit.AbilityKit';

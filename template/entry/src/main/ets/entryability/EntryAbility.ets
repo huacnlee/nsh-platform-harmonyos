@@ -5,26 +5,31 @@ import {
   onAbilityWant,
   onLaunchWant,
   onNotificationWant,
-  onPrepareToTerminateAsync,
+  onPrepareToTerminateAsync,{{pushAbilityImport}}
 } from "@nsh/harmonyos";
 
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want): void {
     onAbilityWant(want, "create");
-    onNotificationWant(want, this.context);
+    onNotificationWant(want, this.context);{{onPushAbilityCreate}}
     const devUrl = want.parameters?.["nsh.devUrl"];
     if (typeof devUrl === "string" && devUrl.length > 0) {
       AppStorage.setOrCreate("nsh.devUrl", devUrl);
       return;
     }
-    if (typeof want.parameters?.["nsh.notification"] !== "string") {
+    if (
+      typeof want.parameters?.["nsh.notification"] !== "string" &&
+      typeof want.parameters?.["nsh.pushNotification"] !== "string"
+    ) {
       onLaunchWant(this.context, want, true);
     }
   }
 
   onNewWant(want: Want): void {
     onAbilityWant(want, "new-want");
-    const isNotification = typeof want.parameters?.["nsh.notification"] === "string";
+    const isNotification =
+      typeof want.parameters?.["nsh.notification"] === "string" ||
+      typeof want.parameters?.["nsh.pushNotification"] === "string";
     onNotificationWant(want, this.context);
     if (isNotification) {
       return;

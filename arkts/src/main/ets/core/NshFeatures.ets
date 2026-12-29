@@ -1,4 +1,4 @@
-import { common, Want } from "@kit.AbilityKit";
+import { common, UIAbility, Want } from "@kit.AbilityKit";
 import { UIContext } from "@ohos.arkui.UIContext";
 import { NativeClipboard } from "../features/NativeClipboard";
 import { NativeEditors, syncActiveEditorImeCursor } from "../features/NativeEditors";
@@ -8,6 +8,10 @@ import {
   onNotificationWant as handleNotificationWant,
 } from "../features/NativeNotifications";
 import { NativePicker } from "../features/NativePicker";
+import {
+  NativePush,
+  onPushAbilityCreate as handlePushAbilityCreate,
+} from "../features/NativePush";
 import { NativeShare } from "../features/NativeShare";
 import { NativeSpeech } from "../features/NativeSpeech";
 import {
@@ -29,6 +33,7 @@ import {
   NotificationsDriver,
   PhotosDriver,
   PickerDriver,
+  PushDriver,
   ShareDriver,
   SpeechDriver,
   TrayDriver,
@@ -63,6 +68,14 @@ export function createNotifications(
 
 export function onNotificationWant(want: Want, context?: common.UIAbilityContext): void {
   handleNotificationWant(want, context);
+}
+
+export function createPush(context: common.UIAbilityContext): PushDriver | undefined {
+  return new NativePush(context);
+}
+
+export function onPushAbilityCreate(ability: UIAbility): void {
+  handlePushAbilityCreate(ability);
 }
 
 export function createShare(): ShareDriver | undefined {

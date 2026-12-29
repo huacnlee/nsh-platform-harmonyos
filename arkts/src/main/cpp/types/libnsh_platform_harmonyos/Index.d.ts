@@ -165,6 +165,7 @@ export interface HostInit {
   cameraPickerAvailable?: boolean
   photosAvailable?: boolean
   photosAsked?: boolean
+  pushAvailable?: boolean
   sdkApiVersion: number
   deviceType: string
   cacheDir: string
@@ -396,6 +397,28 @@ export interface PickedDescriptor {
   name: string
 }
 
+/** Typed incoming push event delivered from ArkTS (`NativePush.ets`). */
+export interface PushEventPayload {
+  kind: string
+  token?: string
+  id?: string
+  threadId?: string
+  payload?: string
+  error?: string
+}
+
+/**
+  * Synchronous reply returned to ArkTS for foreground presentation and
+  * background completion correlation.
+  */
+export interface PushEventReply {
+  banner: boolean
+  list: boolean
+  sound: boolean
+  badge: boolean
+  completionId?: number
+}
+
 export interface Request {
   enabled: boolean
   close: boolean
@@ -608,6 +631,8 @@ export declare function nshPhotosRecentResult(sessionId: number, requestId: numb
 export declare function nshPhotosSyncState(sessionId: number, asked?: boolean | undefined | null, observing?: boolean | undefined | null): void
 
 export declare function nshPickImagesResult(sessionId: number, pickId: number, files: Array<PickedDescriptor>): void
+
+export declare function nshPushEvent(event: PushEventPayload): PushEventReply
 
 export declare function nshRegisterSessionBinder(sdkApiVersion: number, binder: (uiContext: object) => number, alerts?: (options: object) => () => void): void
 

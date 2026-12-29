@@ -19,13 +19,21 @@ export {
 } from "libnsh_platform_harmonyos.so";
 export { onAbilityWant, WantKind } from "./src/main/ets/core/NativeExtensions";
 export { bindLaunchSurface, onLaunchWant } from "./src/main/ets/core/NativeLaunch";
-export { onNotificationWant, prepareWebEngine } from "./src/main/ets/core/NshFeatures";
+export {
+  onNotificationWant,
+  onPushAbilityCreate,
+  prepareWebEngine,
+} from "./src/main/ets/core/NshFeatures";
 export {
   onPrepareTerminationAsync,
   onPrepareToTerminateAsync,
 } from "./src/main/ets/desktop/NativeDesktop";
 export {
   NshPlatformProviders,
+  NshPushForegroundPresentation,
+  NshPushListener,
+  NshPushMessage,
+  NshPushProvider,
   NshShareProvider,
   NshShareRequest,
   NshShareResult,

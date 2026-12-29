@@ -553,6 +553,7 @@ fn package(
         location: crate_meta.location_enabled,
         camera: crate_meta.camera_enabled,
         photos: crate_meta.photos_enabled,
+        push: crate_meta.push_enabled,
         extra_local_dir: crate_meta.extra_local_dir.clone(),
         cap_primitives_dir: crate_meta
             .cap_primitives_dir

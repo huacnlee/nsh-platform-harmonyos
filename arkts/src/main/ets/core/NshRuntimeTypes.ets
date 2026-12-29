@@ -294,6 +294,23 @@ export interface PhotosReadReply {
   errorMessage?: string;
 }
 
+export interface PushEventPayload {
+  kind: string;
+  token?: string;
+  id?: string;
+  threadId?: string;
+  payload?: string;
+  error?: string;
+}
+
+export interface PushEventReply {
+  banner: boolean;
+  list: boolean;
+  sound: boolean;
+  badge: boolean;
+  completionId?: number;
+}
+
 export interface PickedDescriptor {
   fd: number;
   name: string;
@@ -460,6 +477,12 @@ export interface PhotosDriver {
     reply: (result: PhotosReadReply) => void,
   ): Promise<void>;
   load(requestId: number, id: string, reply: (result: PhotosReadReply) => void): Promise<void>;
+  close(): void;
+}
+
+export interface PushDriver {
+  register(): Promise<void>;
+  completeBackground(completionId: number, result: string): void;
   close(): void;
 }
 
