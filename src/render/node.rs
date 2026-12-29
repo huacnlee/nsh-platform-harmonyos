@@ -75,6 +75,7 @@ struct AppliedStyle {
     invert: f32,
     contrast: f32,
     blend: nsh_core::BlendMode,
+    native_mask: bool,
     z_index: i32,
 }
 impl Default for AppliedStyle {
@@ -99,6 +100,7 @@ impl Default for AppliedStyle {
             invert: 0.0,
             contrast: 1.0,
             blend: nsh_core::BlendMode::Normal,
+            native_mask: false,
             z_index: 0,
         }
     }
@@ -168,7 +170,7 @@ pub(crate) struct Node {
     layout_callbacks: Cell<bool>,
     drawing: RefCell<Option<super::paint_node::PaintNode>>,
     drawing_bounds: Cell<[i32; 4]>,
-    outlined: RefCell<Option<super::paint_node::PaintNode>>,
+    foreground: RefCell<Option<super::paint_node::PaintNode>>,
     pub(crate) text_drawing:
         RefCell<Option<std::sync::Arc<std::sync::Mutex<crate::text::typography::TextDrawing>>>>,
     pub(crate) selection_area: RefCell<Option<crate::text::selection::area::Area>>,

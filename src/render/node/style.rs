@@ -62,6 +62,9 @@ impl Node {
                 }
             })
     }
+    pub(crate) fn clips_native_subtree(&self) -> bool {
+        self.clips_children() || self.applied.get().native_mask
+    }
     pub(crate) fn header_item_visible(&self) -> bool {
         if self.kind != ViewKind::HeaderItem {
             return true;
@@ -91,7 +94,7 @@ impl Node {
             && self.wrapper.borrow().is_none()
             && self.image.borrow().is_none()
             && self.live.borrow().is_none()
-            && !self.effects_plan_for(style).requires_texture
+            && self.effects_plan_for(style).allows_deferred_style()
     }
     pub(crate) fn uses_foreground_clipped_border(&self, style: &ViewStyle) -> bool {
         let has_clipped_content =
@@ -108,17 +111,18 @@ impl Node {
             return Ok(());
         }
         let style = self.style.borrow().clone();
-        self.ensure_outlined_paint(&style)?;
+        self.ensure_foreground_paint(&style)?;
         self.apply_borders(&style)?;
-        if self.outlined.borrow().is_some() {
+        if self.foreground.borrow().is_some() {
             self.invalidate_paint()?;
         }
         Ok(())
     }
-    fn ensure_outlined_paint(&self, style: &ViewStyle) -> Result<()> {
-        let needs_outlined =
-            style.outline.width.0 > 0.0 || self.uses_foreground_clipped_border(style);
-        if needs_outlined && self.outlined.borrow().is_none() {
+    fn ensure_foreground_paint(&self, style: &ViewStyle) -> Result<()> {
+        let needs_foreground = style.outline.width.0 > 0.0
+            || self.uses_foreground_clipped_border(style)
+            || self.applied.get().native_mask;
+        if needs_foreground && self.foreground.borrow().is_none() {
             if self.drawing.borrow().is_some() {
                 self.promote_direct_paint()?;
             }
@@ -151,11 +155,23 @@ impl Node {
                             );
                         }
                         node.decoration.outline(canvas, &style, size, scale);
+                        if node.applied.get().native_mask
+                            && let Some(mask) =
+                                style.effects.as_ref().and_then(|e| e.mask_images.first())
+                        {
+                            let bounds = node.pixel_bounds();
+                            crate::render::decor::draw_mask(
+                                canvas,
+                                mask,
+                                size,
+                                (bounds.width, bounds.height),
+                            );
+                        }
                         canvas.restore();
                     }
                 },
             )?;
-            *self.outlined.borrow_mut() = Some(paint);
+            *self.foreground.borrow_mut() = Some(paint);
         }
         Ok(())
     }
@@ -278,6 +294,7 @@ impl Node {
             applied.invert = 0.0;
             applied.contrast = 1.0;
             applied.blend = nsh_core::BlendMode::Normal;
+            applied.native_mask = false;
             applied.z_index = 0;
             self.applied.set(applied);
             self.interaction.invalidate_opacity();
@@ -304,6 +321,12 @@ impl Node {
             at = current.parent_node.borrow().upgrade();
         }
         true
+    }
+    fn supports_foreground_mask(&self) -> bool {
+        self.id != nsh_core::ROOT_ID
+            && matches!(self.kind, ViewKind::View | ViewKind::Scroll)
+            && !self.shaders.contains(self.id)
+            && !self.gpus.contains(self.id)
     }
     pub(crate) fn effects_plan_for(
         &self,
@@ -340,6 +363,7 @@ impl Node {
                 composite_active,
                 has_native_paint: self.needs_scene_texture_snapshot(style),
                 supports_image_color_filter: self.supports_image_color_filter(style),
+                supports_foreground_mask: self.supports_foreground_mask(),
             },
         )
     }
@@ -379,6 +403,7 @@ impl Node {
                 composite_active,
                 has_native_paint: self.needs_scene_texture_snapshot_with(&style, ancestor_captured),
                 supports_image_color_filter: self.supports_image_color_filter(&style),
+                supports_foreground_mask: self.supports_foreground_mask(),
             },
         )
     }
@@ -484,14 +509,26 @@ impl Node {
             }
             applied.contrast = contrast;
         }
-        if applied.blend != plan.native_blend {
-            let mode = crate::render::decor::arkui_blend_mode(plan.native_blend);
+        let mask_changed = applied.native_mask != plan.native_mask;
+        if applied.blend != plan.native_blend || mask_changed {
+            // SRC_OVER + OFFSCREEN isolates this group. NONE ignores OFFSCREEN,
+            // so DstIn would also mask the siblings and background behind it.
+            let mode = if plan.native_mask {
+                ohos_arkui_binding::types::view::BlendMode::SrcOver
+            } else {
+                crate::render::decor::arkui_blend_mode(plan.native_blend)
+            };
             visual
                 .borrow()
                 .set_attribute(Attribute::BlendMode, vec![i32::from(mode), 1].into())?;
             applied.blend = plan.native_blend;
+            applied.native_mask = plan.native_mask;
         }
         self.applied.set(applied);
+        if mask_changed {
+            self.ensure_foreground_paint(style)?;
+            self.invalidate_paint()?;
+        }
         Ok(())
     }
     pub(crate) fn reset_visual_baseline(&self, node: &NativeNode) -> Result<()> {
@@ -532,18 +569,33 @@ impl Node {
         )
     }
     pub(super) fn apply_opacity(&self, style_opacity: f32) -> Result<()> {
+        if self.scene_active() {
+            self.invalidate_scene();
+        }
+        self.sync_native_opacity(style_opacity)
+    }
+    pub(crate) fn sync_native_opacity(&self, style_opacity: f32) -> Result<()> {
         let visual = self.visual_node();
         self.sync_visual_node(&visual);
         let scene_active = self.scene_active();
-        if scene_active {
-            self.invalidate_scene();
-        }
-        let scene_exported = scene_active
-            && self
-                .wrapper
-                .borrow()
-                .as_ref()
-                .is_some_and(|wrapper| wrapper.composite.borrow().is_some());
+        let is_scene_root = self.scene_root.get();
+        let scene_owns_opacity = crate::render::effects::scene_owns_native_opacity(
+            scene_active,
+            scene_active
+                && self
+                    .wrapper
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|wrapper| wrapper.composite.borrow().is_some()),
+            is_scene_root,
+            scene_active
+                && is_scene_root
+                && self
+                    .scene
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|scene| scene.has_output_for(self.id)),
+        );
         let filter_opacity = if scene_active {
             1.0
         } else {
@@ -554,7 +606,7 @@ impl Node {
             crate::render::effects::resolve_native_node_opacity(
                 self.native_visibility_hidden()
                     || (self.culled_by_scroll.get() && !self.navigation_capture.get()),
-                scene_exported,
+                scene_owns_opacity,
                 self.visual_opacity_for(style_opacity) * filter_opacity,
             ),
         )
@@ -749,7 +801,7 @@ impl Node {
     pub(crate) fn apply_clip(&self) -> Result<()> {
         let visual = self.visual_node();
         self.sync_visual_node(&visual);
-        let clip = self.clips_children();
+        let clip = self.clips_native_subtree();
         let mut applied = self.applied.get();
         if applied.clip != clip {
             self.native
@@ -758,7 +810,9 @@ impl Node {
             applied.clip = clip;
             self.applied.set(applied);
             let frame = self.frame.get();
-            if frame.width <= 0.0 || frame.height <= 0.0 {
+            let bounds = self.pixel_bounds();
+            if frame.width <= 0.0 || frame.height <= 0.0 || bounds.width <= 0 || bounds.height <= 0
+            {
                 self.update_layout_bounds()?;
                 self.native
                     .borrow()
@@ -815,7 +869,7 @@ impl Node {
     pub(super) fn apply_style(&self, style: &ViewStyle) -> Result<()> {
         use crate::render::shadow_geometry::{effective_background, has_non_native_outer_shadow};
         self.style_deferred.set(false);
-        self.ensure_outlined_paint(style)?;
+        self.ensure_foreground_paint(style)?;
         let (_, remaining_gradients) = effective_background(style.background_color, style);
         let needs_drawing = remaining_gradients > 0
             || has_non_native_outer_shadow(style, self.scale.get())
@@ -855,8 +909,8 @@ impl Node {
         self.apply_borders(style)?;
         self.apply_shadow(style)?;
         self.apply_ink_outset(style)?;
-        self.apply_clip()?;
-        self.apply_visual_style(style)
+        self.apply_visual_style(style)?;
+        self.apply_clip()
     }
     pub(crate) fn reset_text_tint(&self) -> Result<()> {
         if self.tint.take().is_some() {

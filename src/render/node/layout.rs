@@ -268,7 +268,7 @@ impl Node {
             if self.text_drawing.borrow().is_some()
                 || self.canvas.borrow().is_some()
                 || self.style.borrow().effects.is_some()
-                || self.outlined.borrow().is_some()
+                || self.foreground.borrow().is_some()
             {
                 self.invalidate_paint()?;
             }
@@ -353,7 +353,7 @@ impl Node {
         mut height: i32,
     ) -> Result<()> {
         let frame = self.frame.get();
-        if !self.clips_children() && !self.children.borrow().is_empty() {
+        if !self.clips_native_subtree() && !self.children.borrow().is_empty() {
             width = width.max(1);
             height = height.max(1);
         }
@@ -432,7 +432,7 @@ impl Node {
         let bounds = self.pixel_bounds();
         let mut width = bounds.width;
         let mut height = bounds.height;
-        if !self.clips_children() && !self.children.borrow().is_empty() {
+        if !self.clips_native_subtree() && !self.children.borrow().is_empty() {
             width = width.max(1);
             height = height.max(1);
         }

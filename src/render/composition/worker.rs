@@ -1752,9 +1752,16 @@ impl Entry {
                 y,
             ));
         }
+        let updated = reader.update_texture().map_err(|e| e.to_string())?;
         if direct {
-            changed |= reader.update_texture().map_err(|e| e.to_string())?;
-        } else if let Some(frame) = reader.read().map_err(|e| e.to_string())? {
+            changed |= updated;
+        } else if (updated || self.scene_source.is_none())
+            && let Some(texture) = reader.texture()
+        {
+            // A static producer may have delivered its last frame in direct
+            // mode. Seed Scene from that texture once on re-entry, otherwise
+            // the whole plan waits for a producer update that may never come.
+            let frame = reader.read_texture(texture).map_err(|e| e.to_string())?;
             self.pending_readback_bytes += frame.pixels.len() as u64;
             let mut image = Image::new(frame);
             image.x = x;

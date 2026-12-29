@@ -118,6 +118,14 @@ impl Animator {
         owner.component_animated.borrow_mut().clear();
         owner.animated_opacity.set(None);
         owner.reset_text_tint()?;
+        if owner.style_deferred.replace(false) {
+            if (owner.style.borrow().effects.is_some() || !owner.shader_layers.borrow().is_empty())
+                && let Some(scene) = owner.scene.borrow().as_ref()
+            {
+                scene.require(owner);
+            }
+            owner.ensure_wrapper()?;
+        }
         owner.restore_style()
     }
     pub(crate) fn apply_node(&self, owner: &Node) -> Result<()> {

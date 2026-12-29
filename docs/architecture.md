@@ -79,6 +79,10 @@ Features:
      are drawn by ArkUI `C-API` nodes into the surface's native texture producer. `Attribute::Blur` and
      `Attribute::BackdropBlur` pass through `native_blur_value(css_radius, scale)`, inverting ArkUI/Rosen's
      physical-pixel `ConvertRadiusToSigma(r) = 0.57735 * r + 0.5` mapping so native blur matches CSS `sigma = radius * scale`.
+     A single non-repeating linear `mask-image` on a plain `View` or `Scroll` isolates the view and its children
+     with ArkUI `SRC_OVER` + `OFFSCREEN`. The last foreground modifier draws the gradient with `DstIn` in
+     the view's local bounds. Scrolling moves the children under the retained mask without exporting textures.
+     When a `Scene` owns the subtree, it applies the mask once and the native foreground mask is disabled.
   2. **GPU effects** (`fill.rs`, `worker.rs` `Composite`): standalone fill shaders render directly into a child C
      `XComponent` surface. Content shaders, filter chains and transitions use a `BuilderNode` texture export
      into a `NativeImage`, then sample its external OES texture on the compositor worker. This follows the upstream
@@ -107,8 +111,8 @@ Features:
      `gradient.rs`; transparent limits and bounded alpha subdivision avoid dark fringes. Conic clipping preserves
      hard edges at the sweep seam. Canvas retains its separate interpolation semantics. Converted background
      shaders use the existing brush cache.
-  3. **Surface `Scene` path** (`scene.rs`, `draw.rs`): subtrees requiring CSS `mask-image` (`masks[0]`, matching
-     upstream mobile backends), multi-filter / backdrop-filter combinations, shader backdrop sampling, or blend modes
+  3. **Surface `Scene` path** (`scene.rs`, `draw.rs`): subtrees with masks outside the native path (including
+     masks combined with filters, shadows or custom clips), multi-filter / backdrop-filter combinations, shader backdrop sampling, or blend modes
      unsupported natively are promoted into a minimal stable `Scene` root (`scene_root_for` keeps non-overflowing
      `mask-image` nodes on their own subtree and stops backdrop walks at the nearest ancestor whose opaque rounded-rect
      background covers the projected sample bounds). `Scene::prepare` builds the composition plan via `paint_plan()` /
@@ -116,8 +120,12 @@ Features:
      requirements ineligible with one diagnostic, retries transient errors with bounded backoff (`0` / `100` / `500` ms),
      and unconditionally clears `scene_prepared` / `scene_root` on rollback. `nsh-compositor` reads exported NativeImage textures
      as bounded RGBA bitmaps, composites CPU masks / backdrop filters (`TileMode::Clamp`) and blends, runs any
-     attached GLES passes, presents onto the `Scene` root wrapper's custom draw canvas, and logs throttled
-     `[NSH] scene-stats` counters (active planes, readback bytes, upload bytes).
+     attached GLES passes, and logs throttled `[NSH] scene-stats` counters (active planes, readback bytes, upload bytes).
+     A `Scene` root creates a retained `PaintNode` on its wrapper when the first bitmap arrives. It replays
+     that bitmap when an ancestor switches to or from texture export for a screen effect. New frames and
+     leaving the scene invalidate the modifier so the wrapper cannot keep a stale picture. When a GPU
+     input re-enters a scene with no CPU copy, the worker reads its latest resolved texture once, even if
+     the producer is static. Subsequent readbacks follow producer updates.
      Platform limitation: embedded separate hardware surfaces (`Video` / `ArkWeb` `XComponent`s) inside texture exports depend on
      system surface composition support; their inclusion must be checked on the target OS.
 - **Typography** (`src/text/`): the engine thread shapes and measures paragraphs with `ohos-drawing-binding`

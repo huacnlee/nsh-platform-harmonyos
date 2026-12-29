@@ -22,6 +22,7 @@ use crate::{
     render::{
         composition::worker::Composite,
         node::{NativeNode, Node, Result, callback},
+        paint_node::PaintNode,
     },
 };
 
@@ -30,6 +31,7 @@ pub(crate) struct Wrapper {
     closed: Cell<bool>,
     pub(crate) outer: NativeNode,
     content: NativeNode,
+    scene_paint: RefCell<Option<PaintNode>>,
     target: RefCell<Option<NativeAttachment>>,
     route: RefCell<Option<ViewRoute>>,
     context_live: Cell<bool>,
@@ -128,23 +130,6 @@ impl Wrapper {
         let target = NativeAttachment::for_subtree(&content, &owner.native)?;
         let route = ViewRoute::new(target.id(), Rc::downgrade(owner));
         let weak = Rc::downgrade(owner);
-        outer.borrow_mut().on_custom_draw(move |event| {
-            callback(|| {
-                let Some(owner) = weak.upgrade() else {
-                    return Ok(());
-                };
-                if owner.scene_root.get()
-                    && let Some(raw) = event.draw_context_in_draw().and_then(|c| c.canvas())
-                    && let Some(scene) = owner.scene.borrow().as_ref()
-                {
-                    // SAFETY: the canvas is borrowed for this ArkUI draw callback.
-                    let canvas = unsafe { ohos_drawing_binding::Canvas::from_raw_borrowed(raw) };
-                    scene.draw(owner.id, &canvas, owner.scale.get());
-                }
-                Ok(())
-            });
-        });
-        let weak = Rc::downgrade(owner);
         outer.borrow_mut().on_custom_measure(move |event| {
             callback(|| {
                 let Some(owner) = weak.upgrade() else {
@@ -240,6 +225,7 @@ impl Wrapper {
             closed: Cell::new(false),
             outer,
             content,
+            scene_paint: RefCell::default(),
             target: RefCell::new(Some(target)),
             route: RefCell::new(Some(route)),
             context_live: Cell::new(true),
@@ -384,6 +370,8 @@ impl Wrapper {
         if self.closed.replace(true) {
             return Ok(());
         }
+        // Release the carrier's extra owner before outer disposes its children.
+        self.scene_paint.borrow_mut().take();
         self.detach_content()?;
         self.route.borrow_mut().take();
         if let Some(old) = self.target.borrow_mut().take() {
@@ -419,6 +407,37 @@ impl Drop for Wrapper {
     }
 }
 impl Node {
+    // Keep the bitmap on a retained modifier. A one-shot custom draw recording
+    // is lost when an ancestor switches between window and texture rendering.
+    pub(crate) fn refresh_scene_paint(&self) -> Result<()> {
+        let wrapper = self.wrapper.borrow();
+        let Some(wrapper) = wrapper.as_ref().filter(|w| !w.closed.get()) else {
+            return Ok(());
+        };
+        let mut slot = wrapper.scene_paint.borrow_mut();
+        if self.scene_root.get() && slot.is_none() {
+            let weak = wrapper.owner.clone();
+            *slot = Some(PaintNode::new_attached(
+                &wrapper.outer,
+                -1,
+                false,
+                move |canvas| {
+                    if let Some(owner) = weak.upgrade()
+                        && owner.scene_root.get()
+                        && let Some(scene) = owner.scene.borrow().as_ref()
+                    {
+                        scene.draw(owner.id, canvas, owner.scale.get());
+                    }
+                },
+            )?);
+        }
+        if let Some(paint) = slot.as_ref() {
+            let bounds = self.pixel_bounds();
+            paint.bounds([0, 0, bounds.width, bounds.height])?;
+            paint.invalidate()?;
+        }
+        Ok(())
+    }
     pub(crate) fn wrapper_owns_semantics(&self) -> bool {
         self.wrapper.borrow().is_some() && owns_semantics(&self.accessibility_state.spec.borrow())
     }

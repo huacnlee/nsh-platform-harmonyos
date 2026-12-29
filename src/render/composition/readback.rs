@@ -1018,13 +1018,6 @@ impl TextureReader {
             self.allocated.1,
         ))
     }
-    /// CPU consumers (CSS composition) read only after the GPU resolve.
-    pub(super) fn read(&mut self) -> Result<Option<RgbaFrame>, Error> {
-        if !self.update_texture()? {
-            return Ok(None);
-        }
-        self.read_texture(self.texture().unwrap()).map(Some)
-    }
     pub(super) fn read_texture(&self, picture: super::gles::Picture) -> Result<RgbaFrame, Error> {
         let _current = self.context.enter()?;
         let (_, width, height) = picture;

@@ -723,11 +723,10 @@ impl Scene {
                 .filter_map(|(w, _)| w.upgrade())
                 .collect();
             for root in &roots {
-                root.mounted()
-                    .borrow()
-                    .mark_dirty(NodeDirtyFlag::NeedRender)?;
+                root.refresh_scene_paint()?;
                 if presence_changed.contains(&root.id) {
                     root.update_wrapper()?;
+                    root.sync_native_opacity(root.style.borrow().opacity)?;
                 }
             }
             if was_empty
@@ -798,13 +797,7 @@ fn restore_native_node(
         &mut node_failed,
         node.native.borrow().mark_dirty(NodeDirtyFlag::NeedRender),
     );
-    record_err(
-        first_error,
-        &mut node_failed,
-        node.mounted()
-            .borrow()
-            .mark_dirty(NodeDirtyFlag::NeedRender),
-    );
+    record_err(first_error, &mut node_failed, node.refresh_scene_paint());
     if node_failed
         && !failed_nodes
             .iter()

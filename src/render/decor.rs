@@ -922,6 +922,22 @@ pub(crate) fn drawing_blend(mode: nsh_core::BlendMode) -> ohos_drawing_binding::
     }
 }
 
+/// Applied after painting the entire group, in viewport coordinates even
+/// when its children scroll. Resolve CSS stops before snapping to pixels.
+pub(crate) fn draw_mask(canvas: &Canvas, mask: &Gradient, size: Size, pixels: (i32, i32)) {
+    if size.width <= 0.0 || size.height <= 0.0 || pixels.0 <= 0 || pixels.1 <= 0 {
+        return;
+    }
+    let mut brush = gradient(mask, size);
+    brush.set_blend_mode(ohos_drawing_binding::BlendMode::DstIn);
+    canvas.save();
+    canvas.scale(pixels.0 as f32 / size.width, pixels.1 as f32 / size.height);
+    canvas.attach_brush(&brush);
+    canvas.draw_rect(&Rect::new(0., 0., size.width, size.height));
+    canvas.detach_brush();
+    canvas.restore();
+}
+
 pub(crate) fn gradient(g: &Gradient, size: Size) -> Brush {
     let mut brush = Brush::new();
     brush.set_anti_alias(true);

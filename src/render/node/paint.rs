@@ -20,7 +20,7 @@ impl Node {
         if let Some(paint) = self.drawing.borrow().as_ref() {
             paint.promote_to_carrier(-1)?;
         }
-        if let Some(paint) = self.outlined.borrow().as_ref() {
+        if let Some(paint) = self.foreground.borrow().as_ref() {
             paint.promote_to_carrier(i32::MAX)?;
         }
         Ok(())
@@ -61,8 +61,11 @@ impl Node {
         if self.drawing.borrow().is_some() {
             return Ok(());
         }
+        if self.foreground.borrow().is_some() {
+            self.promote_direct_paint()?;
+        }
         let allow_direct =
-            self.outlined.borrow().is_none() && self.native.borrow().children().is_empty();
+            self.foreground.borrow().is_none() && self.native.borrow().children().is_empty();
         let weak = self.weak.clone();
         let paint = crate::render::paint_node::PaintNode::new_attached(
             &self.native,
@@ -79,7 +82,7 @@ impl Node {
     }
 
     pub(crate) fn has_custom_paint(&self) -> bool {
-        self.drawing.borrow().is_some() || self.outlined.borrow().is_some()
+        self.drawing.borrow().is_some() || self.foreground.borrow().is_some()
     }
 
     pub(crate) fn invalidate_paint(&self) -> Result<()> {
@@ -94,7 +97,7 @@ impl Node {
             paint.bounds(bounds)?;
             paint.invalidate()?;
         }
-        if let Some(paint) = self.outlined.borrow().as_ref() {
+        if let Some(paint) = self.foreground.borrow().as_ref() {
             let bounds = self.pixel_bounds();
             let pad = (self.applied.get().ink_outset * self.scale.get()).ceil() as i32;
             paint.bounds([

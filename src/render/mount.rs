@@ -3599,7 +3599,18 @@ impl Mounter {
                     }
                     MountItem::Shader { id, layer } => {
                         if motion.is_created_in_batch(id) || !self.frozen(id) {
-                            self.shaders.set(self.node(id)?, layer)?;
+                            let node = self.node(id)?;
+                            let had_fill = self.shaders.contains(id);
+                            self.shaders.set(node, layer)?;
+                            if had_fill != self.shaders.contains(id)
+                                && !node.style_deferred.get()
+                                && node.style.borrow().effects.is_some()
+                            {
+                                if let Some(scene) = node.scene.borrow().as_ref() {
+                                    scene.require(node);
+                                }
+                                node.restore_style()?;
+                            }
                         }
                     }
                     MountItem::ShaderTransition {
@@ -4160,7 +4171,18 @@ impl Mounter {
                         }
                     }
                     MountItem::GpuView { id, source } => {
-                        self.gpus.set(self.node(id)?, source)?;
+                        let node = self.node(id)?;
+                        let had_gpu = self.gpus.contains(id);
+                        self.gpus.set(node, source)?;
+                        if had_gpu != self.gpus.contains(id)
+                            && !node.style_deferred.get()
+                            && node.style.borrow().effects.is_some()
+                        {
+                            if let Some(scene) = node.scene.borrow().as_ref() {
+                                scene.require(node);
+                            }
+                            node.restore_style()?;
+                        }
                     }
                 }
                 Ok(())

@@ -92,7 +92,7 @@ impl Node {
             layout_callbacks: Cell::new(false),
             drawing: RefCell::new(None),
             drawing_bounds: Cell::new([0; 4]),
-            outlined: RefCell::new(None),
+            foreground: RefCell::new(None),
             text_drawing: RefCell::new(None),
             selection_area: RefCell::new(None),
             raster: RefCell::new(None),
@@ -591,7 +591,7 @@ impl Drop for Node {
             }
         }
         self.drawing.borrow_mut().take();
-        self.outlined.borrow_mut().take();
+        self.foreground.borrow_mut().take();
         // Struct fields otherwise outlive this Drop body. Release controller
         // handles before recursively disposing their mounted native descendants.
         #[cfg(feature = "api-23")]

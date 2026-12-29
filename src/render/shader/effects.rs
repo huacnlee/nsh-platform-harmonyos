@@ -235,6 +235,9 @@ impl Effects {
         }
         for target in targets {
             target.invalidate_composites();
+            if let Some(scene) = target.scene.borrow().as_ref() {
+                scene.require(&target);
+            }
             target.ensure_wrapper()?;
             target.restore_style()?;
         }

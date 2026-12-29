@@ -92,6 +92,20 @@ pub(crate) fn resolve_visual_opacity(
     animated_opacity.unwrap_or(style_opacity) * presentation * extra * navigation
 }
 
+/// Whether `Scene` already owns this node's visual opacity on screen — either
+/// because its native layer is exported through a `Composite` texture, or
+/// because it is a directly-painted `scene_root` whose composited bitmap is
+/// currently drawn onto `wrapper.outer`. Before that bitmap arrives, `false`
+/// keeps the node's native opacity active to avoid a 1-frame `1.0` flash.
+pub(crate) fn scene_owns_native_opacity(
+    scene_active: bool,
+    has_composite: bool,
+    is_scene_root: bool,
+    has_scene_output: bool,
+) -> bool {
+    scene_active && (has_composite || (is_scene_root && has_scene_output))
+}
+
 /// Resolves the `ArkUINode` `Opacity` (`RSNode::SetAlpha`) written to `visual_node()`.
 ///
 /// In ArkUI/Rosen, `Attribute::Opacity` flushes immediately on the child's own
@@ -102,12 +116,12 @@ pub(crate) fn resolve_visual_opacity(
 /// 1-frame `Alpha = 1.0` flash before parent render-tree rebuilds.
 pub(crate) fn resolve_native_node_opacity(
     native_visibility_hidden: bool,
-    scene_active: bool,
+    scene_owns_opacity: bool,
     combined_opacity: f32,
 ) -> f32 {
     if native_visibility_hidden {
         0.0
-    } else if scene_active {
+    } else if scene_owns_opacity {
         1.0
     } else {
         combined_opacity
@@ -213,6 +227,7 @@ pub(crate) struct EffectsContext {
     pub(crate) composite_active: bool,
     pub(crate) has_native_paint: bool,
     pub(crate) supports_image_color_filter: bool,
+    pub(crate) supports_foreground_mask: bool,
 }
 
 /// Single-source projection of where a node's filters, backdrop filters, and
@@ -229,6 +244,8 @@ pub(crate) struct EffectsPlan {
     pub(crate) native_backdrop_blur: f32,
     /// Layer blend mode written to `visual_node()` (`Attribute::BlendMode`).
     pub(crate) native_blend: BlendMode,
+    /// Mask the isolated native subtree in its final foreground paint.
+    pub(crate) native_mask: bool,
     /// Native color filter written to `visual_node()` or `ImageView`.
     pub(crate) native_color_filter: NativeColorFilter,
     /// Multiplicative factor from `Filter::Opacity` folded into `visual_node()` opacity.
@@ -240,11 +257,15 @@ pub(crate) struct EffectsPlan {
 }
 
 impl EffectsPlan {
+    pub(crate) fn allows_deferred_style(self) -> bool {
+        !self.requires_texture && !self.requires_scene
+    }
+
     pub(crate) fn compute(style: &ViewStyle, ctx: EffectsContext) -> Self {
         let effects = style.effects.as_ref();
         let filters = effects.map_or(&[][..], |e| e.filters.as_slice());
         let backdrop_filters = effects.map_or(&[][..], |e| e.backdrop_filters.as_slice());
-        let has_masks = effects.is_some_and(|e| !e.mask_images.is_empty());
+        let masks = effects.map_or(&[][..], |e| e.mask_images.as_slice());
         let has_evenodd_clip = style
             .clip_path()
             .is_some_and(|clip| clip.fill_rule() == nsh_core::canvas::FillRule::EvenOdd);
@@ -260,9 +281,26 @@ impl EffectsPlan {
         // ArkUI's `NODE_CLIP_SHAPE` always uses non-zero winding, so `evenodd`
         // polygon clips also compose through `Scene`, which applies `PathFillType::EvenOdd`.
         let own_texture = non_native_filter || ctx.has_shaders || ctx.navigation_capture;
+        // Decide eligibility independently of the current renderer. Otherwise
+        // leaving a Scene would require first leaving that same Scene.
+        let foreground_mask = masks.len() == 1
+            && ctx.supports_foreground_mask
+            && !masks[0].repeating
+            && matches!(
+                masks[0].kind,
+                nsh_core::GradientKind::Linear { .. } | nsh_core::GradientKind::LinearCorner { .. }
+            )
+            && !own_texture
+            && !has_active_filters(filters)
+            && active_backdrops == 0
+            && style.blend_mode == BlendMode::Normal
+            && style.clip_path().is_none()
+            && !style.outline.is_visible()
+            && !style.borders.widths.any(|v| v.0 > 0.0)
+            && effects.is_none_or(|e| e.box_shadows.is_empty());
         let requires_scene = style.blend_mode == BlendMode::PlusDarker
             || ctx.shader_samples_backdrop
-            || has_masks
+            || (!masks.is_empty() && !foreground_mask)
             || has_evenodd_clip
             || active_backdrops > 1
             || non_blur_backdrop
@@ -303,6 +341,7 @@ impl EffectsPlan {
             native_blur,
             native_backdrop_blur,
             native_blend,
+            native_mask: foreground_mask && native_active && !requires_scene,
             native_color_filter,
             native_filter_opacity,
             requires_scene,
@@ -318,6 +357,150 @@ mod tests {
     use nsh_core::{Color, Effects, Points, prelude::Radians};
 
     use super::*;
+
+    fn masked_style(css: &str) -> ViewStyle {
+        let mut style = nsh_core::Style::default();
+        style
+            .set("maskImage", nsh_core::StyleValue::Str(css))
+            .unwrap();
+        style.view
+    }
+
+    #[test]
+    fn linear_masks_stay_native_until_a_scene_owns_the_group() {
+        for css in [
+            "linear-gradient(transparent, black 12px)",
+            "linear-gradient(to top, transparent, black 12px)",
+            "linear-gradient(to top right, red, transparent 25%, black)",
+        ] {
+            let style = masked_style(css);
+            let ctx = EffectsContext {
+                supports_foreground_mask: true,
+                has_native_paint: true,
+                ..Default::default()
+            };
+            let plan = EffectsPlan::compute(&style, ctx);
+            assert!(plan.native_mask);
+            assert!(!plan.requires_texture && !plan.requires_scene);
+            let captured = EffectsPlan::compute(
+                &style,
+                EffectsContext {
+                    scene_active: true,
+                    ..ctx
+                },
+            );
+            assert!(!captured.native_mask && captured.requires_texture);
+            assert!(!captured.requires_scene);
+            assert_eq!(plan, EffectsPlan::compute(&style, ctx));
+            assert!(!EffectsPlan::compute(&ViewStyle::default(), ctx).native_mask);
+        }
+    }
+
+    #[test]
+    fn unsupported_mask_combinations_keep_scene_composition() {
+        let ctx = EffectsContext {
+            supports_foreground_mask: true,
+            ..Default::default()
+        };
+        let mask = masked_style("linear-gradient(black, transparent)");
+        let mut filtered = mask.clone();
+        Arc::make_mut(filtered.effects.as_mut().unwrap())
+            .filters
+            .push(Filter::Blur(Points(2.0)));
+        let mut backdrop = mask.clone();
+        Arc::make_mut(backdrop.effects.as_mut().unwrap())
+            .backdrop_filters
+            .push(Filter::Blur(Points(3.0)));
+        let mut blended = mask.clone();
+        blended.blend_mode = BlendMode::Multiply;
+        for (style, context) in [
+            (&mask, EffectsContext::default()),
+            (
+                &mask,
+                EffectsContext {
+                    has_shaders: true,
+                    ..ctx
+                },
+            ),
+            (
+                &mask,
+                EffectsContext {
+                    navigation_capture: true,
+                    ..ctx
+                },
+            ),
+            (&filtered, ctx),
+            (&backdrop, ctx),
+            (&blended, ctx),
+            (&masked_style("radial-gradient(black, transparent)"), ctx),
+            (
+                &masked_style("linear-gradient(red, blue), linear-gradient(red, transparent)"),
+                ctx,
+            ),
+        ] {
+            let plan = EffectsPlan::compute(style, context);
+            assert!(plan.requires_scene && !plan.native_mask);
+        }
+        let non_native = EffectsPlan::compute(
+            &mask,
+            EffectsContext {
+                supports_foreground_mask: false,
+                ..ctx
+            },
+        );
+        assert!(non_native.requires_scene && !non_native.native_mask);
+        assert!(!non_native.requires_texture && !non_native.allows_deferred_style());
+    }
+
+    #[test]
+    fn scene_masked_styles_cannot_defer_style_before_scene_registration() {
+        let ctx = EffectsContext {
+            supports_foreground_mask: true,
+            ..Default::default()
+        };
+        let linear = masked_style("linear-gradient(to right, black, transparent)");
+        let radial = masked_style("radial-gradient(circle, transparent 40%, black 100%)");
+
+        let native_linear = EffectsPlan::compute(&linear, ctx);
+        assert!(native_linear.native_mask && native_linear.allows_deferred_style());
+
+        let radial_view = EffectsPlan::compute(&radial, ctx);
+        assert!(radial_view.requires_scene && !radial_view.requires_texture);
+        assert!(!radial_view.allows_deferred_style());
+
+        let gpu_linear = EffectsPlan::compute(
+            &linear,
+            EffectsContext {
+                supports_foreground_mask: false,
+                ..ctx
+            },
+        );
+        assert!(gpu_linear.requires_scene && !gpu_linear.requires_texture);
+        assert!(!gpu_linear.allows_deferred_style());
+
+        // Toggling a masked ShaderEffect between hidden (no active shader layer)
+        // and visible (active shader layer) switches between native mask and Scene.
+        let hidden_shader = EffectsPlan::compute(
+            &linear,
+            EffectsContext {
+                has_shaders: false,
+                ..ctx
+            },
+        );
+        assert!(hidden_shader.native_mask && !hidden_shader.requires_scene);
+        let visible_shader = EffectsPlan::compute(
+            &linear,
+            EffectsContext {
+                has_shaders: true,
+                ..ctx
+            },
+        );
+        assert!(
+            !visible_shader.native_mask
+                && visible_shader.requires_scene
+                && visible_shader.requires_texture
+        );
+    }
 
     #[test]
     fn noop_filters_cover_all_identity_variants() {
@@ -524,6 +707,33 @@ mod tests {
         assert_eq!(resolve_native_node_opacity(true, true, 0.8), 0.0);
         assert!((resolve_native_node_opacity(false, false, 0.75) - 0.75).abs() < 1e-6);
         assert!((resolve_native_node_opacity(false, true, 0.25) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn directly_painted_scene_root_neutralizes_native_opacity_only_when_output_present() {
+        // Before the first Scene bitmap arrives, keep native opacity intact on
+        // wrapper.outer so wrapper.content does not flash at alpha 1.0.
+        let pre_output = scene_owns_native_opacity(true, false, true, false);
+        assert!(!pre_output);
+        assert!((resolve_native_node_opacity(false, pre_output, 0.5) - 0.5).abs() < 1e-6);
+
+        // Once the Scene bitmap is present for this directly-painted scene_root,
+        // neutralize wrapper.outer to 1.0 so Scene opacity is not applied twice.
+        let with_output = scene_owns_native_opacity(true, false, true, true);
+        assert!(with_output);
+        assert!((resolve_native_node_opacity(false, with_output, 0.5) - 1.0).abs() < 1e-6);
+        assert_eq!(resolve_native_node_opacity(true, with_output, 0.5), 0.0);
+
+        // Composite-exported Scene nodes neutralize native opacity immediately,
+        // while non-root direct descendants without a Composite keep native
+        // opacity until their ancestor scene_root hides wrapper.content.
+        assert!(scene_owns_native_opacity(true, true, false, false));
+        assert!(!scene_owns_native_opacity(true, false, false, true));
+
+        // Leaving Scene restores native opacity even if stale flags were set.
+        let restored = scene_owns_native_opacity(false, true, true, true);
+        assert!(!restored);
+        assert!((resolve_native_node_opacity(false, restored, 0.5) - 0.5).abs() < 1e-6);
     }
 
     #[test]
