@@ -1,5 +1,6 @@
 pub(crate) mod assets;
 pub(crate) mod audio;
+pub(crate) mod camera;
 #[cfg_attr(not(feature = "clipboard"), path = "clipboard_stub.rs")]
 pub(crate) mod clipboard;
 pub(crate) mod desktop;

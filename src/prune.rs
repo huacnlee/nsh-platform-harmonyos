@@ -158,6 +158,8 @@ pub(crate) struct HostFeatures {
     pub(crate) speech: bool,
     /// Device location permission bridge (`NativeLocation.ets`).
     pub(crate) location: bool,
+    /// System camera capture (`NativeCamera.ets`).
+    pub(crate) camera: bool,
     /// System notifications (`NativeNotifications.ets`).
     pub(crate) notifications: bool,
     /// Photo/file pickers and file open/save dialogs (`NativePicker.ets`).
@@ -188,6 +190,7 @@ impl HostFeatures {
             webview: true,
             speech: true,
             location: true,
+            camera: true,
             notifications: true,
             picker: true,
             share: true,
@@ -205,6 +208,7 @@ impl HostFeatures {
             webview: false,
             speech: false,
             location: false,
+            camera: false,
             notifications: false,
             picker: false,
             share: false,
@@ -706,6 +710,9 @@ impl Plan {
         if imported_has(uses, "nsh-extra", |n| n == "Location") {
             host.location = true;
         }
+        if imported_has(uses, "nsh-extra", |n| n == "Camera") {
+            host.camera = true;
+        }
         if uses.imports.contains_key("nsh/share")
             || imported_has(uses, "nsh", |n| n == "Share")
             || imported_has(uses, "nsh-extra", |n| n == "Share")
@@ -914,7 +921,7 @@ impl Plan {
         }
         if self.full_backend {
             let mut host = HostFeatures::all();
-            // `speech`, `location`, and `share` require explicit `nsh-extra` Cargo
+            // `speech`, `location`, `camera`, and `share` require explicit `nsh-extra` Cargo
             // features or external providers, so even full-backend builds omit their
             // HMS providers and permission wrappers unless configured.
             host.speech = crate_meta.speech_enabled
@@ -926,6 +933,7 @@ impl Plan {
                 || providers.share.is_some()
                 || providers.all.is_some()
                 || keep.iter().any(|f| f == "share");
+            host.camera = crate_meta.camera_enabled || keep.iter().any(|f| f == "camera");
             if declared.declared {
                 apply_declared_ceilings(&mut host, declared, false);
             }
@@ -938,6 +946,9 @@ impl Plan {
         }
         if crate_meta.location_enabled {
             self.host.location = true;
+        }
+        if crate_meta.camera_enabled {
+            self.host.camera = true;
         }
         if crate_meta.share_enabled || providers.share.is_some() || providers.all.is_some() {
             self.host.share = true;
@@ -1130,6 +1141,9 @@ fn apply_direct_keep_features(
             }
             "location" => {
                 host.location = true;
+            }
+            "camera" => {
+                host.camera = true;
             }
             "share" => {
                 host.share = true;
@@ -1824,5 +1838,59 @@ mod tests {
             true,
         );
         assert!(full_dev.host.location);
+    }
+
+    #[test]
+    fn camera_host_feature_activates_from_import_keep_crate_meta_or_dev() {
+        let bare = analyze_code(r#"import { View } from "nsh"; View;"#);
+        assert!(!bare.host.camera);
+
+        let imported = analyze_code(r#"import { Camera } from "nsh-extra"; Camera.available();"#);
+        assert!(imported.host.camera);
+
+        let kept_rust = Plan::for_rust_app(None, &["camera".into()]);
+        assert!(kept_rust.host.camera);
+
+        let mut from_meta = Plan::for_rust_app(None, &[]);
+        let mut meta = ModuleMeta::default();
+        meta.camera_enabled = true;
+        from_meta.resolve_host_features(
+            &DeclaredCapabilities::unrestricted(),
+            &meta,
+            &PlatformProviders::default(),
+            &[],
+            false,
+        );
+        assert!(from_meta.host.camera);
+
+        let mut full_without_camera = Plan::full();
+        full_without_camera.resolve_host_features(
+            &DeclaredCapabilities::unrestricted(),
+            &ModuleMeta::default(),
+            &PlatformProviders::default(),
+            &[],
+            false,
+        );
+        assert!(!full_without_camera.host.camera);
+
+        let mut full_with_meta = Plan::full();
+        full_with_meta.resolve_host_features(
+            &DeclaredCapabilities::unrestricted(),
+            &meta,
+            &PlatformProviders::default(),
+            &[],
+            false,
+        );
+        assert!(full_with_meta.host.camera);
+
+        let mut dev_plan = Plan::for_rust_app(None, &[]);
+        dev_plan.resolve_host_features(
+            &DeclaredCapabilities::unrestricted(),
+            &ModuleMeta::default(),
+            &PlatformProviders::default(),
+            &[],
+            true,
+        );
+        assert!(dev_plan.host.camera);
     }
 }

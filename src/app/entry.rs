@@ -378,6 +378,25 @@ pub(crate) fn nsh_location_enabled_event(session_id: u32, enabled: bool) {
 }
 
 #[napi]
+pub(crate) fn nsh_camera_event(
+    session_id: u32,
+    key: u32,
+    phase: String,
+    file: Option<crate::services::system::PickedDescriptor>,
+    error: Option<String>,
+) {
+    let handle = file.and_then(|descriptor| {
+        descriptor
+            .retain()
+            .map_err(|err| log::warn!("OHOS camera photo descriptor: {err}"))
+            .ok()
+    });
+    if crate::app::session::get(session_id).is_ok() {
+        crate::services::camera::handle_event(key, &phase, handle, error);
+    }
+}
+
+#[napi]
 pub(crate) fn nsh_desktop_event(session_id: u32, kind: String, payload: String) {
     if let Ok(host) = crate::app::session::get(session_id) {
         host.handle_desktop_event(&kind, &payload);

@@ -10,12 +10,17 @@ import {
 import { NativePicker } from "../features/NativePicker";
 import { NativeShare } from "../features/NativeShare";
 import { NativeSpeech } from "../features/NativeSpeech";
+import {
+  NativeCamera,
+  isCameraPickerAvailable as isNativeCameraPickerAvailable,
+} from "../features/NativeCamera";
 import { NativeTray } from "../features/NativeTray";
 import {
   NativeWebViews,
   prepareWebEngine as prepareWebEngineImpl,
 } from "../features/NativeWebViews";
 import {
+  CameraDriver,
   ClipboardDriver,
   EditorsDriver,
   LocationDriver,
@@ -68,6 +73,14 @@ export function createSpeech(context: common.UIAbilityContext): SpeechDriver | u
 
 export function createLocation(context: common.UIAbilityContext): LocationDriver | undefined {
   return new NativeLocation(context);
+}
+
+export function createCamera(context: common.UIAbilityContext): CameraDriver | undefined {
+  return new NativeCamera(context);
+}
+
+export function isCameraPickerAvailable(): boolean {
+  return isNativeCameraPickerAvailable();
 }
 
 export function createPicker(): PickerDriver | undefined {

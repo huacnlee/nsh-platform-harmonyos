@@ -2812,6 +2812,7 @@ fn write_arkts_package(
             "src/main/ets/features/NativeWebViews.ets" => !host.webview,
             "src/main/ets/features/NativeSpeech.ets" => !host.speech,
             "src/main/ets/features/NativeLocation.ets" => !host.location,
+            "src/main/ets/features/NativeCamera.ets" => !host.camera,
             "src/main/ets/features/NativeNotifications.ets" => !host.notifications,
             "src/main/ets/features/NativePicker.ets" => !host.picker,
             "src/main/ets/features/NativeShare.ets" => !host.share,
@@ -3017,6 +3018,14 @@ fn render_nsh_features(host: HostFeatures) -> String {
     if host.speech {
         imports.push_str("import { NativeSpeech } from \"../features/NativeSpeech\";\n");
     }
+    if host.camera {
+        imports.push_str(concat!(
+            "import {\n",
+            "  NativeCamera,\n",
+            "  isCameraPickerAvailable as isNativeCameraPickerAvailable,\n",
+            "} from \"../features/NativeCamera\";\n",
+        ));
+    }
     if host.tray {
         imports.push_str("import { NativeTray } from \"../features/NativeTray\";\n");
     }
@@ -3030,6 +3039,7 @@ fn render_nsh_features(host: HostFeatures) -> String {
     }
     imports.push_str(concat!(
         "import {\n",
+        "  CameraDriver,\n",
         "  ClipboardDriver,\n",
         "  EditorsDriver,\n",
         "  LocationDriver,\n",
@@ -3148,6 +3158,25 @@ fn render_nsh_features(host: HostFeatures) -> String {
         body.push_str(concat!(
             "export function createLocation(_context: common.UIAbilityContext): LocationDriver | undefined {\n",
             "  return undefined;\n",
+            "}\n\n",
+        ));
+    }
+    if host.camera {
+        body.push_str(concat!(
+            "export function createCamera(context: common.UIAbilityContext): CameraDriver | undefined {\n",
+            "  return new NativeCamera(context);\n",
+            "}\n\n",
+            "export function isCameraPickerAvailable(): boolean {\n",
+            "  return isNativeCameraPickerAvailable();\n",
+            "}\n\n",
+        ));
+    } else {
+        body.push_str(concat!(
+            "export function createCamera(_context: common.UIAbilityContext): CameraDriver | undefined {\n",
+            "  return undefined;\n",
+            "}\n\n",
+            "export function isCameraPickerAvailable(): boolean {\n",
+            "  return false;\n",
             "}\n\n",
         ));
     }
@@ -5510,6 +5539,7 @@ mod tests {
         assert!(!nsh_ets.join("features/NativeWebViews.ets").exists());
         assert!(!nsh_ets.join("features/NativeSpeech.ets").exists());
         assert!(!nsh_ets.join("features/NativeLocation.ets").exists());
+        assert!(!nsh_ets.join("features/NativeCamera.ets").exists());
         assert!(!nsh_ets.join("features/NativeNotifications.ets").exists());
         assert!(!nsh_ets.join("features/NativePicker.ets").exists());
         assert!(!nsh_ets.join("features/NativeShare.ets").exists());
@@ -5564,6 +5594,8 @@ mod tests {
             "SystemCapability.Location.Location.Core",
             "@ohos.geoLocationManager",
             "@ohos.multimedia.audio",
+            "@ohos.multimedia.cameraPicker",
+            "SystemCapability.Multimedia.Camera.Core",
             "@ohos.notificationManager",
             "@kit.MediaLibraryKit",
             "DocumentViewPicker",
@@ -5719,6 +5751,32 @@ mod tests {
         let features_ets = fs::read_to_string(nsh_ets.join("core/NshFeatures.ets")).unwrap();
         assert!(features_ets.contains("new NativeLocation(context)"));
         assert!(!nsh_ets.join("features/NativeSpeech.ets").exists());
+
+        // 5. Camera capability emits `NativeCamera.ets` without any HMS provider.
+        write(
+            &out,
+            &config,
+            &Contents {
+                arch: Arch::Arm64,
+                library: &library,
+                build: &build,
+                release: true,
+                runtime_os: RuntimeOs::OpenHarmony,
+                min_api: ApiLevel::Api20,
+                compile_api: MIN_API,
+                host_features: HostFeatures {
+                    camera: true,
+                    ..HostFeatures::none()
+                },
+            },
+        )
+        .unwrap();
+        let native_camera = fs::read_to_string(nsh_ets.join("features/NativeCamera.ets")).unwrap();
+        assert!(native_camera.contains("@ohos.multimedia.cameraPicker"));
+        assert!(!native_camera.contains("@hms."));
+        let features_src = fs::read_to_string(nsh_ets.join("core/NshFeatures.ets")).unwrap();
+        assert!(features_src.contains("return new NativeCamera(context);"));
+        assert!(features_src.contains("return isNativeCameraPickerAvailable();"));
 
         let _ = fs::remove_dir_all(&dir);
     }

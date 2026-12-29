@@ -3210,6 +3210,7 @@ dependencies = [
  "ohos-arkui-binding",
  "ohos-audio-binding",
  "ohos-avplayer-binding",
+ "ohos-camera-binding",
  "ohos-device-binding",
  "ohos-display-binding",
  "ohos-drawing-binding",
@@ -3646,6 +3647,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0232925d838d91f51b8a4d6f938ab5068bd0fe61e46c49362bc23af19ec75124"
 dependencies = [
  "ohos-native-window-sys",
+]
+
+[[package]]
+name = "ohos-camera-binding"
+version = "0.3.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7976ce182c51aeb83297f9a6e7ec145f3945aca9af449aac1d9870ecbafe4e6f"
+dependencies = [
+ "ohos-camera-sys",
+ "ohos-enum-derive",
+ "ohos-image-native-binding",
+ "ohos-native-window-sys",
+ "ohos-xcomponent-binding",
+]
+
+[[package]]
+name = "ohos-camera-sys"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a462d39d33d138e1086d2abe4689f426eb4627ed2028733efac9f3769583cdcd"
+dependencies = [
+ "ohos-image-native-sys",
 ]
 
 [[package]]

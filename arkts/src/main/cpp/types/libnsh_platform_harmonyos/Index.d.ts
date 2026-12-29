@@ -162,6 +162,7 @@ export interface HostInit {
   locationAvailable?: boolean
   locationAsked?: boolean
   locationStatus?: string
+  cameraPickerAvailable?: boolean
   sdkApiVersion: number
   deviceType: string
   cacheDir: string
@@ -545,6 +546,8 @@ export declare function nshAttachNativeNode(targetId: number, content: FrameNode
 export declare function nshAttachNativeSubtree(targetId: number, content: FrameNode, slot: NodeContent): void
 
 export declare function nshAttachSubWindow(sessionId: number, windowId: number, content: NodeContent, platformWindowId: number): boolean
+
+export declare function nshCameraEvent(sessionId: number, key: number, phase: string, file?: PickedDescriptor | undefined | null, error?: string | undefined | null): void
 
 export declare function nshCloseSession(sessionId: number): void
 

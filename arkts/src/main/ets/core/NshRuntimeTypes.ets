@@ -257,6 +257,12 @@ export interface SpeechReply extends SystemReply {
   error?: string;
 }
 
+export interface CameraReply {
+  phase: string;
+  file?: PickedDescriptor;
+  error?: string;
+}
+
 export interface PickedDescriptor {
   fd: number;
   name: string;
@@ -390,6 +396,17 @@ export interface LocationDriver {
     key: number,
     reply: (asked: boolean, prompted: boolean, status?: string) => void,
   ): Promise<void>;
+  close(): void;
+}
+
+export interface CameraDriver {
+  takePhoto(
+    key: number,
+    savePath: string,
+    isClosed: () => boolean,
+    reply: (event: CameraReply) => void,
+  ): Promise<void>;
+  cancel(key: number): void;
   close(): void;
 }
 

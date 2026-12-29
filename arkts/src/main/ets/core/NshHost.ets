@@ -17,6 +17,8 @@ import display from "@ohos.display";
 import i18n from "@ohos.i18n";
 import pointer from "@ohos.multimodalInput.pointer";
 import {
+  CameraDriver,
+  CameraReply,
   EditorEventPayload,
   EditorKeyEventPayload,
   EditorPlannedEdit,
@@ -40,7 +42,13 @@ import { createFrameSource, FrameCallbacks, FrameRequest } from "./NativeFrames"
 import { NativeAlertKeyboardMetrics, NativeAlertOptions, showNativeAlert } from "./NativeAlerts";
 import { CustomImeController } from "./NativeIme";
 import { isDesktopDevice, NativeDesktop } from "../desktop/NativeDesktop";
-import { createLocation, createPicker, createSpeech } from "./NshFeatures";
+import {
+  createCamera,
+  createLocation,
+  createPicker,
+  createSpeech,
+  isCameraPickerAvailable,
+} from "./NshFeatures";
 import { getPlatformProviders } from "../providers/PlatformProviders";
 import { startAbilityForResult } from "./NativeExtensions";
 import { NativeSystem } from "./NativeSystem";
@@ -97,6 +105,7 @@ interface HostInitPayload {
   locationAvailable: boolean;
   locationAsked: boolean;
   locationStatus?: string;
+  cameraPickerAvailable: boolean;
   sdkApiVersion: number;
   deviceType: string;
   cacheDir: string;
@@ -163,6 +172,13 @@ interface NshNativeModule {
   ): void;
   nshLocationStatusEvent(sessionId: number, status?: string): void;
   nshLocationEnabledEvent(sessionId: number, enabled: boolean): void;
+  nshCameraEvent(
+    sessionId: number,
+    key: number,
+    phase: string,
+    file?: PickedDescriptor,
+    error?: string,
+  ): void;
   nshDesktopEvent(sessionId: number, kind: string, payload: string): void;
   nshCustomImeEvent(
     sessionId: number,
@@ -661,6 +677,7 @@ class HostSession {
   private readonly system: NativeSystem;
   private readonly speech?: SpeechDriver;
   private readonly location?: LocationDriver;
+  private readonly camera?: CameraDriver;
   private readonly picker?: PickerDriver;
   private readonly desktop?: NativeDesktop;
   private readonly customIme: CustomImeController;
@@ -948,6 +965,7 @@ class HostSession {
         locationAvailable: location?.isAvailable() ?? false,
         locationAsked: location?.wasAsked() ?? false,
         locationStatus: location?.queryStatus(),
+        cameraPickerAvailable: isCameraPickerAvailable(),
         sdkApiVersion: deviceInfo.sdkApiVersion,
         deviceType: deviceInfo.deviceType ?? "phone",
         cacheDir: abilityContext.cacheDir,
@@ -1002,6 +1020,7 @@ class HostSession {
       });
       this.system = system;
       this.speech = createSpeech(abilityContext);
+      this.camera = createCamera(abilityContext);
       this.picker = createPicker();
       this.isDesktop = isDesktopDevice(deviceInfo.deviceType);
       this.customIme = new CustomImeController(
@@ -1248,6 +1267,7 @@ class HostSession {
     this.desktop?.close();
     this.speech?.close();
     this.location?.close();
+    this.camera?.close();
     this.system.close();
     try {
       this.updateCursor("auto");
@@ -1760,6 +1780,36 @@ class HostSession {
       } else if (!this.closed) {
         this.mod.nshLocationPermissionEvent(this.sessionId, key, false, false, undefined);
       }
+      return;
+    }
+    if (command.kind === "camera-take-photo") {
+      const key = command.openId ?? 0;
+      const savePath = command.text ?? "";
+      if (this.camera) {
+        this.camera
+          .takePhoto(
+            key,
+            savePath,
+            (): boolean => this.closed,
+            (event: CameraReply): void => {
+              if (!this.closed) {
+                this.mod.nshCameraEvent(this.sessionId, key, event.phase, event.file, event.error);
+              }
+            },
+          )
+          .catch((error: Error) => {
+            console.error(`NSH camera takePhoto: ${error}`);
+            if (!this.closed) {
+              this.mod.nshCameraEvent(this.sessionId, key, "failed", undefined, String(error));
+            }
+          });
+      } else if (!this.closed) {
+        this.mod.nshCameraEvent(this.sessionId, key, "unavailable", undefined, undefined);
+      }
+      return;
+    }
+    if (command.kind === "camera-cancel") {
+      this.camera?.cancel(command.openId ?? 0);
       return;
     }
     if (command.kind === "desktop") {

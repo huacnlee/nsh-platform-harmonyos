@@ -149,6 +149,10 @@ mod speech;
 #[allow(dead_code)]
 mod location;
 
+#[path = "../../src/services/camera/core.rs"]
+#[allow(dead_code)]
+mod camera;
+
 mod services {
     pub(crate) use super::desktop;
 }
@@ -2794,6 +2798,294 @@ const { stripTypeScriptTypes } = require('node:module');
     }
 
     #[test]
+    fn arkts_native_camera_picker_and_permission_contracts() {
+        run_node_script(
+            "ArkTS NativeCamera contract test",
+            r#"
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const { stripTypeScriptTypes } = require('node:module');
+
+const src = fs.readFileSync('arkts/src/main/ets/features/NativeCamera.ets', 'utf8');
+assert.equal(src.includes('@hms.'), false, 'NativeCamera.ets must not import @hms.*');
+assert.equal(src.includes('@ohos.multimedia.cameraPicker'), true);
+
+const body = src
+  .replace(/^import[\s\S]*?;\n/gm, '')
+  .replace(/^export \{[\s\S]*?;\n/gm, '')
+  .replace(/^export function /gm, 'function ')
+  .replace(/^export class /gm, 'class ');
+
+let syscapCamera = true;
+let bundleInfoImpl = () => ({ reqPermissionDetails: [], appInfo: { accessTokenId: 77 } });
+let grantStatus = -1;
+let requestPermissionImpl = async () => ({ authResults: [0] });
+let requestPermissionCalls = 0;
+let pickImpl = async () => ({ resultCode: 0, resultUri: 'file://app/cache/capture-1.jpg', mediaType: 'photo' });
+let lastPickCall = null;
+let openFds = new Set();
+let nextFd = 10;
+let openImpl = (target) => {
+  const fd = nextFd++;
+  openFds.add(fd);
+  return { fd, target };
+};
+let statSize = 0;
+
+const factory = new Function(
+  'abilityAccessCtrl',
+  'bundleManager',
+  'fs',
+  'fileUri',
+  'camera',
+  'cameraPicker',
+  'canIUse',
+  stripTypeScriptTypes(body) + '\nreturn { isCameraPickerAvailable, NativeCamera };',
+);
+
+const { isCameraPickerAvailable, NativeCamera } = factory(
+  {
+    GrantStatus: { PERMISSION_DENIED: -1, PERMISSION_GRANTED: 0 },
+    createAtManager: () => ({
+      checkAccessTokenSync: () => grantStatus,
+      requestPermissionsFromUser: async (_ctx, perms) => {
+        requestPermissionCalls += 1;
+        assert.deepEqual(perms, ['ohos.permission.CAMERA']);
+        return requestPermissionImpl();
+      },
+    }),
+  },
+  {
+    BundleFlag: {
+      GET_BUNDLE_INFO_WITH_APPLICATION: 0x01,
+      GET_BUNDLE_INFO_WITH_REQUESTED_PERMISSION: 0x10,
+    },
+    getBundleInfoForSelfSync: (flags) => {
+      assert.equal(flags, 0x11);
+      return bundleInfoImpl();
+    },
+  },
+  {
+    OpenMode: { READ_ONLY: 0 },
+    openSync: (target) => openImpl(target),
+    closeSync: (file) => {
+      openFds.delete(file.fd);
+    },
+    statSync: () => ({ size: statSize }),
+  },
+  {
+    getUriFromPath: (p) => `file://com.example.app${p}`,
+  },
+  {
+    CameraPosition: { CAMERA_POSITION_BACK: 1 },
+  },
+  {
+    PickerMediaType: { PHOTO: 'photo' },
+    pick: async (ctx, types, profile) => {
+      lastPickCall = { ctx, types, profile };
+      return pickImpl(ctx, types, profile);
+    },
+  },
+  (cap) => cap === 'SystemCapability.Multimedia.Camera.Core' && syscapCamera,
+);
+
+(async () => {
+  // 1. SysCap detection.
+  syscapCamera = true;
+  assert.equal(isCameraPickerAvailable(), true);
+  syscapCamera = false;
+  assert.equal(isCameraPickerAvailable(), false);
+
+  const ctx = { tag: 'ability-ctx' };
+  const driver = new NativeCamera(ctx);
+
+  // 2. Undeclared CAMERA permission skips permission request, captures via resultUri, and closes fd.
+  const events = [];
+  await driver.takePhoto(1, '/cache/nsh-camera/capture-1.jpg', () => false, (ev) => {
+    if (ev.file) {
+      assert.equal(openFds.has(ev.file.fd), true, 'fd must remain open synchronously during reply');
+    }
+    events.push(ev);
+  });
+  assert.equal(requestPermissionCalls, 0);
+  assert.deepEqual(lastPickCall.types, ['photo']);
+  assert.equal(lastPickCall.profile.cameraPosition, 1);
+  assert.equal(lastPickCall.profile.saveUri, 'file://com.example.app/cache/nsh-camera/capture-1.jpg');
+  assert.equal(events.length, 1);
+  assert.equal(events[0].phase, 'captured');
+  assert.equal(events[0].file.name, 'photo.jpg');
+  assert.equal(openFds.size, 0, 'fd must be closed in finally');
+
+  // 3. Bundle permission query failure fails closed instead of silently proceeding.
+  bundleInfoImpl = () => { throw { code: 17700001, message: 'bundle error' }; };
+  lastPickCall = null;
+  events.length = 0;
+  await driver.takePhoto(2, '/cache/nsh-camera/capture-2.jpg', () => false, (ev) => events.push(ev));
+  assert.equal(lastPickCall, null);
+  assert.deepEqual(events, [{ phase: 'failed', error: '17700001: bundle error' }]);
+
+  // 4. Declared CAMERA permission + already granted skips prompt.
+  bundleInfoImpl = () => ({
+    reqPermissionDetails: [{ name: 'ohos.permission.CAMERA' }],
+    appInfo: { accessTokenId: 77 },
+  });
+  grantStatus = 0;
+  events.length = 0;
+  await driver.takePhoto(3, '/cache/nsh-camera/capture-3.jpg', () => false, (ev) => events.push(ev));
+  assert.equal(requestPermissionCalls, 0);
+  assert.equal(events[0].phase, 'captured');
+  assert.equal(openFds.size, 0);
+
+  // 5. Declared CAMERA permission: -1 -> denied, 2 or [] -> failed (never falsely denied).
+  grantStatus = -1;
+  requestPermissionImpl = async () => ({ authResults: [-1] });
+  lastPickCall = null;
+  events.length = 0;
+  await driver.takePhoto(4, '/cache/nsh-camera/capture-4.jpg', () => false, (ev) => events.push(ev));
+  assert.equal(requestPermissionCalls, 1);
+  assert.equal(lastPickCall, null);
+  assert.deepEqual(events, [{ phase: 'denied' }]);
+
+  requestPermissionImpl = async () => ({ authResults: [2] });
+  events.length = 0;
+  await driver.takePhoto(5, '/cache/nsh-camera/capture-5.jpg', () => false, (ev) => events.push(ev));
+  assert.equal(lastPickCall, null);
+  assert.deepEqual(events, [{ phase: 'failed', error: 'camera permission request failed (code 2)' }]);
+
+  requestPermissionImpl = async () => ({ authResults: [] });
+  events.length = 0;
+  await driver.takePhoto(6, '/cache/nsh-camera/capture-6.jpg', () => false, (ev) => events.push(ev));
+  assert.equal(lastPickCall, null);
+  assert.deepEqual(events, [{ phase: 'failed', error: 'camera permission request returned no result' }]);
+
+  // 6. Pre-picker cancellation (dropped PhotoFuture during permission prompt) skips pick() and replies cancelled.
+  requestPermissionImpl = async () => {
+    driver.cancel(7);
+    return { authResults: [0] };
+  };
+  lastPickCall = null;
+  events.length = 0;
+  await driver.takePhoto(7, '/cache/nsh-camera/capture-7.jpg', () => false, (ev) => events.push(ev));
+  assert.equal(lastPickCall, null, 'pick() must not launch when cancelled during permission check');
+  assert.deepEqual(events, [{ phase: 'cancelled' }]);
+
+  // 7. In-flight cancellation during pick() skips file open and replies cancelled once picker finishes.
+  bundleInfoImpl = () => ({ reqPermissionDetails: [], appInfo: { accessTokenId: 77 } });
+  let openedDuringCancelled = false;
+  const origOpenImpl = openImpl;
+  openImpl = (target) => {
+    openedDuringCancelled = true;
+    return origOpenImpl(target);
+  };
+  pickImpl = async () => {
+    driver.cancel(8);
+    return { resultCode: 0, resultUri: 'file://app/cache/capture-8.jpg', mediaType: 'photo' };
+  };
+  events.length = 0;
+  await driver.takePhoto(8, '/cache/nsh-camera/capture-8.jpg', () => false, (ev) => events.push(ev));
+  assert.equal(openedDuringCancelled, false);
+  assert.deepEqual(events, [{ phase: 'cancelled' }]);
+  openImpl = origOpenImpl;
+
+  // 8. Resolved PickerResult classification: -1 -> cancelled, 201 -> denied, 801 -> unavailable,
+  //    positive error -> failed, null -> failed, 0 + empty uri + non-empty savePath -> captured,
+  //    0 + empty uri + empty savePath -> cancelled.
+  pickImpl = async () => null;
+  events.length = 0;
+  await driver.takePhoto(9, '/cache/nsh-camera/capture-9.jpg', () => false, (ev) => events.push(ev));
+  assert.deepEqual(events, [{ phase: 'failed', error: 'camera picker returned no result' }]);
+
+  pickImpl = async () => ({ resultCode: -1, resultUri: '', mediaType: 'photo' });
+  events.length = 0;
+  await driver.takePhoto(10, '/cache/nsh-camera/capture-10.jpg', () => false, (ev) => events.push(ev));
+  assert.deepEqual(events, [{ phase: 'cancelled' }]);
+
+  pickImpl = async () => ({ resultCode: 201, resultUri: '', mediaType: 'photo' });
+  events.length = 0;
+  await driver.takePhoto(11, '/cache/nsh-camera/capture-11.jpg', () => false, (ev) => events.push(ev));
+  assert.deepEqual(events, [{ phase: 'denied' }]);
+
+  pickImpl = async () => ({ resultCode: 801, resultUri: '', mediaType: 'photo' });
+  events.length = 0;
+  await driver.takePhoto(12, '/cache/nsh-camera/capture-12.jpg', () => false, (ev) => events.push(ev));
+  assert.deepEqual(events, [{ phase: 'unavailable' }]);
+
+  pickImpl = async () => ({ resultCode: 7400201, resultUri: '', mediaType: 'photo' });
+  events.length = 0;
+  await driver.takePhoto(13, '/cache/nsh-camera/capture-13.jpg', () => false, (ev) => events.push(ev));
+  assert.deepEqual(events, [{ phase: 'failed', error: 'camera picker failed (code 7400201)' }]);
+
+  // resultCode === 0 with empty resultUri recovers saved bytes from savePath when non-empty.
+  pickImpl = async () => ({ resultCode: 0, resultUri: '', mediaType: 'photo' });
+  statSize = 4096;
+  events.length = 0;
+  await driver.takePhoto(14, '/cache/nsh-camera/capture-14.jpg', () => false, (ev) => events.push(ev));
+  assert.equal(events.length, 1);
+  assert.equal(events[0].phase, 'captured');
+  assert.ok(events[0].file);
+  assert.equal(openFds.size, 0);
+
+  // resultCode === 0 with empty resultUri and 0-byte savePath resolves as failed (real cancel is -1).
+  statSize = 0;
+  events.length = 0;
+  await driver.takePhoto(15, '/cache/nsh-camera/capture-15.jpg', () => false, (ev) => events.push(ev));
+  assert.deepEqual(events, [{ phase: 'failed', error: 'camera picker returned no photo output' }]);
+
+  // 9. Opening resultUri failure must surface primaryError when savePath is still 0 bytes,
+  //    and fall back to savePath only when savePath has written bytes.
+  pickImpl = async () => ({ resultCode: 0, resultUri: 'file://other/unopenable.jpg', mediaType: 'photo' });
+  openImpl = (target) => {
+    if (target.startsWith('file://other')) {
+      throw { code: 13900012, message: 'Permission denied' };
+    }
+    const fd = nextFd++;
+    openFds.add(fd);
+    return { fd, target };
+  };
+  statSize = 0;
+  events.length = 0;
+  await driver.takePhoto(16, '/cache/nsh-camera/capture-16.jpg', () => false, (ev) => events.push(ev));
+  assert.deepEqual(events, [{ phase: 'failed', error: '13900012: Permission denied' }]);
+  assert.equal(openFds.size, 0);
+
+  statSize = 2048;
+  events.length = 0;
+  await driver.takePhoto(21, '/cache/nsh-camera/capture-21.jpg', () => false, (ev) => events.push(ev));
+  assert.equal(events[0].phase, 'captured');
+  assert.ok(events[0].file);
+  assert.equal(openFds.size, 0);
+
+  // 10. Rejected error code mapping: 201 -> denied, 801 -> unavailable, other -> failed.
+  pickImpl = async () => { throw { code: 201, message: 'Permission denied' }; };
+  events.length = 0;
+  await driver.takePhoto(17, '/cache/nsh-camera/capture-17.jpg', () => false, (ev) => events.push(ev));
+  assert.deepEqual(events, [{ phase: 'denied' }]);
+
+  pickImpl = async () => { throw { code: 801, message: 'Capability not supported' }; };
+  events.length = 0;
+  await driver.takePhoto(18, '/cache/nsh-camera/capture-18.jpg', () => false, (ev) => events.push(ev));
+  assert.deepEqual(events, [{ phase: 'unavailable' }]);
+
+  pickImpl = async () => { throw { code: 7400201, message: 'Service fatal' }; };
+  events.length = 0;
+  await driver.takePhoto(19, '/cache/nsh-camera/capture-19.jpg', () => false, (ev) => events.push(ev));
+  assert.deepEqual(events, [{ phase: 'failed', error: '7400201: Service fatal' }]);
+
+  // 11. Closed driver suppresses late replies.
+  pickImpl = async () => ({ resultCode: -1, resultUri: '', mediaType: 'photo' });
+  driver.close();
+  events.length = 0;
+  await driver.takePhoto(20, '/cache/nsh-camera/capture-20.jpg', () => false, (ev) => events.push(ev));
+  assert.deepEqual(events, []);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#,
+        );
+    }
+
+    #[test]
     fn location_service_uses_safe_ohos_location_binding_without_ffi_or_unsafe() {
         let loc_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/services/location");
         assert!(
@@ -2825,6 +3117,32 @@ const { stripTypeScriptTypes } = require('node:module');
                 assert!(
                     !src.contains(forbidden),
                     "{} must not contain `{forbidden}`",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn camera_backend_uses_safe_ohos_camera_binding() {
+        let camera_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/services/camera");
+        assert!(
+            !camera_dir.join("ffi.rs").exists(),
+            "src/services/camera/ffi.rs must not exist; use ohos_camera_binding instead"
+        );
+        let mod_src =
+            fs::read_to_string(camera_dir.join("mod.rs")).expect("read src/services/camera/mod.rs");
+        assert!(
+            mod_src.contains("ohos_camera_binding::supported_cameras"),
+            "src/services/camera/mod.rs must query ohos_camera_binding::supported_cameras"
+        );
+        for entry in fs::read_dir(&camera_dir).expect("read src/services/camera") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                let src = fs::read_to_string(&path).expect("read camera source file");
+                assert!(
+                    !src.contains("unsafe") && !src.contains("extern \"C\""),
+                    "{} must not contain unsafe or extern \"C\"",
                     path.display()
                 );
             }

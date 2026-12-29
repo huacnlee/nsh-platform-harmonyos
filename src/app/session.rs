@@ -87,6 +87,7 @@ pub(crate) struct HostInit {
     pub location_available: Option<bool>,
     pub location_asked: Option<bool>,
     pub location_status: Option<String>,
+    pub camera_picker_available: Option<bool>,
     pub sdk_api_version: i32,
     pub device_type: String,
     pub cache_dir: String,
@@ -298,6 +299,8 @@ pub(crate) struct Services {
     #[cfg(feature = "api-23")]
     native_pointer_hidden: AtomicBool,
     pub(crate) system: crate::services::system::System,
+    #[cfg_attr(not(feature = "camera"), allow(dead_code))]
+    camera_picker_available: bool,
     command_tsfn: HostCommandCallback,
     next_open_id: AtomicU32,
     open_urls: Mutex<FxHashMap<u32, (u32, Weak<Dispatcher>)>>,
@@ -334,6 +337,11 @@ impl Services {
     #[cfg(feature = "location")]
     pub(crate) fn is_location_available(&self) -> bool {
         self.location_available
+    }
+
+    #[cfg_attr(not(feature = "camera"), allow(dead_code))]
+    pub(crate) fn is_camera_picker_available(&self) -> bool {
+        self.camera_picker_available
     }
 
     pub(crate) fn max_refresh_rate(&self) -> u32 {
@@ -1446,6 +1454,7 @@ impl Services {
         let location_available = init.location_available.unwrap_or(false);
         let location_asked = init.location_asked.unwrap_or(false);
         let location_status = init.location_status.clone();
+        let camera_picker_available = init.camera_picker_available.unwrap_or(false);
         let services = Arc::new(Self {
             id,
             active: AtomicBool::new(true),
@@ -1482,6 +1491,7 @@ impl Services {
             #[cfg(feature = "api-23")]
             native_pointer_hidden: AtomicBool::new(false),
             command_tsfn,
+            camera_picker_available,
             system: Default::default(),
             next_open_id: AtomicU32::new(1),
             open_urls: Mutex::default(),
@@ -1588,6 +1598,7 @@ impl Services {
         HAS_CREATED_SESSION.store(true, Ordering::Release);
         crate::services::speech::on_session_created(speech_available);
         crate::services::location::on_session_created(location_asked, location_status);
+        crate::services::camera::on_session_created();
         Ok(id)
     }
 
@@ -1684,6 +1695,7 @@ impl Services {
             self.picks.lock().unwrap().clear();
             crate::services::speech::on_session_closed(self.id);
             crate::services::location::on_session_closed(self.id);
+            crate::services::camera::on_session_closed(self.id);
             crate::extensions::on_session_closed(self.id);
             self.broadcast(|| Message::HostClosed);
             let _ = self.queue.try_send(Operation::Stop);

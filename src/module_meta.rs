@@ -240,6 +240,8 @@ pub(crate) struct ModuleMeta {
     pub(crate) speech_enabled: bool,
     /// Whether `nsh-extra` is resolved with its `location` feature enabled.
     pub(crate) location_enabled: bool,
+    /// Whether `nsh-extra` is resolved with its `camera` feature enabled.
+    pub(crate) camera_enabled: bool,
     /// Whether `nsh-extra` is resolved with its `share` feature enabled.
     pub(crate) share_enabled: bool,
     /// Local path checkout of `nsh-extra` resolved in Pass 1 metadata (if any),
@@ -426,6 +428,9 @@ impl ModuleMeta {
             let is_extra_location = name == "nsh-extra" && enabled.contains(&"location");
             if is_extra_location {
                 collected.location_enabled = true;
+            }
+            if name == "nsh-extra" && enabled.contains(&"camera") {
+                collected.camera_enabled = true;
             }
             if name == "nsh-extra" && enabled.contains(&"share") {
                 collected.share_enabled = true;
@@ -2044,6 +2049,8 @@ mod tests {
         )]))
         .unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(on.camera_enabled);
+        assert!(!on.speech_enabled);
         assert_eq!(on.meta.permissions.len(), 1);
         assert_eq!(on.meta.permissions[0].name, "ohos.permission.CAMERA");
         assert_eq!(
@@ -2071,6 +2078,21 @@ mod tests {
         assert_eq!(off.meta, HarmonyMeta::default());
         assert!(!off.speech_enabled);
         assert!(!off.location_enabled);
+        assert!(!off.camera_enabled);
+
+        // Real `nsh-extra` `camera` declares no HarmonyOS permission (system cameraPicker
+        // runs out-of-process without requiring `ohos.permission.CAMERA`).
+        let (cam_no_perm, cam_warnings) = ModuleMeta::from_metadata(&metadata(&[(
+            "nsh-extra",
+            "/work/nsh-extra/Cargo.toml",
+            json!({ "nsh": { "features": { "camera": { "ios": { "infoPlist": { "NSCameraUsageDescription": "Camera" } } } } } }),
+            &["camera"],
+        )]))
+        .unwrap();
+        assert!(cam_warnings.is_empty(), "{cam_warnings:?}");
+        assert!(cam_no_perm.camera_enabled);
+        assert!(!cam_no_perm.speech_enabled);
+        assert!(cam_no_perm.meta.permissions.is_empty());
 
         let (speech, warnings) = ModuleMeta::from_metadata(&metadata(&[(
             "nsh-extra",
@@ -2082,6 +2104,7 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(speech.speech_enabled);
         assert!(!speech.location_enabled);
+        assert!(!speech.camera_enabled);
         let mic = speech
             .meta
             .permissions
@@ -2129,6 +2152,63 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn rejects_duplicate_nsh_extra_instances_and_records_matching_local_path() {
+        let dup = json!({
+            "packages": [
+                {
+                    "id": "path+file:///work/old/nsh-extra#0.10.0",
+                    "name": "nsh-extra",
+                    "version": "0.10.0",
+                    "source": null,
+                    "manifest_path": "/work/old/nsh-extra/Cargo.toml",
+                    "metadata": {}
+                },
+                {
+                    "id": "registry+https://github.com/rust-lang/crates.io-index#nsh-extra@0.11.0",
+                    "name": "nsh-extra",
+                    "version": "0.11.0",
+                    "source": "registry+https://github.com/rust-lang/crates.io-index",
+                    "manifest_path": "/cargo/nsh-extra-0.11.0/Cargo.toml",
+                    "metadata": {}
+                }
+            ],
+            "resolve": {
+                "nodes": [
+                    { "id": "path+file:///work/old/nsh-extra#0.10.0", "features": ["camera"] },
+                    { "id": "registry+https://github.com/rust-lang/crates.io-index#nsh-extra@0.11.0", "features": ["camera"] }
+                ]
+            }
+        });
+        let err = ModuleMeta::from_metadata(&dup).unwrap_err().to_string();
+        assert!(err.contains("2 copies of `nsh-extra`"), "{err}");
+        assert!(err.contains("0.10.0 (path)"), "{err}");
+        assert!(err.contains("0.11.0 (registry+"), "{err}");
+
+        let local_011 = json!({
+            "packages": [{
+                "id": "path+file:///work/local/nsh-extra#0.11.0",
+                "name": "nsh-extra",
+                "version": env!("CARGO_PKG_VERSION"),
+                "source": null,
+                "manifest_path": "/work/local/nsh-extra/Cargo.toml",
+                "metadata": {}
+            }],
+            "resolve": {
+                "nodes": [{
+                    "id": "path+file:///work/local/nsh-extra#0.11.0",
+                    "features": ["camera"]
+                }]
+            }
+        });
+        let (meta, _) = ModuleMeta::from_metadata(&local_011).unwrap();
+        assert!(meta.camera_enabled);
+        assert_eq!(
+            meta.extra_local_dir,
+            Some(PathBuf::from("/work/local/nsh-extra"))
+        );
     }
 
     #[test]

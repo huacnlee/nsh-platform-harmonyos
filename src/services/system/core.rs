@@ -141,6 +141,14 @@ pub(crate) struct PickedHandle {
 }
 
 #[cfg(unix)]
+impl PickedHandle {
+    #[allow(dead_code)]
+    pub(crate) fn into_file(self) -> std::fs::File {
+        std::fs::File::from(self.descriptor)
+    }
+}
+
+#[cfg(unix)]
 impl PickedDescriptor {
     pub(crate) fn retain(self) -> std::io::Result<PickedHandle> {
         if self.fd < 0 {
