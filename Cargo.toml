@@ -85,6 +85,9 @@ location = [
 # Registers the HarmonyOS system camera picker with `nsh-extra`'s `camera`
 # module when an app enables `nsh-extra`'s `camera` feature.
 camera = ["dep:nsh-extra", "nsh-extra/camera", "dep:ohos-camera-binding"]
+# Registers the HarmonyOS photo library backend with `nsh-extra`'s `photos`
+# module when an app enables `nsh-extra`'s `photos` feature.
+photos = ["dep:nsh-extra", "nsh-extra/photos", "dep:ohos-ability-access-control-binding"]
 # The large parts of `nsh/base`, as NSH's Android and iOS backends name them.
 # An app that imports one the library was built without fails at the import,
 # naming it.

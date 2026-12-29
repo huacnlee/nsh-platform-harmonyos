@@ -26,6 +26,11 @@ import {
   LocationDriver,
   MenuActionPayload,
   NshRuntimeContext,
+  PhotosAccessReply,
+  PhotosAssetItem,
+  PhotosDriver,
+  PhotosReadReply,
+  PhotosRecentReply,
   PickedDescriptor,
   PickerDriver,
   SpeechDriver,
@@ -45,6 +50,7 @@ import { isDesktopDevice, NativeDesktop } from "../desktop/NativeDesktop";
 import {
   createCamera,
   createLocation,
+  createPhotos,
   createPicker,
   createSpeech,
   isCameraPickerAvailable,
@@ -106,6 +112,8 @@ interface HostInitPayload {
   locationAsked: boolean;
   locationStatus?: string;
   cameraPickerAvailable: boolean;
+  photosAvailable: boolean;
+  photosAsked: boolean;
   sdkApiVersion: number;
   deviceType: string;
   cacheDir: string;
@@ -179,6 +187,24 @@ interface NshNativeModule {
     file?: PickedDescriptor,
     error?: string,
   ): void;
+  nshPhotosAccessResult(
+    sessionId: number,
+    requestId: number,
+    granted: boolean,
+    asked: boolean,
+    observing?: boolean,
+  ): void;
+  nshPhotosRecentResult(
+    sessionId: number,
+    requestId: number,
+    assets?: PhotosAssetItem[],
+    errorCode?: number,
+    errorKind?: string,
+    errorMessage?: string,
+  ): void;
+  nshPhotosReadResult(sessionId: number, requestId: number, reply: PhotosReadReply): void;
+  nshPhotosSyncState(sessionId: number, asked?: boolean, observing?: boolean): void;
+  nshPhotosChangeEvent(sessionId: number): void;
   nshDesktopEvent(sessionId: number, kind: string, payload: string): void;
   nshCustomImeEvent(
     sessionId: number,
@@ -678,6 +704,7 @@ class HostSession {
   private readonly speech?: SpeechDriver;
   private readonly location?: LocationDriver;
   private readonly camera?: CameraDriver;
+  private readonly photos?: PhotosDriver;
   private readonly picker?: PickerDriver;
   private readonly desktop?: NativeDesktop;
   private readonly customIme: CustomImeController;
@@ -958,56 +985,89 @@ class HostSession {
     const platformProviders = getPlatformProviders();
     const location = createLocation(abilityContext);
     this.location = location;
-    this.sessionId = mod.nshCreateSession(
-      {
-        shareAvailable: platformProviders.share.isAvailable(),
-        speechAvailable: platformProviders.speech.isAvailable(),
-        locationAvailable: location?.isAvailable() ?? false,
-        locationAsked: location?.wasAsked() ?? false,
-        locationStatus: location?.queryStatus(),
-        cameraPickerAvailable: isCameraPickerAvailable(),
-        sdkApiVersion: deviceInfo.sdkApiVersion,
-        deviceType: deviceInfo.deviceType ?? "phone",
-        cacheDir: abilityContext.cacheDir,
-        filesDir: abilityContext.filesDir,
-        colorMode: this.systemColorMode,
-        fontSizeScale: this.lastFontSizeScale,
-        language,
-        languages: localeDetails.languages,
-        timeZone: localeDetails.timeZone,
-        regionalLocale: localeDetails.regionalLocale,
-        is24HourClock: localeDetails.is24HourClock,
-        rtl: i18n.isRTL(language),
-        pixelRatio,
-        maxRefreshRate: maximumRefreshRate(mainWindow),
-        lifecycle,
-        screenReader,
-        reduceMotion,
-      },
-      windowId,
-      abilityContext.resourceManager,
-      (batch: Batch): void => {
-        if (!this.closed) {
-          this.plugin.apply(batch, this.runtimeContext);
-        }
-      },
-      (command: HostCommandPayload): void => {
-        this.handleHostCommand(command);
-      },
-      (context: TabBarContext): object => {
-        if (context.name === "nsh/menu-button") {
-          return new NativeMenuButton(uiContext, context, this.mobileMenus, this.colorMode);
-        }
-        if (context.name === "nsh/context-menu") {
-          return new NativeContextMenu(uiContext, context, this.mobileMenus, this.colorMode);
-        }
-        return new NativeTabBar(uiContext, context, this.tabBars, this.colorMode);
-      },
-      (callbacks: FrameCallbacks): ((request: FrameRequest) => void) =>
-        createFrameSource(uiContext, callbacks),
-      (platformWindowId: number): number | undefined =>
-        this.queryWindowDisplayId(platformWindowId),
-    );
+    let photos: PhotosDriver | undefined = undefined;
+    try {
+      photos = createPhotos(
+        abilityContext,
+        (): void => {
+          if (!this.closed) {
+            try {
+              this.mod.nshPhotosChangeEvent(this.sessionId);
+            } catch {}
+          }
+        },
+        (asked?: boolean, observing?: boolean): void => {
+          if (!this.closed) {
+            try {
+              this.mod.nshPhotosSyncState(this.sessionId, asked, observing);
+            } catch {}
+          }
+        },
+      );
+    } catch {}
+    this.photos = photos;
+    try {
+      this.sessionId = mod.nshCreateSession(
+        {
+          shareAvailable: platformProviders.share.isAvailable(),
+          speechAvailable: platformProviders.speech.isAvailable(),
+          locationAvailable: location?.isAvailable() ?? false,
+          locationAsked: location?.wasAsked() ?? false,
+          locationStatus: location?.queryStatus(),
+          cameraPickerAvailable: isCameraPickerAvailable(),
+          photosAvailable: photos?.isAvailable() ?? false,
+          photosAsked: photos?.hasAsked() ?? false,
+          sdkApiVersion: deviceInfo.sdkApiVersion,
+          deviceType: deviceInfo.deviceType ?? "phone",
+          cacheDir: abilityContext.cacheDir,
+          filesDir: abilityContext.filesDir,
+          colorMode: this.systemColorMode,
+          fontSizeScale: this.lastFontSizeScale,
+          language,
+          languages: localeDetails.languages,
+          timeZone: localeDetails.timeZone,
+          regionalLocale: localeDetails.regionalLocale,
+          is24HourClock: localeDetails.is24HourClock,
+          rtl: i18n.isRTL(language),
+          pixelRatio,
+          maxRefreshRate: maximumRefreshRate(mainWindow),
+          lifecycle,
+          screenReader,
+          reduceMotion,
+        },
+        windowId,
+        abilityContext.resourceManager,
+        (batch: Batch): void => {
+          if (!this.closed) {
+            this.plugin.apply(batch, this.runtimeContext);
+          }
+        },
+        (command: HostCommandPayload): void => {
+          this.handleHostCommand(command);
+        },
+        (context: TabBarContext): object => {
+          if (context.name === "nsh/menu-button") {
+            return new NativeMenuButton(uiContext, context, this.mobileMenus, this.colorMode);
+          }
+          if (context.name === "nsh/context-menu") {
+            return new NativeContextMenu(uiContext, context, this.mobileMenus, this.colorMode);
+          }
+          return new NativeTabBar(uiContext, context, this.tabBars, this.colorMode);
+        },
+        (callbacks: FrameCallbacks): ((request: FrameRequest) => void) =>
+          createFrameSource(uiContext, callbacks),
+        (platformWindowId: number): number | undefined =>
+          this.queryWindowDisplayId(platformWindowId),
+      );
+    } catch (error) {
+      try {
+        location?.close();
+      } catch {}
+      try {
+        photos?.close();
+      } catch {}
+      throw error instanceof Error ? error : new Error(String(error));
+    }
 
     let system: NativeSystem | null = null;
     try {
@@ -1114,6 +1174,9 @@ class HostSession {
         this.location?.close();
       } catch {}
       try {
+        this.photos?.close();
+      } catch {}
+      try {
         system?.close();
       } catch {}
       try {
@@ -1183,6 +1246,8 @@ class HostSession {
     this.customIme.setHostActive(lifecycle === "active");
     if (lifecycle !== "active") {
       this.customIme.detach(false);
+    } else {
+      this.photos?.syncPermissionState();
     }
     if (lifecycle === "active" && this.location !== undefined) {
       try {
@@ -1268,6 +1333,7 @@ class HostSession {
     this.speech?.close();
     this.location?.close();
     this.camera?.close();
+    this.photos?.close();
     this.system.close();
     try {
       this.updateCursor("auto");
@@ -1810,6 +1876,203 @@ class HostSession {
     }
     if (command.kind === "camera-cancel") {
       this.camera?.cancel(command.openId ?? 0);
+      return;
+    }
+    if (command.kind === "photos-observe") {
+      const observing = this.photos?.observe() ?? false;
+      if (!observing && !this.closed) {
+        try {
+          this.mod.nshPhotosSyncState(this.sessionId, undefined, false);
+        } catch {}
+      }
+      return;
+    }
+    if (command.kind === "photos-cancel") {
+      this.photos?.cancel(command.openId ?? 0);
+      return;
+    }
+    if (command.kind === "photos-request-access") {
+      const requestId = command.openId ?? 0;
+      if (this.photos) {
+        this.photos
+          .requestAccess((reply: PhotosAccessReply): void => {
+            if (!this.closed) {
+              try {
+                this.mod.nshPhotosAccessResult(
+                  this.sessionId,
+                  requestId,
+                  reply.granted,
+                  reply.asked,
+                  reply.observing,
+                );
+              } catch (error) {
+                console.error(`NSH photos access delivery: ${String(error)}`);
+                try {
+                  this.mod.nshPhotosAccessResult(
+                    this.sessionId,
+                    requestId,
+                    false,
+                    this.photos?.hasAsked() ?? false,
+                    undefined,
+                  );
+                } catch {}
+              }
+            }
+          })
+          .catch((error: Error): void => {
+            console.error(`NSH photos requestAccess: ${error}`);
+            if (!this.closed) {
+              try {
+                this.mod.nshPhotosAccessResult(
+                  this.sessionId,
+                  requestId,
+                  false,
+                  this.photos?.hasAsked() ?? false,
+                  undefined,
+                );
+              } catch {}
+            }
+          });
+      } else if (!this.closed) {
+        this.mod.nshPhotosAccessResult(this.sessionId, requestId, false, false, undefined);
+      }
+      return;
+    }
+    if (command.kind === "photos-recent") {
+      const requestId = command.openId ?? 0;
+      const limit = command.limit ?? 30;
+      if (this.photos) {
+        this.photos
+          .recent(requestId, limit, (reply: PhotosRecentReply): void => {
+            if (!this.closed) {
+              try {
+                this.mod.nshPhotosRecentResult(
+                  this.sessionId,
+                  requestId,
+                  reply.assets,
+                  reply.errorCode,
+                  reply.errorKind,
+                  reply.errorMessage,
+                );
+              } catch (error) {
+                console.error(`NSH photos recent delivery: ${String(error)}`);
+                try {
+                  this.mod.nshPhotosRecentResult(
+                    this.sessionId,
+                    requestId,
+                    undefined,
+                    undefined,
+                    "failed",
+                    String(error),
+                  );
+                } catch {}
+              }
+            }
+          })
+          .catch((error: Error): void => {
+            console.error(`NSH photos recent: ${error}`);
+            if (!this.closed) {
+              try {
+                this.mod.nshPhotosRecentResult(
+                  this.sessionId,
+                  requestId,
+                  undefined,
+                  undefined,
+                  "failed",
+                  String(error),
+                );
+              } catch {}
+            }
+          });
+      } else if (!this.closed) {
+        this.mod.nshPhotosRecentResult(
+          this.sessionId,
+          requestId,
+          undefined,
+          undefined,
+          "unavailable",
+          "there is no photo library to read here",
+        );
+      }
+      return;
+    }
+    if (command.kind === "photos-thumbnail") {
+      const requestId = command.openId ?? 0;
+      const id = command.text ?? "";
+      const maxDim = command.limit ?? 256;
+      if (this.photos) {
+        this.photos
+          .thumbnail(requestId, id, maxDim, (reply: PhotosReadReply): void => {
+            if (!this.closed) {
+              try {
+                this.mod.nshPhotosReadResult(this.sessionId, requestId, reply);
+              } catch (error) {
+                console.error(`NSH photos thumbnail delivery: ${String(error)}`);
+                try {
+                  this.mod.nshPhotosReadResult(this.sessionId, requestId, {
+                    errorKind: "failed",
+                    errorMessage: String(error),
+                  });
+                } catch {}
+              }
+            }
+          })
+          .catch((error: Error): void => {
+            console.error(`NSH photos thumbnail: ${error}`);
+            if (!this.closed) {
+              try {
+                this.mod.nshPhotosReadResult(this.sessionId, requestId, {
+                  errorKind: "failed",
+                  errorMessage: String(error),
+                });
+              } catch {}
+            }
+          });
+      } else if (!this.closed) {
+        this.mod.nshPhotosReadResult(this.sessionId, requestId, {
+          errorKind: "unavailable",
+          errorMessage: "there is no photo library to read here",
+        });
+      }
+      return;
+    }
+    if (command.kind === "photos-load") {
+      const requestId = command.openId ?? 0;
+      const id = command.text ?? "";
+      if (this.photos) {
+        this.photos
+          .load(requestId, id, (reply: PhotosReadReply): void => {
+            if (!this.closed) {
+              try {
+                this.mod.nshPhotosReadResult(this.sessionId, requestId, reply);
+              } catch (error) {
+                console.error(`NSH photos load delivery: ${String(error)}`);
+                try {
+                  this.mod.nshPhotosReadResult(this.sessionId, requestId, {
+                    errorKind: "failed",
+                    errorMessage: String(error),
+                  });
+                } catch {}
+              }
+            }
+          })
+          .catch((error: Error): void => {
+            console.error(`NSH photos load: ${error}`);
+            if (!this.closed) {
+              try {
+                this.mod.nshPhotosReadResult(this.sessionId, requestId, {
+                  errorKind: "failed",
+                  errorMessage: String(error),
+                });
+              } catch {}
+            }
+          });
+      } else if (!this.closed) {
+        this.mod.nshPhotosReadResult(this.sessionId, requestId, {
+          errorKind: "unavailable",
+          errorMessage: "there is no photo library to read here",
+        });
+      }
       return;
     }
     if (command.kind === "desktop") {

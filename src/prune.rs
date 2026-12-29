@@ -160,6 +160,8 @@ pub(crate) struct HostFeatures {
     pub(crate) location: bool,
     /// System camera capture (`NativeCamera.ets`).
     pub(crate) camera: bool,
+    /// Photo library access (`NativePhotos.ets`).
+    pub(crate) photos: bool,
     /// System notifications (`NativeNotifications.ets`).
     pub(crate) notifications: bool,
     /// Photo/file pickers and file open/save dialogs (`NativePicker.ets`).
@@ -191,6 +193,7 @@ impl HostFeatures {
             speech: true,
             location: true,
             camera: true,
+            photos: true,
             notifications: true,
             picker: true,
             share: true,
@@ -209,6 +212,7 @@ impl HostFeatures {
             speech: false,
             location: false,
             camera: false,
+            photos: false,
             notifications: false,
             picker: false,
             share: false,
@@ -713,6 +717,12 @@ impl Plan {
         if imported_has(uses, "nsh-extra", |n| n == "Camera") {
             host.camera = true;
         }
+        if uses.imports.contains_key("nsh/photos")
+            || imported_has(uses, "nsh", |n| n == "Photos")
+            || imported_has(uses, "nsh-extra", |n| n == "Photos")
+        {
+            host.photos = true;
+        }
         if uses.imports.contains_key("nsh/share")
             || imported_has(uses, "nsh", |n| n == "Share")
             || imported_has(uses, "nsh-extra", |n| n == "Share")
@@ -921,7 +931,7 @@ impl Plan {
         }
         if self.full_backend {
             let mut host = HostFeatures::all();
-            // `speech`, `location`, `camera`, and `share` require explicit `nsh-extra` Cargo
+            // `speech`, `location`, `camera`, `photos`, and `share` require explicit `nsh-extra` Cargo
             // features or external providers, so even full-backend builds omit their
             // HMS providers and permission wrappers unless configured.
             host.speech = crate_meta.speech_enabled
@@ -934,6 +944,7 @@ impl Plan {
                 || providers.all.is_some()
                 || keep.iter().any(|f| f == "share");
             host.camera = crate_meta.camera_enabled || keep.iter().any(|f| f == "camera");
+            host.photos = crate_meta.photos_enabled || keep.iter().any(|f| f == "photos");
             if declared.declared {
                 apply_declared_ceilings(&mut host, declared, false);
             }
@@ -949,6 +960,9 @@ impl Plan {
         }
         if crate_meta.camera_enabled {
             self.host.camera = true;
+        }
+        if crate_meta.photos_enabled {
+            self.host.photos = true;
         }
         if crate_meta.share_enabled || providers.share.is_some() || providers.all.is_some() {
             self.host.share = true;
@@ -1058,6 +1072,7 @@ fn apply_declared_ceilings(
     }
     if !declared.picker {
         host.picker = false;
+        host.photos = false;
     }
     if !declared.share {
         host.share = false;
@@ -1144,6 +1159,9 @@ fn apply_direct_keep_features(
             }
             "camera" => {
                 host.camera = true;
+            }
+            "photos" => {
+                host.photos = true;
             }
             "share" => {
                 host.share = true;
@@ -1892,5 +1910,73 @@ mod tests {
             true,
         );
         assert!(dev_plan.host.camera);
+    }
+
+    #[test]
+    fn photos_host_feature_follows_nsh_extra_and_respects_picker_capability_ceiling() {
+        let mut plan = analyze_code(
+            r#"import { element, mount } from "nsh:rt"; mount(() => element("view"));"#,
+        );
+        assert!(!plan.host.photos);
+
+        let mut photos_meta = ModuleMeta::default();
+        photos_meta.photos_enabled = true;
+        let unrestricted = DeclaredCapabilities::unrestricted();
+        plan.resolve_host_features(
+            &unrestricted,
+            &photos_meta,
+            &PlatformProviders::default(),
+            &[],
+            false,
+        );
+        assert!(plan.host.photos);
+
+        // When capabilities are explicitly declared without `"picker": true`,
+        // `photos` is pruned because `nsh-extra/photos` is guarded by `"picker"`.
+        let denied_picker = DeclaredCapabilities::from_json(&serde_json::json!({
+            "capabilities": { "notifications": true }
+        }));
+        plan.resolve_host_features(
+            &denied_picker,
+            &photos_meta,
+            &PlatformProviders::default(),
+            &[],
+            false,
+        );
+        assert!(!plan.host.photos);
+
+        // With `"picker": true`, `photos` stays enabled even on full-backend builds.
+        let allowed_picker = DeclaredCapabilities::from_json(&serde_json::json!({
+            "capabilities": { "picker": true }
+        }));
+        let mut full = Plan::full();
+        full.resolve_host_features(
+            &allowed_picker,
+            &photos_meta,
+            &PlatformProviders::default(),
+            &[],
+            false,
+        );
+        assert!(full.host.photos);
+
+        let mut full_without_photos = Plan::full();
+        full_without_photos.resolve_host_features(
+            &allowed_picker,
+            &ModuleMeta::default(),
+            &PlatformProviders::default(),
+            &[],
+            false,
+        );
+        assert!(!full_without_photos.host.photos);
+
+        let mut full_denied = Plan::full();
+        full_denied.resolve_host_features(
+            &denied_picker,
+            &photos_meta,
+            &PlatformProviders::default(),
+            &[],
+            false,
+        );
+        assert!(!full_denied.host.photos);
     }
 }

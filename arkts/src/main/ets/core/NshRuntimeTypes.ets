@@ -263,6 +263,37 @@ export interface CameraReply {
   error?: string;
 }
 
+export interface PhotosAccessReply {
+  granted: boolean;
+  asked: boolean;
+  observing?: boolean;
+}
+
+export interface PhotosAssetItem {
+  id: string;
+  width: number;
+  height: number;
+  orientation: number;
+}
+
+export interface PhotosRecentReply {
+  assets?: PhotosAssetItem[];
+  errorCode?: number;
+  errorKind?: string;
+  errorMessage?: string;
+}
+
+export interface PhotosReadReply {
+  bytes?: Uint8Array;
+  fd?: number;
+  name?: string;
+  width?: number;
+  height?: number;
+  errorCode?: number;
+  errorKind?: string;
+  errorMessage?: string;
+}
+
 export interface PickedDescriptor {
   fd: number;
   name: string;
@@ -407,6 +438,28 @@ export interface CameraDriver {
     reply: (event: CameraReply) => void,
   ): Promise<void>;
   cancel(key: number): void;
+  close(): void;
+}
+
+export interface PhotosDriver {
+  isAvailable(): boolean;
+  hasAsked(): boolean;
+  observe(): boolean;
+  syncPermissionState(): void;
+  cancel(requestId: number): void;
+  requestAccess(reply: (result: PhotosAccessReply) => void): Promise<void>;
+  recent(
+    requestId: number,
+    limit: number,
+    reply: (result: PhotosRecentReply) => void,
+  ): Promise<void>;
+  thumbnail(
+    requestId: number,
+    id: string,
+    maxDimension: number,
+    reply: (result: PhotosReadReply) => void,
+  ): Promise<void>;
+  load(requestId: number, id: string, reply: (result: PhotosReadReply) => void): Promise<void>;
   close(): void;
 }
 

@@ -835,6 +835,7 @@ fn build_permissions_and_strings(
             }
         }
     }
+    crate::module_meta::apply_read_imagevideo_defaults(&mut permissions);
     for (declared, name, default_reason) in [
         (
             web_microphone,
@@ -2813,6 +2814,7 @@ fn write_arkts_package(
             "src/main/ets/features/NativeSpeech.ets" => !host.speech,
             "src/main/ets/features/NativeLocation.ets" => !host.location,
             "src/main/ets/features/NativeCamera.ets" => !host.camera,
+            "src/main/ets/features/NativePhotos.ets" => !host.photos,
             "src/main/ets/features/NativeNotifications.ets" => !host.notifications,
             "src/main/ets/features/NativePicker.ets" => !host.picker,
             "src/main/ets/features/NativeShare.ets" => !host.share,
@@ -3026,6 +3028,9 @@ fn render_nsh_features(host: HostFeatures) -> String {
             "} from \"../features/NativeCamera\";\n",
         ));
     }
+    if host.photos {
+        imports.push_str("import { NativePhotos } from \"../features/NativePhotos\";\n");
+    }
     if host.tray {
         imports.push_str("import { NativeTray } from \"../features/NativeTray\";\n");
     }
@@ -3045,6 +3050,7 @@ fn render_nsh_features(host: HostFeatures) -> String {
         "  LocationDriver,\n",
         "  NativeTrayHost,\n",
         "  NotificationsDriver,\n",
+        "  PhotosDriver,\n",
         "  PickerDriver,\n",
         "  ShareDriver,\n",
         "  SpeechDriver,\n",
@@ -3177,6 +3183,27 @@ fn render_nsh_features(host: HostFeatures) -> String {
             "}\n\n",
             "export function isCameraPickerAvailable(): boolean {\n",
             "  return false;\n",
+            "}\n\n",
+        ));
+    }
+    if host.photos {
+        body.push_str(concat!(
+            "export function createPhotos(\n",
+            "  context: common.UIAbilityContext,\n",
+            "  onChange: () => void,\n",
+            "  onStateSync: (asked?: boolean, observing?: boolean) => void,\n",
+            "): PhotosDriver | undefined {\n",
+            "  return new NativePhotos(context, onChange, onStateSync);\n",
+            "}\n\n",
+        ));
+    } else {
+        body.push_str(concat!(
+            "export function createPhotos(\n",
+            "  _context: common.UIAbilityContext,\n",
+            "  _onChange: () => void,\n",
+            "  _onStateSync: (asked?: boolean, observing?: boolean) => void,\n",
+            "): PhotosDriver | undefined {\n",
+            "  return undefined;\n",
             "}\n\n",
         ));
     }
@@ -5540,6 +5567,7 @@ mod tests {
         assert!(!nsh_ets.join("features/NativeSpeech.ets").exists());
         assert!(!nsh_ets.join("features/NativeLocation.ets").exists());
         assert!(!nsh_ets.join("features/NativeCamera.ets").exists());
+        assert!(!nsh_ets.join("features/NativePhotos.ets").exists());
         assert!(!nsh_ets.join("features/NativeNotifications.ets").exists());
         assert!(!nsh_ets.join("features/NativePicker.ets").exists());
         assert!(!nsh_ets.join("features/NativeShare.ets").exists());
@@ -5593,11 +5621,14 @@ mod tests {
             "ohos.permission.LOCATION",
             "SystemCapability.Location.Location.Core",
             "@ohos.geoLocationManager",
+            "ohos.permission.READ_IMAGEVIDEO",
             "@ohos.multimedia.audio",
             "@ohos.multimedia.cameraPicker",
             "SystemCapability.Multimedia.Camera.Core",
             "@ohos.notificationManager",
             "@kit.MediaLibraryKit",
+            "photoAccessHelper",
+            "NativePhotos",
             "DocumentViewPicker",
             "@hms.",
             "initDefaultPlatformProviders",
@@ -6679,6 +6710,138 @@ mod tests {
                 }),
             )
             .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emits_native_photos_only_when_enabled_and_keeps_acl_permission_opt_in() {
+        let dir = std::env::temp_dir().join(format!("nsh-hm-photos-ets-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let app_dir = dir.join("app");
+        let build = dir.join("build");
+        let out = dir.join("out");
+        let library = dir.join("libnsh_platform_harmonyos.so");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&build).unwrap();
+        fs::write(&library, b"so").unwrap();
+
+        let config = AppConfig::from_json(
+            &app_dir,
+            &json!({ "name": "Gallery", "id": "com.example.gallery" }),
+        )
+        .unwrap();
+        write(
+            &out,
+            &config,
+            &Contents {
+                arch: Arch::Arm64,
+                library: &library,
+                build: &build,
+                release: true,
+                runtime_os: RuntimeOs::OpenHarmony,
+                min_api: ApiLevel::Api20,
+                compile_api: MIN_API,
+                host_features: HostFeatures {
+                    photos: true,
+                    ..HostFeatures::none()
+                },
+            },
+        )
+        .unwrap();
+
+        let nsh_ets = join_all(&out, ["nsh", "src", "main", "ets"]);
+        let photos_src = fs::read_to_string(nsh_ets.join("features/NativePhotos.ets")).unwrap();
+        assert!(photos_src.contains("@kit.MediaLibraryKit"));
+        assert!(!photos_src.contains("@hms."));
+        let features_src = fs::read_to_string(nsh_ets.join("core/NshFeatures.ets")).unwrap();
+        assert!(features_src.contains("new NativePhotos(context, onChange, onStateSync)"));
+
+        // Without explicit `harmonyos.permissions`, module.json5 does NOT declare READ_IMAGEVIDEO.
+        let module_json: Value = json5::from_str(
+            &fs::read_to_string(join_all(&out, ["entry", "src", "main", "module.json5"])).unwrap(),
+        )
+        .unwrap();
+        let perms = module_json["module"]["requestPermissions"]
+            .as_array()
+            .unwrap();
+        assert!(
+            !perms
+                .iter()
+                .any(|p| p["name"] == "ohos.permission.READ_IMAGEVIDEO"),
+            "{perms:?}"
+        );
+
+        // With bare `"ohos.permission.READ_IMAGEVIDEO"` declared in nsh.json, module.json5
+        // fills mandatory HarmonyOS `user_grant` `reason` and `usedScene` defaults so hvigor
+        // PreBuild succeeds without 00303218 Configuration Error.
+        let opt_in = AppConfig::from_json(
+            &app_dir,
+            &json!({
+                "name": "Gallery",
+                "id": "com.example.gallery",
+                "harmonyos": {
+                    "permissions": ["ohos.permission.READ_IMAGEVIDEO"]
+                }
+            }),
+        )
+        .unwrap();
+        write(
+            &out,
+            &opt_in,
+            &Contents {
+                arch: Arch::Arm64,
+                library: &library,
+                build: &build,
+                release: true,
+                runtime_os: RuntimeOs::HarmonyOs,
+                min_api: ApiLevel::Api20,
+                compile_api: MIN_API,
+                host_features: HostFeatures {
+                    photos: true,
+                    ..HostFeatures::none()
+                },
+            },
+        )
+        .unwrap();
+        let opt_in_module: Value = json5::from_str(
+            &fs::read_to_string(join_all(&out, ["entry", "src", "main", "module.json5"])).unwrap(),
+        )
+        .unwrap();
+        let read_perm = opt_in_module["module"]["requestPermissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "ohos.permission.READ_IMAGEVIDEO")
+            .unwrap();
+        assert_eq!(read_perm["reason"], "$string:nsh_perm_read_imagevideo");
+        assert_eq!(
+            read_perm["usedScene"],
+            json!({ "abilities": ["EntryAbility"], "when": "inuse" })
+        );
+        let strings_json: Value = serde_json::from_str(
+            &fs::read_to_string(join_all(
+                &out,
+                [
+                    "entry",
+                    "src",
+                    "main",
+                    "resources",
+                    "base",
+                    "element",
+                    "string.json",
+                ],
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            strings_json["string"].as_array().unwrap().iter().any(|s| {
+                s["name"] == "nsh_perm_read_imagevideo"
+                    && s["value"] == "Allow access to your recent photos."
+            }),
+            "{strings_json}"
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -153,6 +153,10 @@ mod location;
 #[allow(dead_code)]
 mod camera;
 
+#[path = "../../src/services/photos/core.rs"]
+#[allow(dead_code)]
+mod photos;
+
 mod services {
     pub(crate) use super::desktop;
 }
@@ -3077,6 +3081,647 @@ const { isCameraPickerAvailable, NativeCamera } = factory(
   events.length = 0;
   await driver.takePhoto(20, '/cache/nsh-camera/capture-20.jpg', () => false, (ev) => events.push(ev));
   assert.deepEqual(events, []);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#,
+        );
+    }
+
+    #[test]
+    fn native_photos_arkts_contracts() {
+        run_node_script(
+            "NativePhotos.ets contract test",
+            r#"
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const { stripTypeScriptTypes } = require('node:module');
+
+const src = fs.readFileSync('arkts/src/main/ets/features/NativePhotos.ets', 'utf8');
+assert.equal(src.includes('@hms.'), false, 'NativePhotos.ets must not import @hms.*');
+assert.equal(src.includes('fs.openSync('), false, 'NativePhotos.ets must use async fs.open');
+
+const hostSrc = fs.readFileSync('arkts/src/main/ets/core/NshHost.ets', 'utf8');
+assert.ok(hostSrc.includes('command.kind === "photos-cancel"'), 'NshHost must dispatch photos-cancel');
+assert.ok(hostSrc.includes('this.photos?.syncPermissionState()'), 'NshHost must sync photo permission on active');
+assert.ok(hostSrc.includes('nshPhotosSyncState'), 'NshHost must wire nshPhotosSyncState');
+assert.ok(hostSrc.includes('NSH photos thumbnail delivery:'), 'NshHost must have fallback delivery error handling for thumbnail');
+assert.ok(hostSrc.includes('NSH photos load delivery:'), 'NshHost must have fallback delivery error handling for load');
+assert.ok(hostSrc.includes('NSH photos recent delivery:'), 'NshHost must have fallback delivery error handling for recent');
+assert.ok(hostSrc.includes('NSH photos access delivery:'), 'NshHost must have fallback delivery error handling for access');
+
+const body = src
+  .replace(/^import[\s\S]*?from\s+["'][^"']+["'];\s*$/gm, '')
+  .replace(/export class NativePhotos\b/, 'class NativePhotos');
+const stripped = stripTypeScriptTypes(body) + '\nreturn { NativePhotos };';
+const loadModule = new Function(
+  'abilityAccessCtrl',
+  'bundleManager',
+  'dataSharePredicates',
+  'preferences',
+  'fs',
+  'image',
+  'photoAccessHelper',
+  'canIUse',
+  stripped,
+);
+
+(async () => {
+  let hasSysCap = true;
+  let declaredPerms = ['ohos.permission.READ_IMAGEVIDEO'];
+  const prefStore = new Map();
+  let prefFlushes = 0;
+  let requestPermCalls = 0;
+  let nextAuthResults = [0];
+  let pendingPermResolver = null;
+  let selfPermStatus = 1; // NOT_DETERMINED
+  let selfPermThrows = false;
+  let registerShouldThrow = false;
+  let registerCalls = [];
+  let unregisterCalls = [];
+  let permChangeListeners = [];
+  let permOffCalls = 0;
+  let helperReleases = 0;
+  let openFds = new Set();
+  let nextFd = 50;
+  let pendingOpenHook = null;
+  let lastFetchOptions = null;
+  let fetchResultsQueue = [];
+  let closedFetchResults = 0;
+
+  const photoAccessHelper = {
+    PhotoType: { IMAGE: 1, VIDEO: 2 },
+    PhotoKeys: {
+      URI: 'uri',
+      PHOTO_TYPE: 'media_type',
+      DISPLAY_NAME: 'display_name',
+      DATE_ADDED: 'date_added',
+      WIDTH: 'width',
+      HEIGHT: 'height',
+      ORIENTATION: 'orientation',
+    },
+    DefaultChangeUri: { DEFAULT_PHOTO_URI: 'file://media/Photo' },
+    getPhotoAccessHelper: () => ({
+      async getAssets(options) {
+        lastFetchOptions = options;
+        const next = fetchResultsQueue.shift();
+        if (typeof next === 'function') {
+          return await next(options);
+        }
+        if (next instanceof Error || (next && typeof next.code === 'number')) {
+          throw next;
+        }
+        return next;
+      },
+      registerChange(uri, forChildUris, cb) {
+        if (registerShouldThrow) {
+          throw { code: 14000011, message: 'service busy' };
+        }
+        registerCalls.push({ uri, forChildUris, cb });
+      },
+      unRegisterChange(uri, cb) {
+        unregisterCalls.push({ uri, cb });
+      },
+      async release() {
+        helperReleases += 1;
+      },
+    }),
+  };
+
+  class DataSharePredicates {
+    constructor() {
+      this.ops = [];
+    }
+    equalTo(field, value) {
+      this.ops.push(['equalTo', field, value]);
+      return this;
+    }
+    orderByDesc(field) {
+      this.ops.push(['orderByDesc', field]);
+      return this;
+    }
+    limit(total, offset) {
+      this.ops.push(['limit', total, offset]);
+      return this;
+    }
+  }
+
+  let packerCreations = 0;
+  let packerReleases = 0;
+  let packPayload = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]).buffer;
+  const image = {
+    createImagePacker: () => {
+      packerCreations += 1;
+      return {
+        async packToData(_pm, opts) {
+          assert.equal(opts.format, 'image/jpeg');
+          assert.equal(opts.quality, 90);
+          return packPayload;
+        },
+        async release() {
+          packerReleases += 1;
+        },
+      };
+    },
+  };
+
+  const mockFs = {
+    OpenMode: { READ_ONLY: 0 },
+    openSync() {
+      throw new Error('openSync must not be called');
+    },
+    async open(uri, mode) {
+      assert.equal(mode, 0);
+      if (pendingOpenHook) {
+        const hook = pendingOpenHook;
+        pendingOpenHook = null;
+        await hook();
+      }
+      const fd = nextFd++;
+      openFds.add(fd);
+      return { fd, uri };
+    },
+    async close(file) {
+      const fd = typeof file === 'number' ? file : file.fd;
+      assert.ok(openFds.has(fd), `double close of fd ${fd}`);
+      openFds.delete(fd);
+    },
+    closeSync(file) {
+      const fd = typeof file === 'number' ? file : file.fd;
+      assert.ok(openFds.has(fd), `double closeSync of fd ${fd}`);
+      openFds.delete(fd);
+    },
+  };
+
+  const bundleManager = {
+    BundleFlag: { GET_BUNDLE_INFO_WITH_REQUESTED_PERMISSION: 0x10 },
+    getBundleInfoForSelfSync(flags) {
+      assert.equal(flags, 0x10);
+      return {
+        reqPermissionDetails: declaredPerms.map((name) => ({ name })),
+      };
+    },
+  };
+
+  const preferences = {
+    getPreferencesSync(_ctx, opts) {
+      assert.equal(opts.name, 'nsh-photos');
+      return {
+        getSync(key, def) {
+          return prefStore.has(key) ? prefStore.get(key) : def;
+        },
+        putSync(key, value) {
+          prefStore.set(key, value);
+        },
+        async flush() {
+          prefFlushes += 1;
+        },
+      };
+    },
+  };
+
+  const abilityAccessCtrl = {
+    PermissionStatus: {
+      DENIED: -1,
+      GRANTED: 0,
+      NOT_DETERMINED: 1,
+      INVALID: 2,
+      RESTRICTED: 3,
+    },
+    PermissionStateChangeType: {
+      PERMISSION_REVOKED_OPER: 0,
+      PERMISSION_GRANTED_OPER: 1,
+    },
+    createAtManager: () => ({
+      getSelfPermissionStatus(perm) {
+        assert.equal(perm, 'ohos.permission.READ_IMAGEVIDEO');
+        if (selfPermThrows) {
+          throw { code: 12100007, message: 'service error' };
+        }
+        return selfPermStatus;
+      },
+      on(type, list, cb) {
+        assert.equal(type, 'selfPermissionStateChange');
+        assert.deepEqual(list, ['ohos.permission.READ_IMAGEVIDEO']);
+        permChangeListeners.push(cb);
+      },
+      off(type, list, cb) {
+        assert.equal(type, 'selfPermissionStateChange');
+        assert.deepEqual(list, ['ohos.permission.READ_IMAGEVIDEO']);
+        permOffCalls += 1;
+        permChangeListeners = permChangeListeners.filter((item) => item !== cb);
+      },
+      async requestPermissionsFromUser(_ctx, list) {
+        assert.deepEqual(list, ['ohos.permission.READ_IMAGEVIDEO']);
+        requestPermCalls += 1;
+        if (pendingPermResolver) {
+          return await new Promise((resolve) => {
+            const hook = pendingPermResolver;
+            pendingPermResolver = null;
+            hook(resolve);
+          });
+        }
+        return { authResults: nextAuthResults };
+      },
+    }),
+  };
+
+  const { NativePhotos } = loadModule(
+    abilityAccessCtrl,
+    bundleManager,
+    { DataSharePredicates },
+    preferences,
+    mockFs,
+    image,
+    photoAccessHelper,
+    (cap) => cap === 'SystemCapability.FileManagement.PhotoAccessHelper.Core' && hasSysCap,
+  );
+
+  // 1. Availability checks SysCap, READ_IMAGEVIDEO declaration, and PermissionStatus.INVALID.
+  declaredPerms = ['ohos.permission.INTERNET'];
+  const unavailable = new NativePhotos({}, () => {}, () => {});
+  assert.equal(unavailable.isAvailable(), false);
+  assert.equal(unavailable.hasAsked(), false);
+
+  declaredPerms = ['ohos.permission.READ_IMAGEVIDEO'];
+  hasSysCap = false;
+  assert.equal(new NativePhotos({}, () => {}, () => {}).isAvailable(), false);
+
+  hasSysCap = true;
+  selfPermStatus = 2; // INVALID
+  assert.equal(new NativePhotos({}, () => {}, () => {}).isAvailable(), false);
+
+  // Authoritative getSelfPermissionStatus overrides stale preferences.
+  prefStore.set('asked', true);
+  selfPermStatus = 1; // NOT_DETERMINED
+  const resetSession = new NativePhotos({}, () => {}, () => {});
+  assert.equal(resetSession.isAvailable(), true);
+  assert.equal(resetSession.hasAsked(), false);
+  resetSession.close();
+  prefStore.clear();
+
+  selfPermStatus = -1; // DENIED
+  const deniedSession = new NativePhotos({}, () => {}, () => {});
+  assert.equal(deniedSession.hasAsked(), true);
+  deniedSession.close();
+
+  selfPermStatus = 3; // RESTRICTED
+  const restrictedSession = new NativePhotos({}, () => {}, () => {});
+  assert.equal(restrictedSession.hasAsked(), true);
+  restrictedSession.close();
+
+  // Preferences fallback when getSelfPermissionStatus throws.
+  prefStore.set('asked', true);
+  selfPermThrows = true;
+  const fallbackAsked = new NativePhotos({}, () => {}, () => {});
+  assert.equal(fallbackAsked.hasAsked(), true);
+  fallbackAsked.close();
+  selfPermThrows = false;
+  prefStore.clear();
+  selfPermStatus = 1; // NOT_DETERMINED
+
+  // 2. authResults=[2] (INVALID) and mid-dialog close must NOT persist asked=true.
+  const invalidPrompt = new NativePhotos({}, () => {}, () => {});
+  nextAuthResults = [2];
+  let invalidPromptReply = null;
+  await invalidPrompt.requestAccess((r) => { invalidPromptReply = r; });
+  assert.equal(invalidPrompt.hasAsked(), false);
+  assert.equal(prefStore.has('asked'), false);
+  assert.deepEqual(invalidPromptReply, { granted: false, asked: false, observing: undefined });
+  invalidPrompt.close();
+
+  const closingPrompt = new NativePhotos({}, () => {}, () => {});
+  let resolveClosedDialog = null;
+  pendingPermResolver = (resolve) => { resolveClosedDialog = resolve; };
+  let closedPromptReplied = false;
+  const closedPromptTask = closingPrompt.requestAccess(() => { closedPromptReplied = true; });
+  closingPrompt.close();
+  resolveClosedDialog({ authResults: [-1] });
+  await closedPromptTask;
+  assert.equal(closedPromptReplied, false);
+  assert.equal(prefStore.has('asked'), false, 'closed window must not persist asked=true');
+
+  // 3. registerChange failure returns false so retry works; concurrent requestAccess coalesces.
+  let changeEvents = 0;
+  const syncEvents = [];
+  const photos = new NativePhotos(
+    {},
+    () => { changeEvents += 1; },
+    (asked, observing) => { syncEvents.push({ asked, observing }); },
+  );
+  assert.equal(photos.isAvailable(), true);
+  assert.equal(photos.hasAsked(), false);
+
+  registerShouldThrow = true;
+  assert.equal(photos.observe(), false);
+  assert.equal(registerCalls.length, 0);
+  registerShouldThrow = false;
+
+  nextAuthResults = [0];
+  requestPermCalls = 0;
+  prefFlushes = 0;
+  const accessReplies = [];
+  await Promise.all([
+    photos.requestAccess((r) => accessReplies.push(r)),
+    photos.requestAccess((r) => accessReplies.push(r)),
+  ]);
+  assert.equal(requestPermCalls, 1);
+  assert.equal(prefStore.get('asked'), true);
+  assert.equal(prefFlushes, 1);
+  assert.equal(photos.hasAsked(), true);
+  assert.deepEqual(accessReplies, [
+    { granted: true, asked: true, observing: true },
+    { granted: true, asked: true, observing: true },
+  ]);
+  assert.equal(registerCalls.length, 1);
+  assert.equal(registerCalls[0].uri, 'file://media/Photo');
+  assert.equal(registerCalls[0].forChildUris, true);
+  // Idempotent observe does not double-register.
+  assert.equal(photos.observe(), true);
+  assert.equal(registerCalls.length, 1);
+  registerCalls[0].cb({ type: 0, uris: [], extraUris: [] });
+  assert.equal(changeEvents, 1);
+
+  // 4. Process-wide singleton observer & shared selfPermissionStateChange listener across two windows (2in1).
+  selfPermStatus = 0; // GRANTED
+  const permOnBeforeWin2 = permChangeListeners.size;
+  const syncEvents2 = [];
+  const secondSession = new NativePhotos(
+    {},
+    () => {},
+    (asked, observing) => { syncEvents2.push({ asked, observing }); },
+  );
+  assert.equal(permChangeListeners.size, permOnBeforeWin2, 'second window must not register duplicate selfPermissionStateChange');
+  assert.equal(secondSession.observe(), true);
+  assert.equal(registerCalls.length, 1, 'second window must not register duplicate DEFAULT_PHOTO_URI');
+  assert.deepEqual(syncEvents.at(-1), { asked: undefined, observing: true });
+  secondSession.close();
+  assert.equal(permChangeListeners.size, permOnBeforeWin2, 'closing second window must keep shared listener alive for first window');
+
+  // 5. External revocation + foreground grant reconciliation via selfPermissionStateChange & syncPermissionState.
+  selfPermStatus = 1; // NOT_DETERMINED
+  for (const listener of [...permChangeListeners]) {
+    listener({
+      change: abilityAccessCtrl.PermissionStateChangeType.PERMISSION_REVOKED_OPER,
+      tokenID: 1,
+      permissionName: 'ohos.permission.READ_IMAGEVIDEO',
+    });
+  }
+  assert.equal(unregisterCalls.length, 1);
+  assert.equal(photos.hasAsked(), false);
+  assert.deepEqual(syncEvents.at(-1), { asked: false, observing: false });
+
+  // External grant in Settings fires selfPermissionStateChange and restarts observation.
+  selfPermStatus = 0; // GRANTED
+  for (const listener of [...permChangeListeners]) {
+    listener({
+      change: abilityAccessCtrl.PermissionStateChangeType.PERMISSION_GRANTED_OPER,
+      tokenID: 1,
+      permissionName: 'ohos.permission.READ_IMAGEVIDEO',
+    });
+  }
+  assert.equal(registerCalls.length, 2);
+  assert.deepEqual(syncEvents.at(-1), { asked: undefined, observing: true });
+
+  // Foreground syncPermissionState reconciles external revocation -> stopped observer + asked=true.
+  selfPermStatus = -1; // DENIED
+  photos.syncPermissionState();
+  assert.equal(unregisterCalls.length, 2);
+  assert.equal(photos.hasAsked(), true);
+  assert.deepEqual(syncEvents.at(-1), { asked: true, observing: false });
+
+  // Foreground syncPermissionState reconciles external grant -> restarts observer.
+  selfPermStatus = 0; // GRANTED
+  photos.syncPermissionState();
+  assert.equal(registerCalls.length, 3);
+  assert.deepEqual(syncEvents.at(-1), { asked: undefined, observing: true });
+
+  // 6. recent() uses expected predicates/columns and always closes fetchResult.
+  const makeFetchResult = (items) => ({
+    getCount: () => items.length,
+    getAllObjects: async () => items,
+    getFirstObject: async () => items[0],
+    close: () => { closedFetchResults += 1; },
+  });
+  fetchResultsQueue.push(
+    makeFetchResult([
+      {
+        uri: 'file://media/Photo/1/IMG_001.jpg',
+        photoType: 1,
+        displayName: 'IMG_001.jpg',
+        get: (k) => ({ width: 4032, height: 3024, orientation: 90 }[k]),
+      },
+    ]),
+  );
+  let recentReply = null;
+  await photos.recent(10, 25, (r) => { recentReply = r; });
+  assert.deepEqual(lastFetchOptions.fetchColumns, ['width', 'height', 'orientation']);
+  assert.deepEqual(lastFetchOptions.predicates.ops, [
+    ['equalTo', 'media_type', 1],
+    ['orderByDesc', 'date_added'],
+    ['limit', 25, 0],
+  ]);
+  assert.deepEqual(recentReply, {
+    assets: [{ id: 'file://media/Photo/1/IMG_001.jpg', width: 4032, height: 3024, orientation: 90 }],
+  });
+  assert.equal(closedFetchResults, 1);
+
+  // 7. thumbnail() primary path releases both pixelMap and packer in finally.
+  let pixelMapReleases = 0;
+  fetchResultsQueue.push(
+    makeFetchResult([
+      {
+        uri: 'file://media/Photo/1/IMG_001.jpg',
+        photoType: 1,
+        displayName: 'IMG_001.jpg',
+        async getThumbnail(size) {
+          assert.deepEqual(size, { width: 256, height: 256 });
+          return {
+            async getImageInfo() { return { size: { width: 256, height: 192 } }; },
+            async release() { pixelMapReleases += 1; },
+          };
+        },
+      },
+    ]),
+  );
+  let thumbReply = null;
+  await photos.thumbnail(11, 'file://media/Photo/1/IMG_001.jpg', 256, (r) => { thumbReply = r; });
+  assert.equal(thumbReply.name, 'IMG_001.jpg');
+  assert.equal(thumbReply.width, 256);
+  assert.equal(thumbReply.height, 192);
+  assert.equal(thumbReply.bytes.length, 6);
+  assert.equal(pixelMapReleases, 1);
+  assert.equal(packerReleases, 1);
+  assert.equal(closedFetchResults, 2);
+
+  // 8. cancel(requestId) aborts in-flight thumbnail before packing/opening and still releases pixelMap.
+  let resolveCancelledThumb = null;
+  fetchResultsQueue.push(
+    makeFetchResult([
+      {
+        uri: 'file://media/Photo/1/IMG_001.jpg',
+        photoType: 1,
+        displayName: 'IMG_001.jpg',
+        async getThumbnail() {
+          return await new Promise((resolve) => { resolveCancelledThumb = resolve; });
+        },
+      },
+    ]),
+  );
+  const packerBeforeCancel = packerCreations;
+  let cancelledThumbReplied = false;
+  const cancelledThumbTask = photos.thumbnail(
+    12,
+    'file://media/Photo/1/IMG_001.jpg',
+    256,
+    () => { cancelledThumbReplied = true; },
+  );
+  while (resolveCancelledThumb === null) {
+    await new Promise((r) => setTimeout(r, 0));
+  }
+  photos.cancel(12);
+  resolveCancelledThumb({
+    async getImageInfo() { throw new Error('getImageInfo must not run after cancel'); },
+    async release() { pixelMapReleases += 1; },
+  });
+  await cancelledThumbTask;
+  assert.equal(cancelledThumbReplied, false);
+  assert.equal(packerCreations, packerBeforeCancel, 'packer must not be created for cancelled thumbnail');
+  assert.equal(pixelMapReleases, 2, 'pixelMap must still be released on cancel');
+
+  // 9. thumbnail() falls back to async fs.open/close fd when getThumbnail fails with non-permission error.
+  fetchResultsQueue.push(
+    makeFetchResult([
+      {
+        uri: 'file://media/Photo/2/IMG_002.heic',
+        photoType: 1,
+        displayName: 'IMG_002.heic',
+        async getThumbnail() {
+          throw { code: 14000011, message: 'thumbnail missing' };
+        },
+      },
+    ]),
+  );
+  let fallbackFdAliveDuringReply = false;
+  let fallbackReply = null;
+  await photos.thumbnail(13, 'file://media/Photo/2/IMG_002.heic', 200, (r) => {
+    fallbackReply = r;
+    fallbackFdAliveDuringReply = openFds.has(r.fd);
+  });
+  assert.equal(fallbackFdAliveDuringReply, true);
+  assert.equal(fallbackReply.name, 'IMG_002.heic');
+  assert.equal(openFds.size, 0, 'fallback fd must be closed in finally');
+
+  // 10. thumbnail() does NOT fall back on 201/13900012 permission error.
+  fetchResultsQueue.push(
+    makeFetchResult([
+      {
+        uri: 'file://media/Photo/3/IMG_003.jpg',
+        photoType: 1,
+        displayName: 'IMG_003.jpg',
+        async getThumbnail() {
+          throw { code: 13900012, message: 'Permission denied' };
+        },
+      },
+    ]),
+  );
+  let deniedThumbReply = null;
+  await photos.thumbnail(14, 'file://media/Photo/3/IMG_003.jpg', 200, (r) => { deniedThumbReply = r; });
+  assert.equal(deniedThumbReply.errorCode, 13900012);
+  assert.equal(deniedThumbReply.errorKind, 'denied');
+  assert.equal(openFds.size, 0);
+
+  // findImageAsset rejecting with plain BusinessError preserves code (201 -> denied).
+  fetchResultsQueue.push({ code: 201, message: 'Permission denied' });
+  let deniedFindReply = null;
+  await photos.thumbnail(22, 'file://media/Photo/3/IMG_003.jpg', 256, (r) => { deniedFindReply = r; });
+  assert.equal(deniedFindReply.errorCode, 201);
+  assert.equal(deniedFindReply.errorKind, 'denied');
+
+  // 11. load() returns not-found, supports async fs.open/close, and respects cancel() mid-open.
+  fetchResultsQueue.push(makeFetchResult([]));
+  let missingReply = null;
+  await photos.load(15, 'file://media/Photo/999/missing.jpg', (r) => { missingReply = r; });
+  assert.equal(missingReply.errorKind, 'not-found');
+
+  fetchResultsQueue.push({ code: 13900020, message: 'Invalid argument' });
+  let invalidIdReply = null;
+  await photos.load(16, 'gone', (r) => { invalidIdReply = r; });
+  assert.equal(invalidIdReply.errorKind, 'not-found');
+
+  fetchResultsQueue.push(
+    makeFetchResult([
+      {
+        uri: 'file://media/Photo/4/IMG_004.png',
+        photoType: 1,
+        displayName: 'IMG_004.png',
+      },
+    ]),
+  );
+  let loadFdAliveDuringReply = false;
+  let loadReply = null;
+  await photos.load(17, 'file://media/Photo/4/IMG_004.png', (r) => {
+    loadReply = r;
+    loadFdAliveDuringReply = openFds.has(r.fd);
+  });
+  assert.equal(loadFdAliveDuringReply, true);
+  assert.equal(loadReply.name, 'IMG_004.png');
+  assert.equal(openFds.size, 0, 'load fd must be closed in finally');
+
+  // Cancel while fs.open is in flight suppresses reply and closes the opened fd.
+  fetchResultsQueue.push(
+    makeFetchResult([
+      {
+        uri: 'file://media/Photo/5/IMG_005.jpg',
+        photoType: 1,
+        displayName: 'IMG_005.jpg',
+      },
+    ]),
+  );
+  let releaseOpen = null;
+  pendingOpenHook = () => new Promise((resolve) => { releaseOpen = resolve; });
+  let cancelledLoadReplied = false;
+  const cancelledLoadTask = photos.load(
+    18,
+    'file://media/Photo/5/IMG_005.jpg',
+    () => { cancelledLoadReplied = true; },
+  );
+  while (releaseOpen === null) {
+    await new Promise((r) => setTimeout(r, 0));
+  }
+  photos.cancel(18);
+  releaseOpen();
+  await cancelledLoadTask;
+  assert.equal(cancelledLoadReplied, false);
+  assert.equal(openFds.size, 0, 'cancelled load fd must be closed in finally');
+
+  // 12. close() defers helper.release() until in-flight getAssets completes, unregisters observer
+  //     and selfPermissionStateChange, and suppresses late callbacks.
+  let resolveInFlightAssets = null;
+  fetchResultsQueue.push(async () => await new Promise((resolve) => {
+    resolveInFlightAssets = resolve;
+  }));
+  let lateRecentReplied = false;
+  const inFlightRecent = photos.recent(19, 10, () => { lateRecentReplied = true; });
+  while (resolveInFlightAssets === null) {
+    await new Promise((r) => setTimeout(r, 0));
+  }
+  const releasesBeforeClose = helperReleases;
+  const unregBeforeClose = unregisterCalls.length;
+  const permOffBeforeClose = permOffCalls;
+  photos.close();
+  assert.equal(unregisterCalls.length, unregBeforeClose + 1);
+  assert.equal(permOffCalls, permOffBeforeClose + 1);
+  assert.equal(helperReleases, releasesBeforeClose, 'helper.release must wait for in-flight query');
+  const fetchClosedBefore = closedFetchResults;
+  resolveInFlightAssets(makeFetchResult([]));
+  await inFlightRecent;
+  assert.equal(lateRecentReplied, false);
+  assert.equal(closedFetchResults, fetchClosedBefore + 1);
+  assert.equal(helperReleases, releasesBeforeClose + 1, 'helper.release must run once in-flight query settles');
+  registerCalls.at(-1).cb({ type: 0, uris: [], extraUris: [] });
+  assert.equal(changeEvents, 1, 'late change callback after close must be ignored');
 })().catch((err) => {
   console.error(err);
   process.exit(1);

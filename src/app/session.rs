@@ -88,6 +88,8 @@ pub(crate) struct HostInit {
     pub location_asked: Option<bool>,
     pub location_status: Option<String>,
     pub camera_picker_available: Option<bool>,
+    pub photos_available: Option<bool>,
+    pub photos_asked: Option<bool>,
     pub sdk_api_version: i32,
     pub device_type: String,
     pub cache_dir: String,
@@ -269,6 +271,8 @@ pub(crate) struct Services {
     active: AtomicBool,
     #[cfg_attr(not(feature = "location"), allow(dead_code))]
     location_available: bool,
+    #[cfg_attr(not(feature = "photos"), allow(dead_code))]
+    photos_available: bool,
     appearance: std::sync::atomic::AtomicU8,
     orientations: std::sync::atomic::AtomicU8,
     pixel_ratio: AtomicU32,
@@ -342,6 +346,11 @@ impl Services {
     #[cfg_attr(not(feature = "camera"), allow(dead_code))]
     pub(crate) fn is_camera_picker_available(&self) -> bool {
         self.camera_picker_available
+    }
+
+    #[cfg_attr(not(feature = "photos"), allow(dead_code))]
+    pub(crate) fn is_photos_available(&self) -> bool {
+        self.photos_available
     }
 
     pub(crate) fn max_refresh_rate(&self) -> u32 {
@@ -1455,10 +1464,13 @@ impl Services {
         let location_asked = init.location_asked.unwrap_or(false);
         let location_status = init.location_status.clone();
         let camera_picker_available = init.camera_picker_available.unwrap_or(false);
+        let photos_available = init.photos_available.unwrap_or(false);
+        let photos_asked = init.photos_asked.unwrap_or(false);
         let services = Arc::new(Self {
             id,
             active: AtomicBool::new(true),
             location_available,
+            photos_available,
             appearance: std::sync::atomic::AtomicU8::new(0),
             orientations: std::sync::atomic::AtomicU8::new(0),
             pixel_ratio: AtomicU32::new((init.pixel_ratio as f32).to_bits()),
@@ -1599,6 +1611,7 @@ impl Services {
         crate::services::speech::on_session_created(speech_available);
         crate::services::location::on_session_created(location_asked, location_status);
         crate::services::camera::on_session_created();
+        crate::services::photos::on_session_created(&services, photos_available, photos_asked);
         Ok(id)
     }
 
@@ -1696,6 +1709,7 @@ impl Services {
             crate::services::speech::on_session_closed(self.id);
             crate::services::location::on_session_closed(self.id);
             crate::services::camera::on_session_closed(self.id);
+            crate::services::photos::on_session_closed(self.id);
             crate::extensions::on_session_closed(self.id);
             self.broadcast(|| Message::HostClosed);
             let _ = self.queue.try_send(Operation::Stop);

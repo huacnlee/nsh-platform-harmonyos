@@ -146,6 +146,11 @@ impl PickedHandle {
     pub(crate) fn into_file(self) -> std::fs::File {
         std::fs::File::from(self.descriptor)
     }
+
+    #[allow(dead_code)]
+    pub(crate) fn into_parts(self) -> (std::os::fd::OwnedFd, String) {
+        (self.descriptor, self.name)
+    }
 }
 
 #[cfg(unix)]

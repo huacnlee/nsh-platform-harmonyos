@@ -642,6 +642,19 @@ pub(crate) fn decode_target_dimensions(
     }
 }
 
+pub(crate) fn resolve_encoding(
+    request: &PickRequest,
+    source_mime: &str,
+    display_size: Size<DevicePixels>,
+    force_jpeg: bool,
+) -> Encoding {
+    if force_jpeg {
+        Encoding::Jpeg
+    } else {
+        request.needs_encoding(source_mime, display_size)
+    }
+}
+
 pub(crate) fn encode_mime_and_quality(
     encoding: Encoding,
     request: &PickRequest,
@@ -1016,5 +1029,31 @@ mod tests {
         let mut cur = PickRequest::new(false, 1);
         cur.format = PickFormat::Current;
         assert_eq!(cur.needs_encoding("image/heic", s_800x600), Encoding::Keep);
+
+        // `force_jpeg = true` (used for Photos.thumbnail FD fallback) always encodes
+        // PNG / GIF / WebP as JPEG regardless of size, while `force_jpeg = false`
+        // keeps `Photos.load` / `Picker` format preservation intact.
+        let mut thumb_req = PickRequest::new(false, 1);
+        thumb_req.max_dimension = Some(DevicePixels(256));
+        let small = Size::new(DevicePixels(128), DevicePixels(128));
+        let large = Size::new(DevicePixels(1024), DevicePixels(768));
+        for mime in ["image/png", "image/gif", "image/webp"] {
+            assert_eq!(
+                resolve_encoding(&thumb_req, mime, small, false),
+                Encoding::Keep
+            );
+            assert_eq!(
+                resolve_encoding(&thumb_req, mime, small, true),
+                Encoding::Jpeg
+            );
+            assert_eq!(
+                resolve_encoding(&thumb_req, mime, large, true),
+                Encoding::Jpeg
+            );
+        }
+        assert_eq!(
+            resolve_encoding(&thumb_req, "image/png", large, false),
+            Encoding::Png
+        );
     }
 }

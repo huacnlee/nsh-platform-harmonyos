@@ -122,6 +122,8 @@ speech = "@acme/kit#speechProvider"
 
 支持字段：`permissions`（写入 `module.json5` 的 `requestPermissions`，纯文本 `reason` 自动写入 `string.json`）、`querySchemes`、`backgroundModes`（写入 `module.json5` 中 `EntryAbility` 的 `backgroundModes`，如 `["audioPlayback"]`）、`metadata`、`abilities`（支持可选 `srcFile` 自动复制 `.ets` 源码，并自动补齐 HarmonyOS 必填的图标/标签默认字段）、`extensionAbilities`、`dependencies`（写入 `entry/oh-package.json5` 及 `entry/build-profile.json5` 的 `arkOptions.runtimeOnly.packages` 供 N-API 动态加载，本地 `.har`/目录自动复制到项目根目录 `nshm-deps/`，本地目录 HAR 同时注册到根 `build-profile.json5` 的 `modules`）、`provider` / `providers` 与 `strings`。应用 `nsh.json` 中的 `"harmonyos"` 优先级最高，可覆盖 crate 声明并解决多 crate 冲突。
 
+- **系统相册（`nsh-extra` 的 `photos` feature）**：`ohos.permission.READ_IMAGEVIDEO` 在 HarmonyOS NEXT 上属于受限 ACL 权限，未在签名 Profile 中申请白名单会导致 HAP 安装失败，因此平台不会自动添加该权限；未声明时 `Photos.access()` 返回 `"unavailable"`（无需权限的选图请使用 `Picker.pickImages`）。已获 ACL 授权的应用可在 `nsh.json` 的 `"harmonyos.permissions"` 中显式声明 `ohos.permission.READ_IMAGEVIDEO` 及其 `reason`。
+
 ### OpenHarmony 与可插拔平台能力提供者
 
 系统分享（`systemShare`）、移入回收站（`fileManagerService`）、语音识别（`speechRecognizer`）与桌面状态栏托盘（`statusBarManager`）四项能力在鸿蒙上依赖华为专有的 `@hms.*` Kit：

@@ -14,6 +14,7 @@ import {
   NativeCamera,
   isCameraPickerAvailable as isNativeCameraPickerAvailable,
 } from "../features/NativeCamera";
+import { NativePhotos } from "../features/NativePhotos";
 import { NativeTray } from "../features/NativeTray";
 import {
   NativeWebViews,
@@ -26,6 +27,7 @@ import {
   LocationDriver,
   NativeTrayHost,
   NotificationsDriver,
+  PhotosDriver,
   PickerDriver,
   ShareDriver,
   SpeechDriver,
@@ -81,6 +83,14 @@ export function createCamera(context: common.UIAbilityContext): CameraDriver | u
 
 export function isCameraPickerAvailable(): boolean {
   return isNativeCameraPickerAvailable();
+}
+
+export function createPhotos(
+  context: common.UIAbilityContext,
+  onChange: () => void,
+  onStateSync: (asked?: boolean, observing?: boolean) => void,
+): PhotosDriver | undefined {
+  return new NativePhotos(context, onChange, onStateSync);
 }
 
 export function createPicker(): PickerDriver | undefined {

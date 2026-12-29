@@ -40,7 +40,7 @@ mod ohos {
         AbilityError, AbilityResult, AbilityWantEvent, AbilityWantKind, ExifOrientation,
         ExtensionError, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, OnceFuture, OnceSender, PendingTable,
         Want, WantHub, WantObserverGuard, decode_target_dimensions, encode_mime_and_quality,
-        parse_jpeg_exif_orientation,
+        parse_jpeg_exif_orientation, resolve_encoding,
     };
     use crate::app::session::{self, HostCommand};
 
@@ -443,7 +443,7 @@ mod ohos {
         name: &str,
         request: &PickRequest,
     ) -> Option<PickedFile> {
-        prepare_image_cow(std::borrow::Cow::Borrowed(bytes), name, request)
+        prepare_image_cow(std::borrow::Cow::Borrowed(bytes), name, request, false)
     }
 
     /// Owned-buffer counterpart of [`prepare_image_bytes`], avoiding a copy on
@@ -453,13 +453,25 @@ mod ohos {
         name: &str,
         request: &PickRequest,
     ) -> Option<PickedFile> {
-        prepare_image_cow(std::borrow::Cow::Owned(bytes), name, request)
+        prepare_image_cow(std::borrow::Cow::Owned(bytes), name, request, false)
+    }
+
+    /// Owned-buffer image preparation that always encodes the result as JPEG
+    /// (used for `Photos.thumbnail` FD fallbacks on PNG/GIF/WebP assets).
+    #[cfg(feature = "photos")]
+    pub(crate) fn prepare_jpeg_owned(
+        bytes: Vec<u8>,
+        name: &str,
+        request: &PickRequest,
+    ) -> Option<PickedFile> {
+        prepare_image_cow(std::borrow::Cow::Owned(bytes), name, request, true)
     }
 
     fn prepare_image_cow(
         bytes: std::borrow::Cow<'_, [u8]>,
         name: &str,
         request: &PickRequest,
+        force_jpeg: bool,
     ) -> Option<PickedFile> {
         if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
             return None;
@@ -486,7 +498,7 @@ mod ohos {
             .or(info_mime.as_deref())
             .or_else(|| nsh_core::picker::mime_for_name(name))
             .unwrap_or("application/octet-stream");
-        let encoding = request.needs_encoding(source_mime, display_size);
+        let encoding = resolve_encoding(request, source_mime, display_size, force_jpeg);
         let Some((out_mime, quality)) = encode_mime_and_quality(encoding, request) else {
             let mut picked =
                 PickedFile::new(name, source_mime, ImageData::from(bytes.into_owned()));
@@ -662,6 +674,8 @@ mod ohos {
     }
 }
 
+#[cfg(feature = "photos")]
+pub(crate) use ohos::prepare_jpeg_owned;
 pub use ohos::{
     UiThread, ability, cache_dir, files_dir, launch_want, on_ability_want, prepare_image,
     prepare_image_bytes, run_on_ui_thread,

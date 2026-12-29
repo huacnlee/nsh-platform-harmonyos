@@ -397,6 +397,67 @@ pub(crate) fn nsh_camera_event(
 }
 
 #[napi]
+pub(crate) fn nsh_photos_access_result(
+    session_id: u32,
+    request_id: u32,
+    granted: bool,
+    asked: bool,
+    observing: Option<bool>,
+) {
+    if crate::app::session::get(session_id).is_ok() {
+        crate::services::photos::handle_access_result(
+            session_id, request_id, granted, asked, observing,
+        );
+    }
+}
+
+#[napi]
+pub(crate) fn nsh_photos_recent_result(
+    session_id: u32,
+    request_id: u32,
+    assets: Option<Vec<crate::services::photos::PhotosAssetItem>>,
+    error_code: Option<i32>,
+    error_kind: Option<String>,
+    error_message: Option<String>,
+) {
+    if crate::app::session::get(session_id).is_ok() {
+        crate::services::photos::handle_recent_result(
+            session_id,
+            request_id,
+            assets,
+            error_code,
+            error_kind,
+            error_message,
+        );
+    }
+}
+
+#[napi]
+pub(crate) fn nsh_photos_read_result(
+    session_id: u32,
+    request_id: u32,
+    reply: crate::services::photos::PhotosReadReply,
+) {
+    if crate::app::session::get(session_id).is_ok() {
+        crate::services::photos::handle_read_result(session_id, request_id, reply);
+    }
+}
+
+#[napi]
+pub(crate) fn nsh_photos_sync_state(session_id: u32, asked: Option<bool>, observing: Option<bool>) {
+    if crate::app::session::get(session_id).is_ok() {
+        crate::services::photos::handle_sync_state(session_id, asked, observing);
+    }
+}
+
+#[napi]
+pub(crate) fn nsh_photos_change_event(session_id: u32) {
+    if crate::app::session::get(session_id).is_ok() {
+        crate::services::photos::handle_change_event();
+    }
+}
+
+#[napi]
 pub(crate) fn nsh_desktop_event(session_id: u32, kind: String, payload: String) {
     if let Ok(host) = crate::app::session::get(session_id) {
         host.handle_desktop_event(&kind, &payload);

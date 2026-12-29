@@ -163,6 +163,8 @@ export interface HostInit {
   locationAsked?: boolean
   locationStatus?: string
   cameraPickerAvailable?: boolean
+  photosAvailable?: boolean
+  photosAsked?: boolean
   sdkApiVersion: number
   deviceType: string
   cacheDir: string
@@ -367,6 +369,26 @@ export interface NshReservedRegion {
   width: number
   /** Height in surface vp. */
   height: number
+}
+
+/** Wire photo asset returned by `NativePhotos.ets` (`nshPhotosRecentResult`). */
+export interface PhotosAssetItem {
+  id: string
+  width: number
+  height: number
+  orientation: number
+}
+
+/** Wire thumbnail / photo payload returned by `NativePhotos.ets` (`nshPhotosReadResult`). */
+export interface PhotosReadReply {
+  bytes?: Uint8Array
+  fd?: number
+  name?: string
+  width?: number
+  height?: number
+  errorCode?: number
+  errorKind?: string
+  errorMessage?: string
 }
 
 export interface PickedDescriptor {
@@ -574,6 +596,16 @@ export declare function nshLocationStatusEvent(sessionId: number, status?: strin
 export declare function nshMemoryPressure(sessionId: number, level: number): void
 
 export declare function nshOpenUrlResult(sessionId: number, openId: number, opened: boolean): void
+
+export declare function nshPhotosAccessResult(sessionId: number, requestId: number, granted: boolean, asked: boolean, observing?: boolean | undefined | null): void
+
+export declare function nshPhotosChangeEvent(sessionId: number): void
+
+export declare function nshPhotosReadResult(sessionId: number, requestId: number, reply: PhotosReadReply): void
+
+export declare function nshPhotosRecentResult(sessionId: number, requestId: number, assets?: Array<PhotosAssetItem> | undefined | null, errorCode?: number | undefined | null, errorKind?: string | undefined | null, errorMessage?: string | undefined | null): void
+
+export declare function nshPhotosSyncState(sessionId: number, asked?: boolean | undefined | null, observing?: boolean | undefined | null): void
 
 export declare function nshPickImagesResult(sessionId: number, pickId: number, files: Array<PickedDescriptor>): void
 

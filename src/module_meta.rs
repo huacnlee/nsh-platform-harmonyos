@@ -242,6 +242,8 @@ pub(crate) struct ModuleMeta {
     pub(crate) location_enabled: bool,
     /// Whether `nsh-extra` is resolved with its `camera` feature enabled.
     pub(crate) camera_enabled: bool,
+    /// Whether `nsh-extra` is resolved with its `photos` feature enabled.
+    pub(crate) photos_enabled: bool,
     /// Whether `nsh-extra` is resolved with its `share` feature enabled.
     pub(crate) share_enabled: bool,
     /// Local path checkout of `nsh-extra` resolved in Pass 1 metadata (if any),
@@ -431,6 +433,13 @@ impl ModuleMeta {
             }
             if name == "nsh-extra" && enabled.contains(&"camera") {
                 collected.camera_enabled = true;
+            }
+            // Note: do NOT auto-inject `ohos.permission.READ_IMAGEVIDEO` here;
+            // on HarmonyOS NEXT it is a `system_basic` ACL permission that fails
+            // HAP installation (BMS 9568289) for normal apps without explicit ACL
+            // provisioning. Apps must opt in via `nsh.json` `"harmonyos.permissions"`.
+            if name == "nsh-extra" && enabled.contains(&"photos") {
+                collected.photos_enabled = true;
             }
             if name == "nsh-extra" && enabled.contains(&"share") {
                 collected.share_enabled = true;
@@ -656,6 +665,7 @@ impl ModuleMeta {
                 }
             }
         }
+        apply_read_imagevideo_defaults(&mut app.permissions);
         for scheme in &self.meta.query_schemes {
             if !app.query_schemes.contains(scheme) {
                 app.query_schemes.push(scheme.clone());
@@ -1456,6 +1466,27 @@ pub(crate) fn is_safe_locale_qualifier(qualifier: &str) -> bool {
         && normalize_locale_qualifier(qualifier).is_ok_and(|normalized| normalized == qualifier)
 }
 
+/// Fills mandatory HarmonyOS `user_grant` `reason` and `usedScene` defaults when
+/// an app or crate explicitly opts into `ohos.permission.READ_IMAGEVIDEO` using
+/// bare shorthand (avoiding `hvigor` PreBuild `00303218 Configuration Error`)
+/// without ever auto-injecting the permission when undeclared.
+pub(crate) fn apply_read_imagevideo_defaults(permissions: &mut [Permission]) {
+    for perm in permissions
+        .iter_mut()
+        .filter(|p| p.name == "ohos.permission.READ_IMAGEVIDEO")
+    {
+        if perm.reason.is_none() {
+            perm.reason = Some("Allow access to your recent photos.".to_owned());
+        }
+        if perm.used_scene.is_none() {
+            perm.used_scene = Some(UsedScene {
+                abilities: vec!["EntryAbility".to_owned()],
+                when: "inuse".to_owned(),
+            });
+        }
+    }
+}
+
 /// Deterministic `string.json` resource key for a permission's plain-text reason.
 pub(crate) fn permission_reason_key(permission_name: &str) -> String {
     let suffix = permission_name
@@ -2079,6 +2110,7 @@ mod tests {
         assert!(!off.speech_enabled);
         assert!(!off.location_enabled);
         assert!(!off.camera_enabled);
+        assert!(!off.photos_enabled);
 
         // Real `nsh-extra` `camera` declares no HarmonyOS permission (system cameraPicker
         // runs out-of-process without requiring `ohos.permission.CAMERA`).
@@ -2105,6 +2137,7 @@ mod tests {
         assert!(speech.speech_enabled);
         assert!(!speech.location_enabled);
         assert!(!speech.camera_enabled);
+        assert!(!speech.photos_enabled);
         let mic = speech
             .meta
             .permissions
@@ -2123,7 +2156,7 @@ mod tests {
         let (location, warnings) = ModuleMeta::from_metadata(&metadata(&[(
             "nsh-extra",
             "/work/nsh-extra/Cargo.toml",
-            extra,
+            extra.clone(),
             &["location"],
         )]))
         .unwrap();
@@ -2152,6 +2185,99 @@ mod tests {
                 })
             );
         }
+
+        let (photos, warnings) = ModuleMeta::from_metadata(&metadata(&[(
+            "nsh-extra",
+            "/work/nsh-extra/Cargo.toml",
+            extra,
+            &["photos"],
+        )]))
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(photos.photos_enabled);
+        assert!(!photos.speech_enabled);
+        // Critical HarmonyOS ACL rule: `READ_IMAGEVIDEO` must NEVER be auto-injected.
+        assert!(
+            !photos
+                .meta
+                .permissions
+                .iter()
+                .any(|p| p.name == "ohos.permission.READ_IMAGEVIDEO"),
+            "READ_IMAGEVIDEO must not be auto-injected: {:?}",
+            photos.meta.permissions
+        );
+
+        // When an app explicitly declares bare `"ohos.permission.READ_IMAGEVIDEO"`,
+        // `apply` fills mandatory HarmonyOS `user_grant` `reason` and `usedScene` defaults
+        // while preserving any explicit user reason / localized reasons / usedScene.
+        let mut bare_app = HarmonyMeta::from_app_json(
+            Path::new("/app"),
+            &json!({
+                "harmonyos": {
+                    "permissions": ["ohos.permission.READ_IMAGEVIDEO"]
+                }
+            }),
+        )
+        .unwrap();
+        photos.apply(&mut bare_app).unwrap();
+        let read_perm = bare_app
+            .permissions
+            .iter()
+            .find(|p| p.name == "ohos.permission.READ_IMAGEVIDEO")
+            .unwrap();
+        assert_eq!(
+            read_perm.reason.as_deref(),
+            Some("Allow access to your recent photos.")
+        );
+        assert_eq!(
+            read_perm.used_scene,
+            Some(UsedScene {
+                abilities: vec!["EntryAbility".into()],
+                when: "inuse".into(),
+            })
+        );
+
+        let mut custom_app = HarmonyMeta::from_app_json(
+            Path::new("/app"),
+            &json!({
+                "harmonyos": {
+                    "permissions": [{
+                        "name": "READ_IMAGEVIDEO",
+                        "reason": {
+                            "base": "Pick your recent photos.",
+                            "zh-CN": "读取最近照片。"
+                        },
+                        "when": "always",
+                        "abilities": ["EntryAbility", "GalleryAbility"]
+                    }]
+                }
+            }),
+        )
+        .unwrap();
+        photos.apply(&mut custom_app).unwrap();
+        let custom_perm = custom_app
+            .permissions
+            .iter()
+            .find(|p| p.name == "ohos.permission.READ_IMAGEVIDEO")
+            .unwrap();
+        assert_eq!(
+            custom_perm.reason.as_deref(),
+            Some("Pick your recent photos.")
+        );
+        assert_eq!(
+            custom_perm
+                .localized_reasons
+                .get("zh_CN")
+                .map(String::as_str),
+            Some("读取最近照片。")
+        );
+        assert_eq!(
+            custom_perm.used_scene,
+            Some(UsedScene {
+                abilities: vec!["EntryAbility".into(), "GalleryAbility".into()],
+                when: "always".into(),
+            })
+        );
     }
 
     #[test]
