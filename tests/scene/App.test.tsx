@@ -63,6 +63,10 @@ test("a masked shader survives screen capture and reuse of a static input", asyn
     ["id:zeroSlot", [255, 255, 255], 0],
     ["id:zeroSlot", [255, 255, 255], 1],
     ["id:leaf", [255, 128, 128]],
+    ["id:roundVisibleCorner", [255, 0, 0]],
+    ["id:roundVisible", [255, 128, 128]],
+    ["id:roundClippedCorner", [255, 255, 255]],
+    ["id:roundClipped", [255, 128, 128]],
   ]);
   await app.press("id:screen");
   await app.waitFor("Reset");
@@ -74,6 +78,10 @@ test("a masked shader survives screen capture and reuse of a static input", asyn
     ["id:zeroSlot", [255, 255, 255], 0],
     ["id:zeroSlot", [255, 255, 255], 1],
     ["id:leaf", [128, 128, 255]],
+    ["id:roundVisibleCorner", [0, 0, 255]],
+    ["id:roundVisible", [128, 128, 255]],
+    ["id:roundClippedCorner", [255, 255, 255]],
+    ["id:roundClipped", [128, 128, 255]],
   ]);
   await app.press("id:screen");
   await app.waitFor("Swap");
@@ -85,6 +93,10 @@ test("a masked shader survives screen capture and reuse of a static input", asyn
     ["id:zeroSlot", [255, 255, 255], 0],
     ["id:zeroSlot", [255, 255, 255], 1],
     ["id:leaf", [255, 128, 128]],
+    ["id:roundVisibleCorner", [255, 0, 0]],
+    ["id:roundVisible", [255, 128, 128]],
+    ["id:roundClippedCorner", [255, 255, 255]],
+    ["id:roundClipped", [255, 128, 128]],
   ]);
   await app.press("id:mask");
   await app.waitFor("Mask");
@@ -94,6 +106,10 @@ test("a masked shader survives screen capture and reuse of a static input", asyn
     ["id:gap", [0, 0, 0]],
     ["id:zeroSlot", [0, 0, 0]],
     ["id:leaf", [255, 0, 0]],
+    ["id:roundVisibleCorner", [255, 0, 0]],
+    ["id:roundVisible", [255, 0, 0]],
+    ["id:roundClippedCorner", [255, 255, 255]],
+    ["id:roundClipped", [255, 0, 0]],
   ]);
   await app.press("id:mask");
   await app.waitFor("Unmask");
@@ -105,6 +121,10 @@ test("a masked shader survives screen capture and reuse of a static input", asyn
     ["id:zeroSlot", [255, 255, 255], 0],
     ["id:zeroSlot", [255, 255, 255], 1],
     ["id:leaf", [255, 128, 128]],
+    ["id:roundVisibleCorner", [255, 0, 0]],
+    ["id:roundVisible", [255, 128, 128]],
+    ["id:roundClippedCorner", [255, 255, 255]],
+    ["id:roundClipped", [255, 128, 128]],
   ]);
   await app.press("id:vis");
   await app.waitFor("Show");

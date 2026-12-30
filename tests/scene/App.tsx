@@ -85,6 +85,27 @@ function App() {
           maskImage: grad(),
         }}
       />
+      <View style={{ flexDirection: "row", height: 32 }}>
+        <View testID="roundVisible" style={{ flex: 1, borderRadius: 24, maskImage: grad() }}>
+          <View style={{ flex: 1, backgroundColor: "#f00" }}>
+            <View
+              testID="roundVisibleCorner"
+              style={{ position: "absolute", left: 2, top: 2, width: 2, height: 2 }}
+            />
+          </View>
+        </View>
+        <View
+          testID="roundClipped"
+          style={{ flex: 1, borderRadius: 24, overflow: "hidden", maskImage: grad() }}
+        >
+          <View style={{ flex: 1, backgroundColor: "#f00" }}>
+            <View
+              testID="roundClippedCorner"
+              style={{ position: "absolute", left: 2, top: 2, width: 2, height: 2 }}
+            />
+          </View>
+        </View>
+      </View>
       <View style={{ flexDirection: "row" }}>
         <View testID="screen" style={{ flex: 1, height: 44 }} onPress={() => screen.set(!screen())}>
           <Text>{screen() ? "Reset" : "Swap"}</Text>

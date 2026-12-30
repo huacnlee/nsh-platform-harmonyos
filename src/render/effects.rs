@@ -228,6 +228,7 @@ pub(crate) struct EffectsContext {
     pub(crate) has_native_paint: bool,
     pub(crate) supports_image_color_filter: bool,
     pub(crate) supports_foreground_mask: bool,
+    pub(crate) clips_children: bool,
 }
 
 /// Single-source projection of where a node's filters, backdrop filters, and
@@ -283,8 +284,19 @@ impl EffectsPlan {
         let own_texture = non_native_filter || ctx.has_shaders || ctx.navigation_capture;
         // Decide eligibility independently of the current renderer. Otherwise
         // leaving a Scene would require first leaving that same Scene.
+        let has_border_radius = style
+            .corner_radius
+            .map(|r| r.unwrap_or(style.border_radius).0)
+            .to_array()
+            .into_iter()
+            .any(|r| r > 0.0);
+        let clips_children = style.overflow_hidden || ctx.clips_children;
+        // ArkUI `Attribute::Clip` clips children to `BorderRadius`, whereas CSS only
+        // clips children to rounded corners when overflow clips; route unclipped
+        // rounded masks to `Scene`, which masks only to the rectangular border box.
         let foreground_mask = masks.len() == 1
             && ctx.supports_foreground_mask
+            && (!has_border_radius || clips_children)
             && !masks[0].repeating
             && matches!(
                 masks[0].kind,
@@ -500,6 +512,42 @@ mod tests {
                 && visible_shader.requires_scene
                 && visible_shader.requires_texture
         );
+    }
+
+    #[test]
+    fn unclipped_border_radius_routes_linear_mask_to_scene() {
+        let base_ctx = EffectsContext {
+            supports_foreground_mask: true,
+            ..Default::default()
+        };
+        let mut rounded = masked_style("linear-gradient(black, transparent)");
+        rounded.border_radius = Points(20.0);
+        let plan = EffectsPlan::compute(&rounded, base_ctx);
+        assert!(plan.requires_scene && !plan.native_mask && !plan.allows_deferred_style());
+
+        let mut single_corner = masked_style("linear-gradient(black, transparent)");
+        single_corner.corner_radius.top_left = Some(Points(12.0));
+        let corner_plan = EffectsPlan::compute(&single_corner, base_ctx);
+        assert!(corner_plan.requires_scene && !corner_plan.native_mask);
+
+        let mut clipped = rounded.clone();
+        clipped.overflow_hidden = true;
+        let clipped_plan = EffectsPlan::compute(&clipped, base_ctx);
+        assert!(clipped_plan.native_mask && !clipped_plan.requires_scene);
+
+        let scroll_plan = EffectsPlan::compute(
+            &rounded,
+            EffectsContext {
+                clips_children: true,
+                ..base_ctx
+            },
+        );
+        assert!(scroll_plan.native_mask && !scroll_plan.requires_scene);
+
+        let mut overridden_zero = rounded.clone();
+        overridden_zero.corner_radius = nsh_core::Corners::all(Some(Points(0.0)));
+        let zero_plan = EffectsPlan::compute(&overridden_zero, base_ctx);
+        assert!(zero_plan.native_mask && !zero_plan.requires_scene);
     }
 
     #[test]

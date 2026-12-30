@@ -322,6 +322,13 @@ impl Node {
         }
         true
     }
+    fn style_clips_children(&self, style: &ViewStyle) -> bool {
+        style.overflow_hidden
+            || matches!(
+                self.kind,
+                ViewKind::Scroll | ViewKind::Image | ViewKind::Stack | ViewKind::Input
+            )
+    }
     fn supports_foreground_mask(&self) -> bool {
         self.id != nsh_core::ROOT_ID
             && matches!(self.kind, ViewKind::View | ViewKind::Scroll)
@@ -364,6 +371,7 @@ impl Node {
                 has_native_paint: self.needs_scene_texture_snapshot(style),
                 supports_image_color_filter: self.supports_image_color_filter(style),
                 supports_foreground_mask: self.supports_foreground_mask(),
+                clips_children: self.style_clips_children(style),
             },
         )
     }
@@ -404,6 +412,7 @@ impl Node {
                 has_native_paint: self.needs_scene_texture_snapshot_with(&style, ancestor_captured),
                 supports_image_color_filter: self.supports_image_color_filter(&style),
                 supports_foreground_mask: self.supports_foreground_mask(),
+                clips_children: self.style_clips_children(&style),
             },
         )
     }

@@ -112,7 +112,7 @@ Features:
      hard edges at the sweep seam. Canvas retains its separate interpolation semantics. Converted background
      shaders use the existing brush cache.
   3. **Surface `Scene` path** (`scene.rs`, `draw.rs`): subtrees with masks outside the native path (including
-     masks combined with filters, shadows or custom clips), multi-filter / backdrop-filter combinations, shader backdrop sampling, or blend modes
+     masks combined with filters, shadows, unclipped border radii or custom clips), multi-filter / backdrop-filter combinations, shader backdrop sampling, or blend modes
      unsupported natively are promoted into a minimal stable `Scene` root (`scene_root_for` keeps non-overflowing
      `mask-image` nodes on their own subtree and stops backdrop walks at the nearest ancestor whose opaque rounded-rect
      background covers the projected sample bounds). `Scene::prepare` builds the composition plan via `paint_plan()` /
