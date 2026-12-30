@@ -1,5 +1,6 @@
 .hvigor/
 .idea/
+.sign/
 .nsh-managed.json
 oh_modules/
 **/build/

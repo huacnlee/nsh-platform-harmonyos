@@ -425,6 +425,10 @@ struct Packaged {
     id: String,
     /// Whether the project has a signing config (DevEco's).
     signed: bool,
+    /// Whether the resolved signing config is defined in
+    /// `.sign/sign-config.json5` (DevEco Studio 26.0.1+, where it takes
+    /// precedence over `build-profile.json5`).
+    uses_sign_config_file: bool,
 }
 
 fn package(
@@ -585,6 +589,7 @@ fn package(
     Ok(Packaged {
         id: config.id,
         signed: written.signed,
+        uses_sign_config_file: written.uses_sign_config_file,
     })
 }
 
@@ -648,6 +653,15 @@ fn hap(
     options: &Options,
     release: bool,
 ) -> anyhow::Result<Hap> {
+    if config.uses_sign_config_file && deveco.supports_sign_config_file() == Some(false) {
+        bail!(
+            "signing is configured in {}, which requires DevEco Studio 26.0.1 or newer \
+             (hvigor-ohos-plugin 6.26.22+), but the active hvigor does not support \
+             .sign/sign-config.json5: point DEVECO_STUDIO_HOME to the DevEco Studio 26.0.1+ \
+             installation used to sign this project",
+            join_all(project, [".sign", "sign-config.json5"]).display(),
+        );
+    }
     let verbose = options.verbose;
     let quiet = |cmd: &mut Command| {
         if !verbose {
@@ -676,6 +690,18 @@ fn hap(
             bail!("ohpm install failed in {}", project.display());
         }
     }
+    let outputs = join_all(project, ["entry", "build", "default", "outputs", "default"]);
+    let signed = outputs.join("entry-default-signed.hap");
+    let unsigned = outputs.join("entry-default-unsigned.hap");
+    for stale in [&signed, &unsigned] {
+        match fs::remove_file(stale) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("removing stale {}", stale.display()));
+            }
+        }
+    }
     let mode = if release { "release" } else { "debug" };
     println!("• building the HAP (hvigor assembleHap, {mode})");
     let mut cmd = deveco.hvigor();
@@ -694,14 +720,21 @@ fn hap(
     if !cmd.status().context("running hvigor")?.success() {
         bail!("hvigor could not build the HAP (run with -v to see why)");
     }
-    let outputs = join_all(project, ["entry", "build", "default", "outputs", "default"]);
-    let signed = outputs.join("entry-default-signed.hap");
-    let unsigned = outputs.join("entry-default-unsigned.hap");
     if config.signed && signed.is_file() {
         return Ok(Hap {
             path: signed,
             signed: true,
         });
+    }
+    if config.uses_sign_config_file && unsigned.is_file() && !signed.is_file() {
+        bail!(
+            "signing is configured in {}, which requires DevEco Studio 26.0.1 or newer \
+             (hvigor-ohos-plugin 6.26.22+), but the active hvigor built an unsigned HAP ({}): \
+             point DEVECO_STUDIO_HOME to the DevEco Studio 26.0.1+ installation used to sign \
+             this project",
+            join_all(project, [".sign", "sign-config.json5"]).display(),
+            unsigned.display(),
+        );
     }
     if !unsigned.is_file() {
         bail!("hvigor wrote no HAP in {}", outputs.display());
@@ -1443,5 +1476,43 @@ mod tests {
         assert_eq!(resolve_generated_workspace(&root, false), describe);
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn hap_rejects_incompatible_hvigor_before_running_tools() {
+        let root =
+            std::env::temp_dir().join(format!("nsh-hm-hap-preflight-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let hvigor_bin = join_all(&root, ["tools", "hvigor", "bin"]);
+        let plugin = join_all(&root, ["tools", "hvigor", "hvigor-ohos-plugin"]);
+        let project = root.join("project");
+        fs::create_dir_all(&hvigor_bin).unwrap();
+        fs::create_dir_all(&plugin).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        fs::write(plugin.join("package.json"), r#"{"version":"6.26.4"}"#).unwrap();
+
+        let deveco = sdk::DevEco {
+            hvigor: sdk::Hvigor::Wrapper(hvigor_bin.join("hvigorw")),
+            ohpm: None,
+            sdk: None,
+            node: None,
+            java_home: None,
+        };
+        let config = Packaged {
+            id: "com.example.app".into(),
+            signed: true,
+            uses_sign_config_file: true,
+        };
+        let options = Options::default();
+        let err = hap(&deveco, &project, &config, &options, false)
+            .err()
+            .expect("old hvigor must fail pre-flight check")
+            .to_string();
+        assert!(err.contains("sign-config.json5"), "{err}");
+        assert!(err.contains("26.0.1"), "{err}");
+        assert!(err.contains("6.26.22+"), "{err}");
+        assert!(err.contains("DEVECO_STUDIO_HOME"), "{err}");
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

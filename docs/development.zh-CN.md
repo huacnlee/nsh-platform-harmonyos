@@ -205,7 +205,7 @@ CLI 生成 runner 时会自动把所列 crate 的 `#[native_module]` 注册表�
    # 或用于构建发布包（工程默认生成在 .nsh/out/harmonyos）：
    nsh package . --target harmonyos
    ```
-   - **华为 HarmonyOS 真机**：华为手机要求安装签名后的 HAP。首次生成后，用 DevEco Studio 打开 `.nsh/harmonyos/project`（对应 `run`/`dev`）或 `.nsh/out/harmonyos`（对应 `package`），登录华为开发者账号，在 **File → Project Structure → Signing Configs** 中自动生成调试签名。后续再次执行 `nsh run`、`nsh dev` 或 `nsh package` 时，会自动保留 `build-profile.json5` 中的 `signingConfigs`。
+   - **华为 HarmonyOS 真机**：华为手机要求安装签名后的 HAP。首次生成后，用 DevEco Studio 打开 `.nsh/harmonyos/project`（对应 `run`/`dev`）或 `.nsh/out/harmonyos`（对应 `package`），登录华为开发者账号，在 **File → Project Structure → Signing Configs** 中自动生成调试签名。后续再次执行 `nsh run`、`nsh dev` 或 `nsh package` 时，会自动保留工程的签名配置（DevEco Studio 26.0.1+ 的 `.sign/sign-config.json5` 及 `build-profile.json5` 中的 `signingConfigs`）。
    - **OpenHarmony 设备 / 模拟器**：传入 `--runtime-os openharmony` 可直接使用 OpenHarmony SDK 自带的调试证书自动签名，无需打开 DevEco Studio：
      ```sh
      nsh run . --target harmonyos --runtime-os openharmony

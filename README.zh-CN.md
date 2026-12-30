@@ -137,10 +137,14 @@ speech = "@acme/kit#speechProvider"
 HarmonyOS NEXT（5.0 起）建立在 OpenHarmony 之上，两者的 ArkUI C API、N-API、NDK 和 `aarch64-unknown-linux-ohos` ABI 都一样。所以用
 OpenHarmony NDK 编出来的库，可以直接在华为手机上运行。API 20 对应 HarmonyOS 6.0。要做出能装到手机上的 HAP，需要走 HarmonyOS 自己的工具链：
 
-1. 运行 `nsh package my-app --target harmonyos`，写出的工程是 `runtimeOS: "HarmonyOS"`，bundle name 用应用的 `id`。
-2. 用 DevEco Studio 打开一次，登录华为开发者账号，在 **File → Project Structure → Signing Configs** 里自动生成调试签名；发布时改用从
-   AppGallery Connect 申请的证书和 Profile。之后再次打包时，工程里的 `signingConfigs` 会保留。
-3. 之后 `nsh run my-app --target harmonyos` 会构建已签名的 HAP 并安装；`nsh package` 则构建用来提交 AppGallery Connect 的 HAP。
+1. `nsh run my-app --target harmonyos`（以及 `nsh dev`）会把工程写到 `.nsh/harmonyos/project`，`nsh package my-app --target harmonyos`
+   则默认写到 `.nsh/out/harmonyos`，工程均为 `runtimeOS: "HarmonyOS"`，bundle name 用应用的 `id`。
+2. 用 DevEco Studio 打开对应的工程目录一次（`nsh run` / `nsh dev` 打开 `.nsh/harmonyos/project`，`nsh package` 打开
+   `.nsh/out/harmonyos`），登录华为开发者账号，在 **File → Project Structure → Signing Configs** 里自动生成调试签名；发布时改用从
+   AppGallery Connect 申请的证书和 Profile。之后再次执行 `nsh run` / `nsh dev` 会保留 `.nsh/harmonyos/project` 中的签名配置，再次执行
+   `nsh package` 会保留 `.nsh/out/harmonyos` 中的签名配置（DevEco Studio 26.0.1+ 的 `.sign/sign-config.json5` 或
+   `build-profile.json5` 中的 `signingConfigs`）。
+3. 之后 `nsh run my-app --target harmonyos` 会构建已签名的 HAP 并安装；`nsh package` 则构建用来提交 AppGallery Connect 的已签名 HAP。
 
 如果应用要在运行时下发模块，请先确认 AppGallery 对安装后下发代码的审核规则。打包进 HAP 的 bundle 本身就是应用的一部分，不受影响。
 

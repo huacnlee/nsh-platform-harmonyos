@@ -27,8 +27,13 @@ use crate::{
 /// Result of writing the DevEco Studio project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ProjectOutput {
-    /// Whether product `"default"` in `build-profile.json5` references a signing config.
+    /// Whether product `"default"` resolves to a signing config defined in
+    /// `.sign/sign-config.json5` or `build-profile.json5`.
     pub(crate) signed: bool,
+    /// Whether the resolved signing config is defined in
+    /// `.sign/sign-config.json5` (DevEco Studio 26.0.1+, where it takes
+    /// precedence over `build-profile.json5`).
+    pub(crate) uses_sign_config_file: bool,
 }
 
 /// Background layer of an explicit HarmonyOS layered icon.
@@ -594,133 +599,231 @@ pub(crate) struct Contents<'a> {
     pub(crate) host_features: HostFeatures,
 }
 
-/// Signing settings preserved from an existing `build-profile.json5`.
+/// Signing settings resolved from an existing `.sign/sign-config.json5` and
+/// `build-profile.json5`.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct PreservedSigning {
     signing_configs: Vec<Value>,
     product_signing_config: Option<String>,
+    signed: bool,
+    uses_sign_config_file: bool,
 }
 
-/// Reads `app.signingConfigs` and the target product's `signingConfig`
-/// reference from an existing `build-profile.json5`, distinguishing:
-/// 1. First-time generation (`NotFound`) -> empty signing config.
-/// 2. Valid existing profile -> preserved `signingConfigs` array and target
-///    product's explicit `signingConfig` reference (if configured).
-/// 3. Unparseable profile or invalid/dangling signing reference -> returns an
-///    error naming the file, key, and product so the original file stays intact.
-fn read_preserved_signing(
-    profile_path: &Path,
+/// Reads signing config names from `<project_dir>/.sign/sign-config.json5`
+/// (DevEco Studio 26.0.1+) without copying credentials into
+/// `build-profile.json5`.
+fn read_sign_config_file_names(
+    project_dir: &Path,
     target_product: &str,
-) -> anyhow::Result<PreservedSigning> {
-    let text = match fs::read_to_string(profile_path) {
+) -> anyhow::Result<BTreeSet<String>> {
+    let sign_config_path = join_all(project_dir, [".sign", "sign-config.json5"]);
+    let text = match fs::read_to_string(&sign_config_path) {
         Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok(PreservedSigning::default());
-        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
         Err(err) => {
-            return Err(err).with_context(|| format!("reading {}", profile_path.display()));
+            return Err(err).with_context(|| format!("reading {}", sign_config_path.display()));
         }
     };
     let root = json5::from_str::<Value>(&text)
-        .map_err(|err| anyhow::anyhow!("invalid JSON5 in {}: {err}", profile_path.display()))?;
+        .map_err(|err| anyhow::anyhow!("invalid JSON5 in {}: {err}", sign_config_path.display()))?;
     let root_obj = root.as_object().with_context(|| {
         format!(
             "{}: root value must be an object (preserving signing config for product `{target_product}`)",
-            profile_path.display()
-        )
-    })?;
-    let Some(app_val) = root_obj.get("app") else {
-        return Ok(PreservedSigning::default());
-    };
-    let app = app_val.as_object().with_context(|| {
-        format!(
-            "{}: key `app` must be an object (product `{target_product}`)",
-            profile_path.display()
+            sign_config_path.display()
         )
     })?;
 
-    let mut signing_configs = Vec::new();
-    let mut known_names = BTreeSet::new();
-    if let Some(raw_configs) = app.get("signingConfigs")
-        && !raw_configs.is_null()
-    {
+    let mut names = BTreeSet::new();
+    if let Some(raw_configs) = root_obj.get("signingConfigs") {
         let list = raw_configs.as_array().with_context(|| {
             format!(
-                "{}: key `app.signingConfigs` must be an array (product `{target_product}`)",
-                profile_path.display()
+                "{}: key `signingConfigs` must be an array (product `{target_product}`)",
+                sign_config_path.display()
             )
         })?;
         for (idx, item) in list.iter().enumerate() {
             let obj = item.as_object().with_context(|| {
                 format!(
-                    "{}: key `app.signingConfigs[{idx}]` must be an object (product `{target_product}`)",
-                    profile_path.display()
+                    "{}: key `signingConfigs[{idx}]` must be an object (product `{target_product}`)",
+                    sign_config_path.display()
                 )
             })?;
             let name = obj
                 .get("name")
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && s.trim() == *s)
                 .with_context(|| {
                     format!(
-                        "{}: key `app.signingConfigs[{idx}].name` must be a non-empty string (product `{target_product}`)",
-                        profile_path.display()
+                        "{}: key `signingConfigs[{idx}].name` must be a non-empty string without leading or trailing whitespace (product `{target_product}`)",
+                        sign_config_path.display()
                     )
                 })?;
-            known_names.insert(name.to_owned());
-            signing_configs.push(item.clone());
+            if !names.insert(name.to_owned()) {
+                bail!(
+                    "{}: duplicate signing config `{name}` in `signingConfigs` (product `{target_product}`)",
+                    sign_config_path.display()
+                );
+            }
         }
     }
 
+    Ok(names)
+}
+
+/// Reads `.sign/sign-config.json5` (DevEco Studio 26.0.1+) and
+/// `build-profile.json5` to resolve `app.signingConfigs`, the target product's
+/// `signingConfig` reference, and whether the target product is signed:
+/// 1. First-time generation (`build-profile.json5` missing) or single-product
+///    upgrade (`products.len() <= 1`) -> defaults product `signingConfig` to
+///    `"default"` (matching DevEco Studio's template) unless only non-default
+///    configs are defined.
+/// 2. Valid existing profile -> preserves `app.signingConfigs` from
+///    `build-profile.json5` only (never copying `.sign/sign-config.json5`
+///    entries), preserves an intentionally omitted `signingConfig` on
+///    `target_product` in multi-product profiles (`products.len() > 1`), and
+///    resolves `target_product`'s `signingConfig` across both sources.
+/// 3. Unparseable files, schema violations, duplicate names, or dangling
+///    signing references -> returns an error naming the file, key, and product
+///    so existing files stay intact.
+fn read_preserved_signing(
+    project_dir: &Path,
+    target_product: &str,
+) -> anyhow::Result<PreservedSigning> {
+    let sign_file_names = read_sign_config_file_names(project_dir, target_product)?;
+    let profile_path = project_dir.join("build-profile.json5");
+
+    let mut signing_configs = Vec::new();
+    let mut profile_names = BTreeSet::new();
     let mut product_signing_config = None;
-    if let Some(raw_products) = app.get("products")
-        && !raw_products.is_null()
-    {
-        let products = raw_products.as_array().with_context(|| {
+    let mut preserve_omitted_product_signing = false;
+
+    let profile_text = match fs::read_to_string(&profile_path) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(err).with_context(|| format!("reading {}", profile_path.display()));
+        }
+    };
+
+    if let Some(text) = profile_text {
+        let root = json5::from_str::<Value>(&text)
+            .map_err(|err| anyhow::anyhow!("invalid JSON5 in {}: {err}", profile_path.display()))?;
+        let root_obj = root.as_object().with_context(|| {
             format!(
-                "{}: key `app.products` must be an array (product `{target_product}`)",
+                "{}: root value must be an object (preserving signing config for product `{target_product}`)",
                 profile_path.display()
             )
         })?;
-        for (idx, item) in products.iter().enumerate() {
-            let obj = item.as_object().with_context(|| {
+        if let Some(app_val) = root_obj.get("app") {
+            let app = app_val.as_object().with_context(|| {
                 format!(
-                    "{}: key `app.products[{idx}]` must be an object (product `{target_product}`)",
+                    "{}: key `app` must be an object (product `{target_product}`)",
                     profile_path.display()
                 )
             })?;
-            if obj.get("name").and_then(Value::as_str) != Some(target_product) {
-                continue;
-            }
-            if let Some(raw_ref) = obj.get("signingConfig")
-                && !raw_ref.is_null()
-            {
-                let name = raw_ref
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .with_context(|| {
+
+            if let Some(raw_configs) = app.get("signingConfigs") {
+                let list = raw_configs.as_array().with_context(|| {
+                    format!(
+                        "{}: key `app.signingConfigs` must be an array (product `{target_product}`)",
+                        profile_path.display()
+                    )
+                })?;
+                for (idx, item) in list.iter().enumerate() {
+                    let obj = item.as_object().with_context(|| {
                         format!(
-                            "{}: key `app.products[name=\"{target_product}\"].signingConfig` must be a non-empty string",
+                            "{}: key `app.signingConfigs[{idx}]` must be an object (product `{target_product}`)",
                             profile_path.display()
                         )
                     })?;
-                if !known_names.contains(name) {
-                    bail!(
-                        "{}: product `{target_product}` references `app.products[name=\"{target_product}\"].signingConfig` = `{name}`, which is not defined in `app.signingConfigs`",
-                        profile_path.display()
-                    );
+                    let name = obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty() && s.trim() == *s)
+                        .with_context(|| {
+                            format!(
+                                "{}: key `app.signingConfigs[{idx}].name` must be a non-empty string without leading or trailing whitespace (product `{target_product}`)",
+                                profile_path.display()
+                            )
+                        })?;
+                    if !profile_names.insert(name.to_owned()) {
+                        bail!(
+                            "{}: duplicate signing config `{name}` in `app.signingConfigs` (product `{target_product}`)",
+                            profile_path.display()
+                        );
+                    }
+                    signing_configs.push(item.clone());
                 }
-                product_signing_config = Some(name.to_owned());
             }
-            break;
+
+            let has_config =
+                |name: &str| sign_file_names.contains(name) || profile_names.contains(name);
+            let any_configs = !sign_file_names.is_empty() || !profile_names.is_empty();
+
+            if let Some(raw_products) = app.get("products") {
+                let products = raw_products.as_array().with_context(|| {
+                    format!(
+                        "{}: key `app.products` must be an array (product `{target_product}`)",
+                        profile_path.display()
+                    )
+                })?;
+                for (idx, item) in products.iter().enumerate() {
+                    let obj = item.as_object().with_context(|| {
+                        format!(
+                            "{}: key `app.products[{idx}]` must be an object (product `{target_product}`)",
+                            profile_path.display()
+                        )
+                    })?;
+                    if obj.get("name").and_then(Value::as_str) != Some(target_product) {
+                        continue;
+                    }
+                    if let Some(raw_ref) = obj.get("signingConfig") {
+                        let name = raw_ref
+                            .as_str()
+                            .filter(|s| !s.is_empty() && s.trim() == *s)
+                            .with_context(|| {
+                                format!(
+                                    "{}: key `app.products[name=\"{target_product}\"].signingConfig` must be a non-empty string without leading or trailing whitespace",
+                                    profile_path.display()
+                                )
+                            })?;
+                        if has_config(name) || (name == "default" && !any_configs) {
+                            product_signing_config = Some(name.to_owned());
+                        } else {
+                            bail!(
+                                "{}: product `{target_product}` references `app.products[name=\"{target_product}\"].signingConfig` = `{name}`, which is not defined in `app.signingConfigs` or `.sign/sign-config.json5`",
+                                profile_path.display()
+                            );
+                        }
+                    } else if products.len() > 1 {
+                        preserve_omitted_product_signing = true;
+                    }
+                    break;
+                }
+            }
         }
     }
+
+    let any_configs = !sign_file_names.is_empty() || !profile_names.is_empty();
+    if product_signing_config.is_none()
+        && !preserve_omitted_product_signing
+        && (sign_file_names.contains("default") || !any_configs)
+    {
+        product_signing_config = Some("default".to_owned());
+    }
+
+    let signed = product_signing_config
+        .as_deref()
+        .is_some_and(|name| sign_file_names.contains(name) || profile_names.contains(name));
+    let uses_sign_config_file = product_signing_config
+        .as_deref()
+        .is_some_and(|name| sign_file_names.contains(name));
 
     Ok(PreservedSigning {
         signing_configs,
         product_signing_config,
+        signed,
+        uses_sign_config_file,
     })
 }
 
@@ -2127,8 +2230,7 @@ pub(crate) fn write(
     }
     // Validate existing signing config, links/fileTypes, ability sources, and local
     // HAR manifests BEFORE removing any previously generated directories or files.
-    let profile_path = out.join("build-profile.json5");
-    let preserved_signing = read_preserved_signing(&profile_path, "default")?;
+    let preserved_signing = read_preserved_signing(out, "default")?;
     let staged_icon = stage_app_icon(config.icon.as_ref())?;
     let staged_launch =
         stage_launch_screen(config.launch_screen.as_ref(), config.appearance.as_deref())?;
@@ -2482,7 +2584,8 @@ pub(crate) fn write(
     }
     write_managed_manifest(out, &current_managed)?;
     Ok(ProjectOutput {
-        signed: preserved_signing.product_signing_config.is_some(),
+        signed: preserved_signing.signed,
+        uses_sign_config_file: preserved_signing.uses_sign_config_file,
     })
 }
 
@@ -3613,11 +3716,14 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let profile_path = dir.join("build-profile.json5");
+        let sign_config_path = join_all(&dir, [".sign", "sign-config.json5"]);
 
-        // Missing file -> first-time generation (empty, unsigned).
-        let fresh = read_preserved_signing(&profile_path, "default").unwrap();
+        // Missing files -> first-time generation (unsigned default placeholder matching DevEco's template).
+        let fresh = read_preserved_signing(&dir, "default").unwrap();
         assert!(fresh.signing_configs.is_empty());
-        assert_eq!(fresh.product_signing_config, None);
+        assert_eq!(fresh.product_signing_config.as_deref(), Some("default"));
+        assert!(!fresh.signed);
+        assert!(!fresh.uses_sign_config_file);
 
         // JSON5 bare keys, single quotes, comments, trailing commas, `]` in string,
         // two signing configs (`debug`, `release`) and two products (`staging -> debug`, `default -> release`).
@@ -3644,32 +3750,281 @@ mod tests {
   },
 }"#;
         fs::write(&profile_path, profile).unwrap();
-        let preserved = read_preserved_signing(&profile_path, "default").unwrap();
+        let preserved = read_preserved_signing(&dir, "default").unwrap();
         assert_eq!(preserved.signing_configs.len(), 2);
         assert_eq!(preserved.product_signing_config.as_deref(), Some("release"));
+        assert!(preserved.signed);
+        assert!(!preserved.uses_sign_config_file);
 
-        // Dangling signingConfig reference errors with file + product + key, never leaking secrets.
+        // Both `.sign/sign-config.json5` and `build-profile.json5` define `'release'`:
+        // `.sign/sign-config.json5` takes precedence in hvigor 6.26.22+, so
+        // `uses_sign_config_file` must be true to guard against an older hvigor
+        // silently signing with the shadowed `build-profile.json5` config.
+        fs::create_dir_all(sign_config_path.parent().unwrap()).unwrap();
+        fs::write(
+            &sign_config_path,
+            r#"{
+  // DevEco Studio 26.0.1+
+  signingConfigs: [
+    {
+      name: 'release',
+      type: 'HarmonyOS',
+      material: { storePassword: 'SIGN_FILE_SECRET', keyPassword: 'SIGN_KEY_SECRET', },
+    },
+  ],
+}"#,
+        )
+        .unwrap();
+        let both = read_preserved_signing(&dir, "default").unwrap();
+        assert_eq!(both.signing_configs.len(), 2);
+        assert_eq!(both.product_signing_config.as_deref(), Some("release"));
+        assert!(both.signed);
+        assert!(both.uses_sign_config_file);
+
+        // Custom config name exclusively in `.sign/sign-config.json5` referenced by `default`.
+        fs::write(
+            &profile_path,
+            r#"{
+  app: {
+    signingConfigs: [],
+    products: [{ name: 'default', signingConfig: 'release' }],
+  }
+}"#,
+        )
+        .unwrap();
+        let custom_sign_file = read_preserved_signing(&dir, "default").unwrap();
+        assert!(custom_sign_file.signing_configs.is_empty());
+        assert_eq!(
+            custom_sign_file.product_signing_config.as_deref(),
+            Some("release")
+        );
+        assert!(custom_sign_file.signed);
+        assert!(custom_sign_file.uses_sign_config_file);
+
+        // Multi-product `build-profile.json5` where `app.signingConfigs` defines `'debug'` for
+        // `'staging'` and product `'default'` intentionally omits `signingConfig` (with no
+        // `'default'` in `.sign/sign-config.json5`) preserves `product_signing_config == None`.
+        fs::write(
+            &profile_path,
+            r#"{
+  app: {
+    signingConfigs: [{ name: 'debug', material: { certpath: '/Users/me/.ohos/debug.cer' } }],
+    products: [
+      { name: 'staging', signingConfig: 'debug' },
+      { name: 'default' },
+    ],
+  }
+}"#,
+        )
+        .unwrap();
+        let multi = read_preserved_signing(&dir, "default").unwrap();
+        assert_eq!(multi.signing_configs.len(), 1);
+        assert_eq!(multi.product_signing_config, None);
+        assert!(!multi.signed);
+        assert!(!multi.uses_sign_config_file);
+
+        // Multi-product `build-profile.json5` where `'staging'` uses `'default'` from
+        // `.sign/sign-config.json5` and `'default'` intentionally omits `signingConfig`
+        // still preserves `product_signing_config == None` (`!signed`).
+        fs::write(
+            &sign_config_path,
+            r#"{
+  signingConfigs: [
+    {
+      name: 'default',
+      type: 'HarmonyOS',
+      material: { storePassword: 'SIGN_FILE_SECRET', keyPassword: 'SIGN_KEY_SECRET' },
+    },
+  ],
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            &profile_path,
+            r#"{
+  app: {
+    signingConfigs: [],
+    products: [
+      { name: 'staging', signingConfig: 'default' },
+      { name: 'default' },
+    ],
+  }
+}"#,
+        )
+        .unwrap();
+        let multi_with_default = read_preserved_signing(&dir, "default").unwrap();
+        assert!(multi_with_default.signing_configs.is_empty());
+        assert_eq!(multi_with_default.product_signing_config, None);
+        assert!(!multi_with_default.signed);
+        assert!(!multi_with_default.uses_sign_config_file);
+
+        // Restore `'release'`-only `.sign/sign-config.json5` for the missing-profile test.
+        fs::write(
+            &sign_config_path,
+            r#"{
+  signingConfigs: [
+    {
+      name: 'release',
+      type: 'HarmonyOS',
+      material: { storePassword: 'SIGN_FILE_SECRET', keyPassword: 'SIGN_KEY_SECRET' },
+    },
+  ],
+}"#,
+        )
+        .unwrap();
+
+        // Missing `build-profile.json5` with only a non-default config in `.sign/sign-config.json5`
+        // avoids emitting a dangling `"default"` reference.
+        fs::remove_file(&profile_path).unwrap();
+        let non_default_only = read_preserved_signing(&dir, "default").unwrap();
+        assert!(non_default_only.signing_configs.is_empty());
+        assert_eq!(non_default_only.product_signing_config, None);
+        assert!(!non_default_only.signed);
+        assert!(!non_default_only.uses_sign_config_file);
+        fs::remove_file(&sign_config_path).unwrap();
+
+        // Dangling signingConfig reference (not in either file) errors with file + product + key, never leaking secrets.
         let dangling = r#"{
   app: {
-    signingConfigs: [{ name: 'debug', material: { storePassword: 'TOP_SECRET_VALUE' } }],
+    signingConfigs: [{ name: 'debug', material: { storePassword: 'TOP_SECRET_VALUE', keyPassword: 'TOP_KEY_SECRET' } }],
     products: [{ name: 'default', signingConfig: 'release' }],
   }
 }"#;
         fs::write(&profile_path, dangling).unwrap();
-        let err = read_preserved_signing(&profile_path, "default")
+        let err = read_preserved_signing(&dir, "default")
             .unwrap_err()
             .to_string();
         assert!(err.contains("build-profile.json5"), "{err}");
         assert!(err.contains("default"), "{err}");
         assert!(err.contains("release"), "{err}");
+        assert!(err.contains(".sign/sign-config.json5"), "{err}");
         assert!(!err.contains("TOP_SECRET_VALUE"), "{err}");
+        assert!(!err.contains("TOP_KEY_SECRET"), "{err}");
 
-        // Malformed JSON5 errors without leaking secrets.
-        fs::write(&profile_path, "{ app: { signingConfigs: [ broken } }").unwrap();
-        let err = read_preserved_signing(&profile_path, "default")
+        // Malformed JSON5 in `build-profile.json5` errors without leaking secrets.
+        fs::write(
+            &profile_path,
+            "{ app: { signingConfigs: [ { storePassword: 'TOP_SECRET_VALUE', broken } ] } }",
+        )
+        .unwrap();
+        let err = read_preserved_signing(&dir, "default")
             .unwrap_err()
             .to_string();
         assert!(err.contains("build-profile.json5"), "{err}");
+        assert!(!err.contains("TOP_SECRET_VALUE"), "{err}");
+
+        // Malformed JSON5 in `.sign/sign-config.json5` errors naming the file without leaking secrets.
+        fs::write(
+            &profile_path,
+            "{ app: { signingConfigs: [], products: [] } }",
+        )
+        .unwrap();
+        fs::write(
+            &sign_config_path,
+            "{ signingConfigs: [ { storePassword: 'SIGN_SECRET_PW', keyPassword: 'SIGN_KEY_PW', broken } ] }",
+        )
+        .unwrap();
+        let err = read_preserved_signing(&dir, "default")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("sign-config.json5"), "{err}");
+        assert!(!err.contains("SIGN_SECRET_PW"), "{err}");
+        assert!(!err.contains("SIGN_KEY_PW"), "{err}");
+
+        // Invalid entry names (whitespace-only or leading/trailing whitespace) in
+        // `.sign/sign-config.json5` error naming file and key without leaking secrets.
+        for bad_name in ["   ", " default", "default "] {
+            fs::write(
+                &sign_config_path,
+                format!(
+                    "{{ signingConfigs: [{{ name: '{bad_name}', material: {{ storePassword: 'SIGN_SECRET_PW', keyPassword: 'SIGN_KEY_PW' }} }}] }}"
+                ),
+            )
+            .unwrap();
+            let err = read_preserved_signing(&dir, "default")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("sign-config.json5"), "{err}");
+            assert!(err.contains("signingConfigs[0].name"), "{err}");
+            assert!(!err.contains("SIGN_SECRET_PW"), "{err}");
+            assert!(!err.contains("SIGN_KEY_PW"), "{err}");
+        }
+
+        // Duplicate names in `.sign/sign-config.json5` or `build-profile.json5` are rejected.
+        fs::write(
+            &sign_config_path,
+            "{ signingConfigs: [{ name: 'default' }, { name: 'default' }] }",
+        )
+        .unwrap();
+        let err = read_preserved_signing(&dir, "default")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("sign-config.json5"), "{err}");
+        assert!(err.contains("duplicate"), "{err}");
+        assert!(err.contains("default"), "{err}");
+
+        // `signingConfigs: null` in `.sign/sign-config.json5` violates hvigor's array schema.
+        fs::write(&sign_config_path, "{ signingConfigs: null }").unwrap();
+        let err = read_preserved_signing(&dir, "default")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("sign-config.json5"), "{err}");
+        assert!(err.contains("signingConfigs"), "{err}");
+        fs::remove_file(&sign_config_path).unwrap();
+
+        // Duplicate names, whitespace-padded names, and schema-invalid `null` values in `build-profile.json5`.
+        fs::write(
+            &profile_path,
+            "{ app: { signingConfigs: [{ name: 'debug' }, { name: 'debug' }], products: [] } }",
+        )
+        .unwrap();
+        let err = read_preserved_signing(&dir, "default")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("build-profile.json5"), "{err}");
+        assert!(err.contains("duplicate"), "{err}");
+        assert!(err.contains("debug"), "{err}");
+
+        fs::write(
+            &profile_path,
+            "{ app: { signingConfigs: [{ name: ' default' }], products: [] } }",
+        )
+        .unwrap();
+        let err = read_preserved_signing(&dir, "default")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("build-profile.json5"), "{err}");
+        assert!(err.contains("app.signingConfigs[0].name"), "{err}");
+
+        fs::write(
+            &profile_path,
+            "{ app: { signingConfigs: [{ name: 'default' }], products: [{ name: 'default', signingConfig: ' default ' }] } }",
+        )
+        .unwrap();
+        let err = read_preserved_signing(&dir, "default")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("build-profile.json5"), "{err}");
+        assert!(err.contains("signingConfig"), "{err}");
+
+        for (profile_json, expected_key) in [
+            ("{ app: { signingConfigs: null } }", "app.signingConfigs"),
+            (
+                "{ app: { signingConfigs: [], products: null } }",
+                "app.products",
+            ),
+            (
+                "{ app: { signingConfigs: [], products: [{ name: 'default', signingConfig: null }] } }",
+                "signingConfig",
+            ),
+        ] {
+            fs::write(&profile_path, profile_json).unwrap();
+            let err = read_preserved_signing(&dir, "default")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("build-profile.json5"), "{err}");
+            assert!(err.contains(expected_key), "{err}");
+        }
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -3710,6 +4065,7 @@ mod tests {
         };
         let written = write(&out, &config, &contents).unwrap();
         assert!(!written.signed);
+        assert!(!written.uses_sign_config_file);
         let index = join_relative(&out, "entry/src/main/ets/pages/Index.ets");
         let index_source = fs::read_to_string(&index).unwrap();
         assert!(!index_source.contains("prepareWebEngine"), "{index_source}");
@@ -3804,6 +4160,29 @@ mod tests {
         assert!(!module.contains("{{"), "{module}");
         assert!(profile.contains("\"signingConfigs\": []"));
         assert!(!profile.contains("{{"), "{profile}");
+        let parsed_fresh: Value = serde_json::from_str(&profile).unwrap();
+        assert_eq!(
+            parsed_fresh["app"]["products"][0]["signingConfig"],
+            "default"
+        );
+        assert_eq!(parsed_fresh["app"]["signingConfigs"], json!([]));
+        let gitignore = fs::read_to_string(out.join(".gitignore")).unwrap();
+        assert!(
+            gitignore.lines().any(|line| line.trim() == ".sign/"),
+            "{gitignore}"
+        );
+        // Packaging a second time without signing stays unsigned and keeps `"signingConfig": "default"`.
+        let second_unsigned = write(&out, &config, &contents).unwrap();
+        assert!(!second_unsigned.signed);
+        assert!(!second_unsigned.uses_sign_config_file);
+        let parsed_second: Value =
+            serde_json::from_str(&fs::read_to_string(out.join("build-profile.json5")).unwrap())
+                .unwrap();
+        assert_eq!(
+            parsed_second["app"]["products"][0]["signingConfig"],
+            "default"
+        );
+        assert_eq!(parsed_second["app"]["signingConfigs"], json!([]));
         assert!(
             join_all(
                 &out,
@@ -3879,6 +4258,7 @@ mod tests {
         for _ in 0..2 {
             let result = write(&out, &config, &contents).unwrap();
             assert!(result.signed);
+            assert!(!result.uses_sign_config_file);
             let parsed: Value =
                 serde_json::from_str(&fs::read_to_string(out.join("build-profile.json5")).unwrap())
                     .unwrap();
@@ -3889,6 +4269,95 @@ mod tests {
                 "release.cer"
             );
         }
+
+        // Issue #98: DevEco Studio 26.0.1+ stores signing in `.sign/sign-config.json5`
+        // without editing `build-profile.json5` (which may lack `signingConfig` on `default`).
+        let legacy_profile = r#"{
+  "app": {
+    "products": [
+      {
+        "name": "default",
+        "compatibleSdkVersion": "6.0.0(20)",
+        "targetSdkVersion": "6.0.0(20)",
+        "runtimeOS": "HarmonyOS"
+      }
+    ],
+    "signingConfigs": []
+  }
+}"#;
+        fs::write(out.join("build-profile.json5"), legacy_profile).unwrap();
+        let sign_config_path = join_all(&out, [".sign", "sign-config.json5"]);
+        let sign_config_text = r#"{
+  // Generated by DevEco Studio 26.0.1
+  signingConfigs: [
+    {
+      name: 'default',
+      type: 'HarmonyOS',
+      material: {
+        certpath: '/Users/me/.ohos/config/default.cer',
+        keyAlias: 'debugKey',
+        keyPassword: 'SIGN_FILE_KEY_SECRET',
+        profile: '/Users/me/.ohos/config/default.p7b',
+        signAlg: 'SHA256withECDSA',
+        storeFile: '/Users/me/.ohos/config/default.p12',
+        storePassword: 'SIGN_FILE_STORE_SECRET',
+      },
+    },
+  ],
+}
+"#;
+        fs::create_dir_all(sign_config_path.parent().unwrap()).unwrap();
+        fs::write(&sign_config_path, sign_config_text).unwrap();
+        for _ in 0..2 {
+            let result = write(&out, &config, &contents).unwrap();
+            assert!(result.signed);
+            assert!(result.uses_sign_config_file);
+            let raw_profile = fs::read_to_string(out.join("build-profile.json5")).unwrap();
+            assert!(
+                !raw_profile.contains("SIGN_FILE_STORE_SECRET"),
+                "{raw_profile}"
+            );
+            assert!(
+                !raw_profile.contains("SIGN_FILE_KEY_SECRET"),
+                "{raw_profile}"
+            );
+            let parsed: Value = serde_json::from_str(&raw_profile).unwrap();
+            assert_eq!(parsed["app"]["products"][0]["signingConfig"], "default");
+            assert_eq!(parsed["app"]["signingConfigs"], json!([]));
+            assert_eq!(
+                fs::read_to_string(&sign_config_path).unwrap(),
+                sign_config_text
+            );
+        }
+
+        // Malformed `.sign/sign-config.json5` fails without overwriting `build-profile.json5` or leaking secrets.
+        let valid_profile_before = fs::read_to_string(out.join("build-profile.json5")).unwrap();
+        fs::write(
+            &sign_config_path,
+            "{ signingConfigs: [ { storePassword: 'SIGN_FILE_STORE_SECRET', broken } ] }",
+        )
+        .unwrap();
+        let err = write(&out, &config, &contents).unwrap_err().to_string();
+        assert!(err.contains("sign-config.json5"), "{err}");
+        assert!(!err.contains("SIGN_FILE_STORE_SECRET"), "{err}");
+        assert_eq!(
+            fs::read_to_string(out.join("build-profile.json5")).unwrap(),
+            valid_profile_before
+        );
+
+        // Removing `.sign/sign-config.json5` transitions cleanly back to unsigned.
+        fs::remove_file(&sign_config_path).unwrap();
+        let unsigned_again = write(&out, &config, &contents).unwrap();
+        assert!(!unsigned_again.signed);
+        assert!(!unsigned_again.uses_sign_config_file);
+        let parsed_unsigned: Value =
+            serde_json::from_str(&fs::read_to_string(out.join("build-profile.json5")).unwrap())
+                .unwrap();
+        assert_eq!(
+            parsed_unsigned["app"]["products"][0]["signingConfig"],
+            "default"
+        );
+        assert_eq!(parsed_unsigned["app"]["signingConfigs"], json!([]));
 
         // Corrupt existing build-profile.json5 fails without overwriting the original file.
         let broken = "{ app: { signingConfigs: [ broken } }";

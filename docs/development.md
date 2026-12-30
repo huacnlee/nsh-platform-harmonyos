@@ -205,7 +205,7 @@ The HarmonyOS runner links each listed crate's `#[native_module]` registry into 
    # Or for release / AppGallery packaging (project written to .nsh/out/harmonyos):
    nsh package . --target harmonyos
    ```
-   - **Huawei HarmonyOS phones/tablets**: Physical Huawei devices require a signed HAP. Open `.nsh/harmonyos/project` (for `run`/`dev`) or `.nsh/out/harmonyos` (for `package`) once in DevEco Studio, sign in with your Huawei developer account, and open **File → Project Structure → Signing Configs** to auto-generate a debug signature. Subsequent runs of `nsh run`, `nsh dev`, and `nsh package` preserve `signingConfigs` in `build-profile.json5`.
+   - **Huawei HarmonyOS phones/tablets**: Physical Huawei devices require a signed HAP. Open `.nsh/harmonyos/project` (for `run`/`dev`) or `.nsh/out/harmonyos` (for `package`) once in DevEco Studio, sign in with your Huawei developer account, and open **File → Project Structure → Signing Configs** to auto-generate a debug signature. Subsequent runs of `nsh run`, `nsh dev`, and `nsh package` preserve the signing configuration (`.sign/sign-config.json5` in DevEco Studio 26.0.1+ and `signingConfigs` in `build-profile.json5`).
    - **OpenHarmony devices / emulators**: Pass `--runtime-os openharmony` to sign automatically with the OpenHarmony SDK's debug certificate without DevEco Studio:
      ```sh
      nsh run . --target harmonyos --runtime-os openharmony

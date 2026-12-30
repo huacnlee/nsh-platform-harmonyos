@@ -153,13 +153,17 @@ HarmonyOS NEXT (5.0 and later) is built on OpenHarmony: ArkUI's C API, N-API, th
 `aarch64-unknown-linux-ohos` ABI are the same, so the library this platform builds with the OpenHarmony NDK runs on
 Huawei's phones. API 20 is HarmonyOS 6.0. What makes a HAP that installs there is HarmonyOS's own tool chain:
 
-1. `nsh package my-app --target harmonyos` writes the project with `runtimeOS: "HarmonyOS"` and the app's `id` as the
-   bundle name.
-2. Open it in DevEco Studio once, sign in with a Huawei developer account and let **File → Project Structure →
-   Signing Configs** generate a debug signature (or set up a release certificate and profile from AppGallery
-   Connect). Packaging again keeps the project's `signingConfigs`.
-3. `nsh run my-app --target harmonyos` then builds the signed HAP and installs it; `nsh package` builds it for
-   AppGallery Connect.
+1. `nsh run my-app --target harmonyos` (and `nsh dev`) writes the project to `.nsh/harmonyos/project`, while
+   `nsh package my-app --target harmonyos` writes it to `.nsh/out/harmonyos`, with `runtimeOS: "HarmonyOS"` and the
+   app's `id` as the bundle name.
+2. Open the project you want to sign in DevEco Studio once (`.nsh/harmonyos/project` for `nsh run` / `nsh dev`, or
+   `.nsh/out/harmonyos` for `nsh package`), sign in with a Huawei developer account and let **File → Project
+   Structure → Signing Configs** generate a debug signature (or set up a release certificate and profile from
+   AppGallery Connect). Subsequent `nsh run` / `nsh dev` runs keep the signing configuration in
+   `.nsh/harmonyos/project` (`.sign/sign-config.json5` in DevEco Studio 26.0.1+ and `signingConfigs` in
+   `build-profile.json5`), and subsequent `nsh package` runs keep the signing configuration in `.nsh/out/harmonyos`.
+3. `nsh run my-app --target harmonyos` then builds the signed HAP and installs it; `nsh package` builds the signed
+   HAP for AppGallery Connect.
 
 Apps that deliver modules at run time: check AppGallery's review rules on code delivered after installation before
 relying on it. A bundle packaged in the HAP is part of the app.

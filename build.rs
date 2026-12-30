@@ -27,6 +27,7 @@ fn files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
                 | "build"
                 | ".hvigor"
                 | ".idea"
+                | ".sign"
                 | ".vscode"
                 | ".cxx"
                 | ".DS_Store"
