@@ -104,6 +104,9 @@ pub(crate) struct PlatformProviders {
     pub(crate) speech: Option<String>,
     /// Module specifier for `NshTrayProvider`.
     pub(crate) tray: Option<String>,
+    /// Slots populated from crate metadata rather than the app's `nsh.json`,
+    /// so `EntryAbilityStage` registers crate defaults before app-level overrides.
+    pub(crate) crate_slots: BTreeSet<String>,
 }
 
 impl PlatformProviders {
@@ -237,6 +240,10 @@ pub(crate) struct ModuleMeta {
     pub(crate) speech_enabled: bool,
     /// Whether `nsh-extra` is resolved with its `share` feature enabled.
     pub(crate) share_enabled: bool,
+    /// Local path checkout of `nsh-extra` resolved in Pass 1 metadata (if any),
+    /// forwarded into the runner's `[patch.crates-io]` so the backend and app
+    /// unify onto one `nsh-extra` crate instance.
+    pub(crate) extra_local_dir: Option<PathBuf>,
     /// Resolved `cap-primitives` package directory, checked by the runner for
     /// the OHOS `openat2` seccomp guard (`cap-std#435`).
     pub(crate) cap_primitives_dir: Option<PathBuf>,
@@ -360,6 +367,7 @@ impl ModuleMeta {
             .collect();
         let mut collected = ModuleMeta::default();
         let mut warnings = Vec::new();
+        let mut extra_packages = Vec::new();
         let mut nodes: Vec<&Value> = json["resolve"]["nodes"]
             .as_array()
             .into_iter()
@@ -388,6 +396,16 @@ impl ModuleMeta {
             let manifest_dir = package["manifest_path"]
                 .as_str()
                 .and_then(|manifest| Path::new(manifest).parent());
+            if name == "nsh-extra" {
+                let source = package["source"].as_str().unwrap_or("path");
+                extra_packages.push(format!("{version} ({source})"));
+                if package["source"].is_null()
+                    && collected.extra_local_dir.is_none()
+                    && let Some(dir) = manifest_dir
+                {
+                    collected.extra_local_dir = Some(dir.to_path_buf());
+                }
+            }
             if name == "cap-primitives"
                 && let Some(dir) = manifest_dir
             {
@@ -485,6 +503,20 @@ impl ModuleMeta {
                 );
                 collected.meta.permissions.push(perm);
             }
+        }
+        if extra_packages.len() > 1 {
+            let listed = extra_packages
+                .iter()
+                .map(|pkg| format!("  - {pkg}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            bail!(
+                "runner resolved {} copies of `nsh-extra`:\n{listed}\n\
+                 Linking multiple copies splits `nsh-extra` backend registrations. \
+                 Align your app's `nsh-extra` version/source with this CLI \
+                 (or add a matching `[patch.crates-io]` entry).",
+                extra_packages.len(),
+            );
         }
         Ok((collected, warnings))
     }
@@ -597,10 +629,16 @@ impl ModuleMeta {
                 .or_insert_with(|| src.clone());
         }
         for slot in ["all", "share", "trash", "speech", "tray"] {
+            let clashed = self
+                .clashes
+                .iter()
+                .any(|c| c.kind == "harmonyos.providers" && c.key == slot);
             if app.providers.get(slot).is_none()
+                && (!clashed || app.providers.all.is_none())
                 && let Some(spec) = self.meta.providers.get(slot)
             {
                 app.providers.set(slot, spec.to_owned());
+                app.providers.crate_slots.insert(slot.to_owned());
             }
         }
         if app.query_schemes.len() > 50 {
@@ -2219,6 +2257,15 @@ mod tests {
             unified_app.providers.speech.as_deref(),
             Some("@app/all-providers#customSpeech")
         );
+        // Clashed crate slots are settled by the app's unified `provider`, while
+        // non-clashing crate slots stay intact and are marked as crate-provided.
+        assert_eq!(unified_app.providers.share, None);
+        assert_eq!(
+            unified_app.providers.trash.as_deref(),
+            Some("@acme/ohos-trash")
+        );
+        assert!(unified_app.providers.crate_slots.contains("trash"));
+        assert!(!unified_app.providers.crate_slots.contains("speech"));
 
         // Invalid provider keys or specifiers are rejected.
         for bad in [
@@ -2537,9 +2584,17 @@ querySchemes = ["ShouldNotMerge"]
     }
 
     #[test]
-    fn tracks_resolved_cap_primitives_directory() {
+    fn tracks_local_nsh_extra_and_cap_primitives_and_rejects_duplicate_nsh_extra() {
         let single = json!({
             "packages": [
+                {
+                    "id": "path+file:///work/nsh-extra#0.11.0",
+                    "name": "nsh-extra",
+                    "version": "0.11.0",
+                    "source": null,
+                    "manifest_path": "/work/nsh-extra/Cargo.toml",
+                    "metadata": null
+                },
                 {
                     "id": "registry+crates-io#cap-primitives@4.0.3",
                     "name": "cap-primitives",
@@ -2551,14 +2606,50 @@ querySchemes = ["ShouldNotMerge"]
             ],
             "resolve": {
                 "nodes": [
+                    { "id": "path+file:///work/nsh-extra#0.11.0", "features": ["speech"] },
                     { "id": "registry+crates-io#cap-primitives@4.0.3", "features": [] }
                 ]
             }
         });
         let (meta, _) = ModuleMeta::from_metadata(&single).unwrap();
+        assert!(meta.speech_enabled);
+        assert_eq!(meta.extra_local_dir, Some(PathBuf::from("/work/nsh-extra")));
         assert_eq!(
             meta.cap_primitives_dir,
             Some(PathBuf::from("/cargo/cap-primitives-4.0.3"))
         );
+
+        let duplicate = json!({
+            "packages": [
+                {
+                    "id": "path+file:///work/nsh-extra#0.11.0",
+                    "name": "nsh-extra",
+                    "version": "0.11.0",
+                    "source": null,
+                    "manifest_path": "/work/nsh-extra/Cargo.toml",
+                    "metadata": null
+                },
+                {
+                    "id": "registry+crates-io#nsh-extra@0.11.0",
+                    "name": "nsh-extra",
+                    "version": "0.11.0",
+                    "source": "registry+https://github.com/rust-lang/crates.io-index",
+                    "manifest_path": "/cargo/nsh-extra-0.11.0/Cargo.toml",
+                    "metadata": null
+                }
+            ],
+            "resolve": {
+                "nodes": [
+                    { "id": "path+file:///work/nsh-extra#0.11.0", "features": ["speech"] },
+                    { "id": "registry+crates-io#nsh-extra@0.11.0", "features": ["speech"] }
+                ]
+            }
+        });
+        let err = ModuleMeta::from_metadata(&duplicate)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("2 copies of `nsh-extra`"), "{err}");
+        assert!(err.contains("0.11.0 (path)"), "{err}");
+        assert!(err.contains("0.11.0 (registry+"), "{err}");
     }
 }

@@ -1678,9 +1678,13 @@ fn build_abilities(
     Ok((indent_json(&Value::Array(abilities), 4), file_artifacts))
 }
 
-fn build_module_extras(harmonyos: &HarmonyMeta, system_quit: bool) -> String {
+fn build_module_extras(
+    harmonyos: &HarmonyMeta,
+    effective_providers: &PlatformProviders,
+    system_quit: bool,
+) -> String {
     let mut out = String::new();
-    if !harmonyos.providers.is_empty() || system_quit {
+    if !effective_providers.is_empty() || system_quit {
         out.push_str(",\n    \"srcEntry\": \"./ets/entryabilitystage/EntryAbilityStage.ets\"");
     }
     if !harmonyos.query_schemes.is_empty() {
@@ -1859,23 +1863,58 @@ fn validate_ohpm_dependencies(harmonyos: &HarmonyMeta) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Keeps only custom provider slots whose host capability is active in `host`.
+///
+/// The unified `provider` (`all`) registration is retained whenever at least
+/// one pluggable provider slot (`share`, `trash`, `speech`, `tray`) is active.
+fn effective_platform_providers(
+    providers: &PlatformProviders,
+    host: HostFeatures,
+) -> PlatformProviders {
+    let any_slot = host.share || host.trash || host.speech || host.tray;
+    let mut filtered = PlatformProviders {
+        all: any_slot.then(|| providers.all.clone()).flatten(),
+        share: host.share.then(|| providers.share.clone()).flatten(),
+        trash: host.trash.then(|| providers.trash.clone()).flatten(),
+        speech: host.speech.then(|| providers.speech.clone()).flatten(),
+        tray: host.tray.then(|| providers.tray.clone()).flatten(),
+        crate_slots: BTreeSet::new(),
+    };
+    filtered.crate_slots = providers
+        .crate_slots
+        .iter()
+        .filter(|slot| filtered.get(slot).is_some())
+        .cloned()
+        .collect();
+    filtered
+}
+
 /// Ensures ohpm packages referenced in `harmonyos.provider` / `harmonyos.providers`
 /// are declared in `harmonyos.dependencies` (SDK/ROM kits such as `@ohos.*`,
-/// `@kit.*`, `@hms.*`, or `@vendor.*` do not require an `oh-package.json5` entry).
-fn validate_platform_providers(harmonyos: &HarmonyMeta) -> anyhow::Result<()> {
+/// `@kit.*`, `@hms.*`, or `@vendor.*` do not require an `oh-package.json5` entry),
+/// and rejects `@hms.*` provider specifiers when targeting OpenHarmony.
+fn validate_platform_providers(
+    harmonyos: &HarmonyMeta,
+    runtime_os: RuntimeOs,
+) -> anyhow::Result<()> {
     for slot in ["all", "share", "trash", "speech", "tray"] {
         let Some(spec) = harmonyos.providers.get(slot) else {
             continue;
         };
+        let key_path = if slot == "all" {
+            "harmonyos.provider".to_owned()
+        } else {
+            format!("harmonyos.providers.{slot}")
+        };
         let (module_path, _) = split_provider_specifier(spec);
+        if runtime_os == RuntimeOs::OpenHarmony && module_path.starts_with("@hms.") {
+            bail!(
+                "{key_path}: HMS kit specifier `{spec}` cannot be used with `--runtime-os openharmony`"
+            );
+        }
         if let Some(pkg) = provider_ohpm_package(module_path)
             && !harmonyos.dependencies.contains_key(&pkg)
         {
-            let key_path = if slot == "all" {
-                "harmonyos.provider".to_owned()
-            } else {
-                format!("harmonyos.providers.{slot}")
-            };
             bail!(
                 "{key_path}: package `{pkg}` (from `{spec}`) is not declared in `harmonyos.dependencies`"
             );
@@ -2057,7 +2096,7 @@ pub(crate) fn write(
         staged_launch.start_window_icon_ref,
     )?;
     validate_ohpm_dependencies(&config.harmonyos)?;
-    validate_platform_providers(&config.harmonyos)?;
+    validate_platform_providers(&config.harmonyos, contents.runtime_os)?;
     let staged_ability_sources: Vec<(&str, Vec<u8>)> = config
         .harmonyos
         .ability_sources
@@ -2154,7 +2193,9 @@ pub(crate) fn write(
         &current_managed.localized_strings,
     )?;
 
-    let module_extras = build_module_extras(&config.harmonyos, system_quit);
+    let effective_providers =
+        effective_platform_providers(&config.harmonyos.providers, contents.host_features);
+    let module_extras = build_module_extras(&config.harmonyos, &effective_providers, system_quit);
     let (entry_dependencies, extra_modules) = stage_ohpm_dependencies(out, &config.harmonyos)?;
     reconcile_ohpm_state(
         out,
@@ -2162,7 +2203,7 @@ pub(crate) fn write(
         &current_managed.ohpm_dependencies,
     )?;
     let entry_build_option = build_entry_build_option(&config.harmonyos);
-    let ability_stage_source = render_entry_ability_stage(&config.harmonyos.providers, system_quit);
+    let ability_stage_source = render_entry_ability_stage(&effective_providers, system_quit);
     let has_bytecode = contents.build.join("bundle.nshc").is_file();
     let bundle_resource = if has_bytecode {
         "bundle.nshc"
@@ -3220,21 +3261,38 @@ fn render_entry_ability_stage(providers: &PlatformProviders, system_quit: bool) 
     let mut methods = Vec::new();
     if has_providers {
         let mut calls = String::new();
-        if let Some(spec) = providers.all.as_deref() {
-            imports.push_str(&format_provider_import("provider_all", spec));
-            calls.push_str("    registerPlatformProviders(provider_all);\n");
-        }
-        let mut slot_fields = String::new();
+        let all_from_crate = providers.crate_slots.contains("all");
+        let mut crate_slot_fields = String::new();
+        let mut app_slot_fields = String::new();
         for slot in ["share", "trash", "speech", "tray"] {
             if let Some(spec) = providers.get(slot) {
                 let local_ident = format!("provider_{slot}");
                 imports.push_str(&format_provider_import(&local_ident, spec));
-                slot_fields.push_str(&format!("      {slot}: {local_ident},\n"));
+                let line = format!("      {slot}: {local_ident},\n");
+                if providers.crate_slots.contains(slot) {
+                    crate_slot_fields.push_str(&line);
+                } else {
+                    app_slot_fields.push_str(&line);
+                }
             }
         }
-        if !slot_fields.is_empty() {
+        if let Some(spec) = providers.all.as_deref() {
+            imports.push_str(&format_provider_import("provider_all", spec));
+            if all_from_crate {
+                calls.push_str("    registerPlatformProviders(provider_all);\n");
+            }
+        }
+        if !crate_slot_fields.is_empty() {
             calls.push_str(&format!(
-                "    registerPlatformProviders({{\n{slot_fields}    }});\n"
+                "    registerPlatformProviders({{\n{crate_slot_fields}    }});\n"
+            ));
+        }
+        if providers.all.is_some() && !all_from_crate {
+            calls.push_str("    registerPlatformProviders(provider_all);\n");
+        }
+        if !app_slot_fields.is_empty() {
+            calls.push_str(&format!(
+                "    registerPlatformProviders({{\n{app_slot_fields}    }});\n"
             ));
         }
         methods.push(format!("  onCreate(): void {{\n{calls}  }}"));
@@ -4795,6 +4853,160 @@ mod tests {
         )
         .unwrap();
         assert!(cleaned_module["module"].get("srcEntry").is_none());
+
+        // 3b. Custom provider slots are filtered by active HostFeatures (`!host.share` omits `providers.share`).
+        let share_speech_config = AppConfig::from_json(
+            &app_root,
+            &json!({
+                "name": "ProviderFilterTest",
+                "id": "com.example.providerfilter",
+                "harmonyos": {
+                    "dependencies": {
+                        "@acme/ohos-provider": "file:./ohos-provider"
+                    },
+                    "providers": {
+                        "share": "@acme/ohos-provider#customShare",
+                        "speech": "@vendor.ai.speech"
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        let filtered_out = dir.join("out-ohos-filtered");
+        write(
+            &filtered_out,
+            &share_speech_config,
+            &Contents {
+                arch: Arch::Arm64,
+                library: &library,
+                build: &build,
+                release: true,
+                runtime_os: RuntimeOs::OpenHarmony,
+                min_api: ApiLevel::Api20,
+                compile_api: MIN_API,
+                host_features: HostFeatures {
+                    share: false,
+                    speech: true,
+                    system_quit: false,
+                    ..HostFeatures::none()
+                },
+            },
+        )
+        .unwrap();
+        let filtered_stage = fs::read_to_string(join_all(
+            &filtered_out,
+            [
+                "entry",
+                "src",
+                "main",
+                "ets",
+                "entryabilitystage",
+                "EntryAbilityStage.ets",
+            ],
+        ))
+        .unwrap();
+        assert!(!filtered_stage.contains("customShare"), "{filtered_stage}");
+        assert!(!filtered_stage.contains("share:"), "{filtered_stage}");
+        assert!(
+            filtered_stage.contains("speech: provider_speech,"),
+            "{filtered_stage}"
+        );
+
+        let pruned_all_out = dir.join("out-ohos-pruned-all");
+        write(
+            &pruned_all_out,
+            &share_speech_config,
+            &Contents {
+                arch: Arch::Arm64,
+                library: &library,
+                build: &build,
+                release: true,
+                runtime_os: RuntimeOs::OpenHarmony,
+                min_api: ApiLevel::Api20,
+                compile_api: MIN_API,
+                host_features: HostFeatures::none(),
+            },
+        )
+        .unwrap();
+        assert!(
+            !join_all(
+                &pruned_all_out,
+                [
+                    "entry",
+                    "src",
+                    "main",
+                    "ets",
+                    "entryabilitystage",
+                    "EntryAbilityStage.ets",
+                ],
+            )
+            .exists()
+        );
+        let pruned_module: Value = serde_json::from_str(
+            &fs::read_to_string(join_all(
+                &pruned_all_out,
+                ["entry", "src", "main", "module.json5"],
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(pruned_module["module"].get("srcEntry").is_none());
+
+        // 3c. `@hms.*` provider specifiers are rejected on OpenHarmony.
+        let hms_spec_config = AppConfig::from_json(
+            &app_root,
+            &json!({
+                "name": "BadHmsProvider",
+                "id": "com.example.badhmsprovider",
+                "harmonyos": {
+                    "providers": {
+                        "share": "@hms.collaboration.systemShare"
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        let hms_err = write(
+            &dir.join("out-ohos-hms-err"),
+            &hms_spec_config,
+            &Contents {
+                arch: Arch::Arm64,
+                library: &library,
+                build: &build,
+                release: true,
+                runtime_os: RuntimeOs::OpenHarmony,
+                min_api: ApiLevel::Api20,
+                compile_api: MIN_API,
+                host_features: HostFeatures::all(),
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            hms_err.contains("harmonyos.providers.share")
+                && hms_err.contains("@hms.collaboration.systemShare")
+                && hms_err.contains("openharmony"),
+            "{hms_err}"
+        );
+
+        // 3d. App unified `provider` registers after crate-provided slots and before app slots.
+        let mut mixed = PlatformProviders {
+            all: Some("@app/all".to_owned()),
+            trash: Some("@crate/trash".to_owned()),
+            speech: Some("@app/speech".to_owned()),
+            ..Default::default()
+        };
+        mixed.crate_slots.insert("trash".to_owned());
+        let stage = render_entry_ability_stage(&mixed, false).unwrap();
+        let crate_idx = stage.find("trash: provider_trash").unwrap();
+        let app_all_idx = stage
+            .find("registerPlatformProviders(provider_all);")
+            .unwrap();
+        let app_slot_idx = stage.find("speech: provider_speech").unwrap();
+        assert!(
+            crate_idx < app_all_idx && app_all_idx < app_slot_idx,
+            "unexpected provider registration order:\n{stage}"
+        );
 
         // 4. HarmonyOS default: PlatformProviders.ets wires HMS implementations directly.
         let hmos_out = dir.join("out-hmos");

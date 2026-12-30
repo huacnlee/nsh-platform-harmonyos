@@ -142,6 +142,30 @@ fn crates_io_patch_path(sections: &[(String, Vec<String>)], pkg_key: &str) -> Op
     }
 }
 
+/// Optional `nsh-extra` bridge features and runner-level Cargo patches discovered
+/// from Pass 1 metadata.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ExtraFeatures {
+    pub(crate) speech: bool,
+    /// Local path checkout of `nsh-extra` resolved in Pass 1 metadata (for example
+    /// from a Rust-root app) that must be patched into `[patch.crates-io]` so the
+    /// backend and app share one `nsh-extra` instance.
+    pub(crate) extra_local_dir: Option<PathBuf>,
+    /// Resolved `cap-primitives` directory that needs the offline OHOS `openat2`
+    /// seccomp guard (`cap-std#435`) staged into `runner/retargeted/cap-primitives`.
+    pub(crate) cap_primitives_dir: Option<PathBuf>,
+}
+
+impl ExtraFeatures {
+    pub(crate) const fn any_feature(&self) -> bool {
+        self.speech
+    }
+
+    pub(crate) fn needs_rewrite(&self) -> bool {
+        self.any_feature() || self.extra_local_dir.is_some() || self.cap_primitives_dir.is_some()
+    }
+}
+
 /// Resolves the runner's `backend` dependency spec and `[patch]` sections.
 ///
 /// The runner always depends on `nsh-platform-harmonyos` by crates.io version
@@ -151,7 +175,7 @@ fn crates_io_patch_path(sections: &[(String, Vec<String>)], pkg_key: &str) -> Op
 fn backend_spec(
     plan: &Plan,
     dev: bool,
-    speech: bool,
+    extra: &ExtraFeatures,
     api: ApiLevel,
     checkout: Option<&Path>,
     override_explicit: bool,
@@ -162,7 +186,7 @@ fn backend_spec(
     } else {
         plan.backend_features()
     };
-    if speech && !enabled.contains(&"speech") {
+    if extra.speech && !enabled.contains(&"speech") {
         enabled.push("speech");
     }
     if plan.has_gpu() && !enabled.contains(&"gpu") {
@@ -457,6 +481,18 @@ fn has_patch_package(sections: &[(String, Vec<String>)], header: &str, pkg_key: 
                     .is_some_and(|(k, _)| unquote_toml_key(k) == pkg_key)
             })
         })
+}
+
+fn remove_patch_package(sections: &mut Vec<(String, Vec<String>)>, header: &str, pkg_key: &str) {
+    if let Some((_, lines)) = sections.iter_mut().find(|(h, _)| h == header) {
+        lines.retain(|existing| {
+            !existing
+                .trim()
+                .split_once('=')
+                .is_some_and(|(k, _)| unquote_toml_key(k) == pkg_key)
+        });
+    }
+    sections.retain(|(_, lines)| !lines.is_empty());
 }
 
 const CAP_PRIMITIVES_LINUX_FS_MOD: [&str; 5] = ["src", "rustix", "linux", "fs", "mod.rs"];
@@ -1064,51 +1100,131 @@ fn retarget_tsx_crates(
     lock_patches: &[PatchEntry],
     workspace: &Path,
     retarget_root: &Path,
-) -> anyhow::Result<(Vec<LinkedCrate>, Vec<PatchEntry>)> {
+) -> anyhow::Result<(
+    Vec<LinkedCrate>,
+    Vec<PatchEntry>,
+    std::collections::BTreeSet<String>,
+)> {
     let target_version = target_nsh_version();
     let target_minor = target_nsh_minor();
     let mut visited = BTreeMap::new();
     let mut retargeted_by_pkg: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut local_nsh_patches: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut dropped_lock_patches: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
     let mut out_crates = Vec::with_capacity(crates.len());
 
     for krate in crates {
         let mut next = krate.clone();
-        if let crate::nshm::CrateSource::Path(dir) = &krate.source
-            && let Ok(package) = package_metadata_json(dir)
-            && package_needs_retarget(&package, &target_version)
-        {
-            let has_ohos_metadata = package_has_harmonyos_metadata(&package);
-            let ws_copy = workspace.join("app-crates").join(&krate.package);
-            let redirected = if !has_ohos_metadata && ws_copy.join("Cargo.toml").is_file() {
-                ws_copy
-            } else {
-                write_retargeted_crate(
-                    retarget_root,
-                    dir,
-                    Some(package),
-                    &target_minor,
-                    &target_version,
-                    &mut visited,
-                )?
-                .1
-            };
-            retargeted_by_pkg.insert(krate.package.clone(), redirected.clone());
-            next.source = crate::nshm::CrateSource::Path(redirected);
+        let is_nsh_crate = RETARGET_NSH_CRATES.contains(&krate.package.as_str());
+        match &krate.source {
+            crate::nshm::CrateSource::Path(dir) if is_nsh_crate => {
+                let package = package_metadata_json(dir).ok();
+                let crate_version = package
+                    .as_ref()
+                    .and_then(|pkg| pkg["version"].as_str().map(str::to_owned))
+                    .or_else(|| package_version_in(dir))
+                    .and_then(|v| semver::Version::parse(&v).ok());
+                if let Some(ver) = crate_version
+                    && (ver.major, ver.minor) != (target_version.major, target_version.minor)
+                {
+                    // An installed/local NSH crate from a different minor series (e.g.
+                    // `nsh-extra 0.10.0`) cannot unify with the runner's `0.11`
+                    // backend: resolve it directly from the `0.11` series and
+                    // drop any stale lock/workspace patch for the old copy.
+                    eprintln!(
+                        "warning: replacing local `{}` {} ({}) with crates.io `{target_minor}` to match this platform",
+                        krate.package,
+                        ver,
+                        dir.display(),
+                    );
+                    next.source = crate::nshm::CrateSource::Registry {
+                        version: target_minor.clone(),
+                        registry: None,
+                    };
+                    dropped_lock_patches.insert(krate.package.clone());
+                } else if let Some(package) = package
+                    && package_needs_retarget(&package, &target_version)
+                {
+                    let has_ohos_metadata = package_has_harmonyos_metadata(&package);
+                    let ws_copy = workspace.join("app-crates").join(&krate.package);
+                    let redirected = if !has_ohos_metadata && ws_copy.join("Cargo.toml").is_file() {
+                        ws_copy
+                    } else {
+                        write_retargeted_crate(
+                            retarget_root,
+                            dir,
+                            Some(package),
+                            &target_minor,
+                            &target_version,
+                            &mut visited,
+                        )?
+                        .1
+                    };
+                    retargeted_by_pkg.insert(krate.package.clone(), redirected.clone());
+                    next.source = crate::nshm::CrateSource::Path(redirected);
+                } else if !is_cargo_registry_source(dir) {
+                    // Local `0.11.x` NSH crate (such as `nsh-extra`): emit a
+                    // matching `[patch.crates-io]` entry so Cargo unifies both
+                    // the app's path dependency and `nsh-platform-harmonyos`'s
+                    // registry dependency onto a single crate instance.
+                    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+                    next.source = crate::nshm::CrateSource::Path(canonical.clone());
+                    local_nsh_patches.insert(krate.package.clone(), canonical);
+                }
+            }
+            crate::nshm::CrateSource::Registry { version, registry }
+                if is_nsh_crate && version_req_needs_retarget(version, &target_version) =>
+            {
+                next.source = crate::nshm::CrateSource::Registry {
+                    version: target_minor.clone(),
+                    registry: registry.clone(),
+                };
+                dropped_lock_patches.insert(krate.package.clone());
+            }
+            crate::nshm::CrateSource::Path(dir) => {
+                if let Ok(package) = package_metadata_json(dir)
+                    && package_needs_retarget(&package, &target_version)
+                {
+                    let has_ohos_metadata = package_has_harmonyos_metadata(&package);
+                    let ws_copy = workspace.join("app-crates").join(&krate.package);
+                    let redirected = if !has_ohos_metadata && ws_copy.join("Cargo.toml").is_file() {
+                        ws_copy
+                    } else {
+                        write_retargeted_crate(
+                            retarget_root,
+                            dir,
+                            Some(package),
+                            &target_minor,
+                            &target_version,
+                            &mut visited,
+                        )?
+                        .1
+                    };
+                    retargeted_by_pkg.insert(krate.package.clone(), redirected.clone());
+                    next.source = crate::nshm::CrateSource::Path(redirected);
+                }
+            }
+            _ => {}
         }
         out_crates.push(next);
     }
 
     let mut out_patches: Vec<PatchEntry> = lock_patches
         .iter()
+        .filter(|entry| !dropped_lock_patches.contains(&entry.package))
         .map(|entry| {
             let mut next = entry.clone();
-            if let Some(path) = retargeted_by_pkg.get(&entry.package) {
+            if let Some(path) = retargeted_by_pkg
+                .get(&entry.package)
+                .or_else(|| local_nsh_patches.get(&entry.package))
+            {
                 next.path = path.clone();
             }
             next
         })
         .collect();
-    for (pkg, path) in &retargeted_by_pkg {
+    for (pkg, path) in retargeted_by_pkg.iter().chain(local_nsh_patches.iter()) {
         if !out_patches
             .iter()
             .any(|p| p.package == *pkg && p.table == crate::nshm::PatchTable::CratesIo)
@@ -1120,7 +1236,7 @@ fn retarget_tsx_crates(
             });
         }
     }
-    Ok((out_crates, out_patches))
+    Ok((out_crates, out_patches, dropped_lock_patches))
 }
 
 /// Writes the runner crate in `dir` for `app`.
@@ -1129,10 +1245,10 @@ pub(crate) fn write(
     app: App<'_>,
     plan: &Plan,
     dev: bool,
-    speech: bool,
-    cap_primitives_dir: Option<&Path>,
+    extra: ExtraFeatures,
     api: ApiLevel,
 ) -> anyhow::Result<()> {
+    let needs_extra = extra.any_feature();
     let (app_dependency, mut patch, lib) = match app {
         App::Rust(rust_app) => {
             let manifest = fs::read_to_string(rust_app.join("Cargo.toml"))
@@ -1144,10 +1260,24 @@ pub(crate) fn write(
                 .map(patches_of)
                 .unwrap_or_else(|| crate::embedded::NSH_PATCH.to_owned());
             if dev {
-                patches = sibling_nsh_patch(&patches, Some(&manifest), "nsh-testing");
+                patches =
+                    sibling_nsh_patch(&patches, Some(&manifest), Some(rust_app), "nsh-testing");
             }
-            if speech {
-                patches = sibling_nsh_patch(&patches, Some(&manifest), "nsh-extra");
+            if needs_extra {
+                if let Some(extra_dir) = extra.extra_local_dir.as_deref() {
+                    let mut sections = parse_patch_sections(&patches);
+                    insert_patch_line(
+                        &mut sections,
+                        "[patch.crates-io]",
+                        "nsh-extra",
+                        format!(
+                            "nsh-extra = {{ path = {} }}",
+                            toml_string(&extra_dir.to_string_lossy())
+                        ),
+                    );
+                    patches = format_patch_sections(sections);
+                }
+                patches = sibling_nsh_patch(&patches, Some(&manifest), Some(rust_app), "nsh-extra");
             }
             let call = if !dev && matches!(plan.ui, UiRegistration::RustApp) {
                 "backend::app!(rust = nsh_rust_app::app_ui_sets, nsh_rust_app::root);"
@@ -1173,7 +1303,7 @@ pub(crate) fn write(
             workspace,
         } => {
             let retarget_root = dir.join("retargeted");
-            let (effective_crates, effective_patches) =
+            let (effective_crates, effective_patches, dropped_patches) =
                 retarget_tsx_crates(crates, lock_patches, workspace, &retarget_root)?;
             let mut dependencies = String::new();
             let mut sets = Vec::new();
@@ -1184,12 +1314,34 @@ pub(crate) fn write(
                 dependencies.push_str(&krate.dependency_line(&alias));
                 sets.push(format!("{alias}::registry"));
             }
-            let mut patches = merge_patch_entries(&patches_of(workspace), &effective_patches);
+            let base_patches = if dropped_patches.is_empty() {
+                patches_of(workspace)
+            } else {
+                let mut sections = parse_patch_sections(&patches_of(workspace));
+                for pkg in &dropped_patches {
+                    remove_patch_package(&mut sections, "[patch.crates-io]", pkg);
+                }
+                format_patch_sections(sections)
+            };
+            let mut patches = merge_patch_entries(&base_patches, &effective_patches);
             if dev {
-                patches = sibling_nsh_patch(&patches, None, "nsh-testing");
+                patches = sibling_nsh_patch(&patches, None, None, "nsh-testing");
             }
-            if speech {
-                patches = sibling_nsh_patch(&patches, None, "nsh-extra");
+            if needs_extra && !dropped_patches.contains("nsh-extra") {
+                if let Some(extra_dir) = extra.extra_local_dir.as_deref() {
+                    let mut sections = parse_patch_sections(&patches);
+                    insert_patch_line(
+                        &mut sections,
+                        "[patch.crates-io]",
+                        "nsh-extra",
+                        format!(
+                            "nsh-extra = {{ path = {} }}",
+                            toml_string(&extra_dir.to_string_lossy())
+                        ),
+                    );
+                    patches = format_patch_sections(sections);
+                }
+                patches = sibling_nsh_patch(&patches, None, None, "nsh-extra");
             }
             let call = match (&plan.ui, dev) {
                 (UiRegistration::Parts(parts), false) => format!(
@@ -1210,6 +1362,10 @@ pub(crate) fn write(
             )
         }
         App::Tsx => {
+            let mut patches = crate::embedded::NSH_PATCH.to_owned();
+            if needs_extra {
+                patches = sibling_nsh_patch(&patches, None, None, "nsh-extra");
+            }
             let call = match (&plan.ui, dev) {
                 (UiRegistration::Parts(parts), false) => {
                     format!("backend::app!(parts = [{}]);", parts.join(", "))
@@ -1218,7 +1374,7 @@ pub(crate) fn write(
             };
             (
                 String::new(),
-                crate::embedded::NSH_PATCH.to_owned(),
+                patches,
                 format!(
                     "// A TSX app: its bundle is a raw file of the HAP (`loadResource`).\n\
                      {call}\n"
@@ -1229,7 +1385,7 @@ pub(crate) fn write(
     let mut sections = parse_patch_sections(&patch);
     if !has_patch_package(&sections, "[patch.crates-io]", "cap-primitives") {
         let retarget_root = dir.join("retargeted");
-        let staged_cap = match cap_primitives_dir {
+        let staged_cap = match extra.cap_primitives_dir.as_deref() {
             Some(cap_dir) => stage_ohos_cap_primitives(&retarget_root, cap_dir)?,
             None => {
                 let existing = retarget_root.join("cap-primitives");
@@ -1257,7 +1413,7 @@ pub(crate) fn write(
     let (backend_dep, patch) = backend_spec(
         plan,
         dev,
-        speech,
+        &extra,
         api,
         checkout.as_deref(),
         override_source.is_some(),
@@ -1293,10 +1449,31 @@ pub(crate) fn write(
     Ok(())
 }
 
+/// Extracts a direct `path = "..."` dependency for `crate_name` from a manifest.
+fn manifest_crate_path<'a>(manifest: &'a str, crate_name: &str) -> Option<&'a str> {
+    if let Some(path) = value(manifest, crate_name, "path") {
+        return Some(path);
+    }
+    let needle = format!("package = \"{crate_name}\"");
+    manifest.lines().find_map(|line| {
+        if !line.contains(&needle) {
+            return None;
+        }
+        let idx = line.find("path = \"")?;
+        let rest = &line[idx + 8..];
+        Some(&rest[..rest.find('"')?])
+    })
+}
+
 /// Optional NSH workspace crates (`nsh-testing`, `nsh-extra`) must use the same
 /// core/engine as the app, including when its generated workspace points to a
 /// local NSH checkout instead of crates.io.
-fn sibling_nsh_patch(patches: &str, app_manifest: Option<&str>, crate_name: &str) -> String {
+fn sibling_nsh_patch(
+    patches: &str,
+    app_manifest: Option<&str>,
+    app_dir: Option<&Path>,
+    crate_name: &str,
+) -> String {
     let prefix = format!("{crate_name} =");
     let mut in_crates_io = false;
     for line in patches.lines() {
@@ -1307,9 +1484,35 @@ fn sibling_nsh_patch(patches: &str, app_manifest: Option<&str>, crate_name: &str
             return patches.to_owned();
         }
     }
+    let target_version = target_nsh_version();
+    let direct_path = app_manifest
+        .and_then(|m| manifest_crate_path(m, crate_name))
+        .map(|raw| {
+            let path = Path::new(raw);
+            let resolved = if path.is_absolute() {
+                path.to_path_buf()
+            } else if let Some(base) = app_dir {
+                base.join(path)
+            } else {
+                path.to_path_buf()
+            };
+            fs::canonicalize(&resolved).unwrap_or(resolved)
+        })
+        .filter(|path| {
+            package_version_in(path).is_none_or(|ver| {
+                semver::Version::parse(ver.trim()).is_ok_and(|v| {
+                    (v.major, v.minor) == (target_version.major, target_version.minor)
+                })
+            })
+        });
     let core = value(patches, "nsh-core", "path")
         .or_else(|| app_manifest.and_then(|m| value(m, "nsh-core", "path")));
-    let patch = if let Some(core) = core {
+    let patch = if let Some(direct) = direct_path {
+        format!(
+            "{crate_name} = {{ path = {} }}",
+            toml_string(&direct.to_string_lossy())
+        )
+    } else if let Some(core) = core {
         format!(
             "{crate_name} = {{ path = {:?} }}",
             Path::new(core).with_file_name(crate_name)
@@ -1344,9 +1547,9 @@ fn sibling_nsh_patch(patches: &str, app_manifest: Option<&str>, crate_name: &str
     result
 }
 
-/// Returns a summary string (`"<version> (<source>)"`) for every
-/// `nsh-platform-harmonyos` `[[package]]` entry in a `Cargo.lock` file.
-fn backend_packages_in_lock(lock: &str) -> Vec<String> {
+/// Returns a summary string (`"<version> (<source>)"`) for every `[[package]]`
+/// entry named `pkg_name` in a `Cargo.lock` file.
+fn packages_in_lock(lock: &str, pkg_name: &str) -> Vec<String> {
     let mut packages = Vec::new();
     let mut in_package = false;
     let mut name: Option<&str> = None;
@@ -1357,7 +1560,7 @@ fn backend_packages_in_lock(lock: &str) -> Vec<String> {
                  name: &mut Option<&str>,
                  version: &mut Option<&str>,
                  source: &mut Option<&str>| {
-        if name.take() == Some("nsh-platform-harmonyos") {
+        if name.take() == Some(pkg_name) {
             let ver = version.take().unwrap_or("unknown");
             let src = source.take().unwrap_or("path");
             packages.push(format!("{ver} ({src})"));
@@ -1390,12 +1593,13 @@ fn backend_packages_in_lock(lock: &str) -> Vec<String> {
     packages
 }
 
-/// Fails if Cargo resolved more than one `nsh-platform-harmonyos` crate in the
-/// runner's `Cargo.lock`.
+/// Fails if Cargo resolved more than one copy of `nsh-platform-harmonyos` or
+/// `nsh-extra` in the runner's `Cargo.lock`.
 ///
-/// Linking two copies of `nsh-platform-harmonyos` into `libnsh_platform_harmonyos.so`
-/// splits `thread_local!` host state (such as `SESSION_BINDER`) across the two
-/// crate instances and causes a startup crash/white screen on the device.
+/// Linking two copies of `nsh-platform-harmonyos` splits `thread_local!` host
+/// state (such as `SESSION_BINDER`) and crashes at startup, while linking two
+/// copies of `nsh-extra` splits `set_backend` global registries so calls from
+/// the app never reach the HarmonyOS host bridge.
 fn check_single_backend_in_lock(lock_path: &Path) -> anyhow::Result<()> {
     let lock = match fs::read_to_string(lock_path) {
         Ok(lock) => lock,
@@ -1404,21 +1608,32 @@ fn check_single_backend_in_lock(lock_path: &Path) -> anyhow::Result<()> {
             return Err(err).with_context(|| format!("reading {}", lock_path.display()));
         }
     };
-    let packages = backend_packages_in_lock(&lock);
-    if packages.len() > 1 {
-        let listed = packages
-            .iter()
-            .map(|pkg| format!("  - {pkg}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        bail!(
-            "runner resolved {} copies of `nsh-platform-harmonyos` in {}:\n{listed}\n\
-             Linking multiple copies splits N-API host state and causes a startup crash.\n\
-             Align your app's `nsh-platform-harmonyos` version/source with this CLI \
-             (or add a matching `[patch]` entry in your workspace `Cargo.toml`).",
-            packages.len(),
-            lock_path.display(),
-        );
+    for (pkg_name, impact) in [
+        (
+            "nsh-platform-harmonyos",
+            "Linking multiple copies splits N-API host state and causes a startup crash.",
+        ),
+        (
+            "nsh-extra",
+            "Linking multiple copies splits `nsh-extra` backend registrations.",
+        ),
+    ] {
+        let packages = packages_in_lock(&lock, pkg_name);
+        if packages.len() > 1 {
+            let listed = packages
+                .iter()
+                .map(|pkg| format!("  - {pkg}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            bail!(
+                "runner resolved {} copies of `{pkg_name}` in {}:\n{listed}\n\
+                 {impact}\n\
+                 Align your app's `{pkg_name}` version/source with this CLI \
+                 (or add a matching `[patch]` entry in your workspace `Cargo.toml`).",
+                packages.len(),
+                lock_path.display(),
+            );
+        }
     }
     Ok(())
 }
@@ -1629,8 +1844,7 @@ mod tests {
             App::Rust(&app),
             &rust_plan,
             false,
-            false,
-            None,
+            ExtraFeatures::default(),
             ApiLevel::Api20,
         )
         .unwrap();
@@ -1650,8 +1864,10 @@ mod tests {
             App::Rust(&app),
             &rust_plan,
             true,
-            true,
-            None,
+            ExtraFeatures {
+                speech: true,
+                ..Default::default()
+            },
             ApiLevel::Api20,
         )
         .unwrap();
@@ -1676,8 +1892,7 @@ mod tests {
             App::Tsx,
             &full,
             true,
-            false,
-            None,
+            ExtraFeatures::default(),
             ApiLevel::Api23,
         )
         .unwrap();
@@ -1691,8 +1906,7 @@ mod tests {
             App::Tsx,
             &full,
             false,
-            false,
-            None,
+            ExtraFeatures::default(),
             ApiLevel::Api26,
         )
         .unwrap();
@@ -1755,8 +1969,7 @@ mod tests {
             },
             &full,
             false,
-            false,
-            None,
+            ExtraFeatures::default(),
             ApiLevel::Api20,
         )
         .unwrap();
@@ -1812,8 +2025,7 @@ mod tests {
             },
             &full,
             true,
-            false,
-            None,
+            ExtraFeatures::default(),
             ApiLevel::Api20,
         )
         .unwrap();
@@ -1848,8 +2060,7 @@ mod tests {
             App::Rust(&app),
             &Plan::for_rust_app(None, &[]),
             true,
-            false,
-            None,
+            ExtraFeatures::default(),
             ApiLevel::Api20,
         )
         .unwrap();
@@ -2000,7 +2211,7 @@ sys.exit(101)
         let (dep_crates, patch_crates) = backend_spec(
             &Plan::full(),
             false,
-            false,
+            &ExtraFeatures::default(),
             ApiLevel::Api20,
             None,
             false,
@@ -2021,7 +2232,7 @@ sys.exit(101)
         let (dep_local, patch_local) = backend_spec(
             &Plan::full(),
             false,
-            false,
+            &ExtraFeatures::default(),
             ApiLevel::Api20,
             Some(&local),
             false,
@@ -2059,7 +2270,7 @@ sys.exit(101)
         let (dep_keep, patch_keep) = backend_spec(
             &Plan::full(),
             false,
-            false,
+            &ExtraFeatures::default(),
             ApiLevel::Api20,
             Some(&local),
             false,
@@ -2074,7 +2285,7 @@ sys.exit(101)
         let (dep_override, patch_override) = backend_spec(
             &Plan::full(),
             false,
-            false,
+            &ExtraFeatures::default(),
             ApiLevel::Api20,
             Some(&local),
             true,
@@ -2281,6 +2492,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         );
         assert!(err.contains("0.8.0 (registry+"), "{err}");
 
+        // Duplicate `nsh-extra` (local path + crates.io) also fails loudly.
+        fs::write(
+            &lock_path,
+            r#"version = 4
+
+[[package]]
+name = "nsh-platform-harmonyos"
+version = "0.11.0"
+
+[[package]]
+name = "nsh-extra"
+version = "0.11.0"
+
+[[package]]
+name = "nsh-extra"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#,
+        )
+        .unwrap();
+        let err = check_single_backend_in_lock(&lock_path)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("2 copies of `nsh-extra`"), "{err}");
+        assert!(err.contains("0.11.0 (path)"), "{err}");
+        assert!(err.contains("0.11.0 (registry+"), "{err}");
+
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2346,8 +2584,9 @@ serde = "1"
             package: "acme-icon".into(),
             path: crate_dir.clone(),
         }];
-        let (retargeted_crates, retargeted_patches) =
+        let (retargeted_crates, retargeted_patches, dropped) =
             retarget_tsx_crates(&crates, &lock_patches, &ws_dir, &retarget_root).unwrap();
+        assert!(dropped.is_empty());
 
         let expected_dir = retarget_root.join("acme-icon");
         assert_eq!(
@@ -2477,8 +2716,10 @@ pub(crate) use stat_impl::stat_impl;
             App::Tsx,
             &Plan::full(),
             false,
-            false,
-            Some(&cap_src),
+            ExtraFeatures {
+                cap_primitives_dir: Some(cap_src.clone()),
+                ..Default::default()
+            },
             ApiLevel::Api20,
         )
         .unwrap();
@@ -2493,15 +2734,14 @@ pub(crate) use stat_impl::stat_impl;
         let runner_toml = fs::read_to_string(runner_dir.join("Cargo.toml")).unwrap();
         assert!(runner_toml.contains(&expected_line), "{runner_toml}");
 
-        // A second build starts with `cap_primitives_dir: None` (pass 1) before
+        // A second build starts with `ExtraFeatures::default()` (pass 1) before
         // `cargo metadata` runs; preserving the staged patch keeps the version pinned.
         write(
             &runner_dir,
             App::Tsx,
             &Plan::full(),
             false,
-            false,
-            None,
+            ExtraFeatures::default(),
             ApiLevel::Api20,
         )
         .unwrap();
@@ -2516,8 +2756,10 @@ pub(crate) use stat_impl::stat_impl;
             App::Tsx,
             &Plan::full(),
             false,
-            true,
-            None,
+            ExtraFeatures {
+                speech: true,
+                ..Default::default()
+            },
             ApiLevel::Api20,
         )
         .unwrap();
@@ -2552,8 +2794,10 @@ pub(crate) use stat_impl::stat_impl;
             App::Rust(&rust_app),
             &Plan::for_rust_app(None, &[]),
             false,
-            false,
-            Some(&cap_src),
+            ExtraFeatures {
+                cap_primitives_dir: Some(cap_src.clone()),
+                ..Default::default()
+            },
             ApiLevel::Api20,
         )
         .unwrap();
@@ -2565,6 +2809,154 @@ pub(crate) use stat_impl::stat_impl;
         assert!(
             !runner_custom.join("retargeted/cap-primitives").exists(),
             "existing workspace patch should skip staging"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retargets_nsh_extra_single_instance_and_forwards_rust_root_local_path() {
+        let root = std::env::temp_dir().join(format!(
+            "nsh-hm-extra-retarget-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ws = root.join("ws");
+        let retarget_root = root.join("runner/retargeted");
+        fs::create_dir_all(&ws).unwrap();
+
+        // 1. Local 0.10.0 `nsh-extra` switches to Registry("0.11") and drops stale lock/workspace patches.
+        let old_extra = root.join("old-extra");
+        fs::create_dir_all(old_extra.join("src")).unwrap();
+        fs::write(
+            old_extra.join("Cargo.toml"),
+            "[package]\nname = \"nsh-extra\"\nversion = \"0.10.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(old_extra.join("src/lib.rs"), "").unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            format!(
+                "[workspace]\n[patch.crates-io]\nnsh-extra = {{ path = {} }}\n",
+                toml_string(&old_extra.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        let old_linked = LinkedCrate::path("nsh-extra".into(), old_extra.clone());
+        let old_lock_patches = vec![PatchEntry {
+            table: crate::nshm::PatchTable::CratesIo,
+            package: "nsh-extra".into(),
+            path: old_extra.clone(),
+        }];
+        let (out_crates, out_patches, dropped) = retarget_tsx_crates(
+            std::slice::from_ref(&old_linked),
+            &old_lock_patches,
+            &ws,
+            &retarget_root,
+        )
+        .unwrap();
+        assert_eq!(
+            out_crates[0].source,
+            crate::nshm::CrateSource::Registry {
+                version: target_nsh_minor(),
+                registry: None,
+            }
+        );
+        assert!(out_patches.is_empty(), "{out_patches:?}");
+        assert!(dropped.contains("nsh-extra"));
+
+        let runner_old = root.join("runner-old");
+        write(
+            &runner_old,
+            App::TsxWithCrates {
+                crates: &[old_linked],
+                patches: &old_lock_patches,
+                workspace: &ws,
+            },
+            &Plan::full(),
+            false,
+            ExtraFeatures {
+                speech: true,
+                ..Default::default()
+            },
+            ApiLevel::Api20,
+        )
+        .unwrap();
+        let old_runner_toml = fs::read_to_string(runner_old.join("Cargo.toml")).unwrap();
+        assert!(
+            old_runner_toml.contains(&format!(
+                "app_0 = {{ package = \"nsh-extra\", version = \"{}\" }}",
+                target_nsh_minor()
+            )),
+            "{old_runner_toml}"
+        );
+        assert!(
+            !old_runner_toml.contains(old_extra.to_string_lossy().as_ref()),
+            "{old_runner_toml}"
+        );
+
+        // 2. Local 0.11.x `nsh-extra` emits `[patch.crates-io]`.
+        let local_extra = root.join("local-extra");
+        fs::create_dir_all(local_extra.join("src")).unwrap();
+        fs::write(
+            local_extra.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"nsh-extra\"\nversion = \"{}.0\"\nedition = \"2024\"\n",
+                target_nsh_minor()
+            ),
+        )
+        .unwrap();
+        fs::write(local_extra.join("src/lib.rs"), "").unwrap();
+        let local_linked = LinkedCrate::path("nsh-extra".into(), local_extra.clone());
+        let (out_crates, out_patches, dropped) =
+            retarget_tsx_crates(&[local_linked], &[], &ws, &retarget_root).unwrap();
+        let canonical_local = fs::canonicalize(&local_extra).unwrap();
+        assert_eq!(
+            out_crates[0].source,
+            crate::nshm::CrateSource::Path(canonical_local.clone())
+        );
+        assert!(dropped.is_empty());
+        assert_eq!(
+            out_patches,
+            vec![PatchEntry {
+                table: crate::nshm::PatchTable::CratesIo,
+                package: "nsh-extra".into(),
+                path: canonical_local.clone(),
+            }]
+        );
+
+        // 3. Rust-root app forwards `extra_local_dir` and resolves relative `../local-extra` paths.
+        let rust_app = root.join("rust-app");
+        fs::create_dir_all(&rust_app).unwrap();
+        fs::write(
+            rust_app.join("Cargo.toml"),
+            "[package]\nname = \"rel-rust-app\"\nversion = \"0.0.0\"\n\n\
+             [dependencies]\nnsh-extra = { path = \"../local-extra\" }\n",
+        )
+        .unwrap();
+        let runner_rust = root.join("runner-rust-local-extra");
+        write(
+            &runner_rust,
+            App::Rust(&rust_app),
+            &Plan::for_rust_app(None, &[]),
+            false,
+            ExtraFeatures {
+                speech: true,
+                ..Default::default()
+            },
+            ApiLevel::Api20,
+        )
+        .unwrap();
+        let rust_runner_toml = fs::read_to_string(runner_rust.join("Cargo.toml")).unwrap();
+        assert!(
+            rust_runner_toml.contains(&format!(
+                "nsh-extra = {{ path = {} }}",
+                toml_string(&canonical_local.to_string_lossy())
+            )),
+            "{rust_runner_toml}"
         );
 
         let _ = fs::remove_dir_all(&root);
@@ -2646,7 +3038,7 @@ mod review79 {
         }
 
         fn effective_package(&self) -> serde_json::Value {
-            let (out, _) = retarget_tsx_crates(
+            let (out, _, _) = retarget_tsx_crates(
                 &[LinkedCrate::path("sample".into(), self.0.join("original"))],
                 &[],
                 &self.0.join("generated"),
