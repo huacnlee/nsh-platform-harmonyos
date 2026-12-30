@@ -237,6 +237,9 @@ pub(crate) struct ModuleMeta {
     pub(crate) speech_enabled: bool,
     /// Whether `nsh-extra` is resolved with its `share` feature enabled.
     pub(crate) share_enabled: bool,
+    /// Resolved `cap-primitives` package directory, checked by the runner for
+    /// the OHOS `openat2` seccomp guard (`cap-std#435`).
+    pub(crate) cap_primitives_dir: Option<PathBuf>,
     /// Optional `nsh-core` / `nsh-base` features enabled in the dependency graph.
     pub(crate) crate_features: CrateFeatures,
     owners: BTreeMap<String, String>,
@@ -382,6 +385,20 @@ impl ModuleMeta {
                     .filter_map(Value::as_str)
                     .collect()
             };
+            let manifest_dir = package["manifest_path"]
+                .as_str()
+                .and_then(|manifest| Path::new(manifest).parent());
+            if name == "cap-primitives"
+                && let Some(dir) = manifest_dir
+            {
+                let should_replace = collected.cap_primitives_dir.as_deref().is_none_or(|prev| {
+                    !crate::runner::cap_primitives_needs_ohos_patch(prev)
+                        && crate::runner::cap_primitives_needs_ohos_patch(dir)
+                });
+                if should_replace {
+                    collected.cap_primitives_dir = Some(dir.to_path_buf());
+                }
+            }
             let is_extra_speech = name == "nsh-extra" && enabled.contains(&"speech");
             if is_extra_speech {
                 collected.speech_enabled = true;
@@ -411,9 +428,6 @@ impl ModuleMeta {
             // Rust-root builds, `nsh-cli 0.9.0` omits `[package.metadata]` from
             // generated manifests, so recover `metadata.nsh` from the original
             // crate manifest when absent.
-            let manifest_dir = package["manifest_path"]
-                .as_str()
-                .and_then(|manifest| Path::new(manifest).parent());
             let source_dir = manifest_dir.map(original_source_dir);
             let recovered_nsh;
             let nsh = if let Some(nsh) = package["metadata"]["nsh"].as_object() {
@@ -2520,5 +2534,31 @@ querySchemes = ["ShouldNotMerge"]
         assert_eq!(meta.meta.query_schemes, vec!["acmeextra"]);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tracks_resolved_cap_primitives_directory() {
+        let single = json!({
+            "packages": [
+                {
+                    "id": "registry+crates-io#cap-primitives@4.0.3",
+                    "name": "cap-primitives",
+                    "version": "4.0.3",
+                    "source": "registry+https://github.com/rust-lang/crates.io-index",
+                    "manifest_path": "/cargo/cap-primitives-4.0.3/Cargo.toml",
+                    "metadata": null
+                }
+            ],
+            "resolve": {
+                "nodes": [
+                    { "id": "registry+crates-io#cap-primitives@4.0.3", "features": [] }
+                ]
+            }
+        });
+        let (meta, _) = ModuleMeta::from_metadata(&single).unwrap();
+        assert_eq!(
+            meta.cap_primitives_dir,
+            Some(PathBuf::from("/cargo/cap-primitives-4.0.3"))
+        );
     }
 }

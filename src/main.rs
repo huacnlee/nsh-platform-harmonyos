@@ -524,7 +524,7 @@ fn package(
             }
         }
     };
-    runner::write(&runner, linked, &plan, dev, false, options.api)?;
+    runner::write(&runner, linked, &plan, dev, false, None, options.api)?;
     // Merge `[package.metadata.nsh.harmonyos]` (and active feature sections)
     // from every resolved crate before compiling the native library so clashes
     // and invalid declarations fail fast, propagate any `nsh-core` / `nsh-base`
@@ -541,13 +541,19 @@ fn package(
         &config.features,
         dev,
     );
-    if crate_meta.speech_enabled || features_changed || host_changed {
+    let cap_primitives_dir = crate_meta
+        .cap_primitives_dir
+        .as_deref()
+        .filter(|dir| runner::cap_primitives_needs_ohos_patch(dir));
+    if crate_meta.speech_enabled || cap_primitives_dir.is_some() || features_changed || host_changed
+    {
         runner::write(
             &runner,
             linked,
             &plan,
             dev,
             crate_meta.speech_enabled,
+            cap_primitives_dir,
             options.api,
         )?;
     }

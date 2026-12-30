@@ -459,6 +459,194 @@ fn has_patch_package(sections: &[(String, Vec<String>)], header: &str, pkg_key: 
         })
 }
 
+const CAP_PRIMITIVES_LINUX_FS_MOD: [&str; 5] = ["src", "rustix", "linux", "fs", "mod.rs"];
+const CAP_PRIMITIVES_OHOS_MARKER: &str = "target_env = \"ohos\"";
+const CAP_PRIMITIVES_LINUX_GUARD: &str =
+    "#[cfg(all(target_os = \"linux\", not(target_env = \"ohos\")))]";
+const CAP_PRIMITIVES_ANDROID_OHOS_GUARD: &str =
+    "#[cfg(any(target_os = \"android\", target_env = \"ohos\"))]";
+
+/// Returns true when the resolved `cap-primitives` source still compiles
+/// Linux `openat2` paths on OHOS (`cap-std/cap-std#435`), where HarmonyOS's
+/// app seccomp filter kills the process with `SIGSYS` on `openat2`.
+pub(crate) fn cap_primitives_needs_ohos_patch(dir: &Path) -> bool {
+    let mod_path = join_all(dir, CAP_PRIMITIVES_LINUX_FS_MOD);
+    match fs::read_to_string(&mod_path) {
+        Ok(src) => !src.contains(CAP_PRIMITIVES_OHOS_MARKER),
+        Err(err) => {
+            eprintln!(
+                "warning: could not inspect {} for HarmonyOS seccomp (`cap-std#435`): {err}",
+                mod_path.display()
+            );
+            false
+        }
+    }
+}
+
+/// Applies the upstream `cap-std/cap-std#435` OHOS guard to
+/// `cap-primitives/src/rustix/linux/fs/mod.rs`.
+fn patch_cap_primitives_linux_fs_mod(src: &str) -> anyhow::Result<String> {
+    if src.contains(CAP_PRIMITIVES_OHOS_MARKER) {
+        return Ok(src.to_owned());
+    }
+    let mut out = String::with_capacity(src.len() + 512);
+    let mut prev_was_cfg = false;
+    let mut patched_open_mod = false;
+    let mut patched_open_use = false;
+
+    for raw_line in src.lines() {
+        let trimmed = raw_line.trim();
+        let indent_len = raw_line.len() - raw_line.trim_start().len();
+        let indent = &raw_line[..indent_len];
+
+        if trimmed == "#[cfg(target_os = \"linux\")]" {
+            out.push_str(indent);
+            out.push_str(CAP_PRIMITIVES_LINUX_GUARD);
+            out.push('\n');
+            prev_was_cfg = true;
+            continue;
+        }
+        if trimmed == "#[cfg(target_os = \"android\")]" {
+            out.push_str(indent);
+            out.push_str(CAP_PRIMITIVES_ANDROID_OHOS_GUARD);
+            out.push('\n');
+            prev_was_cfg = true;
+            continue;
+        }
+        if trimmed == "mod open_impl;" {
+            if !prev_was_cfg {
+                out.push_str(indent);
+                out.push_str(CAP_PRIMITIVES_LINUX_GUARD);
+                out.push('\n');
+            }
+            out.push_str(raw_line);
+            out.push('\n');
+            patched_open_mod = true;
+            prev_was_cfg = false;
+            continue;
+        }
+        if trimmed == "pub(crate) use open_impl::open_impl;" {
+            if !prev_was_cfg {
+                out.push_str(indent);
+                out.push_str(CAP_PRIMITIVES_LINUX_GUARD);
+                out.push('\n');
+            }
+            out.push_str(raw_line);
+            out.push('\n');
+            out.push_str(indent);
+            out.push_str(CAP_PRIMITIVES_ANDROID_OHOS_GUARD);
+            out.push('\n');
+            out.push_str(indent);
+            out.push_str("pub(crate) use crate::fs::manually::open as open_impl;\n");
+            patched_open_use = true;
+            prev_was_cfg = false;
+            continue;
+        }
+        out.push_str(raw_line);
+        out.push('\n');
+        prev_was_cfg = trimmed.starts_with("#[cfg(");
+    }
+
+    let required = [
+        "mod canonicalize_impl;",
+        "mod file_metadata;",
+        "mod open_entry_impl;",
+        "mod open_impl;",
+        "mod stat_impl;",
+        "pub(crate) use crate::fs::manually::canonicalize as canonicalize_impl;",
+        "pub(crate) use crate::fs::manually::open as open_impl;",
+        "pub(crate) use crate::fs::manually::open_entry as open_entry_impl;",
+        "pub(crate) use crate::fs::manually::stat as stat_impl;",
+        "pub(crate) use open_impl::open_beneath;",
+    ];
+    if !patched_open_mod
+        || !patched_open_use
+        || !out.contains(CAP_PRIMITIVES_LINUX_GUARD)
+        || !out.contains(CAP_PRIMITIVES_ANDROID_OHOS_GUARD)
+        || !required.iter().all(|needle| out.contains(needle))
+    {
+        bail!(
+            "cap-primitives/src/rustix/linux/fs/mod.rs has an unexpected layout and could not be \
+             patched automatically for HarmonyOS seccomp (`cap-std#435`); add an explicit \
+             `[patch.crates-io]` override for `cap-primitives`"
+        );
+    }
+    Ok(out)
+}
+
+fn copy_crate_tree(from: &Path, to: &Path) -> anyhow::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if matches!(
+            name.to_str(),
+            Some(".cargo-ok" | "Cargo.toml.orig" | "target" | ".git")
+        ) {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = to.join(&name);
+        if src_path.is_dir() {
+            copy_crate_tree(&src_path, &dst_path)?;
+        } else {
+            fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies `cap-primitives` into `retarget_root/cap-primitives` with the OHOS
+/// `openat2` seccomp guard applied when needed, returning `None` once upstream
+/// `cap-primitives` already ships `cap-std#435`.
+fn stage_ohos_cap_primitives(
+    retarget_root: &Path,
+    src_dir: &Path,
+) -> anyhow::Result<Option<PathBuf>> {
+    let mod_src_path = join_all(src_dir, CAP_PRIMITIVES_LINUX_FS_MOD);
+    let mod_src = match fs::read_to_string(&mod_src_path) {
+        Ok(src) => src,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| format!("reading {}", mod_src_path.display()));
+        }
+    };
+    if mod_src.contains(CAP_PRIMITIVES_OHOS_MARKER) {
+        return Ok(None);
+    }
+    let patched = patch_cap_primitives_linux_fs_mod(&mod_src)?;
+    let canonical_src = fs::canonicalize(src_dir).unwrap_or_else(|_| src_dir.to_path_buf());
+    let dest = retarget_root.join("cap-primitives");
+    let marker_path = dest.join(".nsh-source-dir");
+    let dest_mod_path = join_all(&dest, CAP_PRIMITIVES_LINUX_FS_MOD);
+
+    // Avoid rewriting identical staged files so Cargo incremental builds stay warm.
+    let already_staged = fs::read_to_string(&marker_path)
+        .ok()
+        .is_some_and(|recorded| Path::new(recorded.trim()) == canonical_src)
+        && fs::read_to_string(&dest_mod_path)
+            .ok()
+            .is_some_and(|existing| existing == patched);
+    if already_staged {
+        return Ok(Some(dest));
+    }
+
+    if dest.exists() {
+        fs::remove_dir_all(&dest).with_context(|| format!("clearing stale {}", dest.display()))?;
+    }
+    copy_crate_tree(&canonical_src, &dest).with_context(|| {
+        format!(
+            "staging OHOS-patched cap-primitives from {}",
+            canonical_src.display()
+        )
+    })?;
+    fs::write(&dest_mod_path, patched)
+        .with_context(|| format!("writing patched {}", dest_mod_path.display()))?;
+    fs::write(&marker_path, canonical_src.to_string_lossy().as_bytes())
+        .with_context(|| format!("writing {}", marker_path.display()))?;
+    Ok(Some(dest))
+}
+
 /// The `[patch]` sections of the generated workspace in `workspace`, merged with
 /// the backend's own `NSH_PATCH` defaults whenever the workspace does not
 /// already own the `nsh-core` patch (so non-NSH `[patch]` tables in
@@ -942,9 +1130,10 @@ pub(crate) fn write(
     plan: &Plan,
     dev: bool,
     speech: bool,
+    cap_primitives_dir: Option<&Path>,
     api: ApiLevel,
 ) -> anyhow::Result<()> {
-    let (app_dependency, patch, lib) = match app {
+    let (app_dependency, mut patch, lib) = match app {
         App::Rust(rust_app) => {
             let manifest = fs::read_to_string(rust_app.join("Cargo.toml"))
                 .with_context(|| format!("reading {}", rust_app.display()))?;
@@ -1037,6 +1226,29 @@ pub(crate) fn write(
             )
         }
     };
+    let mut sections = parse_patch_sections(&patch);
+    if !has_patch_package(&sections, "[patch.crates-io]", "cap-primitives") {
+        let retarget_root = dir.join("retargeted");
+        let staged_cap = match cap_primitives_dir {
+            Some(cap_dir) => stage_ohos_cap_primitives(&retarget_root, cap_dir)?,
+            None => {
+                let existing = retarget_root.join("cap-primitives");
+                existing.join("Cargo.toml").is_file().then_some(existing)
+            }
+        };
+        if let Some(staged) = staged_cap {
+            insert_patch_line(
+                &mut sections,
+                "[patch.crates-io]",
+                "cap-primitives",
+                format!(
+                    "cap-primitives = {{ path = {} }}",
+                    toml_string(&staged.to_string_lossy())
+                ),
+            );
+            patch = format_patch_sections(sections);
+        }
+    }
     let override_source = std::env::var_os("NSH_HARMONYOS_SOURCE").map(PathBuf::from);
     let checkout = backend_checkout(
         override_source.as_deref(),
@@ -1418,6 +1630,7 @@ mod tests {
             &rust_plan,
             false,
             false,
+            None,
             ApiLevel::Api20,
         )
         .unwrap();
@@ -1438,6 +1651,7 @@ mod tests {
             &rust_plan,
             true,
             true,
+            None,
             ApiLevel::Api20,
         )
         .unwrap();
@@ -1463,6 +1677,7 @@ mod tests {
             &full,
             true,
             false,
+            None,
             ApiLevel::Api23,
         )
         .unwrap();
@@ -1477,6 +1692,7 @@ mod tests {
             &full,
             false,
             false,
+            None,
             ApiLevel::Api26,
         )
         .unwrap();
@@ -1540,6 +1756,7 @@ mod tests {
             &full,
             false,
             false,
+            None,
             ApiLevel::Api20,
         )
         .unwrap();
@@ -1596,6 +1813,7 @@ mod tests {
             &full,
             true,
             false,
+            None,
             ApiLevel::Api20,
         )
         .unwrap();
@@ -1631,6 +1849,7 @@ mod tests {
             &Plan::for_rust_app(None, &[]),
             true,
             false,
+            None,
             ApiLevel::Api20,
         )
         .unwrap();
@@ -2155,6 +2374,197 @@ serde = "1"
         assert_eq!(
             PathBuf::from(src_dir),
             fs::canonicalize(&crate_dir).unwrap()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn patches_cap_primitives_for_ohos_seccomp_and_keeps_version_pinned() {
+        const UNPATCHED_MOD: &str = r#"#[cfg(target_os = "linux")]
+mod canonicalize_impl;
+#[cfg(target_os = "linux")]
+mod file_metadata;
+mod file_path;
+#[cfg(target_os = "linux")]
+mod open_entry_impl;
+mod open_impl;
+mod procfs;
+mod set_permissions_impl;
+mod set_times_impl;
+#[cfg(target_os = "linux")]
+mod stat_impl;
+
+#[cfg(target_os = "android")]
+pub(crate) use crate::fs::manually::canonicalize as canonicalize_impl;
+#[cfg(target_os = "android")]
+pub(crate) use crate::fs::manually::open_entry as open_entry_impl;
+#[cfg(target_os = "android")]
+pub(crate) use crate::fs::manually::stat as stat_impl;
+pub(crate) use crate::fs::via_parent::set_times_nofollow as set_times_nofollow_impl;
+#[cfg(target_os = "linux")]
+pub(crate) use canonicalize_impl::canonicalize_impl;
+pub(crate) use file_path::file_path;
+#[cfg(target_os = "linux")]
+pub(crate) use open_entry_impl::open_entry_impl;
+#[cfg(target_os = "linux")]
+pub(crate) use open_impl::open_beneath;
+pub(crate) use open_impl::open_impl;
+pub(crate) use set_permissions_impl::set_permissions_impl;
+pub(crate) use set_times_impl::set_times_impl;
+#[cfg(target_os = "linux")]
+pub(crate) use stat_impl::stat_impl;
+"#;
+
+        let patched = patch_cap_primitives_linux_fs_mod(UNPATCHED_MOD).unwrap();
+        assert!(patched.contains(&format!(
+            "{CAP_PRIMITIVES_LINUX_GUARD}\nmod canonicalize_impl;"
+        )));
+        assert!(patched.contains(&format!("{CAP_PRIMITIVES_LINUX_GUARD}\nmod file_metadata;")));
+        assert!(patched.contains(&format!(
+            "{CAP_PRIMITIVES_LINUX_GUARD}\nmod open_entry_impl;"
+        )));
+        assert!(patched.contains(&format!("{CAP_PRIMITIVES_LINUX_GUARD}\nmod open_impl;")));
+        assert!(patched.contains(&format!("{CAP_PRIMITIVES_LINUX_GUARD}\nmod stat_impl;")));
+        assert!(patched.contains(&format!(
+            "{CAP_PRIMITIVES_LINUX_GUARD}\npub(crate) use open_impl::open_beneath;"
+        )));
+        assert!(patched.contains(&format!(
+            "{CAP_PRIMITIVES_LINUX_GUARD}\npub(crate) use open_impl::open_impl;"
+        )));
+        assert!(patched.contains(&format!(
+            "{CAP_PRIMITIVES_ANDROID_OHOS_GUARD}\npub(crate) use crate::fs::manually::open as open_impl;"
+        )));
+        assert!(patched.contains(&format!(
+            "{CAP_PRIMITIVES_ANDROID_OHOS_GUARD}\npub(crate) use crate::fs::manually::canonicalize as canonicalize_impl;"
+        )));
+        assert!(patched.contains(&format!(
+            "{CAP_PRIMITIVES_ANDROID_OHOS_GUARD}\npub(crate) use crate::fs::manually::open_entry as open_entry_impl;"
+        )));
+        assert!(patched.contains(&format!(
+            "{CAP_PRIMITIVES_ANDROID_OHOS_GUARD}\npub(crate) use crate::fs::manually::stat as stat_impl;"
+        )));
+        assert!(!patched.contains("#[cfg(target_os = \"linux\")]"));
+        assert!(!patched.contains("#[cfg(target_os = \"android\")]"));
+        assert_eq!(
+            patch_cap_primitives_linux_fs_mod(&patched).unwrap(),
+            patched
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "nsh-hm-cap-primitives-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cap_src = root.join("cap-primitives-4.0.3");
+        let cap_mod = join_all(&cap_src, CAP_PRIMITIVES_LINUX_FS_MOD);
+        fs::create_dir_all(cap_mod.parent().unwrap()).unwrap();
+        fs::write(
+            cap_src.join("Cargo.toml"),
+            "[package]\nname = \"cap-primitives\"\nversion = \"4.0.3\"\n",
+        )
+        .unwrap();
+        fs::write(&cap_mod, UNPATCHED_MOD).unwrap();
+        fs::write(cap_src.join(".cargo-ok"), r#"{"v":1}"#).unwrap();
+
+        assert!(cap_primitives_needs_ohos_patch(&cap_src));
+        let runner_dir = root.join("runner");
+        write(
+            &runner_dir,
+            App::Tsx,
+            &Plan::full(),
+            false,
+            false,
+            Some(&cap_src),
+            ApiLevel::Api20,
+        )
+        .unwrap();
+        let staged = join_all(&runner_dir, ["retargeted", "cap-primitives"]);
+        assert!(staged.join("Cargo.toml").is_file());
+        assert!(!staged.join(".cargo-ok").exists());
+        assert!(!cap_primitives_needs_ohos_patch(&staged));
+        let expected_line = format!(
+            "cap-primitives = {{ path = {} }}",
+            toml_string(&staged.to_string_lossy())
+        );
+        let runner_toml = fs::read_to_string(runner_dir.join("Cargo.toml")).unwrap();
+        assert!(runner_toml.contains(&expected_line), "{runner_toml}");
+
+        // A second build starts with `cap_primitives_dir: None` (pass 1) before
+        // `cargo metadata` runs; preserving the staged patch keeps the version pinned.
+        write(
+            &runner_dir,
+            App::Tsx,
+            &Plan::full(),
+            false,
+            false,
+            None,
+            ApiLevel::Api20,
+        )
+        .unwrap();
+        let pass1_toml = fs::read_to_string(runner_dir.join("Cargo.toml")).unwrap();
+        assert!(
+            pass1_toml.contains(&expected_line),
+            "pass 1 must keep staged cap-primitives patch pinned:\n{pass1_toml}"
+        );
+        // Pass 2 also keeps the staged patch when `cap_primitives_dir` is `None`.
+        write(
+            &runner_dir,
+            App::Tsx,
+            &Plan::full(),
+            false,
+            true,
+            None,
+            ApiLevel::Api20,
+        )
+        .unwrap();
+        let pass2_toml = fs::read_to_string(runner_dir.join("Cargo.toml")).unwrap();
+        assert!(
+            pass2_toml.contains(&expected_line),
+            "pass 2 must keep staged cap-primitives patch pinned:\n{pass2_toml}"
+        );
+
+        // Once upstream ships the OHOS guard, staging is a no-op for fresh build folders.
+        fs::write(&cap_mod, &patched).unwrap();
+        assert!(!cap_primitives_needs_ohos_patch(&cap_src));
+        assert_eq!(
+            stage_ohos_cap_primitives(&runner_dir.join("retargeted-noop"), &cap_src).unwrap(),
+            None
+        );
+
+        // An existing app workspace `[patch.crates-io]` for `cap-primitives` is respected.
+        fs::write(&cap_mod, UNPATCHED_MOD).unwrap();
+        let ws = root.join("ws-custom");
+        let rust_app = ws.join("rust-app");
+        fs::create_dir_all(&rust_app).unwrap();
+        fs::write(rust_app.join("Cargo.toml"), RUST_APP).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\n[patch.crates-io]\ncap-primitives = { path = \"/custom/cap-primitives\" }\n",
+        )
+        .unwrap();
+        let runner_custom = root.join("runner-custom-cap");
+        write(
+            &runner_custom,
+            App::Rust(&rust_app),
+            &Plan::for_rust_app(None, &[]),
+            false,
+            false,
+            Some(&cap_src),
+            ApiLevel::Api20,
+        )
+        .unwrap();
+        let custom_toml = fs::read_to_string(runner_custom.join("Cargo.toml")).unwrap();
+        assert!(
+            custom_toml.contains("cap-primitives = { path = \"/custom/cap-primitives\" }"),
+            "{custom_toml}"
+        );
+        assert!(
+            !runner_custom.join("retargeted/cap-primitives").exists(),
+            "existing workspace patch should skip staging"
         );
 
         let _ = fs::remove_dir_all(&root);

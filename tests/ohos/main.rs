@@ -175,7 +175,7 @@ fn target_env_ohos_only_in_lib_rs() {
         }
     }
 
-    fn strip_comments(src: &str) -> String {
+    fn strip_comments(src: &str, strip_strings: bool) -> String {
         let bytes = src.as_bytes();
         let mut out = String::with_capacity(src.len());
         let mut i = 0;
@@ -221,7 +221,15 @@ fn target_env_ohos_only_in_lib_rs() {
                         }
                         j += 1;
                     }
-                    out.push_str(&src[start..j]);
+                    if strip_strings {
+                        for &b in &bytes[start..j] {
+                            if b == b'\n' {
+                                out.push('\n');
+                            }
+                        }
+                    } else {
+                        out.push_str(&src[start..j]);
+                    }
                     i = j;
                 } else {
                     out.push('r');
@@ -240,7 +248,15 @@ fn target_env_ohos_only_in_lib_rs() {
                         i += 1;
                     }
                 }
-                out.push_str(&src[start..i]);
+                if strip_strings {
+                    for &b in &bytes[start..i] {
+                        if b == b'\n' {
+                            out.push('\n');
+                        }
+                    }
+                } else {
+                    out.push_str(&src[start..i]);
+                }
             } else if bytes[i] == b'\'' {
                 let start = i;
                 if i + 3 < bytes.len() && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
@@ -269,8 +285,8 @@ fn target_env_ohos_only_in_lib_rs() {
     let mut violations = Vec::new();
     for path in files {
         let content = std::fs::read_to_string(&path).expect("read rs file");
-        let code = strip_comments(&content);
         if path == lib_rs {
+            let code = strip_comments(&content, false);
             let matches: Vec<_> = code
                 .lines()
                 .enumerate()
@@ -284,6 +300,10 @@ fn target_env_ohos_only_in_lib_rs() {
             assert_eq!(matches[0].1.trim(), "#![cfg(target_env = \"ohos\")]");
             continue;
         }
+        // Strip string literals in non-lib files so codegen strings (e.g. the
+        // `cap-primitives` OHOS patch emitted by `src/runner.rs`) are not
+        // mistaken for Rust `#[cfg(target_env = ...)]` gates.
+        let code = strip_comments(&content, true);
         for (idx, line) in code.lines().enumerate() {
             if line.contains("target_env") {
                 let rel = path.strip_prefix(&src_dir).unwrap_or(&path);
