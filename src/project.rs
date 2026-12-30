@@ -607,19 +607,43 @@ struct PreservedSigning {
     product_signing_config: Option<String>,
     signed: bool,
     uses_sign_config_file: bool,
+    /// The `type` of the `.sign/sign-config.json5` entry the product uses
+    /// (`HarmonyOS` or `OpenHarmony`).
+    sign_file_type: Option<String>,
+    /// The product's signing config that [`PreservedSigning::for_runtime`]
+    /// left out, for the next build of the other runtime.
+    skipped_signing_config: Option<String>,
 }
 
-/// Reads signing config names from `<project_dir>/.sign/sign-config.json5`
-/// (DevEco Studio 26.0.1+) without copying credentials into
-/// `build-profile.json5`.
-fn read_sign_config_file_names(
+impl PreservedSigning {
+    /// Leaves out the product's `signingConfig` when `.sign/sign-config.json5`
+    /// has it for the other runtime: both runtimes share a project directory,
+    /// and their devices don't install each other's signatures.
+    fn for_runtime(mut self, runtime_os: RuntimeOs) -> Self {
+        let other = match runtime_os {
+            RuntimeOs::HarmonyOs => "OpenHarmony",
+            RuntimeOs::OpenHarmony => "HarmonyOS",
+        };
+        if self.sign_file_type.as_deref() == Some(other) {
+            self.skipped_signing_config = self.product_signing_config.take();
+            self.signed = false;
+            self.uses_sign_config_file = false;
+        }
+        self
+    }
+}
+
+/// Reads signing config names and their `type` from
+/// `<project_dir>/.sign/sign-config.json5` (DevEco Studio 26.0.1+) without
+/// copying credentials into `build-profile.json5`.
+fn read_sign_config_file(
     project_dir: &Path,
     target_product: &str,
-) -> anyhow::Result<BTreeSet<String>> {
+) -> anyhow::Result<BTreeMap<String, Option<String>>> {
     let sign_config_path = join_all(project_dir, [".sign", "sign-config.json5"]);
     let text = match fs::read_to_string(&sign_config_path) {
         Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(err) => {
             return Err(err).with_context(|| format!("reading {}", sign_config_path.display()));
         }
@@ -633,7 +657,7 @@ fn read_sign_config_file_names(
         )
     })?;
 
-    let mut names = BTreeSet::new();
+    let mut configs = BTreeMap::new();
     if let Some(raw_configs) = root_obj.get("signingConfigs") {
         let list = raw_configs.as_array().with_context(|| {
             format!(
@@ -658,7 +682,8 @@ fn read_sign_config_file_names(
                         sign_config_path.display()
                     )
                 })?;
-            if !names.insert(name.to_owned()) {
+            let kind = obj.get("type").and_then(Value::as_str).map(str::to_owned);
+            if configs.insert(name.to_owned(), kind).is_some() {
                 bail!(
                     "{}: duplicate signing config `{name}` in `signingConfigs` (product `{target_product}`)",
                     sign_config_path.display()
@@ -667,7 +692,7 @@ fn read_sign_config_file_names(
         }
     }
 
-    Ok(names)
+    Ok(configs)
 }
 
 /// Reads `.sign/sign-config.json5` (DevEco Studio 26.0.1+) and
@@ -681,7 +706,9 @@ fn read_sign_config_file_names(
 ///    `build-profile.json5` only (never copying `.sign/sign-config.json5`
 ///    entries), preserves an intentionally omitted `signingConfig` on
 ///    `target_product` in multi-product profiles (`products.len() > 1`), and
-///    resolves `target_product`'s `signingConfig` across both sources.
+///    resolves `target_product`'s `signingConfig` across both sources, or the
+///    one a build for the other runtime left out
+///    ([`PreservedSigning::for_runtime`]).
 /// 3. Unparseable files, schema violations, duplicate names, or dangling
 ///    signing references -> returns an error naming the file, key, and product
 ///    so existing files stay intact.
@@ -689,7 +716,7 @@ fn read_preserved_signing(
     project_dir: &Path,
     target_product: &str,
 ) -> anyhow::Result<PreservedSigning> {
-    let sign_file_names = read_sign_config_file_names(project_dir, target_product)?;
+    let sign_file = read_sign_config_file(project_dir, target_product)?;
     let profile_path = project_dir.join("build-profile.json5");
 
     let mut signing_configs = Vec::new();
@@ -757,8 +784,8 @@ fn read_preserved_signing(
             }
 
             let has_config =
-                |name: &str| sign_file_names.contains(name) || profile_names.contains(name);
-            let any_configs = !sign_file_names.is_empty() || !profile_names.is_empty();
+                |name: &str| sign_file.contains_key(name) || profile_names.contains(name);
+            let any_configs = !sign_file.is_empty() || !profile_names.is_empty();
 
             if let Some(raw_products) = app.get("products") {
                 let products = raw_products.as_array().with_context(|| {
@@ -804,26 +831,36 @@ fn read_preserved_signing(
         }
     }
 
-    let any_configs = !sign_file_names.is_empty() || !profile_names.is_empty();
+    if product_signing_config.is_none() && !preserve_omitted_product_signing {
+        product_signing_config = read_managed_manifest(project_dir)
+            .skipped_signing_config
+            .filter(|name| sign_file.contains_key(name) || profile_names.contains(name));
+    }
+    let any_configs = !sign_file.is_empty() || !profile_names.is_empty();
     if product_signing_config.is_none()
         && !preserve_omitted_product_signing
-        && (sign_file_names.contains("default") || !any_configs)
+        && (sign_file.contains_key("default") || !any_configs)
     {
         product_signing_config = Some("default".to_owned());
     }
 
     let signed = product_signing_config
         .as_deref()
-        .is_some_and(|name| sign_file_names.contains(name) || profile_names.contains(name));
+        .is_some_and(|name| sign_file.contains_key(name) || profile_names.contains(name));
     let uses_sign_config_file = product_signing_config
         .as_deref()
-        .is_some_and(|name| sign_file_names.contains(name));
+        .is_some_and(|name| sign_file.contains_key(name));
+    let sign_file_type = product_signing_config
+        .as_deref()
+        .and_then(|name| sign_file.get(name).cloned().flatten());
 
     Ok(PreservedSigning {
         signing_configs,
         product_signing_config,
         signed,
         uses_sign_config_file,
+        sign_file_type,
+        skipped_signing_config: None,
     })
 }
 
@@ -2230,7 +2267,8 @@ pub(crate) fn write(
     }
     // Validate existing signing config, links/fileTypes, ability sources, and local
     // HAR manifests BEFORE removing any previously generated directories or files.
-    let preserved_signing = read_preserved_signing(out, "default")?;
+    let preserved_signing =
+        read_preserved_signing(out, "default")?.for_runtime(contents.runtime_os);
     let staged_icon = stage_app_icon(config.icon.as_ref())?;
     let staged_launch =
         stage_launch_screen(config.launch_screen.as_ref(), config.appearance.as_deref())?;
@@ -2271,6 +2309,7 @@ pub(crate) fn write(
         ability_sources: config.harmonyos.ability_sources.keys().cloned().collect(),
         ohpm_dependencies: config.harmonyos.dependencies.keys().cloned().collect(),
         localized_strings: localized_entry_strings.keys().cloned().collect(),
+        skipped_signing_config: preserved_signing.skipped_signing_config.clone(),
     };
 
     let signing = indent_json(&Value::Array(preserved_signing.signing_configs.clone()), 4);
@@ -2599,6 +2638,9 @@ struct ManagedManifest {
     ability_sources: BTreeSet<String>,
     ohpm_dependencies: BTreeSet<String>,
     localized_strings: BTreeSet<String>,
+    /// [`PreservedSigning::skipped_signing_config`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped_signing_config: Option<String>,
 }
 
 fn read_managed_manifest(out: &Path) -> ManagedManifest {
@@ -2614,6 +2656,7 @@ fn write_managed_manifest(out: &Path, manifest: &ManagedManifest) -> anyhow::Res
     if manifest.ability_sources.is_empty()
         && manifest.ohpm_dependencies.is_empty()
         && manifest.localized_strings.is_empty()
+        && manifest.skipped_signing_config.is_none()
     {
         match fs::remove_file(&path) {
             Ok(()) => {}
@@ -4026,6 +4069,106 @@ mod tests {
             assert!(err.contains(expected_key), "{err}");
         }
 
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn signs_with_the_sign_config_file_only_for_the_runtime_it_was_made_for() {
+        let dir = std::env::temp_dir().join(format!("nsh-hm-sign-runtime-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let build = dir.join("build");
+        fs::create_dir_all(&build).unwrap();
+        fs::write(build.join("bundle.js"), "export default 1").unwrap();
+        let library = dir.join("lib.so");
+        fs::write(&library, b"\x7fELF").unwrap();
+        let config = AppConfig::from_json(
+            &dir.join("counter"),
+            &json!({ "name": "Counter", "id": "com.example.counter" }),
+        )
+        .unwrap();
+
+        // The runtime of each build in turn, and whether it uses the signature.
+        let harmony = RuntimeOs::HarmonyOs;
+        let open = RuntimeOs::OpenHarmony;
+        let cases = [
+            (
+                "type: 'HarmonyOS',",
+                [
+                    (harmony, true),
+                    (open, false),
+                    (open, false),
+                    (harmony, true),
+                ],
+            ),
+            (
+                "type: 'OpenHarmony',",
+                [
+                    (open, true),
+                    (harmony, false),
+                    (harmony, false),
+                    (open, true),
+                ],
+            ),
+            // Without a type there is nothing to tell the runtime from.
+            (
+                "",
+                [(harmony, true), (open, true), (open, true), (harmony, true)],
+            ),
+        ];
+        for name in ["default", "release"] {
+            for (case, (kind, builds)) in cases.iter().enumerate() {
+                let out = dir.join(format!("{name}-{case}"));
+                fs::create_dir_all(out.join(".sign")).unwrap();
+                fs::write(
+                    out.join("build-profile.json5"),
+                    format!(
+                        "{{ app: {{ signingConfigs: [], products: [{{ name: 'default', signingConfig: '{name}' }}] }} }}"
+                    ),
+                )
+                .unwrap();
+                let sign_config_path = join_all(&out, [".sign", "sign-config.json5"]);
+                let sign_config = format!(
+                    "{{ signingConfigs: [{{ name: '{name}', {kind} material: {{ certpath: 'a.cer' }} }}] }}"
+                );
+                fs::write(&sign_config_path, &sign_config).unwrap();
+                for (step, (runtime_os, used)) in builds.iter().enumerate() {
+                    let at = format!("{name}, {kind:?}, build {step} for {runtime_os:?}");
+                    let written = write(
+                        &out,
+                        &config,
+                        &Contents {
+                            arch: Arch::Arm64,
+                            library: &library,
+                            build: &build,
+                            release: false,
+                            runtime_os: *runtime_os,
+                            min_api: ApiLevel::Api20,
+                            compile_api: MIN_API,
+                            host_features: HostFeatures::default(),
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(written.signed, *used, "{at}");
+                    assert_eq!(written.uses_sign_config_file, *used, "{at}");
+                    let profile: Value = serde_json::from_str(
+                        &fs::read_to_string(out.join("build-profile.json5")).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        profile["app"]["products"][0]
+                            .get("signingConfig")
+                            .and_then(Value::as_str),
+                        used.then_some(name),
+                        "{at}"
+                    );
+                    assert_eq!(
+                        fs::read_to_string(&sign_config_path).unwrap(),
+                        sign_config,
+                        "{at}"
+                    );
+                }
+            }
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 

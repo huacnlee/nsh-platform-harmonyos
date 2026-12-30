@@ -162,6 +162,8 @@ Huawei's phones. API 20 is HarmonyOS 6.0. What makes a HAP that installs there i
    AppGallery Connect). Subsequent `nsh run` / `nsh dev` runs keep the signing configuration in
    `.nsh/harmonyos/project` (`.sign/sign-config.json5` in DevEco Studio 26.0.1+ and `signingConfigs` in
    `build-profile.json5`), and subsequent `nsh package` runs keep the signing configuration in `.nsh/out/harmonyos`.
+   A signature in `.sign/sign-config.json5` is used only for the runtime in its `type`: `--runtime-os openharmony`
+   leaves a `HarmonyOS` one alone and signs with the OpenHarmony SDK's debug keys.
 3. `nsh run my-app --target harmonyos` then builds the signed HAP and installs it; `nsh package` builds the signed
    HAP for AppGallery Connect.
 
