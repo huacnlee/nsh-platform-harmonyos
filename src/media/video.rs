@@ -3,6 +3,7 @@ mod controls;
 mod icon;
 mod mailbox;
 mod player;
+mod seek;
 mod source;
 mod ui;
 
@@ -122,11 +123,12 @@ impl Video {
         &self,
         generation: u64,
         data: std::result::Result<Arc<crate::media::image::Data>, String>,
+        refresh: bool,
     ) -> Result<()> {
         if self.closed.get() {
             return Ok(());
         }
-        self.ui.poster_ready(generation, data)
+        self.ui.poster_ready(generation, data, refresh)
     }
     pub(crate) fn density_changed(&self, scale: f32) -> Result<()> {
         if self.closed.get() {

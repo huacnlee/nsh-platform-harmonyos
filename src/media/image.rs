@@ -5,10 +5,11 @@
 
 use std::{
     cell::{Cell, RefCell},
+    path::{Path, PathBuf},
     rc::{Rc, Weak as UiWeak},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -34,10 +35,14 @@ use rustc_hash::FxHashMap;
 
 use crate::{
     app::runtime::Dispatcher,
+    media::file_stamp::{
+        FileStamp, RecordOutcome, StampTable, StampedFile, file_cache_key, retire_stamp,
+    },
     render::{
         geometry::Size,
         node::{NativeNode, Node, Result, callback},
     },
+    services::executor::Executor,
 };
 
 const MAX_DATA: usize = 16 << 20;
@@ -69,6 +74,7 @@ pub(crate) enum Target {
 pub(crate) struct Ready {
     pub(crate) target: Target,
     pub(crate) data: std::result::Result<Arc<Data>, String>,
+    pub(crate) refresh: bool,
 }
 pub(crate) struct Progress {
     pub(crate) target: Target,
@@ -76,7 +82,10 @@ pub(crate) struct Progress {
     pub(crate) total: u64,
 }
 pub(crate) enum LoadResult {
-    Ready(std::result::Result<Arc<Data>, String>),
+    Ready {
+        data: std::result::Result<Arc<Data>, String>,
+        refresh_job: Option<Arc<AtomicBool>>,
+    },
     Pending(Arc<AtomicBool>),
 }
 pub(crate) struct Decoded {
@@ -90,7 +99,13 @@ pub(crate) struct Decoded {
 }
 pub(crate) struct Data {
     decoded: Arc<Decoded>,
+    file_stamp: Option<FileStamp>,
     _lease: Lease,
+}
+impl Data {
+    pub(crate) fn file_stamp(&self) -> Option<FileStamp> {
+        self.file_stamp
+    }
 }
 impl std::ops::Deref for Data {
     type Target = Decoded;
@@ -98,6 +113,8 @@ impl std::ops::Deref for Data {
         &self.decoded
     }
 }
+type CacheKey = (String, Option<StampedFile>, bool);
+
 struct Loading {
     request: crate::media::request::Request<Target>,
     ticket: Mutex<Option<Ticket>>,
@@ -108,11 +125,62 @@ impl std::ops::Deref for Loading {
         &self.request
     }
 }
+struct FileWaiter {
+    target: Target,
+    cancelled: Arc<AtomicBool>,
+    refresh: bool,
+    recheck_remaining: u8,
+}
+struct FileLoading {
+    waiters: Mutex<Vec<FileWaiter>>,
+    stopped: AtomicBool,
+}
+impl FileLoading {
+    fn new(waiters: Vec<FileWaiter>) -> Self {
+        Self {
+            waiters: Mutex::new(waiters),
+            stopped: AtomicBool::new(false),
+        }
+    }
+    fn join(&self, incoming: &mut Vec<FileWaiter>) -> std::result::Result<bool, &'static str> {
+        let mut waiters = self.waiters.lock().expect("file image waiters");
+        if self.stopped.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        if waiters.len().saturating_add(incoming.len()) > 4096 {
+            return Err("image request exceeds 4096 consumers");
+        }
+        waiters.append(incoming);
+        Ok(true)
+    }
+    fn cancelled(&self) -> bool {
+        if self.stopped.load(Ordering::Relaxed) {
+            return true;
+        }
+        let waiters = self.waiters.lock().expect("file image waiters");
+        let cancelled = waiters
+            .iter()
+            .all(|waiter| waiter.cancelled.load(Ordering::Relaxed));
+        if cancelled {
+            self.stopped.store(true, Ordering::Relaxed);
+        }
+        cancelled
+    }
+}
+fn is_refreshable(target: Target) -> bool {
+    matches!(
+        target,
+        Target::View { .. } | Target::VideoPoster { .. } | Target::Canvas { .. }
+    )
+}
 pub(crate) struct Loader {
     context: Mutex<Context>,
     dispatcher: Weak<Dispatcher>,
-    cache: MemoryCache<(String, bool), Arc<Decoded>>,
+    cache: MemoryCache<CacheKey, Arc<Decoded>>,
     pending: Mutex<FxHashMap<(String, bool), Arc<Loading>>>,
+    pending_files: Mutex<FxHashMap<(String, FileStamp, bool), Arc<FileLoading>>>,
+    stamps: Mutex<StampTable>,
+    file_seq: AtomicU64,
 }
 impl Data {
     pub(crate) fn decoded_bytes(&self) -> usize {
@@ -228,10 +296,16 @@ impl Loader {
             dispatcher,
             cache: MemoryCache::new(budget()),
             pending: Mutex::default(),
+            pending_files: Mutex::default(),
+            stamps: Mutex::default(),
+            file_seq: AtomicU64::new(0),
         })
     }
     pub(crate) fn set_disk_cache(&self, cache: Option<DiskCache>) {
         self.context.lock().expect("image context").disk = cache;
+    }
+    fn next_file_seq(&self) -> u64 {
+        self.file_seq.fetch_add(1, Ordering::Relaxed) + 1
     }
     pub(crate) fn load_or_cached(
         self: &Arc<Self>,
@@ -255,10 +329,14 @@ impl Loader {
                         width,
                         height,
                     }),
+                    file_stamp: None,
                     _lease: Lease::none(),
                 }))
             };
-            return LoadResult::Ready(result);
+            return LoadResult::Ready {
+                data: result,
+                refresh_job: None,
+            };
         }
         let context = self.context.lock().expect("image context").clone();
         let uri = if inline.is_none() {
@@ -268,44 +346,119 @@ impl Loader {
             {
                 Some(resolved) => resolved.into_owned(),
                 None => {
-                    return LoadResult::Ready(Err(
-                        "image URL is not granted by capabilities".into()
-                    ));
+                    return LoadResult::Ready {
+                        data: Err("image URL is not granted by capabilities".into()),
+                        refresh_job: None,
+                    };
                 }
             }
         } else {
             uri
         };
-        let key = (
-            uri.clone(),
-            matches!(target, Target::View { .. } | Target::VideoPoster { .. }),
-        );
-        if let Some((decoded, lease)) = self.cache.get(&key) {
-            return LoadResult::Ready(Ok(Arc::new(Data {
-                decoded,
-                _lease: lease,
-            })));
-        }
+        let is_view = matches!(target, Target::View { .. } | Target::VideoPoster { .. });
         let location = inline
             .map(|bytes| Location::Memory(uri.clone().into(), bytes))
             .or_else(|| context.resolve(&uri));
         let Some(location) = location else {
-            return LoadResult::Ready(Err("unsupported image URI".into()));
+            return LoadResult::Ready {
+                data: Err("unsupported image URI".into()),
+                refresh_job: None,
+            };
         };
+        if let Location::File(path) = location {
+            let path_key = file_cache_key(&path);
+            if is_view {
+                let hit = {
+                    let mut stamps = self.stamps.lock().expect("image file stamps");
+                    stamps.get(&path).and_then(|stamped| {
+                        self.cache
+                            .get(&(path_key, Some(stamped), is_view))
+                            .map(|(decoded, lease)| (stamped, decoded, lease))
+                    })
+                };
+                if let Some((stamped, decoded, lease)) = hit {
+                    let refresh_cancel = Arc::new(AtomicBool::new(false));
+                    let refresh_job = self
+                        .spawn_file_load(
+                            path,
+                            is_view,
+                            context,
+                            Some(stamped.0),
+                            vec![FileWaiter {
+                                target,
+                                cancelled: refresh_cancel.clone(),
+                                refresh: true,
+                                recheck_remaining: 1,
+                            }],
+                        )
+                        .is_ok()
+                        .then_some(refresh_cancel);
+                    return LoadResult::Ready {
+                        data: Ok(Arc::new(Data {
+                            decoded,
+                            file_stamp: Some(stamped.0),
+                            _lease: lease,
+                        })),
+                        refresh_job,
+                    };
+                }
+            }
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let recheck_remaining = if is_refreshable(target) { 2 } else { 0 };
+            return match self.spawn_file_load(
+                path,
+                is_view,
+                context,
+                None,
+                vec![FileWaiter {
+                    target,
+                    cancelled: cancelled.clone(),
+                    refresh: false,
+                    recheck_remaining,
+                }],
+            ) {
+                Ok(()) => LoadResult::Pending(cancelled),
+                Err(error) => LoadResult::Ready {
+                    data: Err(error),
+                    refresh_job: None,
+                },
+            };
+        }
+        let cache_key = (uri.clone(), None, is_view);
+        let key = (uri, is_view);
+        if let Some((decoded, lease)) = self.cache.get(&cache_key) {
+            return LoadResult::Ready {
+                data: Ok(Arc::new(Data {
+                    decoded,
+                    file_stamp: None,
+                    _lease: lease,
+                })),
+                refresh_job: None,
+            };
+        }
         let cancelled = Arc::new(AtomicBool::new(false));
         let request = {
             let mut pending = self.pending.lock().expect("pending images");
-            if let Some((decoded, lease)) = self.cache.get(&key) {
-                return LoadResult::Ready(Ok(Arc::new(Data {
-                    decoded,
-                    _lease: lease,
-                })));
+            if let Some((decoded, lease)) = self.cache.get(&cache_key) {
+                return LoadResult::Ready {
+                    data: Ok(Arc::new(Data {
+                        decoded,
+                        file_stamp: None,
+                        _lease: lease,
+                    })),
+                    refresh_job: None,
+                };
             }
             if let Some(request) = pending.get(&key) {
                 match request.join(target, &cancelled) {
                     Ok(true) => return LoadResult::Pending(cancelled),
                     Ok(false) => {}
-                    Err(error) => return LoadResult::Ready(Err(error.into())),
+                    Err(error) => {
+                        return LoadResult::Ready {
+                            data: Err(error.into()),
+                            refresh_job: None,
+                        };
+                    }
                 }
             }
             let request = Arc::new(Loading {
@@ -316,6 +469,7 @@ impl Loader {
             request
         };
         let decode_key = key.clone();
+        let decode_cache_key = cache_key;
         let progress_loader = self.clone();
         let progress_request = request.clone();
         let progress = Arc::new(move |loaded, total| {
@@ -354,7 +508,7 @@ impl Loader {
                 loader::loader()
                     .decode(Priority::Normal, move || {
                         let result = bytes.and_then(|bytes| {
-                            decode_loader.decode(&decode_key, bytes, &decode_request)
+                            decode_loader.decode(&decode_cache_key, bytes, &decode_request)
                         });
                         decode_loader.finish(&decode_key, &decode_request, result);
                     })
@@ -371,16 +525,400 @@ impl Loader {
         inline: Option<ImageData>,
     ) -> Arc<AtomicBool> {
         match self.load_or_cached(target, uri, inline) {
-            LoadResult::Ready(result) => {
+            LoadResult::Ready { data, refresh_job } => {
                 if let Some(dispatcher) = self.dispatcher.upgrade() {
                     dispatcher.image(Ready {
                         target,
-                        data: result,
+                        data,
+                        refresh: false,
                     });
                 }
-                Arc::new(AtomicBool::new(false))
+                refresh_job.unwrap_or_else(|| Arc::new(AtomicBool::new(false)))
             }
             LoadResult::Pending(cancelled) => cancelled,
+        }
+    }
+    pub(crate) fn revalidate_canvas_file(
+        self: &Arc<Self>,
+        target: Target,
+        uri: String,
+        current_stamp: Option<FileStamp>,
+    ) -> Option<Arc<AtomicBool>> {
+        let context = self.context.lock().expect("image context").clone();
+        let resolved = context
+            .access
+            .media_url(&uri, None, Some(&context.media_files))?
+            .into_owned();
+        let Location::File(path) = context.resolve(&resolved)? else {
+            return None;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.spawn_file_load(
+            path,
+            false,
+            context,
+            current_stamp,
+            vec![FileWaiter {
+                target,
+                cancelled: cancel.clone(),
+                refresh: true,
+                recheck_remaining: 1,
+            }],
+        )
+        .is_ok()
+        .then_some(cancel)
+    }
+    fn forget_and_retire(&self, path: &Path, obs_seq: u64) {
+        let mut stamps = self.stamps.lock().expect("image file stamps");
+        if let Some(old) = stamps.forget(path, obs_seq) {
+            retire_stamp(&self.cache, &old);
+        }
+    }
+    fn cached_file_for_stamp(
+        &self,
+        path: &Path,
+        path_key: &str,
+        stamp: FileStamp,
+        is_view: bool,
+    ) -> Option<(Arc<Decoded>, Lease)> {
+        let mut stamps = self.stamps.lock().expect("image file stamps");
+        let stamped = stamps.get(path).filter(|&(known, _)| known == stamp)?;
+        self.cache
+            .get(&(path_key.to_owned(), Some(stamped), is_view))
+    }
+    fn read_consistent_file(
+        &self,
+        path: &Path,
+        access: &nsh_engine::Access,
+        media_files: &nsh_core::access::MediaFiles,
+        initial_stamp: FileStamp,
+        initial_seq: u64,
+        cancelled: impl Fn() -> bool,
+    ) -> std::result::Result<(ImageData, FileStamp, u64), (String, u64)> {
+        let mut stamp = initial_stamp;
+        let mut seq = initial_seq;
+        for attempt in 0..=2 {
+            if cancelled() {
+                return Err(("cancelled".into(), seq));
+            }
+            if stamp.len > MAX_DATA as u64 {
+                return Err(("image exceeds 16 MiB".into(), seq));
+            }
+            if access.is_unrestricted() {
+                use std::io::Read as _;
+                let file = std::fs::File::open(path)
+                    .map_err(|e| (format!("{}: {e}", path.display()), seq))?;
+                let before = file
+                    .metadata()
+                    .map(|m| FileStamp::from_metadata(&m))
+                    .map_err(|e| (format!("{}: {e}", path.display()), seq))?;
+                if before != stamp {
+                    stamp = before;
+                    seq = self.next_file_seq();
+                }
+                if stamp.len > MAX_DATA as u64 {
+                    return Err(("image exceeds 16 MiB".into(), seq));
+                }
+                let mut bytes = Vec::new();
+                (&file)
+                    .take((MAX_DATA as u64) + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| (format!("{}: {e}", path.display()), seq))?;
+                if bytes.len() > MAX_DATA {
+                    return Err(("image exceeds 16 MiB".into(), seq));
+                }
+                if cancelled() {
+                    return Err(("cancelled".into(), seq));
+                }
+                // Re-stat the same open fd (via path fallback if needed) so in-place writes
+                // during read_to_end are retried cleanly, while atomic renames cannot alias
+                // a different inode to the bytes read from this fd.
+                let after = file
+                    .metadata()
+                    .map(|m| FileStamp::from_metadata(&m))
+                    .map_err(|e| (format!("{}: {e}", path.display()), seq))?;
+                if after == stamp {
+                    return Ok((ImageData::from(bytes), stamp, seq));
+                }
+                if attempt < 2 {
+                    stamp = after;
+                    seq = self.next_file_seq();
+                } else {
+                    return Ok((ImageData::from(bytes), stamp, seq));
+                }
+            } else {
+                let bytes = loader::read_file(path, media_files)
+                    .map_err(|e| (format!("{}: {e}", path.display()), seq))?;
+                if cancelled() {
+                    return Err(("cancelled".into(), seq));
+                }
+                let after = FileStamp::of_path(path)
+                    .map_err(|e| (format!("{}: {e}", path.display()), seq))?;
+                if after == stamp {
+                    return Ok((bytes, stamp, seq));
+                }
+                if attempt < 2 {
+                    stamp = after;
+                    seq = self.next_file_seq();
+                } else {
+                    // Keep the stamp that matches the read attempt so post-decode
+                    // revalidation detects `after != stamp` and refreshes cleanly.
+                    return Ok((bytes, stamp, seq));
+                }
+            }
+        }
+        unreachable!()
+    }
+    fn dispatch_file_waiters(
+        &self,
+        waiters: &[FileWaiter],
+        result: &std::result::Result<Arc<Data>, String>,
+    ) {
+        let Some(dispatcher) = self.dispatcher.upgrade() else {
+            return;
+        };
+        for waiter in waiters {
+            if waiter.cancelled.load(Ordering::Relaxed) {
+                continue;
+            }
+            if waiter.refresh && result.is_err() {
+                continue;
+            }
+            dispatcher.image(Ready {
+                target: waiter.target,
+                data: result.clone(),
+                refresh: waiter.refresh,
+            });
+        }
+    }
+    fn record_and_cache(
+        &self,
+        path: &Path,
+        stamp: FileStamp,
+        obs_seq: u64,
+        is_view: bool,
+        decoded: Arc<Decoded>,
+        cost: usize,
+    ) -> Arc<Data> {
+        let mut stamps = self.stamps.lock().expect("image file stamps");
+        match stamps.record(path, stamp, obs_seq) {
+            RecordOutcome::Recorded {
+                stamped,
+                superseded,
+            } => {
+                if let Some(old) = superseded {
+                    retire_stamp(&self.cache, &old);
+                }
+                let lease = self.cache.insert(
+                    (file_cache_key(path), Some(stamped), is_view),
+                    decoded.clone(),
+                    cost,
+                );
+                drop(stamps);
+                Arc::new(Data {
+                    decoded,
+                    file_stamp: Some(stamp),
+                    _lease: lease,
+                })
+            }
+            RecordOutcome::Superseded => Arc::new(Data {
+                decoded,
+                file_stamp: Some(stamp),
+                _lease: Lease::none(),
+            }),
+        }
+    }
+    fn spawn_file_load(
+        self: &Arc<Self>,
+        path: PathBuf,
+        is_view: bool,
+        context: Context,
+        expected_stamp: Option<FileStamp>,
+        waiters: Vec<FileWaiter>,
+    ) -> std::result::Result<(), String> {
+        let loader = self.clone();
+        let mut waiters = waiters;
+        Executor::io()?.submit(move || {
+            if waiters
+                .iter()
+                .all(|waiter| waiter.cancelled.load(Ordering::Relaxed))
+            {
+                return;
+            }
+            let obs_seq = loader.next_file_seq();
+            let now_stamp = match FileStamp::of_path(&path) {
+                Ok(stamp) => stamp,
+                Err(error) => {
+                    loader.forget_and_retire(&path, obs_seq);
+                    loader.dispatch_file_waiters(
+                        &waiters,
+                        &Err(format!("{}: {error}", path.display())),
+                    );
+                    return;
+                }
+            };
+            if expected_stamp == Some(now_stamp) {
+                return;
+            }
+            if now_stamp.len > MAX_DATA as u64 {
+                loader.forget_and_retire(&path, obs_seq);
+                loader.dispatch_file_waiters(&waiters, &Err("image exceeds 16 MiB".into()));
+                return;
+            }
+            let path_key = file_cache_key(&path);
+            if let Some((decoded, lease)) =
+                loader.cached_file_for_stamp(&path, &path_key, now_stamp, is_view)
+            {
+                let data = Ok(Arc::new(Data {
+                    decoded,
+                    file_stamp: Some(now_stamp),
+                    _lease: lease,
+                }));
+                loader.dispatch_file_waiters(&waiters, &data);
+                return;
+            }
+            let pending_key = (path_key.clone(), now_stamp, is_view);
+            let request = {
+                let mut pending = loader.pending_files.lock().expect("pending file images");
+                if let Some((decoded, lease)) =
+                    loader.cached_file_for_stamp(&path, &path_key, now_stamp, is_view)
+                {
+                    drop(pending);
+                    let data = Ok(Arc::new(Data {
+                        decoded,
+                        file_stamp: Some(now_stamp),
+                        _lease: lease,
+                    }));
+                    loader.dispatch_file_waiters(&waiters, &data);
+                    return;
+                }
+                if let Some(existing) = pending.get(&pending_key) {
+                    match existing.join(&mut waiters) {
+                        Ok(true) => return,
+                        Ok(false) => {}
+                        Err(error) => {
+                            drop(pending);
+                            loader.dispatch_file_waiters(&waiters, &Err(error.into()));
+                            return;
+                        }
+                    }
+                }
+                let request = Arc::new(FileLoading::new(waiters));
+                pending.insert(pending_key.clone(), request.clone());
+                request
+            };
+            if request.cancelled() {
+                loader.finish_file(&pending_key, &request, Err("cancelled".into()), None);
+                return;
+            }
+            let read_result = loader.read_consistent_file(
+                &path,
+                &context.access,
+                &context.media_files,
+                now_stamp,
+                obs_seq,
+                || request.cancelled(),
+            );
+            let decode_loader = loader.clone();
+            let decode_request = request.clone();
+            loader::loader()
+                .decode(Priority::Normal, move || {
+                    let (mut active_stamp, mut active_seq, mut decoded_result) = match read_result {
+                        Ok((bytes, stamp, seq)) => (
+                            stamp,
+                            seq,
+                            decode_loader
+                                .decode_bytes(bytes, is_view, || decode_request.cancelled()),
+                        ),
+                        Err((error, seq)) => (now_stamp, seq, Err(error)),
+                    };
+                    if decoded_result.is_err()
+                        && !decode_request.cancelled()
+                        && let Ok(later_stamp) = FileStamp::of_path(&path)
+                        && later_stamp != active_stamp
+                        && later_stamp.len <= MAX_DATA as u64
+                    {
+                        let retry_seq = decode_loader.next_file_seq();
+                        if let Ok((retry_bytes, retry_stamp, final_seq)) = decode_loader
+                            .read_consistent_file(
+                                &path,
+                                &context.access,
+                                &context.media_files,
+                                later_stamp,
+                                retry_seq,
+                                || decode_request.cancelled(),
+                            )
+                            && let Ok(retry_decoded) =
+                                decode_loader.decode_bytes(retry_bytes, is_view, || {
+                                    decode_request.cancelled()
+                                })
+                        {
+                            active_stamp = retry_stamp;
+                            active_seq = final_seq;
+                            decoded_result = Ok(retry_decoded);
+                        }
+                    }
+                    let result = match decoded_result {
+                        Ok((decoded, cost)) => Ok(decode_loader.record_and_cache(
+                            &path,
+                            active_stamp,
+                            active_seq,
+                            is_view,
+                            decoded,
+                            cost,
+                        )),
+                        Err(error) => {
+                            if !decode_request.cancelled() {
+                                decode_loader.forget_and_retire(&path, active_seq);
+                            }
+                            Err(error)
+                        }
+                    };
+                    let post_check =
+                        result
+                            .is_ok()
+                            .then_some((path, is_view, context, active_stamp));
+                    decode_loader.finish_file(&pending_key, &decode_request, result, post_check);
+                })
+                .detach();
+        })
+    }
+    fn finish_file(
+        self: &Arc<Self>,
+        key: &(String, FileStamp, bool),
+        request: &Arc<FileLoading>,
+        data: std::result::Result<Arc<Data>, String>,
+        post_check: Option<(PathBuf, bool, Context, FileStamp)>,
+    ) {
+        let mut pending = self.pending_files.lock().expect("pending file images");
+        if pending
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, request))
+        {
+            pending.remove(key);
+        }
+        let waiters = std::mem::take(&mut *request.waiters.lock().expect("file image waiters"));
+        drop(pending);
+        self.dispatch_file_waiters(&waiters, &data);
+        if let Some((path, is_view, context, decoded_stamp)) = post_check {
+            let next_waiters: Vec<FileWaiter> = waiters
+                .into_iter()
+                .filter(|w| {
+                    !w.cancelled.load(Ordering::Relaxed)
+                        && w.recheck_remaining > 0
+                        && is_refreshable(w.target)
+                })
+                .map(|w| FileWaiter {
+                    target: w.target,
+                    cancelled: w.cancelled,
+                    refresh: true,
+                    recheck_remaining: w.recheck_remaining - 1,
+                })
+                .collect();
+            if !next_waiters.is_empty() {
+                let _ =
+                    self.spawn_file_load(path, is_view, context, Some(decoded_stamp), next_waiters);
+            }
         }
     }
     fn finish(
@@ -404,18 +942,19 @@ impl Loader {
                     dispatcher.image(Ready {
                         target: waiter.target,
                         data: data.clone(),
+                        refresh: false,
                     });
                 }
             }
         }
     }
-    fn decode(
+    fn decode_bytes(
         &self,
-        key: &(String, bool),
         bytes: ImageData,
-        request: &Loading,
-    ) -> std::result::Result<Arc<Data>, String> {
-        if request.cancelled() {
+        is_view: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> std::result::Result<(Arc<Decoded>, usize), String> {
+        if cancelled() {
             return Err("cancelled".into());
         }
         if bytes.len() > MAX_DATA {
@@ -451,7 +990,7 @@ impl Loader {
             {
                 return Err("image dimensions exceed 16 megapixels".into());
             }
-            let pixels = if key.1 {
+            let pixels = if is_view {
                 Some(Mutex::new(PixelFrames::decode(
                     &source,
                     frames,
@@ -465,7 +1004,7 @@ impl Loader {
             };
             (None, pixels, width, height)
         };
-        if request.cancelled() {
+        if cancelled() {
             return Err("cancelled".into());
         }
         let frame_bytes = frames.as_ref().map_or(0, |frames| {
@@ -486,9 +1025,19 @@ impl Loader {
                 .as_ref()
                 .map_or(frame_bytes, |svg| svg.pixels.len()),
         );
+        Ok((decoded, cost))
+    }
+    fn decode(
+        &self,
+        key: &CacheKey,
+        bytes: ImageData,
+        request: &Loading,
+    ) -> std::result::Result<Arc<Data>, String> {
+        let (decoded, cost) = self.decode_bytes(bytes, key.2, || request.cancelled())?;
         let lease = self.cache.insert(key.clone(), decoded.clone(), cost);
         Ok(Arc::new(Data {
             decoded,
+            file_stamp: None,
             _lease: lease,
         }))
     }
@@ -767,28 +1316,29 @@ impl ImageView {
                     if let Some(image) = weak.upgrade()
                         && image.primary.get()
                         && event.component_i32(0) == Some(1)
-                        && !image.loaded.replace(true)
                         && let Some(owner) = image.owner.upgrade()
                     {
-                        if !image.cached_hit.get()
-                            && image.fade_ms.get() > 0.0
-                            && !owner.platform.get().reduce_motion
-                        {
-                            image.native.borrow().set_f32_attribute(A::Opacity, 0.0)?;
-                            image.fade_start.set(None);
-                            image.fade_pending.set(true);
-                            owner.animator.track(&owner);
+                        if !image.loaded.replace(true) {
+                            if !image.cached_hit.get()
+                                && image.fade_ms.get() > 0.0
+                                && !owner.platform.get().reduce_motion
+                            {
+                                image.native.borrow().set_f32_attribute(A::Opacity, 0.0)?;
+                                image.fade_start.set(None);
+                                image.fade_pending.set(true);
+                                owner.animator.track(&owner);
+                            }
+                            if let Some(data) = image.data.borrow().as_ref() {
+                                owner.emit(
+                                    EventKind::Load,
+                                    EventPayload::Image(nsh_core::Size::new(
+                                        nsh_core::geometry::DevicePixels(data.width as i32),
+                                        nsh_core::geometry::DevicePixels(data.height as i32),
+                                    )),
+                                );
+                            }
+                            owner.emit(EventKind::LoadEnd, EventPayload::None);
                         }
-                        if let Some(data) = image.data.borrow().as_ref() {
-                            owner.emit(
-                                EventKind::Load,
-                                EventPayload::Image(nsh_core::Size::new(
-                                    nsh_core::geometry::DevicePixels(data.width as i32),
-                                    nsh_core::geometry::DevicePixels(data.height as i32),
-                                )),
-                            );
-                        }
-                        owner.emit(EventKind::LoadEnd, EventPayload::None);
                         owner.invalidate_composites();
                         owner.flush_arkui()?;
                     }
@@ -1109,10 +1659,16 @@ impl ImageView {
                 source.uri.to_string(),
                 source.data,
             ) {
-                LoadResult::Ready(result) => {
+                LoadResult::Ready {
+                    data: result,
+                    refresh_job,
+                } => {
+                    if let Some(job) = refresh_job {
+                        self.jobs.borrow_mut().push(job);
+                    }
                     let ok = result.is_ok();
                     self.cached_hit.set(ok);
-                    self.ready(generation, false, result)?;
+                    self.ready(generation, false, result, false)?;
                     if !ok && let Some(placeholder) = options.placeholder {
                         match self.loader.load_or_cached(
                             Target::View {
@@ -1123,8 +1679,14 @@ impl ImageView {
                             placeholder.uri.to_string(),
                             placeholder.data,
                         ) {
-                            LoadResult::Ready(res) => {
-                                self.ready(generation, true, res)?;
+                            LoadResult::Ready {
+                                data: res,
+                                refresh_job,
+                            } => {
+                                if let Some(job) = refresh_job {
+                                    self.jobs.borrow_mut().push(job);
+                                }
+                                self.ready(generation, true, res, false)?;
                             }
                             LoadResult::Pending(pjob) => {
                                 self.jobs.borrow_mut().push(pjob);
@@ -1149,8 +1711,14 @@ impl ImageView {
                             placeholder.uri.to_string(),
                             placeholder.data,
                         ) {
-                            LoadResult::Ready(res) => {
-                                self.ready(generation, true, res)?;
+                            LoadResult::Ready {
+                                data: res,
+                                refresh_job,
+                            } => {
+                                if let Some(job) = refresh_job {
+                                    self.jobs.borrow_mut().push(job);
+                                }
+                                self.ready(generation, true, res, false)?;
                             }
                             LoadResult::Pending(pjob) => {
                                 self.jobs.borrow_mut().push(pjob);
@@ -1173,8 +1741,45 @@ impl ImageView {
         generation: u64,
         placeholder: bool,
         result: std::result::Result<Arc<Data>, String>,
+        refresh: bool,
     ) -> Result<()> {
         if generation != self.generation.get() {
+            return Ok(());
+        }
+        if refresh {
+            let Ok(data) = result else {
+                return Ok(());
+            };
+            if placeholder {
+                if self.primary.get() {
+                    return Ok(());
+                }
+                let Ok(decoded) = NativeImage::new(&data) else {
+                    return Ok(());
+                };
+                self.native
+                    .borrow()
+                    .set_attribute(A::ImageAlt, (&decoded.descriptor).into())?;
+                self.decoded.borrow_mut()[1] = Some(decoded);
+                return Ok(());
+            }
+            let Ok(decoded) = NativeImage::new(&data) else {
+                return Ok(());
+            };
+            self.primary.set(true);
+            self.cached_hit.set(true);
+            *self.data.borrow_mut() = Some(data);
+            self.sync_layout()?;
+            self.native
+                .borrow()
+                .set_attribute(A::ImageSrc, (&decoded.descriptor).into())?;
+            self.decoded.borrow_mut()[0] = Some(decoded);
+            if let Some(owner) = self.owner.upgrade() {
+                owner.invalidate_composites();
+                if owner.scene_active() {
+                    owner.invalidate_scene();
+                }
+            }
             return Ok(());
         }
         match result {
@@ -1390,5 +1995,222 @@ impl loader::Transport for OhosTransport {
             return Ok(Fetched::new(status, headers, bytes).redirected(redirects));
         }
         Err("no image response".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        time::{Duration, UNIX_EPOCH},
+    };
+
+    use nsh_core::image::Budget;
+
+    use super::*;
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-ohos-image-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn dummy_decoded(tag: u8, width: u32, height: u32) -> Arc<Decoded> {
+        Arc::new(Decoded {
+            bytes: vec![tag; 16].into(),
+            svg: None,
+            rgba: None,
+            frames: None,
+            width,
+            height,
+        })
+    }
+
+    #[test]
+    fn file_stamp_detects_size_mtime_nanos_and_atomic_rename_inode() {
+        let dir = test_dir("stamp");
+        let path = dir.join("pic.png");
+        fs::write(&path, b"abcd").unwrap();
+        let s0 = FileStamp::of_path(&path).unwrap();
+
+        fs::write(&path, b"abcdef").unwrap();
+        let s1 = FileStamp::of_path(&path).unwrap();
+        assert_ne!(s0, s1);
+
+        let t1 = UNIX_EPOCH + Duration::new(1_700_000_000, 10_000_000);
+        let t2 = UNIX_EPOCH + Duration::new(1_700_000_000, 20_000_000);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(t1)
+            .unwrap();
+        let s_t1 = FileStamp::of_path(&path).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(t2)
+            .unwrap();
+        let s_t2 = FileStamp::of_path(&path).unwrap();
+        assert_ne!(s_t1, s_t2);
+
+        let tmp = dir.join("pic.png.tmp");
+        fs::write(&tmp, b"123456").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp)
+            .unwrap()
+            .set_modified(t2)
+            .unwrap();
+        fs::rename(&tmp, &path).unwrap();
+        let s_renamed = FileStamp::of_path(&path).unwrap();
+        #[cfg(unix)]
+        assert_ne!(s_renamed, s_t2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loader_record_and_cache_replaces_stale_file_stamp() {
+        let loader = Loader {
+            context: Mutex::default(),
+            dispatcher: Weak::new(),
+            cache: MemoryCache::new(&Budget::new(1024 * 1024)),
+            pending: Mutex::default(),
+            pending_files: Mutex::default(),
+            stamps: Mutex::default(),
+            file_seq: AtomicU64::new(0),
+        };
+        let path = PathBuf::from("/tmp/overwritten.png");
+        let path_key = file_cache_key(&path);
+        let stamp_old = FileStamp {
+            len: 100,
+            ino: 10,
+            mtime_sec: 1_700_000_000,
+            mtime_nsec: 1,
+        };
+        let stamp_new = FileStamp {
+            len: 100,
+            ino: 11,
+            mtime_sec: 1_700_000_000,
+            mtime_nsec: 1,
+        };
+
+        let seq1 = loader.next_file_seq();
+        let first =
+            loader.record_and_cache(&path, stamp_old, seq1, true, dummy_decoded(1, 10, 10), 64);
+        assert_eq!(first.width, 10);
+        assert_eq!(first.file_stamp(), Some(stamp_old));
+        let stamped_old = loader.stamps.lock().unwrap().get(&path).unwrap();
+        assert_eq!(stamped_old.0, stamp_old);
+        assert!(
+            loader
+                .cache
+                .contains(&(path_key.clone(), Some(stamped_old), true))
+        );
+
+        let seq2 = loader.next_file_seq();
+        let second =
+            loader.record_and_cache(&path, stamp_new, seq2, true, dummy_decoded(2, 20, 20), 64);
+        assert_eq!(second.width, 20);
+        let stamped_new = loader.stamps.lock().unwrap().get(&path).unwrap();
+        assert_eq!(stamped_new.0, stamp_new);
+        assert_ne!(stamped_new.1, stamped_old.1);
+        assert!(
+            !loader
+                .cache
+                .contains(&(path_key.clone(), Some(stamped_old), true))
+        );
+        assert!(
+            loader
+                .cache
+                .contains(&(path_key.clone(), Some(stamped_new), true))
+        );
+
+        // Late completion from an older sequence cannot overwrite the newer stamp.
+        let stale =
+            loader.record_and_cache(&path, stamp_old, seq1, true, dummy_decoded(3, 30, 30), 64);
+        assert_eq!(stale.width, 30);
+        assert!(
+            !loader
+                .cache
+                .contains(&(path_key.clone(), Some(stamped_old), true))
+        );
+        assert!(
+            loader
+                .cache
+                .contains(&(path_key.clone(), Some(stamped_new), true))
+        );
+        assert_eq!(loader.stamps.lock().unwrap().get(&path), Some(stamped_new));
+
+        // Oversized replacement retires the stale cached entry immediately.
+        let seq3 = loader.next_file_seq();
+        loader.forget_and_retire(&path, seq3);
+        assert!(!loader.cache.contains(&(path_key, Some(stamped_new), true)));
+        assert_eq!(loader.stamps.lock().unwrap().get(&path), None);
+    }
+
+    #[test]
+    fn oversized_replacement_retires_stale_cached_entry() {
+        let dir = test_dir("oversized");
+        let path = dir.join("big.png");
+        fs::write(&path, b"tiny").unwrap();
+        let initial_stamp = FileStamp::of_path(&path).unwrap();
+        let loader = Arc::new(Loader {
+            context: Mutex::default(),
+            dispatcher: Weak::new(),
+            cache: MemoryCache::new(&Budget::new(1024 * 1024)),
+            pending: Mutex::default(),
+            pending_files: Mutex::default(),
+            stamps: Mutex::default(),
+            file_seq: AtomicU64::new(0),
+        });
+        let seq1 = loader.next_file_seq();
+        let _held =
+            loader.record_and_cache(&path, initial_stamp, seq1, true, dummy_decoded(1, 8, 8), 64);
+        let path_key = file_cache_key(&path);
+        let stamped_initial = loader.stamps.lock().unwrap().get(&path).unwrap();
+        assert!(
+            loader
+                .cache
+                .contains(&(path_key.clone(), Some(stamped_initial), true))
+        );
+
+        // Overwrite with a >16 MiB file (sparse truncate avoids writing 16 MiB to disk).
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len((MAX_DATA as u64) + 1).unwrap();
+        drop(file);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        loader
+            .spawn_file_load(
+                path.clone(),
+                true,
+                Context::default(),
+                Some(initial_stamp),
+                vec![FileWaiter {
+                    target: Target::Info(1),
+                    cancelled: cancel,
+                    refresh: true,
+                    recheck_remaining: 0,
+                }],
+            )
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while loader.stamps.lock().unwrap().get(&path).is_some()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(loader.stamps.lock().unwrap().get(&path), None);
+        assert!(
+            !loader
+                .cache
+                .contains(&(path_key, Some(stamped_initial), true))
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

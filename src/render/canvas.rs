@@ -43,6 +43,7 @@ const BUDGET: usize = 96 << 20;
 struct Image {
     uri: Arc<str>,
     bitmap: Option<Bitmap>,
+    file_stamp: Option<crate::media::file_stamp::FileStamp>,
     job: Option<Arc<AtomicBool>>,
 }
 pub(crate) struct CanvasView {
@@ -115,10 +116,10 @@ impl CanvasView {
             if next.iter().any(|i: &Image| i.uri == image.uri) {
                 continue;
             }
-            let mut bitmap = images
+            let (mut bitmap, mut file_stamp) = images
                 .iter_mut()
                 .find(|i| i.uri == image.uri)
-                .and_then(|i| i.bitmap.take());
+                .map_or((None, None), |i| (i.bitmap.take(), i.file_stamp));
             let mut job = None;
             if bitmap.is_none() {
                 match owner.images.load_or_cached(
@@ -130,7 +131,11 @@ impl CanvasView {
                     image.uri.to_string(),
                     None,
                 ) {
-                    crate::media::image::LoadResult::Ready(Ok(data)) => {
+                    crate::media::image::LoadResult::Ready {
+                        data: Ok(data),
+                        refresh_job,
+                    } => {
+                        job = refresh_job;
                         if base_budget
                             .saturating_add(next_bytes)
                             .saturating_add(data.decoded_bytes().saturating_mul(2))
@@ -142,20 +147,35 @@ impl CanvasView {
                             );
                         } else {
                             match data.bitmap() {
-                                Ok(decoded) => bitmap = Some(decoded),
+                                Ok(decoded) => {
+                                    bitmap = Some(decoded);
+                                    file_stamp = data.file_stamp();
+                                }
                                 Err(error) => {
                                     log::warn!("OHOS canvas image {}: {error}", image.uri);
                                 }
                             }
                         }
                     }
-                    crate::media::image::LoadResult::Ready(Err(error)) => {
+                    crate::media::image::LoadResult::Ready {
+                        data: Err(error), ..
+                    } => {
                         log::warn!("OHOS canvas image {}: {error}", image.uri);
                     }
                     crate::media::image::LoadResult::Pending(pending) => {
                         job = Some(pending);
                     }
                 }
+            } else if image.uri.starts_with('/') || image.uri.starts_with("file:") {
+                job = owner.images.revalidate_canvas_file(
+                    crate::media::image::Target::Canvas {
+                        id: owner.id,
+                        generation,
+                        index: next.len(),
+                    },
+                    image.uri.to_string(),
+                    file_stamp,
+                );
             }
             if let Some(b) = bitmap.as_ref() {
                 next_bytes =
@@ -164,6 +184,7 @@ impl CanvasView {
             next.push(Image {
                 uri: image.uri.clone(),
                 bitmap,
+                file_stamp,
                 job,
             });
         }
@@ -187,6 +208,7 @@ impl CanvasView {
         generation: u64,
         index: usize,
         data: std::result::Result<Arc<crate::media::image::Data>, String>,
+        refresh: bool,
     ) -> Result<()> {
         if generation != self.generation.get() {
             return Ok(());
@@ -195,7 +217,15 @@ impl CanvasView {
         let Some(image) = images.get_mut(index) else {
             return Ok(());
         };
+        if refresh && data.is_err() {
+            return Ok(());
+        }
+        let old_bytes = image
+            .bitmap
+            .as_ref()
+            .map_or(0, |b| b.width() as usize * b.height() as usize * 4);
         let decoded = data.and_then(|data| {
+            // Peak memory during decode holds both the existing bitmap and the new one.
             if self
                 .budget
                 .get()
@@ -204,16 +234,24 @@ impl CanvasView {
             {
                 return Err("canvas image memory budget exhausted".into());
             }
-            data.bitmap()
+            let stamp = data.file_stamp();
+            data.bitmap().map(|bitmap| (bitmap, stamp))
         });
         match decoded {
-            Ok(bitmap) => {
+            Ok((bitmap, stamp)) => {
                 let bytes = bitmap.width() as usize * bitmap.height() as usize * 4;
-                self.budget.set(self.budget.get() + bytes);
-                self.image_bytes.set(self.image_bytes.get() + bytes);
+                self.budget
+                    .set(self.budget.get().saturating_sub(old_bytes) + bytes);
+                self.image_bytes
+                    .set(self.image_bytes.get().saturating_sub(old_bytes) + bytes);
                 image.bitmap = Some(bitmap);
+                image.file_stamp = stamp;
             }
-            Err(error) => log::warn!("OHOS canvas image {}: {error}", image.uri),
+            Err(error) => {
+                if !refresh {
+                    log::warn!("OHOS canvas image {}: {error}", image.uri);
+                }
+            }
         }
         drop(images);
         self.invalidate()

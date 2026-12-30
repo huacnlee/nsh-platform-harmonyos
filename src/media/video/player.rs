@@ -5,7 +5,7 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -16,7 +16,12 @@ use nsh_engine::EngineControl;
 use ohos_avplayer_binding::{self as av, AvPlayer, InfoField, InfoRef};
 use ohos_native_window_binding::NativeWindow;
 
-use super::{SharedMailbox, UiState, mailbox::WindowChange, source::SourceFile};
+use super::{
+    SharedMailbox, UiState,
+    mailbox::WindowChange,
+    seek::{clamp_initial_seek, is_seekable, reported_duration_secs},
+    source::SourceFile,
+};
 use crate::{
     app::{
         runtime::{Dispatcher, Message},
@@ -33,6 +38,7 @@ struct Callbacks {
     epoch: u64,
     generation: u64,
     position_queued: AtomicBool,
+    latest_position_ms: AtomicI32,
     mailbox: SharedMailbox,
 }
 struct Notice {
@@ -44,8 +50,10 @@ enum NoticeKind {
     SourceLoaded(std::result::Result<LoadedSource, String>),
     State(i32),
     FirstFrame,
+    LiveStream,
+    DurationUpdate,
     Position,
-    Seek,
+    Seek(Option<i32>),
     End,
     Buffer(i32),
     Error(String),
@@ -61,7 +69,10 @@ struct Playback {
     generation: u64,
     initialized: bool,
     prepared: bool,
+    live: bool,
+    applied_looping: bool,
     applied_rate: f32,
+    seeking: bool,
     audio_session: nsh_core::AudioSession,
 }
 pub(super) struct Worker {
@@ -79,6 +90,7 @@ pub(super) struct Worker {
     props: Option<VideoProps>,
     paused: bool,
     ended: bool,
+    replaying: bool,
     pending_seek: Option<i32>,
     loading_cancel: Option<Arc<AtomicBool>>,
     loaded_source: Option<(u64, Option<SourceFile>, Option<CString>)>,
@@ -122,6 +134,7 @@ impl Worker {
             props: None,
             paused: true,
             ended: false,
+            replaying: false,
             pending_seek: None,
             loading_cancel: None,
             loaded_source: None,
@@ -258,6 +271,7 @@ impl Worker {
             self.cancel_loading();
             self.pending_seek = None;
             self.ended = false;
+            self.replaying = false;
         }
         self.epoch = epoch;
         validate_props(&props)?;
@@ -284,6 +298,7 @@ impl Worker {
         self.ui_ready = ready;
         if !ready {
             self.cancel_loading();
+            self.replaying = false;
             if !self.retire_player() {
                 return Err("Video context retirement failed".into());
             }
@@ -324,17 +339,23 @@ impl Worker {
     }
     fn seek(&mut self, seconds: f64) -> std::result::Result<(), String> {
         let milliseconds = seek_time(seconds)?;
-        let was_ended = std::mem::replace(&mut self.ended, false);
         if let Some(playback) = self.playback.as_mut().filter(|p| p.prepared) {
+            let raw_duration = playback.player.duration().map_err(|e| e.to_string())?;
+            if !is_seekable(playback.live, raw_duration) {
+                return Ok(());
+            }
             self.pending_seek = None;
+            let was_ended = std::mem::replace(&mut self.ended, false);
             playback
                 .player
                 .seek(milliseconds, av::SeekMode::Closest)
                 .map_err(|e| e.to_string())?;
+            playback.seeking = true;
             if was_ended {
                 self.apply()?;
             }
         } else {
+            self.ended = false;
             self.pending_seek = Some(milliseconds);
             self.ui.time = milliseconds;
             self.publish_ui();
@@ -397,6 +418,7 @@ impl Worker {
         }
         let Some(source) = self.props.as_ref().and_then(|props| props.source.clone()) else {
             self.cancel_loading();
+            self.replaying = false;
             self.pending_seek = None;
             self.ui = UiState::default();
             self.publish_ui();
@@ -411,8 +433,10 @@ impl Worker {
             return Ok(());
         }
         let permit = self.host.reserve_load().map_err(|e| e.to_string())?;
-        self.control
-            .dispatch_event(self.node, EventKind::LoadStart, EventPayload::None);
+        if !self.replaying {
+            self.control
+                .dispatch_event(self.node, EventKind::LoadStart, EventPayload::None);
+        }
         self.ui = UiState {
             time: self.pending_seek.unwrap_or(0),
             ..UiState::default()
@@ -483,6 +507,7 @@ impl Worker {
             epoch: self.epoch,
             generation: self.generation,
             position_queued: AtomicBool::new(false),
+            latest_position_ms: AtomicI32::new(-1),
             mailbox: self.mailbox.clone(),
         });
         let userdata = std::ptr::from_mut(callbacks.as_mut()).cast::<c_void>();
@@ -499,7 +524,10 @@ impl Worker {
             generation: self.generation,
             initialized: false,
             prepared: false,
+            live: false,
+            applied_looping: false,
             applied_rate: 1.0,
+            seeking: false,
             audio_session: self
                 .props
                 .as_ref()
@@ -532,6 +560,7 @@ impl Worker {
         self.ended = false;
         self.playback = Some(playback);
         if let Err(error) = configured {
+            self.replaying = false;
             self.retire_player();
             return Err(error);
         }
@@ -577,18 +606,23 @@ impl Worker {
                 if props.muted { 0.0 } else { props.volume },
             )
             .map_err(|e| e.to_string())?;
-        playback
-            .player
-            .looping(props.repeat)
-            .map_err(|e| e.to_string())?;
-        if props.rate > 0.0 {
-            let rate = props.rate.clamp(0.125, 4.0);
-            if (rate - playback.applied_rate).abs() > 1e-4 {
-                playback
-                    .player
-                    .playback_rate(rate)
-                    .map_err(|e| e.to_string())?;
-                playback.applied_rate = rate;
+        let raw_duration = playback.player.duration().unwrap_or(0);
+        let seekable = is_seekable(playback.live, raw_duration);
+        if seekable {
+            playback
+                .player
+                .looping(props.repeat)
+                .map_err(|e| e.to_string())?;
+            playback.applied_looping = props.repeat;
+            if props.rate > 0.0 {
+                let rate = props.rate.clamp(0.125, 4.0);
+                if (rate - playback.applied_rate).abs() > 1e-4 {
+                    playback
+                        .player
+                        .playback_rate(rate)
+                        .map_err(|e| e.to_string())?;
+                    playback.applied_rate = rate;
+                }
             }
         }
         let paused = self.paused || self.ended || props.rate == 0.0 || !self.ui_ready;
@@ -597,6 +631,13 @@ impl Worker {
             if state == av::STATE_PLAYING {
                 playback.player.pause().map_err(|e| e.to_string())?;
             }
+        } else if state == av::STATE_COMPLETED && !seekable {
+            self.replaying = true;
+            if let Err(error) = self.load() {
+                self.replaying = false;
+                return Err(error);
+            }
+            return Ok(());
         } else if state != av::STATE_PLAYING {
             playback.player.play().map_err(|e| e.to_string())?;
         }
@@ -611,7 +652,13 @@ impl Worker {
         match notice {
             NoticeKind::SourceLoaded(result) => {
                 self.loading_cancel = None;
-                let (file, url) = result?;
+                let (file, url) = match result {
+                    Ok(loaded) => loaded,
+                    Err(error) => {
+                        self.replaying = false;
+                        return Err(error);
+                    }
+                };
                 self.start_playback(file, url)?;
             }
             NoticeKind::State(state) if state == av::STATE_INITIALIZED as i32 => {
@@ -625,43 +672,69 @@ impl Worker {
                     self.publish_ui();
                 }
             }
+            NoticeKind::LiveStream => {
+                if let Some(playback) = self.playback.as_mut() {
+                    playback.live = true;
+                }
+            }
+            NoticeKind::DurationUpdate => {
+                if let Some(playback) = self.playback.as_mut().filter(|p| p.prepared) {
+                    let seeking = playback.seeking;
+                    if let Ok(raw_duration) = playback.player.duration() {
+                        let seekable = is_seekable(playback.live, raw_duration);
+                        self.ui.duration = if seekable { raw_duration } else { 0 };
+                    }
+                    self.apply()?;
+                    if !seeking {
+                        self.progress(true)?;
+                    }
+                }
+            }
             NoticeKind::State(state) if state == av::STATE_PREPARED as i32 => {
                 if let Some(playback) = self.playback.as_mut() {
                     playback.prepared = true;
                 }
                 self.bind_window()?;
                 let playback = self.playback.as_mut().unwrap();
-                self.ui.duration = playback
-                    .player
-                    .duration()
-                    .map_err(|e| e.to_string())?
-                    .max(0);
+                let raw_duration = playback.player.duration().map_err(|e| e.to_string())?;
+                let seekable = is_seekable(playback.live, raw_duration);
+                self.ui.duration = if seekable { raw_duration } else { 0 };
                 (self.ui.width, self.ui.height) =
                     playback.player.video_size().map_err(|e| e.to_string())?;
+                let will_pause = self.paused
+                    || self.ended
+                    || self.props.as_ref().is_some_and(|p| p.rate == 0.0)
+                    || !self.ui_ready;
                 if let Some(target_ms) = self.pending_seek.take() {
-                    let clamped = if self.ui.duration > 0 {
-                        target_ms.min(self.ui.duration)
+                    if seekable {
+                        let clamped = clamp_initial_seek(target_ms, raw_duration, will_pause);
+                        self.ui.time = clamped;
+                        playback
+                            .player
+                            .seek(clamped, av::SeekMode::Closest)
+                            .map_err(|e| e.to_string())?;
+                        playback.seeking = true;
                     } else {
-                        target_ms
-                    };
-                    self.ui.time = clamped;
-                    playback
-                        .player
-                        .seek(clamped, av::SeekMode::Closest)
-                        .map_err(|e| e.to_string())?;
+                        self.ui.time = 0;
+                    }
                 }
-                self.control.dispatch_event(
-                    self.node,
-                    EventKind::Load,
-                    EventPayload::Map(vec![
-                        (
-                            "duration",
-                            PayloadValue::Number(f64::from(self.ui.duration) / 1000.0),
-                        ),
-                        ("width", PayloadValue::Number(f64::from(self.ui.width))),
-                        ("height", PayloadValue::Number(f64::from(self.ui.height))),
-                    ]),
-                );
+                if !std::mem::replace(&mut self.replaying, false) {
+                    self.control.dispatch_event(
+                        self.node,
+                        EventKind::Load,
+                        EventPayload::Map(vec![
+                            (
+                                "duration",
+                                PayloadValue::Number(reported_duration_secs(
+                                    playback.live,
+                                    raw_duration,
+                                )),
+                            ),
+                            ("width", PayloadValue::Number(f64::from(self.ui.width))),
+                            ("height", PayloadValue::Number(f64::from(self.ui.height))),
+                        ]),
+                    );
+                }
                 self.apply()?;
             }
             NoticeKind::State(state) => {
@@ -671,13 +744,37 @@ impl Worker {
             NoticeKind::Position => {
                 self.progress(false)?;
             }
-            NoticeKind::Seek => {
+            NoticeKind::Seek(pos) => {
+                if let Some(playback) = self.playback.as_mut() {
+                    playback.seeking = false;
+                    if let Some(ms) = pos.filter(|&ms| ms >= 0) {
+                        playback
+                            ._callbacks
+                            .latest_position_ms
+                            .store(ms, Ordering::Release);
+                    }
+                }
                 self.progress(true)?;
             }
             NoticeKind::End => {
-                // With `repeat` the player starts over and keeps playing: only
-                // the last run's end stops it.
-                if !self.props.as_ref().is_some_and(|props| props.repeat) {
+                if let Some(playback) = self.playback.as_mut() {
+                    playback.seeking = false;
+                }
+                let repeat = self.props.as_ref().is_some_and(|props| props.repeat);
+                let native_looping = self.playback.as_ref().is_some_and(|p| p.applied_looping);
+                if repeat && !native_looping {
+                    self.control
+                        .dispatch_event(self.node, EventKind::End, EventPayload::None);
+                    self.replaying = true;
+                    if let Err(error) = self.load() {
+                        self.replaying = false;
+                        return Err(error);
+                    }
+                    return Ok(());
+                }
+                // With `repeat` on a seekable source, the player starts over and keeps
+                // playing: only the last run's end stops it.
+                if !repeat {
                     self.ended = true;
                     self.ui.playing = false;
                 }
@@ -699,6 +796,10 @@ impl Worker {
             }
             NoticeKind::Buffer(_) => {}
             NoticeKind::Error(message) => {
+                self.replaying = false;
+                if let Some(playback) = self.playback.as_mut() {
+                    playback.seeking = false;
+                }
                 self.progress_failed = true;
                 return Err(message);
             }
@@ -712,6 +813,9 @@ impl Worker {
         let Some(playback) = self.playback.as_mut().filter(|p| p.prepared) else {
             return Ok(());
         };
+        if playback.seeking {
+            return Ok(());
+        }
         let interval = self
             .props
             .as_ref()
@@ -728,17 +832,40 @@ impl Worker {
         // Advance before querying native state; failures must not leave an expired
         // zero-duration deadline and spin the worker/error stream.
         self.last_progress = Instant::now();
+        let current = match playback.player.current_time() {
+            Ok(ms) => ms,
+            Err(error) => {
+                if matches!(
+                    playback.player.state(),
+                    Ok(av::STATE_PREPARED
+                        | av::STATE_PLAYING
+                        | av::STATE_PAUSED
+                        | av::STATE_COMPLETED)
+                ) {
+                    return Ok(());
+                }
+                self.progress_failed = true;
+                return Err(error.to_string());
+            }
+        };
+        let mut raw_duration = 0;
+        let live = playback.live;
         let queried = (|| -> std::result::Result<(), String> {
-            self.ui.time = playback
-                .player
-                .current_time()
-                .map_err(|e| e.to_string())?
-                .max(0);
-            self.ui.duration = playback
-                .player
-                .duration()
-                .map_err(|e| e.to_string())?
-                .max(0);
+            self.ui.time = if current >= 0 {
+                current
+            } else {
+                playback
+                    ._callbacks
+                    .latest_position_ms
+                    .load(Ordering::Acquire)
+                    .max(0)
+            };
+            raw_duration = playback.player.duration().map_err(|e| e.to_string())?;
+            self.ui.duration = if is_seekable(live, raw_duration) {
+                raw_duration
+            } else {
+                0
+            };
             (self.ui.width, self.ui.height) =
                 playback.player.video_size().map_err(|e| e.to_string())?;
             Ok(())
@@ -757,7 +884,7 @@ impl Worker {
                 ),
                 (
                     "duration",
-                    PayloadValue::Number(f64::from(self.ui.duration) / 1000.0),
+                    PayloadValue::Number(reported_duration_secs(live, raw_duration)),
                 ),
             ]),
         );
@@ -767,7 +894,9 @@ impl Worker {
     fn next_progress_wait(&self) -> Duration {
         progress_wait(
             self.load_live(),
-            self.playback.as_ref().is_some_and(|p| p.prepared),
+            self.playback
+                .as_ref()
+                .is_some_and(|p| p.prepared && !p.seeking),
             self.ui.playing,
             self.progress_failed,
             self.props
@@ -976,6 +1105,8 @@ unsafe extern "C" fn info(
         // AV_INFO_TYPE_MESSAGE = 6; OH_PLAYER_MESSAGE_TYPE = 1 means first video frame rendered.
         const INFO_MESSAGE: av::InfoType = 6;
         const MESSAGE_VIDEO_RENDERING_START: i32 = 1;
+        // AV_INFO_TYPE_IS_LIVE_STREAM = 13; OH_PLAYER_IS_LIVE_STREAM = 1 means live stream.
+        const INFO_IS_LIVE_STREAM: av::InfoType = 13;
         // SAFETY: metadata is borrowed only within this native callback; copy scalars now.
         let body = unsafe { InfoRef::from_raw(body) };
         let kind = match kind {
@@ -988,9 +1119,26 @@ unsafe extern "C" fn info(
                 .and_then(|b| b.int(InfoField::MessageType))
                 .filter(|&msg| msg == MESSAGE_VIDEO_RENDERING_START)
                 .map(|_| NoticeKind::FirstFrame),
-            av::INFO_POSITION => (!callbacks.position_queued.swap(true, Ordering::AcqRel))
-                .then_some(NoticeKind::Position),
-            av::INFO_SEEK_DONE => Some(NoticeKind::Seek),
+            INFO_IS_LIVE_STREAM => body
+                .as_ref()
+                .and_then(|b| b.int(InfoField::IsLiveStream))
+                .filter(|&live| live == 1)
+                .map(|_| NoticeKind::LiveStream),
+            av::INFO_DURATION_UPDATE => Some(NoticeKind::DurationUpdate),
+            av::INFO_POSITION => {
+                if let Some(pos) = body
+                    .as_ref()
+                    .and_then(|b| b.int(InfoField::CurrentPosition))
+                    && pos >= 0
+                {
+                    callbacks.latest_position_ms.store(pos, Ordering::Release);
+                }
+                (!callbacks.position_queued.swap(true, Ordering::AcqRel))
+                    .then_some(NoticeKind::Position)
+            }
+            av::INFO_SEEK_DONE => Some(NoticeKind::Seek(
+                body.as_ref().and_then(|b| b.int(InfoField::SeekPosition)),
+            )),
             av::INFO_END => Some(NoticeKind::End),
             av::INFO_BUFFERING => body
                 .as_ref()
@@ -1087,5 +1235,24 @@ mod tests {
         for seconds in [-1.0, f64::NAN, f64::INFINITY, f64::MAX] {
             assert!(seek_time(seconds).is_err());
         }
+    }
+    #[test]
+    fn live_and_unknown_duration_streams_are_not_seekable_and_report_negative_duration() {
+        assert!(is_seekable(false, 5000));
+        assert!(!is_seekable(true, 5000));
+        assert!(!is_seekable(false, 0));
+        assert!(!is_seekable(false, -1));
+        assert_eq!(reported_duration_secs(false, 2500), 2.5);
+        assert_eq!(reported_duration_secs(true, 2500), -1.0);
+        assert_eq!(reported_duration_secs(false, 0), -1.0);
+        assert_eq!(reported_duration_secs(false, -1), -1.0);
+    }
+    #[test]
+    fn initial_seek_clamps_for_paused_and_playing_videos() {
+        assert_eq!(clamp_initial_seek(10_000, 5000, true), 4900);
+        assert_eq!(clamp_initial_seek(10_000, 5000, false), 5000);
+        assert_eq!(clamp_initial_seek(500, 50, true), 0);
+        assert_eq!(clamp_initial_seek(-200, 5000, true), 0);
+        assert_eq!(clamp_initial_seek(1500, 5000, true), 1500);
     }
 }

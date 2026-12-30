@@ -771,9 +771,10 @@ const RETARGET_NSH_CRATES: &[&str] = &[
 ];
 
 fn target_nsh_version() -> semver::Version {
+    const MIN_NSH_VERSION: semver::Version = semver::Version::new(0, 11, 1);
     let parsed = semver::Version::parse(env!("CARGO_PKG_VERSION"))
         .expect("CARGO_PKG_VERSION must be valid semver");
-    semver::Version::new(parsed.major, parsed.minor, parsed.patch)
+    semver::Version::new(parsed.major, parsed.minor, parsed.patch).max(MIN_NSH_VERSION)
 }
 
 fn target_nsh_minor() -> String {
@@ -781,15 +782,87 @@ fn target_nsh_minor() -> String {
     format!("{}.{}", v.major, v.minor)
 }
 
-/// Returns true when a Cargo version requirement string `req` does not accept
-/// `target_version` (for example `"0.8"`, `"^0.7.2"`, `"~0.8.1"` against `0.11.0`),
-/// while accepting open lower bounds (`">=0.7"`, `"*"`) and matching requirements.
+fn same_compatible_series(candidate: &semver::Version, target: &semver::Version) -> bool {
+    if candidate < target {
+        return false;
+    }
+    if target.major > 0 {
+        candidate.major == target.major
+    } else if target.minor > 0 {
+        candidate.major == 0 && candidate.minor == target.minor
+    } else {
+        candidate == target
+    }
+}
+
+fn comparator_lower_bound(comp: &semver::Comparator) -> Option<semver::Version> {
+    match comp.op {
+        semver::Op::Exact
+        | semver::Op::GreaterEq
+        | semver::Op::Tilde
+        | semver::Op::Caret
+        | semver::Op::Wildcard => Some(semver::Version::new(
+            comp.major,
+            comp.minor.unwrap_or(0),
+            comp.patch.unwrap_or(0),
+        )),
+        semver::Op::Greater => match (comp.minor, comp.patch) {
+            (Some(minor), Some(patch)) => {
+                if !comp.pre.is_empty() {
+                    Some(semver::Version::new(comp.major, minor, patch))
+                } else if let Some(next_patch) = patch.checked_add(1) {
+                    Some(semver::Version::new(comp.major, minor, next_patch))
+                } else {
+                    minor
+                        .checked_add(1)
+                        .map(|next_minor| semver::Version::new(comp.major, next_minor, 0))
+                }
+            }
+            (Some(minor), None) => minor
+                .checked_add(1)
+                .map(|next_minor| semver::Version::new(comp.major, next_minor, 0)),
+            (None, _) => comp
+                .major
+                .checked_add(1)
+                .map(|next_major| semver::Version::new(next_major, 0, 0)),
+        },
+        semver::Op::Less | semver::Op::LessEq => Some(semver::Version::new(0, 0, 0)),
+        _ => None,
+    }
+}
+
+/// Returns true when a Cargo version requirement string `req` cannot unify with
+/// the platform's compatible NSH series at or above `target_version` (for
+/// example `"0.8"`, `"^0.10.1"`, `"~0.10.0"`, `"0.12"`, `"=0.11.0"`, or
+/// `"<0.11.1"` against `0.11.1`), while accepting open lower bounds (`">=0.7"`,
+/// `"*"`) and same-series requirements at or above `target_version` (such as
+/// `"0.11"`, `"^0.11.1"`, `"^0.11.2"`, `"~0.11.2"`, `"=0.11.2"`).
 fn version_req_needs_retarget(req: &str, target_version: &semver::Version) -> bool {
     let req = req.trim();
     if req.is_empty() || req == "*" {
         return false;
     }
-    semver::VersionReq::parse(req).is_ok_and(|parsed| !parsed.matches(target_version))
+    let Ok(parsed) = semver::VersionReq::parse(req) else {
+        return false;
+    };
+    if parsed.matches(target_version) {
+        return false;
+    }
+    let mut lower = target_version.clone();
+    for comp in &parsed.comparators {
+        let Some(bound) = comparator_lower_bound(comp) else {
+            let probe = if target_version.major > 0 {
+                semver::Version::new(target_version.major, u64::MAX / 2, u64::MAX / 2)
+            } else {
+                semver::Version::new(0, target_version.minor, u64::MAX / 2)
+            };
+            return !parsed.matches(&probe);
+        };
+        if bound > lower {
+            lower = bound;
+        }
+    }
+    !(same_compatible_series(&lower, target_version) && parsed.matches(&lower))
 }
 
 /// Checks whether a package's Cargo metadata asks for an NSH crate version that
@@ -910,11 +983,17 @@ fn package_metadata_json(dir: &Path) -> anyhow::Result<serde_json::Value> {
 fn format_retargeted_dep(
     dep: &serde_json::Value,
     target_minor: &str,
+    target_version: &semver::Version,
     local_override: Option<&Path>,
 ) -> String {
     let name = dep["name"].as_str().unwrap_or_default();
     let mut fields = Vec::new();
-    if RETARGET_NSH_CRATES.contains(&name) && dep["path"].as_str().is_none() {
+    if RETARGET_NSH_CRATES.contains(&name)
+        && dep["path"].as_str().is_none()
+        && dep["req"]
+            .as_str()
+            .is_none_or(|req| version_req_needs_retarget(req, target_version))
+    {
         fields.push(format!("version = {}", toml_string(target_minor)));
     } else if let Some(dir) = local_override {
         fields.push(format!("path = {}", toml_string(&dir.to_string_lossy())));
@@ -1100,7 +1179,7 @@ fn write_retargeted_crate(
         tables.entry(table).or_default().push_str(&format!(
             "{} = {}\n",
             toml_key(key),
-            format_retargeted_dep(dep, target_minor, local_override.as_deref()),
+            format_retargeted_dep(dep, target_minor, target_version, local_override.as_deref()),
         ));
     }
     for (table, lines) in tables {
@@ -1146,12 +1225,13 @@ fn retarget_tsx_crates(
                     .or_else(|| package_version_in(dir))
                     .and_then(|v| semver::Version::parse(&v).ok());
                 if let Some(ver) = crate_version
-                    && (ver.major, ver.minor) != (target_version.major, target_version.minor)
+                    && ((ver.major, ver.minor) != (target_version.major, target_version.minor)
+                        || ver < target_version)
                 {
-                    // An installed/local NSH crate from a different minor series (e.g.
-                    // `nsh-extra 0.10.0`) cannot unify with the runner's `0.11`
-                    // backend: resolve it directly from the `0.11` series and
-                    // drop any stale lock/workspace patch for the old copy.
+                    // An installed/local NSH crate from a different minor series or below
+                    // the minimum NSH crate floor (e.g. `nsh-extra 0.10.0` or `0.11.0`)
+                    // cannot unify with the runner's `0.11.1+` backend: resolve it directly
+                    // from crates.io and drop any stale lock/workspace patch for the old copy.
                     eprintln!(
                         "warning: replacing local `{}` {} ({}) with crates.io `{target_minor}` to match this platform",
                         krate.package,
@@ -2636,6 +2716,92 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
     }
 
     #[test]
+    fn target_nsh_version_enforces_0_11_1_floor_and_same_series_retargeting() {
+        let floor = target_nsh_version();
+        assert!(floor >= semver::Version::new(0, 11, 1), "got {floor}");
+
+        let target = semver::Version::new(0, 11, 1);
+        for compatible in [
+            "*",
+            "",
+            ">=0.7",
+            "0.11",
+            "^0.11.0",
+            "^0.11.1",
+            "0.11.1",
+            "^0.11.2",
+            "~0.11.1",
+            "~0.11.2",
+            "=0.11.1",
+            "=0.11.2",
+            ">=0.11.1, <0.11.5",
+            ">0.11.1, <0.11.4",
+            ">=0.11.2, <=0.11.5",
+        ] {
+            assert!(
+                !version_req_needs_retarget(compatible, &target),
+                "expected `{compatible}` to be compatible with {target}"
+            );
+        }
+        for incompatible in [
+            "0.8",
+            "0.10",
+            "^0.10.1",
+            "~0.10.0",
+            "0.12",
+            "^0.12.0",
+            "=0.11.0",
+            "<0.11.1",
+            ">=0.11.0, <0.11.1",
+            ">0.11",
+            ">0.11.1, <0.11.2",
+            "<=0.11.0",
+        ] {
+            assert!(
+                version_req_needs_retarget(incompatible, &target),
+                "expected `{incompatible}` to require retargeting against {target}"
+            );
+        }
+
+        let major_target = semver::Version::new(1, 2, 3);
+        for compatible in [
+            "*",
+            "",
+            ">=0.9",
+            "1",
+            "^1.0.0",
+            "^1.2.3",
+            "^1.3.0",
+            "~1.2.3",
+            "~1.2.4",
+            "~1.3.0",
+            "=1.2.3",
+            "=1.5.0",
+            ">=1.2.3, <1.4.0",
+            ">1.2, <2.0",
+        ] {
+            assert!(
+                !version_req_needs_retarget(compatible, &major_target),
+                "expected `{compatible}` to be compatible with {major_target}"
+            );
+        }
+        for incompatible in [
+            "0.11",
+            "^2.0.0",
+            "2",
+            "=1.2.2",
+            "<1.2.3",
+            ">=1.0.0, <1.2.3",
+            "~1.1.0",
+        ] {
+            assert!(
+                version_req_needs_retarget(incompatible, &major_target),
+                "expected `{incompatible}` to require retargeting against {major_target}"
+            );
+        }
+    }
+
+    #[test]
     fn earlier_nsh_requirement_is_detected_and_retargeted_with_metadata_preserved() {
         let target = target_nsh_version();
         assert!(version_req_needs_retarget("0.10", &target));
@@ -3011,14 +3177,46 @@ pub(crate) use stat_impl::stat_impl;
             "{old_runner_toml}"
         );
 
-        // 2. Local 0.11.x `nsh-extra` emits `[patch.crates-io]`.
+        // 1b. Local 0.11.0 `nsh-extra` (below the 0.11.1 floor) also switches to Registry("0.11").
+        let old_floor_extra = root.join("old-floor-extra");
+        fs::create_dir_all(old_floor_extra.join("src")).unwrap();
+        fs::write(
+            old_floor_extra.join("Cargo.toml"),
+            "[package]\nname = \"nsh-extra\"\nversion = \"0.11.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(old_floor_extra.join("src/lib.rs"), "").unwrap();
+        let old_floor_linked = LinkedCrate::path("nsh-extra".into(), old_floor_extra.clone());
+        let old_floor_patches = vec![PatchEntry {
+            table: crate::nshm::PatchTable::CratesIo,
+            package: "nsh-extra".into(),
+            path: old_floor_extra.clone(),
+        }];
+        let (out_crates, out_patches, dropped) = retarget_tsx_crates(
+            std::slice::from_ref(&old_floor_linked),
+            &old_floor_patches,
+            &ws,
+            &retarget_root,
+        )
+        .unwrap();
+        assert_eq!(
+            out_crates[0].source,
+            crate::nshm::CrateSource::Registry {
+                version: target_nsh_minor(),
+                registry: None,
+            }
+        );
+        assert!(out_patches.is_empty(), "{out_patches:?}");
+        assert!(dropped.contains("nsh-extra"));
+
+        // 2. Local `target_nsh_version()` (0.11.1+) `nsh-extra` stays local and emits `[patch.crates-io]`.
         let local_extra = root.join("local-extra");
         fs::create_dir_all(local_extra.join("src")).unwrap();
         fs::write(
             local_extra.join("Cargo.toml"),
             format!(
-                "[package]\nname = \"nsh-extra\"\nversion = \"{}.0\"\nedition = \"2024\"\n",
-                target_nsh_minor()
+                "[package]\nname = \"nsh-extra\"\nversion = \"{}\"\nedition = \"2024\"\n",
+                target_nsh_version()
             ),
         )
         .unwrap();
@@ -3083,11 +3281,12 @@ mod retarget_dep_tests {
 
     #[test]
     fn declared_git_rev_keeps_its_pin() {
+        let target = semver::Version::new(0, 11, 1);
         let dep = json!({
             "name": "foo",
             "source": "git+https://github.com/acme/foo?rev=abc123",
         });
-        let line = format_retargeted_dep(&dep, "0.11", None);
+        let line = format_retargeted_dep(&dep, "0.11", &target, None);
         assert!(
             line.contains("git = \"https://github.com/acme/foo\""),
             "{line}"
@@ -3097,7 +3296,44 @@ mod retarget_dep_tests {
             "name": "foo",
             "source": "git+https://github.com/acme/foo?branch=dev",
         });
-        assert!(format_retargeted_dep(&dep, "0.11", None).contains("branch = \"dev\""));
+        assert!(format_retargeted_dep(&dep, "0.11", &target, None).contains("branch = \"dev\""));
+    }
+
+    #[test]
+    fn compatible_nsh_dep_preserves_req_while_incompatible_retargets() {
+        let target = semver::Version::new(0, 11, 1);
+        let compatible_exact = json!({
+            "name": "nsh-core",
+            "req": "=0.11.1",
+        });
+        assert!(
+            format_retargeted_dep(&compatible_exact, "0.11", &target, None)
+                .contains("version = \"=0.11.1\"")
+        );
+        let compatible_caret = json!({
+            "name": "nsh-core",
+            "req": "^0.11.2",
+        });
+        assert!(
+            format_retargeted_dep(&compatible_caret, "0.11", &target, None)
+                .contains("version = \"^0.11.2\"")
+        );
+        let incompatible_old_minor = json!({
+            "name": "nsh-base",
+            "req": "0.10",
+        });
+        assert!(
+            format_retargeted_dep(&incompatible_old_minor, "0.11", &target, None)
+                .contains("version = \"0.11\"")
+        );
+        let incompatible_below_floor = json!({
+            "name": "nsh-core",
+            "req": "=0.11.0",
+        });
+        assert!(
+            format_retargeted_dep(&incompatible_below_floor, "0.11", &target, None)
+                .contains("version = \"0.11\"")
+        );
     }
 }
 

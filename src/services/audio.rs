@@ -8,7 +8,11 @@ use std::{
     io::{self, Read},
     os::{fd::AsFd, unix::fs::OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Weak, atomic::Ordering, mpsc},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicI32, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -140,6 +144,8 @@ enum AvNotice {
     State(i32),
     SeekDone(i32),
     Buffering(i32),
+    LiveStream,
+    DurationUpdate,
     Error(String),
 }
 
@@ -152,6 +158,7 @@ enum WorkerEvent {
 struct AvCallbacks {
     tx: mpsc::Sender<WorkerEvent>,
     target: Target,
+    latest_position_ms: AtomicI32,
 }
 
 unsafe extern "C" fn on_av_info(
@@ -164,6 +171,8 @@ unsafe extern "C" fn on_av_info(
         let Some(cb) = (unsafe { userdata.cast::<AvCallbacks>().as_ref() }) else {
             return;
         };
+        // AV_INFO_TYPE_IS_LIVE_STREAM = 13; OH_PLAYER_IS_LIVE_STREAM = 1 means live stream.
+        const INFO_IS_LIVE_STREAM: av::InfoType = 13;
         let body = unsafe { InfoRef::from_raw(body) };
         let notice = match kind {
             av::INFO_STATE_CHANGE => body
@@ -179,6 +188,22 @@ unsafe extern "C" fn on_av_info(
                 .as_ref()
                 .and_then(|b| b.int(InfoField::BufferingType))
                 .map(AvNotice::Buffering),
+            INFO_IS_LIVE_STREAM => body
+                .as_ref()
+                .and_then(|b| b.int(InfoField::IsLiveStream))
+                .filter(|&live| live == 1)
+                .map(|_| AvNotice::LiveStream),
+            av::INFO_DURATION_UPDATE => Some(AvNotice::DurationUpdate),
+            av::INFO_POSITION => {
+                if let Some(pos) = body
+                    .as_ref()
+                    .and_then(|b| b.int(InfoField::CurrentPosition))
+                    && pos >= 0
+                {
+                    cb.latest_position_ms.store(pos, Ordering::Release);
+                }
+                None
+            }
             _ => None,
         };
         if let Some(n) = notice {
@@ -218,7 +243,11 @@ struct OwnedAvPlayer {
 
 impl OwnedAvPlayer {
     fn new(tx: mpsc::Sender<WorkerEvent>, target: Target) -> Result<Self, String> {
-        let callbacks = Box::new(AvCallbacks { tx, target });
+        let callbacks = Box::new(AvCallbacks {
+            tx,
+            target,
+            latest_position_ms: AtomicI32::new(-1),
+        });
         let player = AvPlayer::new().map_err(|e| e.to_string())?;
         let mut owned = Self {
             player: std::mem::ManuallyDrop::new(player),
@@ -323,6 +352,10 @@ struct ManagedPlayer {
     temp_file: Option<TempAudioFile>,
     av: Option<OwnedAvPlayer>,
     prepared: bool,
+    live: bool,
+    applied_looping: bool,
+    at_end: bool,
+    loaded_once: bool,
     playing: bool,
     wants_play: bool,
     failed: bool,
@@ -332,41 +365,69 @@ struct ManagedPlayer {
 
 impl ManagedPlayer {
     fn duration(&mut self) -> Option<Duration> {
-        self.prepared
-            .then(|| {
-                self.av
-                    .as_mut()?
-                    .player
-                    .duration()
-                    .ok()
-                    .filter(|&ms| ms > 0)
-            })
-            .flatten()
+        if !self.prepared || self.live {
+            return None;
+        }
+        self.av
+            .as_mut()?
+            .player
+            .duration()
+            .ok()
+            .filter(|&ms| ms > 0)
             .map(|ms| Duration::from_millis(ms as u64))
     }
 
+    fn current_position(&mut self) -> Duration {
+        let Some(av) = self.av.as_mut() else {
+            return Duration::ZERO;
+        };
+        let ms = match av.player.current_time() {
+            Ok(ms) if ms >= 0 => ms,
+            _ => av
+                .callbacks
+                .latest_position_ms
+                .load(Ordering::Acquire)
+                .max(0),
+        };
+        Duration::from_millis(ms as u64)
+    }
+
     fn apply_settings(&mut self) {
-        let Some(av) = self.av.as_mut().filter(|_| self.prepared) else {
+        if !self.prepared || self.av.is_none() {
+            return;
+        }
+        let seekable = self.duration().is_some();
+        let Some(av) = self.av.as_mut() else {
             return;
         };
         let v = clamp(self.settings.volume, 0.0, 1.0);
         let _ = av.player.volume(v, v);
-        let _ = av.player.looping(self.settings.looped);
-        let _ = av.player.playback_rate(clamp(self.settings.rate, 0.5, 2.0));
+        if seekable {
+            if av.player.looping(self.settings.looped).is_ok() {
+                self.applied_looping = self.settings.looped;
+            }
+            let _ = av.player.playback_rate(clamp(self.settings.rate, 0.5, 2.0));
+        }
     }
 
-    fn seek_clamped(&mut self, target_ms: i32) {
-        let clamped = match self.duration() {
-            Some(d) => target_ms.min((d.as_millis() as i64).min(i64::from(i32::MAX)) as i32),
-            None => target_ms,
+    fn seek_clamped(&mut self, target_ms: i32) -> bool {
+        let Some(d) = self.duration() else {
+            return false;
         };
+        let max_ms = (d.as_millis() as i64).min(i64::from(i32::MAX)) as i32;
+        let clamped = target_ms.max(0).min(max_ms);
+        self.at_end = false;
         if let Some(av) = self.av.as_mut() {
             let _ = av.player.seek(clamped, SeekMode::Closest);
         }
+        true
     }
 
     fn release(&mut self) {
         self.prepared = false;
+        self.live = false;
+        self.applied_looping = false;
+        self.at_end = false;
         if let Some(av) = self.av.take() {
             av.close();
         }
@@ -456,19 +517,9 @@ impl AudioWorker {
         for id in due {
             if let Some(p) = self.players.get_mut(&id).filter(|p| p.prepared) {
                 p.last_progress = now;
-                let ms =
-                    p.av.as_mut()
-                        .and_then(|a| a.player.current_time().ok())
-                        .unwrap_or(0)
-                        .max(0);
+                let position = p.current_position();
                 let duration = p.duration();
-                self.emit(
-                    id,
-                    AudioEvent::Progress {
-                        position: Duration::from_millis(ms as u64),
-                        duration,
-                    },
-                );
+                self.emit(id, AudioEvent::Progress { position, duration });
             }
         }
     }
@@ -512,6 +563,10 @@ impl AudioWorker {
                         temp_file: None,
                         av: None,
                         prepared: false,
+                        live: false,
+                        applied_looping: false,
+                        at_end: false,
+                        loaded_once: false,
                         playing: false,
                         wants_play: false,
                         failed: false,
@@ -530,11 +585,22 @@ impl AudioWorker {
                     self.next_gen = next_gen;
                     p.generation = next_gen;
                     p.failed = false;
+                    p.loaded_once = false;
                     p.release();
                 }
                 if p.playing {
                     return;
                 }
+                if p.at_end && p.duration().is_none() {
+                    self.next_gen = next_gen;
+                    p.generation = next_gen;
+                    p.at_end = false;
+                    p.wants_play = true;
+                    p.release();
+                    self.ensure_player(id);
+                    return;
+                }
+                p.at_end = false;
                 p.wants_play = true;
                 if p.prepared
                     && let Some(av) = p.av.as_mut()
@@ -565,12 +631,22 @@ impl AudioWorker {
                 let ms = (position.as_secs_f64() * 1000.0)
                     .clamp(0.0, f64::from(i32::MAX))
                     .round() as i32;
-                if let Some(p) = self.players.get_mut(&id) {
+                let ignored_position = self.players.get_mut(&id).and_then(|p| {
                     if p.prepared {
-                        p.seek_clamped(ms);
+                        (!p.seek_clamped(ms)).then(|| p.current_position())
                     } else {
                         p.pending_seek_ms = Some(ms);
+                        None
                     }
+                });
+                if let Some(position) = ignored_position {
+                    self.emit(
+                        id,
+                        AudioEvent::Progress {
+                            position,
+                            duration: None,
+                        },
+                    );
                 }
             }
             AudioCommand::Set { id, settings } => {
@@ -859,18 +935,50 @@ impl AudioWorker {
                     self.fail_player(id, err.to_string());
                 }
             }
+            AvNotice::LiveStream => {
+                p.live = true;
+            }
+            AvNotice::DurationUpdate => {
+                if p.prepared {
+                    p.apply_settings();
+                    if let Some(duration) = p.duration() {
+                        let position = p.current_position();
+                        self.emit(
+                            id,
+                            AudioEvent::Progress {
+                                position,
+                                duration: Some(duration),
+                            },
+                        );
+                    }
+                }
+            }
             AvNotice::State(s) if s == av::STATE_PREPARED as i32 => {
                 p.prepared = true;
                 p.apply_settings();
                 let duration = p.duration();
-                if let Some(ms) = p.pending_seek_ms.take() {
-                    p.seek_clamped(ms);
+                let mut ignored_seek_position = None;
+                if let Some(ms) = p.pending_seek_ms.take()
+                    && !p.seek_clamped(ms)
+                {
+                    ignored_seek_position = Some(p.current_position());
                 }
                 let play_err = p
                     .wants_play
                     .then(|| p.av.as_mut().unwrap().player.play().err())
                     .flatten();
-                self.emit(id, AudioEvent::Load { duration });
+                if !std::mem::replace(&mut p.loaded_once, true) {
+                    self.emit(id, AudioEvent::Load { duration });
+                }
+                if let Some(position) = ignored_seek_position {
+                    self.emit(
+                        id,
+                        AudioEvent::Progress {
+                            position,
+                            duration: None,
+                        },
+                    );
+                }
                 if let Some(err) = play_err {
                     self.fail_player(id, err.to_string());
                 }
@@ -892,12 +1000,29 @@ impl AudioWorker {
                 }
             }
             AvNotice::State(s) if s == av::STATE_COMPLETED as i32 => {
+                let duration = p.duration();
                 if p.settings.looped {
+                    if !p.applied_looping {
+                        if p.wants_play {
+                            let next_gen = self.next_gen + 1;
+                            self.next_gen = next_gen;
+                            p.generation = next_gen;
+                            p.at_end = false;
+                            p.playing = false;
+                            p.wants_play = true;
+                            p.release();
+                            self.ensure_player(id);
+                        } else {
+                            p.at_end = true;
+                            p.playing = false;
+                        }
+                    }
                     return;
                 }
+                p.at_end = true;
                 p.playing = false;
                 p.wants_play = false;
-                if let Some(d) = p.duration() {
+                if let Some(d) = duration {
                     self.emit(
                         id,
                         AudioEvent::Progress {

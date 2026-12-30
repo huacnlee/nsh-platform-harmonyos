@@ -308,25 +308,7 @@ impl Ui {
             send.toggle();
         });
         let updating_slider = Rc::new(Cell::new(false));
-        let setting = updating_slider.clone();
         let scrubbing = Rc::new(Cell::new(false));
-        let scrub = scrubbing.clone();
-        slider
-            .borrow_mut()
-            .on_event(E::SliderEventOnChange, move |event| {
-                // The slider's value and change mode are its component event's
-                // data[0].f32 and data[1].i32; the node event's number values are
-                // empty for it.
-                let mode = event.component_i32(1);
-                // From Begin to End the thumb is the finger's: progress does not
-                // move it meanwhile.
-                if !setting.get() {
-                    scrub.set(matches!(mode, Some(0 | 1)));
-                }
-                if let Some(seconds) = slider_seek(event.component_f32(0), mode, setting.get()) {
-                    queue.seek(seconds);
-                }
-            });
         let ui = Rc::new(Self {
             token,
             native,
@@ -366,6 +348,30 @@ impl Ui {
             poster_has_image: Cell::new(false),
             poster_hidden: Cell::new(false),
         });
+        let weak = Rc::downgrade(&ui);
+        ui.slider
+            .borrow_mut()
+            .on_event(E::SliderEventOnChange, move |event| {
+                let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) else {
+                    return;
+                };
+                // The slider's value and change mode are its component event's
+                // data[0].f32 and data[1].i32; the node event's number values are
+                // empty for it.
+                let mode = event.component_i32(1);
+                let programmatic = ui.updating_slider.get();
+                // From Begin to End the thumb is the finger's: progress does not
+                // move it meanwhile.
+                if !programmatic {
+                    ui.scrubbing.set(matches!(mode, Some(0 | 1)));
+                }
+                if !ui.controls.get() || ui.state.get().duration <= 0 {
+                    return;
+                }
+                if let Some(seconds) = slider_seek(event.component_f32(0), mode, programmatic) {
+                    queue.seek(seconds);
+                }
+            });
         let weak = Rc::downgrade(&ui);
         ui.fullscreen_toggle
             .borrow_mut()
@@ -488,8 +494,12 @@ impl Ui {
             uri.to_string(),
             None,
         ) {
-            crate::media::image::LoadResult::Ready(result) => {
-                self.poster_ready(generation, result)?;
+            crate::media::image::LoadResult::Ready {
+                data: result,
+                refresh_job,
+            } => {
+                *self.poster_job.borrow_mut() = refresh_job;
+                self.poster_ready(generation, result, false)?;
             }
             crate::media::image::LoadResult::Pending(job) => {
                 *self.poster_job.borrow_mut() = Some(job);
@@ -501,8 +511,12 @@ impl Ui {
         &self,
         generation: u64,
         result: std::result::Result<Arc<crate::media::image::Data>, String>,
+        refresh: bool,
     ) -> Result<()> {
         if self.closed.get() || generation != self.poster_generation.get() {
+            return Ok(());
+        }
+        if refresh && result.is_err() {
             return Ok(());
         }
         match result.and_then(|data| crate::media::image::NativeImage::new(&data)) {
@@ -514,6 +528,9 @@ impl Ui {
                 self.poster_has_image.set(true);
             }
             Err(error) => {
+                if refresh {
+                    return Ok(());
+                }
                 log::warn!("OHOS video poster load failed: {error}");
                 self.poster_has_image.set(false);
             }
@@ -937,15 +954,17 @@ pub(crate) fn update(token: u64, state: UiState) {
             ui.total
                 .borrow()
                 .set_string_attribute(A::TextContent, super::icon::time(state.duration))?;
+            let slider_max = state.duration.max(1);
+            let target_value = slider_value(state.time, state.duration);
             ui.slider
                 .borrow()
-                .set_f32_attribute(A::SliderMaxValue, state.duration.max(1) as f32)?;
+                .set_f32_attribute(A::SliderMaxValue, slider_max as f32)?;
             if !ui.scrubbing.get() {
                 ui.updating_slider.set(true);
                 let updated = ui
                     .slider
                     .borrow()
-                    .set_f32_attribute(A::SliderValue, state.time.max(0) as f32);
+                    .set_f32_attribute(A::SliderValue, target_value);
                 ui.updating_slider.set(false);
                 updated?;
             }
@@ -967,6 +986,15 @@ pub(crate) fn retired(token: u64) {
         RETIRING.with_borrow_mut(|retiring| {
             retiring.insert(token, ui);
         });
+    }
+}
+// Keeps the native Slider value within `[0, max]` so ArkUI never fires an
+// asynchronous clamp `OnChange(End)` event that overwrites a pending seek.
+fn slider_value(time: i32, duration: i32) -> f32 {
+    if duration > 0 {
+        time.clamp(0, duration) as f32
+    } else {
+        0.0
     }
 }
 // The native Slider event's state uses the SDK SliderChangeMode discriminants:
@@ -1001,6 +1029,14 @@ fn picture(size: Size, video: (i32, i32), mode: ResizeMode, scale: f32) -> (f32,
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn slider_value_stays_within_bounds_for_unprepared_and_over_end_times() {
+        assert_eq!(slider_value(2000, 0), 0.0);
+        assert_eq!(slider_value(2000, -1), 0.0);
+        assert_eq!(slider_value(-50, 3000), 0.0);
+        assert_eq!(slider_value(1500, 3000), 1500.0);
+        assert_eq!(slider_value(60_000, 3000), 3000.0);
+    }
     #[test]
     fn only_committed_user_slider_changes_seek() {
         // Begin, Moving, Click and unknown modes never seek: a gesture seeks once.
