@@ -28,6 +28,9 @@ mod geometry;
 mod gpu;
 #[path = "../../src/render/gradient.rs"]
 mod gradient;
+#[path = "../../src/media/file_stamp.rs"]
+#[allow(dead_code)]
+mod image_file_stamp;
 #[path = "../../src/media/request.rs"]
 mod image_request;
 #[path = "../../src/navigation/motion.rs"]
@@ -37,6 +40,9 @@ mod scroll_motion;
 mod selection;
 #[path = "../../src/render/shader/navigation.rs"]
 mod shader_navigation;
+#[path = "../../src/media/video/seek.rs"]
+#[allow(dead_code)]
+mod video_seek;
 #[cfg(unix)]
 #[path = "../../src/media/video/source.rs"]
 mod video_source;

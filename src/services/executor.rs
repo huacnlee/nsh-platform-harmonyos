@@ -39,6 +39,12 @@ impl Executor {
             .as_ref()
             .map_err(ToString::to_string)
     }
+    pub(crate) fn io() -> Result<&'static Self, String> {
+        static POOL: OnceLock<std::io::Result<Executor>> = OnceLock::new();
+        POOL.get_or_init(|| Self::new("nsh-image-io", 2, 2048))
+            .as_ref()
+            .map_err(ToString::to_string)
+    }
     #[cfg(feature = "photos")]
     pub(crate) fn photos() -> Result<&'static Self, String> {
         static POOL: OnceLock<std::io::Result<Executor>> = OnceLock::new();
@@ -131,6 +137,14 @@ mod tests {
         assert!(!std::ptr::eq(
             Executor::fetch().unwrap(),
             Executor::assets().unwrap()
+        ));
+        assert!(std::ptr::eq(
+            Executor::io().unwrap(),
+            Executor::io().unwrap()
+        ));
+        assert!(!std::ptr::eq(
+            Executor::fetch().unwrap(),
+            Executor::io().unwrap()
         ));
     }
 }

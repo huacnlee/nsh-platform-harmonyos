@@ -1,3 +1,4 @@
+pub(crate) mod file_stamp;
 pub(crate) mod image;
 pub(crate) mod request;
 pub(crate) mod video;

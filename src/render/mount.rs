@@ -4372,7 +4372,7 @@ impl Mounter {
                 if let Ok(node) = self.node(id)
                     && let Some(canvas) = node.canvas.borrow().as_ref()
                 {
-                    canvas.ready(generation, index, ready.data)?;
+                    canvas.ready(generation, index, ready.data, ready.refresh)?;
                 }
             }
             crate::media::image::Target::OffscreenCanvas { id, index } => {
@@ -4395,14 +4395,14 @@ impl Mounter {
                 if let Ok(node) = self.node(id)
                     && let Some(image) = node.image.borrow().as_ref()
                 {
-                    image.ready(generation, placeholder, ready.data)?;
+                    image.ready(generation, placeholder, ready.data, ready.refresh)?;
                 }
             }
             crate::media::image::Target::VideoPoster { id, generation } => {
                 if let Ok(node) = self.node(id)
                     && let Some(video) = node.video.borrow().as_ref()
                 {
-                    video.poster_ready(generation, ready.data)?;
+                    video.poster_ready(generation, ready.data, ready.refresh)?;
                 }
             }
         }
