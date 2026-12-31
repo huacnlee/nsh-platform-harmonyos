@@ -351,32 +351,19 @@ pub(crate) fn desktop_surface_ready_for_input(
     window_state.is_some_and(|state| state.visible && state.focused)
 }
 
-/// Returns whether `start` or any ancestor up to (not crossing) a `Modal`
-/// boundary has `own_disabled == true`.
+/// Returns a node's effective disabled state in O(1) from its own `disabled`
+/// prop, whether it is a `Modal` boundary, and its immediate parent's
+/// maintained `applied_disabled` state.
 ///
 /// A `Modal` itself is disabled if its own `disabled` prop is set, but a
 /// disabled background `<View>` never disables content inside a nested
 /// `<Dialog>` / `<Modal>`.
-pub(crate) fn is_disabled_in_modal_scope<T>(
-    start: T,
-    own_disabled: impl Fn(&T) -> bool,
-    is_modal: impl Fn(&T) -> bool,
-    parent: impl Fn(&T) -> Option<T>,
+pub(crate) fn effective_disabled(
+    own_disabled: bool,
+    is_modal: bool,
+    parent_applied_disabled: bool,
 ) -> bool {
-    let mut cur = Some(start);
-    for _ in 0..1024 {
-        let Some(node) = cur else {
-            break;
-        };
-        if own_disabled(&node) {
-            return true;
-        }
-        if is_modal(&node) {
-            break;
-        }
-        cur = parent(&node);
-    }
-    false
+    own_disabled || (!is_modal && parent_applied_disabled)
 }
 
 /// Returns whether a desktop pointer press on a descendant chain should keep the

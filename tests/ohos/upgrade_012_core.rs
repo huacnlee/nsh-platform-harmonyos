@@ -621,7 +621,7 @@ fn ancestor_disabled_propagates_to_descendant_inputs_and_stops_at_modal_boundary
     // 6: disabled Dialog Modal (disabled) -> parent 0
     // 7: disabled dialog Input (enabled) -> parent 6
     // 8: direct disabled Input (disabled) -> parent 0
-    let tree = [
+    let mut tree = vec![
         NodeSpec {
             parent: None,
             disabled: false,
@@ -668,37 +668,77 @@ fn ancestor_disabled_propagates_to_descendant_inputs_and_stops_at_modal_boundary
             modal: false,
         },
     ];
-    let check = |idx: usize| {
-        crate::input_intercept::is_disabled_in_modal_scope(
-            idx,
-            |&i| tree[i].disabled,
-            |&i| tree[i].modal,
-            |&i| tree[i].parent,
-        )
-    };
+    // Append a deep 256-level chain under disabled node 3, then a Modal boundary, then another
+    // 128 levels below that Modal to verify O(1) top-down invariance across deep trees.
+    let mut prev = 3usize;
+    for _ in 0..256 {
+        let idx = tree.len();
+        tree.push(NodeSpec {
+            parent: Some(prev),
+            disabled: false,
+            modal: false,
+        });
+        prev = idx;
+    }
+    let deep_disabled_leaf = prev;
+    let deep_modal = tree.len();
+    tree.push(NodeSpec {
+        parent: Some(deep_disabled_leaf),
+        disabled: false,
+        modal: true,
+    });
+    prev = deep_modal;
+    for _ in 0..128 {
+        let idx = tree.len();
+        tree.push(NodeSpec {
+            parent: Some(prev),
+            disabled: false,
+            modal: false,
+        });
+        prev = idx;
+    }
+    let deep_modal_leaf = prev;
 
-    assert!(!check(0), "enabled root must not be disabled");
-    assert!(check(1), "disabled region view must be disabled");
+    // Top-down propagation computing each node's `applied_disabled` in O(1) from only its
+    // immediate parent's `applied_disabled`.
+    let mut applied = vec![false; tree.len()];
+    for (idx, spec) in tree.iter().enumerate() {
+        let parent_disabled = spec.parent.is_some_and(|p| applied[p]);
+        applied[idx] =
+            crate::input_intercept::effective_disabled(spec.disabled, spec.modal, parent_disabled);
+    }
+
+    assert!(!applied[0], "enabled root must not be disabled");
+    assert!(applied[1], "disabled region view must be disabled");
     assert!(
-        check(3),
+        applied[3],
         "<View disabled><View><Input /></View></View> must disable descendant Input"
     );
     assert!(
-        !check(4),
+        applied[deep_disabled_leaf],
+        "deep descendant under disabled ancestor must remain disabled via O(1) top-down propagation"
+    );
+    assert!(
+        !applied[4],
         "<Dialog open> inside <View disabled> must not inherit background disabled"
     );
     assert!(
-        !check(5),
+        !applied[5],
         "<Input> inside <View disabled><Dialog open><Input /></Dialog></View> must stay enabled"
     );
     assert!(
-        check(6) && check(7),
+        !applied[deep_modal] && !applied[deep_modal_leaf],
+        "deep modal boundary and its descendants must stay enabled under disabled ancestor"
+    );
+    assert!(
+        applied[6] && applied[7],
         "<Dialog disabled><Input /></Dialog> must disable the modal and its children"
     );
-    assert!(check(8), "<Input disabled /> must be disabled");
+    assert!(applied[8], "<Input disabled /> must be disabled");
 
-    // Verify native editor, Interaction::props, and MountItem::Insert use ancestor-aware
-    // `is_disabled()` with `applied_disabled` gating and `refresh_disabled_subtree()`.
+    // Verify native editor, Interaction::props, Node::is_disabled (O(1) parent lookup),
+    // MountItem::Insert, and deferred-removal frame() unlink all maintain top-down
+    // `applied_disabled` invariance.
     let editor_rs =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/input/editor.rs"))
             .unwrap();
@@ -713,6 +753,8 @@ fn ancestor_disabled_propagates_to_descendant_inputs_and_stops_at_modal_boundary
         "/src/render/node/pointer.rs"
     ))
     .unwrap();
+    assert!(pointer_rs.contains("parent.applied_disabled.get()"));
+    assert!(pointer_rs.contains("crate::input::intercept::effective_disabled("));
     assert!(pointer_rs.contains("node.applied_disabled.replace(now_disabled) == now_disabled"));
     assert!(pointer_rs.contains("native.source.attachments.is_empty()"));
     let mount_rs =
@@ -720,7 +762,10 @@ fn ancestor_disabled_propagates_to_descendant_inputs_and_stops_at_modal_boundary
             .unwrap();
     assert!(mount_rs.contains("node.is_disabled() != node.applied_disabled.get()"));
     assert!(mount_rs.contains("Self::attribute(node.refresh_disabled_subtree());"));
+    assert!(mount_rs.contains("node.refresh_disabled_subtree()?;"));
     assert!(mount_rs.contains("raster.source.attachments.is_empty()"));
+    assert!(mount_rs.contains("scroll.has_software_wheel()"));
+    assert!(mount_rs.contains("let _ = scroll.host_stop_scrolling();"));
     let layout_rs = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/render/node/layout.rs"
@@ -736,6 +781,28 @@ fn ancestor_disabled_propagates_to_descendant_inputs_and_stops_at_modal_boundary
     assert!(scroll_rs.contains("if notches.is_some() && !self.takes_mouse_wheel()"));
     assert!(scroll_rs.contains("const WHEEL_IDLE_MS: f64 = 150.0;"));
     assert!(scroll_rs.contains("EventKind::ScrollEnd"));
+    assert!(scroll_rs.contains("if self.phases.get() != [0; 2] || self.has_software_wheel()"));
+    let command_to_fn = scroll_rs
+        .split("pub(crate) fn command_to(")
+        .nth(1)
+        .and_then(|rest| rest.split("pub(crate) fn ").next())
+        .expect("command_to function");
+    assert!(
+        command_to_fn.contains("self.wheel_glide.borrow_mut().take();")
+            && !command_to_fn.contains("cancel_wheel_glide")
+            && command_to_fn
+                .contains("if start_animated {\n            self.wheel_idle_deadline.set(None);"),
+        "command_to must stop active wheel_glide, clear wheel_idle_deadline only when starting native animated scroll, and preserve it for non-animated scrollTo"
+    );
+    let command_started_fn = scroll_rs
+        .split("fn command_started(")
+        .nth(1)
+        .and_then(|rest| rest.split("fn did_scroll(").next())
+        .expect("command_started function");
+    assert!(
+        command_started_fn.contains("self.wheel_idle_deadline.set(None);"),
+        "command_started must clear pending software wheel_idle_deadline when native animation takes over"
+    );
 }
 
 #[test]

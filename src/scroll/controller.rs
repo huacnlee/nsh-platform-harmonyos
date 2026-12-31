@@ -134,6 +134,9 @@ impl Scroller {
             Some(self.horizontal.get())
         }
     }
+    pub(crate) fn has_software_wheel(&self) -> bool {
+        self.wheel_glide.borrow().is_some() || self.wheel_idle_deadline.get().is_some()
+    }
     pub(crate) fn cancel_wheel_glide(&self) {
         self.wheel_glide.borrow_mut().take();
         self.wheel_idle_deadline.set(None);
@@ -1064,7 +1067,7 @@ impl Scroller {
         stopped.and(settled)
     }
     pub(crate) fn suspend(&self) -> Result<()> {
-        if self.phases.get() != [0; 2] {
+        if self.phases.get() != [0; 2] || self.has_software_wheel() {
             self.host_stop_scrolling()?;
         }
         // NSH zoom motion keeps its existing clock/lifecycle. This only stops
@@ -1194,7 +1197,7 @@ impl Scroller {
             || behavior.paging
             || behavior.zooms()
         {
-            self.cancel_wheel_glide();
+            self.wheel_glide.borrow_mut().take();
         }
         *self.behavior.borrow_mut() = behavior.clone();
         self.snap_limit.set(None);
@@ -1206,7 +1209,7 @@ impl Scroller {
     }
     pub(crate) fn command_to(&self, x: f32, y: f32, animated: bool) -> Result<()> {
         self.corrections.set(self.corrections.get().wrapping_add(1));
-        self.cancel_wheel_glide();
+        self.wheel_glide.borrow_mut().take();
         self.owed.set((0.0, 0.0));
         // Native ScrollOffset is 0-based (Padding shifts content by inset.lead)
         // and accepts overscroll positions. Convert NSH coords (`-lead` at rest)
@@ -1247,7 +1250,11 @@ impl Scroller {
         // As ScrollView/UIScrollView do, let the native offset callback report
         // programmatic moves. Reporting here as well sends intermediate positions
         // back to synchronized peers before ArkUI finishes the current frame.
-        self.to(x, y, animated && self.zoom_offset.get().is_none())?;
+        let start_animated = animated && self.zoom_offset.get().is_none();
+        if start_animated {
+            self.wheel_idle_deadline.set(None);
+        }
+        self.to(x, y, start_animated)?;
 
         Ok(())
     }
@@ -2106,15 +2113,12 @@ impl Scroller {
         }
     }
     pub(crate) fn tick(&self, now: f64) -> Result<bool> {
-        if (self.phases.get() != [0; 2]
-            || self.wheel_glide.borrow().is_some()
-            || self.wheel_idle_deadline.get().is_some())
+        if (self.phases.get() != [0; 2] || self.has_software_wheel())
             && self
                 .owner
                 .upgrade()
                 .is_none_or(|owner| !owner.paint_visible())
         {
-            self.cancel_wheel_glide();
             self.suspend()?;
         }
         let mut glide_running = false;
@@ -2518,6 +2522,7 @@ impl Scroller {
         // Start as programmatic animation; ordinary Start may instead be a drag
         // and gets its phase from DidScroll. Never infer a start from success.
         if self.applying_offset.get() {
+            self.wheel_idle_deadline.set(None);
             let mut phases = self.phases.get();
             if phases[axis] == 0 {
                 phases[axis] = 2;

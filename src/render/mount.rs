@@ -279,8 +279,10 @@ impl UiContext {
             .filter_map(std::rc::Weak::upgrade)
             .collect();
         for node in nodes {
-            if let Some(scroll) = node.scroll.borrow().as_ref() {
-                scroll.cancel_wheel_glide();
+            if let Some(scroll) = node.scroll.borrow().as_ref()
+                && scroll.has_software_wheel()
+            {
+                let _ = scroll.host_stop_scrolling();
             }
         }
         if let Some(target) = self
@@ -4833,6 +4835,12 @@ impl Mounter {
                 } else {
                     node.finish_removal()?;
                     self.unlink(id, true)?;
+                    if let Ok(node) = self.node(id)
+                        && node.kind != ViewKind::Modal
+                        && node.is_disabled() != node.applied_disabled.get()
+                    {
+                        node.refresh_disabled_subtree()?;
+                    }
                 }
             }
         }

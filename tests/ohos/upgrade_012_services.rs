@@ -1466,6 +1466,666 @@ fn restricted_audio_relay_single_fetch_redirects_and_host_policy() {
 }
 
 #[test]
+fn restricted_audio_relay_stalled_cleanup_auth_slots_expiry_retry_and_icy() {
+    use std::{
+        io::{Read, Write},
+        net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    use nsh_core::access::Capabilities;
+    use nsh_engine::Policy;
+
+    let caps = |hosts: &[&str]| {
+        Capabilities::from_json(&serde_json::json!({
+            "network": { "hosts": hosts }
+        }))
+        .expect("valid capabilities")
+    };
+    let make_access = |hosts: &[&str]| {
+        Arc::new(
+            Policy {
+                harden: true,
+                declared: Some(caps(hosts)),
+                granted: None,
+            }
+            .access(),
+        )
+    };
+    let parse_relay_url = |url: &str| -> (SocketAddr, String) {
+        let rest = url.strip_prefix("http://").expect("http relay url");
+        let (host_port, path) = rest.split_once('/').expect("relay path");
+        (host_port.parse().expect("socket addr"), format!("/{path}"))
+    };
+    let read_headers_and_prefix = |stream: &mut TcpStream, expected_prefix: &[u8]| -> String {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set timeout");
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        loop {
+            let n = stream.read(&mut tmp).expect("read relay response");
+            assert!(n > 0, "unexpected EOF before response prefix");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let body = &buf[pos + 4..];
+                if body.len() >= expected_prefix.len() {
+                    assert_eq!(&body[..expected_prefix.len()], expected_prefix);
+                    return String::from_utf8_lossy(&buf[..pos]).into_owned();
+                }
+            }
+        }
+    };
+
+    // 1. Silent upstream server (sends headers + 4 bytes then holds socket open forever):
+    //    (a) 16 clients read 4 bytes and disconnect without `relay.cancel()` -> slots free up
+    //        and a 17th client gets `200 OK` (never `503`).
+    //    (b) Multiple clients stay blocked on silent upstream -> `relay.cancel()` returns
+    //        promptly and `relay.live_thread_count() == 0`.
+    let silent_listener = TcpListener::bind("127.0.0.1:0").expect("bind silent server");
+    let silent_addr = silent_listener.local_addr().unwrap();
+    silent_listener
+        .set_nonblocking(true)
+        .expect("nonblocking silent listener");
+    let silent_stop = Arc::new(AtomicBool::new(false));
+    let silent_stop_bg = Arc::clone(&silent_stop);
+    let silent_thread = std::thread::spawn(move || {
+        let mut held = Vec::<TcpStream>::new();
+        while !silent_stop_bg.load(Ordering::Acquire) {
+            match silent_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut req = [0u8; 2048];
+                    let _ = stream.read(&mut req);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\nABCD",
+                    );
+                    let _ = stream.flush();
+                    held.push(stream);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        for s in held {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+    });
+
+    let silent_relay = crate::audio_relay::RestrictedAudioRelay::start(
+        format!("http://{silent_addr}/live"),
+        make_access(&["127.0.0.1"]),
+        crate::net::SystemProxy::none(),
+        Box::new(|err| panic!("unexpected redirect error: {err}")),
+    )
+    .expect("start silent relay");
+    let (relay_addr, relay_path) = parse_relay_url(silent_relay.url());
+
+    // Open 16 clients, read 4 bytes each (including trailing bytes before EOF on the first
+    // client to verify `client_disconnected` drains unread bytes), then disconnect all 16
+    // without cancelling the relay.
+    let mut wave = Vec::with_capacity(16);
+    for idx in 0..16 {
+        let mut client = TcpStream::connect(relay_addr).expect("connect wave client");
+        write!(
+            client,
+            "GET {relay_path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        )
+        .expect("write wave req");
+        let head = read_headers_and_prefix(&mut client, b"ABCD");
+        assert!(
+            head.starts_with("HTTP/1.1 200 OK"),
+            "unexpected head: {head}"
+        );
+        if idx == 0 {
+            let _ = client.write_all(b"\r\n");
+        }
+        wave.push(client);
+    }
+    drop(wave);
+
+    // Wait for all 16 disconnected worker threads to detect peer FIN and exit (leaving only
+    // the 1 accept-loop thread).
+    let reclaim_deadline = Instant::now() + Duration::from_secs(3);
+    while silent_relay.live_thread_count() > 1 {
+        assert!(
+            Instant::now() < reclaim_deadline,
+            "timed out waiting for disconnected relay workers to exit; live={}",
+            silent_relay.live_thread_count()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // 17th client must succeed with 200 OK (not 503 Service Unavailable).
+    {
+        let mut client17 = TcpStream::connect(relay_addr).expect("connect 17th client");
+        write!(
+            client17,
+            "GET {relay_path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        )
+        .expect("write 17th req");
+        let head17 = read_headers_and_prefix(&mut client17, b"ABCD");
+        assert!(
+            head17.starts_with("HTTP/1.1 200 OK"),
+            "17th client must not get 503: {head17}"
+        );
+    }
+
+    // Keep 4 clients actively connected and blocked on the silent upstream, then call cancel().
+    let mut blocked_clients = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let mut client = TcpStream::connect(relay_addr).expect("connect blocked client");
+        write!(
+            client,
+            "GET {relay_path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        )
+        .expect("write blocked req");
+        let head = read_headers_and_prefix(&mut client, b"ABCD");
+        assert!(head.starts_with("HTTP/1.1 200 OK"));
+        blocked_clients.push(client);
+    }
+    assert!(
+        silent_relay.live_thread_count() >= 5,
+        "expected relay + 4 active worker threads"
+    );
+    let cancel_start = Instant::now();
+    silent_relay.cancel();
+    assert!(
+        cancel_start.elapsed() < Duration::from_secs(2),
+        "relay.cancel() took too long: {:?}",
+        cancel_start.elapsed()
+    );
+    assert_eq!(
+        silent_relay.live_thread_count(),
+        0,
+        "all relay and worker threads must be gone after cancel()"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let ar_name = format!("nsh-ar-{}", relay_addr.port());
+        let ac_name = format!("nsh-ac-{}", relay_addr.port());
+        if let Ok(entries) = std::fs::read_dir("/proc/self/task") {
+            for entry in entries.flatten() {
+                if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) {
+                    let name = comm.trim();
+                    assert!(
+                        name != ar_name && name != ac_name,
+                        "lingering relay thread found after cancel(): {name}"
+                    );
+                }
+            }
+        }
+    }
+    drop(blocked_clients);
+    silent_stop.store(true, Ordering::Release);
+    let _ = silent_thread.join();
+
+    // 2. >16 unauthenticated open sockets do NOT consume the 16 authenticated playback slots,
+    //    and trickling header reads time out under the total header deadline.
+    let ok_listener = TcpListener::bind("127.0.0.1:0").expect("bind ok server");
+    let ok_addr = ok_listener.local_addr().unwrap();
+    let ok_thread = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = ok_listener.accept() {
+            let mut req = [0u8; 2048];
+            let _ = stream.read(&mut req);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+            );
+            let _ = stream.flush();
+        }
+    });
+    let auth_relay = crate::audio_relay::RestrictedAudioRelay::start(
+        format!("http://{ok_addr}/ok.mp3"),
+        make_access(&["127.0.0.1"]),
+        crate::net::SystemProxy::none(),
+        Box::new(|err| panic!("unexpected redirect error: {err}")),
+    )
+    .expect("start auth relay");
+    let (auth_addr, _) = parse_relay_url(auth_relay.url());
+
+    // Hold 20 unauthenticated sockets open (exceeding MAX_ACTIVE_CONNECTIONS = 16).
+    let mut unauth_sockets = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let mut s = TcpStream::connect(auth_addr).expect("connect unauth");
+        let _ = s.write_all(b"GET /wrong-token/audio HTTP/1.1\r\n");
+        unauth_sockets.push(s);
+    }
+    // Wait briefly so all 20 connections are accepted and sitting in handshake read.
+    std::thread::sleep(Duration::from_millis(40));
+
+    let test_agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .build()
+        .into();
+    let mut valid_resp = test_agent
+        .get(auth_relay.url())
+        .call()
+        .expect("authenticated client must succeed despite >16 unauth sockets");
+    assert_eq!(valid_resp.status().as_u16(), 200);
+    assert_eq!(valid_resp.body_mut().read_to_vec().unwrap(), b"OK");
+    drop(unauth_sockets);
+    auth_relay.cancel();
+    assert_eq!(auth_relay.live_thread_count(), 0);
+    let _ = ok_thread.join();
+
+    // Trickle header test: sending 1 byte every 40ms must still hit the 220ms total deadline.
+    let trickle_listener = TcpListener::bind("127.0.0.1:0").expect("bind trickle");
+    let trickle_addr = trickle_listener.local_addr().unwrap();
+    let trickle_stop = Arc::new(AtomicBool::new(false));
+    let trickle_stop_bg = Arc::clone(&trickle_stop);
+    let trickle_client = std::thread::spawn(move || {
+        let mut s = TcpStream::connect(trickle_addr).expect("connect trickle");
+        for _ in 0..40 {
+            if trickle_stop_bg.load(Ordering::Acquire) {
+                break;
+            }
+            if s.write_all(b"X").is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    });
+    let (mut trickle_srv, _) = trickle_listener.accept().expect("accept trickle");
+    let cancelled_flag = AtomicBool::new(false);
+    let trickle_start = Instant::now();
+    let trickle_err = crate::audio_relay::read_client_request_with_timeout(
+        &mut trickle_srv,
+        &cancelled_flag,
+        Duration::from_millis(220),
+    )
+    .err()
+    .expect("trickling headers must time out");
+    assert_eq!(trickle_err.kind(), std::io::ErrorKind::TimedOut);
+    assert!(
+        trickle_start.elapsed() < Duration::from_secs(1),
+        "total header timeout must not reset per read: {:?}",
+        trickle_start.elapsed()
+    );
+    trickle_stop.store(true, Ordering::Release);
+    drop(trickle_srv);
+    let _ = trickle_client.join();
+
+    // 3. Expired signed redirect target returning 403 on a subsequent Range seek retries
+    //    `source` once, validates the fresh redirect via `access.media_redirect`, and streams 206.
+    let exp_listener = TcpListener::bind("127.0.0.1:0").expect("bind expiry server");
+    let exp_port = exp_listener.local_addr().unwrap().port();
+    let source_hits = Arc::new(AtomicUsize::new(0));
+    let v1_hits = Arc::new(AtomicUsize::new(0));
+    let v2_hits = Arc::new(AtomicUsize::new(0));
+    let source_hits_bg = Arc::clone(&source_hits);
+    let v1_hits_bg = Arc::clone(&v1_hits);
+    let v2_hits_bg = Arc::clone(&v2_hits);
+    let exp_thread = std::thread::spawn(move || {
+        for _ in 0..5 {
+            let Ok((mut stream, _)) = exp_listener.accept() else {
+                break;
+            };
+            let mut req_buf = [0u8; 4096];
+            let n = stream.read(&mut req_buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            let has_range = req
+                .lines()
+                .any(|l| l.to_ascii_lowercase().starts_with("range:") && l.contains("bytes=4-"));
+            let resp = if first.starts_with("GET /source ") {
+                let hit = source_hits_bg.fetch_add(1, Ordering::AcqRel);
+                if hit == 0 {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{exp_port}/signed-v1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://localhost:{exp_port}/signed-v2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                }
+            } else if first.starts_with("GET /signed-v1 ") {
+                let hit = v1_hits_bg.fetch_add(1, Ordering::AcqRel);
+                if hit == 0 && !has_range {
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789"
+                        .to_owned()
+                } else {
+                    // Signed URL expired on subsequent Range seek.
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_owned()
+                }
+            } else if first.starts_with("GET /signed-v2 ") && has_range {
+                v2_hits_bg.fetch_add(1, Ordering::AcqRel);
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mpeg\r\nContent-Range: bytes 4-9/10\r\nContent-Length: 6\r\nConnection: close\r\n\r\n456789"
+                    .to_owned()
+            } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned()
+            };
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    let exp_relay = crate::audio_relay::RestrictedAudioRelay::start(
+        format!("http://127.0.0.1:{exp_port}/source"),
+        make_access(&["127.0.0.1", "localhost"]),
+        crate::net::SystemProxy::none(),
+        Box::new(|err| panic!("unexpected redirect error: {err}")),
+    )
+    .expect("start expiry relay");
+    let mut r1 = test_agent.get(exp_relay.url()).call().expect("initial get");
+    assert_eq!(r1.status().as_u16(), 200);
+    assert_eq!(r1.body_mut().read_to_vec().unwrap(), b"0123456789");
+
+    let mut r2 = test_agent
+        .get(exp_relay.url())
+        .header("Range", "bytes=4-")
+        .call()
+        .expect("range retry get");
+    assert_eq!(r2.status().as_u16(), 206);
+    assert_eq!(r2.body_mut().read_to_vec().unwrap(), b"456789");
+    assert_eq!(source_hits.load(Ordering::Acquire), 2);
+    assert_eq!(v1_hits.load(Ordering::Acquire), 2);
+    assert_eq!(v2_hits.load(Ordering::Acquire), 1);
+    exp_relay.cancel();
+    let _ = exp_thread.join();
+
+    // 3b. When the retry from `source` redirects to an ungranted host, block it with 0 hits.
+    let evil_retry_target = TcpListener::bind("127.0.0.1:0").expect("bind evil target");
+    let evil_retry_port = evil_retry_target.local_addr().unwrap().port();
+    evil_retry_target.set_nonblocking(true).unwrap();
+    let evil_retry_src = TcpListener::bind("127.0.0.1:0").expect("bind evil retry src");
+    let evil_src_port = evil_retry_src.local_addr().unwrap().port();
+    let evil_src_hits = Arc::new(AtomicUsize::new(0));
+    let evil_src_hits_bg = Arc::clone(&evil_src_hits);
+    let evil_src_thread = std::thread::spawn(move || {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = evil_retry_src.accept() else {
+                break;
+            };
+            let mut req_buf = [0u8; 4096];
+            let n = stream.read(&mut req_buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            let resp = if first.starts_with("GET /source ") {
+                let hit = evil_src_hits_bg.fetch_add(1, Ordering::AcqRel);
+                if hit == 0 {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{evil_src_port}/v1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://localhost:{evil_retry_port}/blocked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                }
+            } else if first.starts_with("GET /v1 ") && evil_src_hits_bg.load(Ordering::Acquire) == 1
+            {
+                let has_range = req
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("range:"));
+                if has_range {
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_owned()
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nINIT"
+                        .to_owned()
+                }
+            } else {
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned()
+            };
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    let retry_err = Arc::new(Mutex::new(None::<String>));
+    let retry_err_slot = Arc::clone(&retry_err);
+    let evil_retry_relay = crate::audio_relay::RestrictedAudioRelay::start(
+        format!("http://127.0.0.1:{evil_src_port}/source"),
+        make_access(&["127.0.0.1"]),
+        crate::net::SystemProxy::none(),
+        Box::new(move |msg| {
+            *retry_err_slot.lock().unwrap() = Some(msg);
+        }),
+    )
+    .expect("start evil retry relay");
+    let mut init_r = test_agent.get(evil_retry_relay.url()).call().expect("init");
+    assert_eq!(init_r.status().as_u16(), 200);
+    assert_eq!(init_r.body_mut().read_to_vec().unwrap(), b"INIT");
+    let denied_r = test_agent
+        .get(evil_retry_relay.url())
+        .header("Range", "bytes=1-")
+        .call()
+        .expect("denied retry");
+    assert_eq!(denied_r.status().as_u16(), 403);
+    assert!(
+        evil_retry_target.accept().is_err(),
+        "ungranted host on expiry retry must never be contacted"
+    );
+    assert!(
+        retry_err
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|m| m.contains("not granted"))
+    );
+    evil_retry_relay.cancel();
+    let _ = evil_src_thread.join();
+
+    // 4. Upstream receives `Accept-Encoding: identity` (never gzip), Shoutcast `ICY 200 OK`
+    //    streams as `200 OK` with `icy-name` preserved, and compressed `Content-Encoding: gzip`
+    //    strips mismatched `Content-Length` / `Content-Range` framing headers.
+    let icy_listener = TcpListener::bind("127.0.0.1:0").expect("bind icy server");
+    let icy_addr = icy_listener.local_addr().unwrap();
+    let seen_accept_encoding = Arc::new(Mutex::new(None::<String>));
+    let seen_ae_bg = Arc::clone(&seen_accept_encoding);
+    let icy_thread = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = icy_listener.accept() {
+            let mut req_buf = [0u8; 4096];
+            let n = stream.read(&mut req_buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            for line in req.lines() {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("accept-encoding")
+                {
+                    *seen_ae_bg.lock().unwrap() = Some(v.trim().to_owned());
+                }
+            }
+            let _ = stream.write_all(
+                b"ICY 200 OK\r\nicy-name: Harmony Radio\r\ncontent-type: audio/mpeg\r\n\r\nSHOUTCAST_BYTES",
+            );
+            let _ = stream.flush();
+        }
+    });
+    let icy_relay = crate::audio_relay::RestrictedAudioRelay::start(
+        format!("http://{icy_addr}/stream"),
+        make_access(&["127.0.0.1"]),
+        crate::net::SystemProxy::none(),
+        Box::new(|err| panic!("unexpected redirect error: {err}")),
+    )
+    .expect("start icy relay");
+    let mut icy_resp = test_agent
+        .get(icy_relay.url())
+        .call()
+        .expect("shoutcast stream must not 502");
+    assert_eq!(icy_resp.status().as_u16(), 200);
+    assert_eq!(
+        icy_resp
+            .headers()
+            .get("icy-name")
+            .and_then(|v| v.to_str().ok()),
+        Some("Harmony Radio")
+    );
+    assert_eq!(
+        icy_resp.body_mut().read_to_vec().unwrap(),
+        b"SHOUTCAST_BYTES"
+    );
+    assert_eq!(
+        seen_accept_encoding.lock().unwrap().as_deref(),
+        Some("identity"),
+        "relay must send Accept-Encoding: identity upstream"
+    );
+    icy_relay.cancel();
+    let _ = icy_thread.join();
+
+    // Non-compliant upstream returning gzip despite Accept-Encoding: identity must not forward
+    // mismatched Content-Length / Content-Range headers alongside decompressed body bytes.
+    const GZIP_AUDIO: [u8; 25] = [
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 115, 12, 117, 241, 244, 7, 0, 37, 244, 41, 239, 5, 0, 0,
+        0,
+    ];
+    let gz_listener = TcpListener::bind("127.0.0.1:0").expect("bind gz server");
+    let gz_addr = gz_listener.local_addr().unwrap();
+    let gz_thread = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = gz_listener.accept() {
+            let mut req_buf = [0u8; 2048];
+            let _ = stream.read(&mut req_buf);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nContent-Range: bytes 0-24/25\r\nConnection: close\r\n\r\n",
+                GZIP_AUDIO.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&GZIP_AUDIO);
+            let _ = stream.flush();
+        }
+    });
+    let gz_relay = crate::audio_relay::RestrictedAudioRelay::start(
+        format!("http://{gz_addr}/gz.mp3"),
+        make_access(&["127.0.0.1"]),
+        crate::net::SystemProxy::none(),
+        Box::new(|err| panic!("unexpected redirect error: {err}")),
+    )
+    .expect("start gz relay");
+    let mut gz_resp = test_agent.get(gz_relay.url()).call().expect("gz relay");
+    assert_eq!(gz_resp.status().as_u16(), 200);
+    assert!(
+        gz_resp.headers().get("content-length").is_none(),
+        "compressed upstream must not forward mismatched content-length"
+    );
+    assert!(
+        gz_resp.headers().get("content-range").is_none(),
+        "compressed upstream must not forward mismatched content-range"
+    );
+    assert_eq!(gz_resp.body_mut().read_to_vec().unwrap(), b"AUDIO");
+    gz_relay.cancel();
+    let _ = gz_thread.join();
+
+    // 5. Uncompressed `Transfer-Encoding: chunked` `206 Partial Content` MUST preserve
+    //    `Content-Range` (unlike compressed responses).
+    let chunked_listener = TcpListener::bind("127.0.0.1:0").expect("bind chunked 206 server");
+    let chunked_addr = chunked_listener.local_addr().unwrap();
+    let chunked_thread = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = chunked_listener.accept() {
+            let mut req_buf = [0u8; 2048];
+            let _ = stream.read(&mut req_buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mpeg\r\nContent-Range: bytes 0-4/10\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nCHUNK\r\n0\r\n\r\n",
+            );
+            let _ = stream.flush();
+        }
+    });
+    let chunked_relay = crate::audio_relay::RestrictedAudioRelay::start(
+        format!("http://{chunked_addr}/part.mp3"),
+        make_access(&["127.0.0.1"]),
+        crate::net::SystemProxy::none(),
+        Box::new(|err| panic!("unexpected redirect error: {err}")),
+    )
+    .expect("start chunked relay");
+    let mut chunked_resp = test_agent
+        .get(chunked_relay.url())
+        .header("Range", "bytes=0-4")
+        .call()
+        .expect("chunked 206 relay");
+    assert_eq!(chunked_resp.status().as_u16(), 206);
+    assert_eq!(
+        chunked_resp
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 0-4/10"),
+        "uncompressed chunked 206 must preserve Content-Range"
+    );
+    assert_eq!(chunked_resp.body_mut().read_to_vec().unwrap(), b"CHUNK");
+    chunked_relay.cancel();
+    let _ = chunked_thread.join();
+
+    // 6. `416 Range Not Satisfiable` on a cookie-authenticated non-redirected `source` must
+    //    not retry `source` or wipe session cookies.
+    let c416_listener = TcpListener::bind("127.0.0.1:0").expect("bind 416 cookie server");
+    let c416_addr = c416_listener.local_addr().unwrap();
+    let c416_hits = Arc::new(AtomicUsize::new(0));
+    let c416_hits_bg = Arc::clone(&c416_hits);
+    let c416_thread = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = c416_listener.accept() else {
+                break;
+            };
+            let hit = c416_hits_bg.fetch_add(1, Ordering::AcqRel);
+            let mut req_buf = [0u8; 4096];
+            let n = stream.read(&mut req_buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let has_cookie = req
+                .lines()
+                .any(|l| l.to_ascii_lowercase().starts_with("cookie:") && l.contains("k=keep"));
+            let range_999 = req
+                .lines()
+                .any(|l| l.to_ascii_lowercase().starts_with("range:") && l.contains("bytes=999-"));
+            let resp = if hit == 0 {
+                "HTTP/1.1 200 OK\r\nSet-Cookie: k=keep; Path=/\r\nContent-Length: 4\r\nConnection: close\r\n\r\n0123"
+            } else if range_999 && has_cookie {
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else if has_cookie {
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-3/4\r\nContent-Length: 2\r\nConnection: close\r\n\r\n23"
+            } else {
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            };
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    let c416_relay = crate::audio_relay::RestrictedAudioRelay::start(
+        format!("http://{c416_addr}/direct.mp3"),
+        make_access(&["127.0.0.1"]),
+        crate::net::SystemProxy::none(),
+        Box::new(|err| panic!("unexpected redirect error: {err}")),
+    )
+    .expect("start 416 cookie relay");
+    let mut r_init = test_agent.get(c416_relay.url()).call().expect("init 416");
+    assert_eq!(r_init.status().as_u16(), 200);
+    assert_eq!(r_init.body_mut().read_to_vec().unwrap(), b"0123");
+    let r_416 = test_agent
+        .get(c416_relay.url())
+        .header("Range", "bytes=999-")
+        .call()
+        .expect("416 range");
+    assert_eq!(r_416.status().as_u16(), 416);
+    assert_eq!(
+        r_416
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes */4")
+    );
+    let mut r_after = test_agent
+        .get(c416_relay.url())
+        .header("Range", "bytes=2-")
+        .call()
+        .expect("valid range after 416");
+    assert_eq!(r_after.status().as_u16(), 206);
+    assert_eq!(r_after.body_mut().read_to_vec().unwrap(), b"23");
+    assert_eq!(
+        c416_hits.load(Ordering::Acquire),
+        3,
+        "416 must not retry source or wipe session cookies"
+    );
+    c416_relay.cancel();
+    let _ = c416_thread.join();
+}
+
+#[test]
 fn pre_upgrade_markless_notification_tap_and_clipboard_limits_in_node() {
     let script = r#"
 const assert = require('node:assert/strict');

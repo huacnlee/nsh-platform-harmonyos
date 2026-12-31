@@ -1110,6 +1110,14 @@ impl Interaction {
         let disabled = props.disabled;
         let native_id = props.native_id.clone();
         *self.props.borrow_mut() = props;
+        if owner.is_disabled() != owner.applied_disabled.get() {
+            owner.refresh_disabled_subtree()?;
+            if owner.is_disabled() {
+                owner.clear_focus_within()?;
+            }
+        } else if disabled_changed && disabled {
+            owner.clear_focus_within()?;
+        }
         if let Some(scroll) = owner.scroll.borrow().as_ref() {
             owner
                 .scroll_watchers
@@ -1120,14 +1128,6 @@ impl Interaction {
         self.state(owner, state::DISABLED, disabled)?;
         self.apply_label(owner)?;
         self.apply_opacity(owner)?;
-        if owner.is_disabled() != owner.applied_disabled.get() {
-            owner.refresh_disabled_subtree()?;
-            if owner.is_disabled() {
-                owner.clear_focus_within()?;
-            }
-        } else if disabled_changed && disabled {
-            owner.clear_focus_within()?;
-        }
         if menu_changed
             && let Some(active) = owner
                 .selected_text

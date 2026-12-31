@@ -8,23 +8,44 @@
 //! open immediately through a per-player localhost relay that checks every
 //! `301|302|303|307|308` hop via `access.media_redirect` on `AVPlayer`'s own
 //! single request.
+//!
+//! HLS playlists (`*.m3u8` / `*.m3u`) in restricted-host apps still perform an
+//! initial playlist redirect check before handing the resolved playlist URL to
+//! `AVPlayer` so `AVPlayer` can resolve relative segment/variant paths against
+//! the final playlist URL; consequently the playlist itself is requested twice
+//! and subsequent segment/variant requests made directly by `AVPlayer` are not
+//! mediated by the relay.
 
 use std::{
     io::{self, Read, Write},
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Duration,
+    thread::ThreadId,
+    time::{Duration, Instant},
+};
+
+use ureq::unversioned::{
+    resolver::DefaultResolver,
+    transport::{
+        Buffers, ConnectProxyConnector, ConnectionDetails, Connector, LazyBuffers, NextTimeout,
+        RustlsConnector, TcpConnector, Transport, time as ureq_time,
+    },
 };
 
 use crate::services::net::SystemProxy;
 
 const MAX_REDIRECTS: usize = 20;
 const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024;
+const MAX_RESPONSE_HEADER_SCAN_BYTES: usize = 64 * 1024;
+const MAX_PENDING_HANDSHAKES: usize = 64;
 const MAX_ACTIVE_CONNECTIONS: usize = 16;
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
+const CLIENT_WATCH_SLICE: Duration = Duration::from_millis(150);
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const CANCEL_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Returns whether `url` has an explicit HLS playlist file extension (`.m3u8`
 /// or `.m3u`). Non-`.m3u8` URLs serving HLS playlists are handled via
@@ -51,15 +72,449 @@ pub(crate) fn is_hls_content_type(content_type: Option<&str>) -> bool {
         || mime.eq_ignore_ascii_case("audio/x-mpegurl")
 }
 
-fn build_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
+fn cancelled_io_err() -> ureq::Error {
+    ureq::Error::Io(io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "audio relay stream cancelled or client disconnected",
+    ))
+}
+
+#[cfg(unix)]
+fn client_disconnected(stream: &TcpStream) -> bool {
+    use std::os::fd::AsRawFd;
+
+    let mut scratch = [0u8; 256];
+    loop {
+        // SAFETY: valid owned fd and stack scratch buffer; non-blocking drain on
+        // this single-request `Connection: close` socket consumes any trailing
+        // unread client bytes so they cannot mask peer EOF, without mutating
+        // `O_NONBLOCK`.
+        let n = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                scratch.as_mut_ptr().cast::<libc::c_void>(),
+                scratch.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if n == 0 {
+            return true;
+        }
+        if n > 0 {
+            continue;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return err.kind() != io::ErrorKind::WouldBlock;
+    }
+}
+
+#[cfg(not(unix))]
+fn client_disconnected(stream: &TcpStream) -> bool {
+    let Ok(mut cloned) = stream.try_clone() else {
+        return true;
+    };
+    let _ = cloned.set_nonblocking(true);
+    let mut scratch = [0u8; 256];
+    let disconnected = loop {
+        match cloned.read(&mut scratch) {
+            Ok(0) => break true,
+            Ok(_) => continue,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => break err.kind() != io::ErrorKind::WouldBlock,
+        }
+    };
+    let _ = cloned.set_nonblocking(false);
+    disconnected
+}
+
+struct WatchConnector {
+    client: Option<TcpStream>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for WatchConnector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WatchConnector").finish()
+    }
+}
+
+impl<In: Transport> Connector<In> for WatchConnector {
+    type Out = WatchTransport<In>;
+
+    fn connect(
+        &self,
+        _details: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        if self.cancelled.load(Ordering::Acquire)
+            || self.client.as_ref().is_some_and(client_disconnected)
+        {
+            return Err(cancelled_io_err());
+        }
+        let Some(inner) = chained else {
+            return Ok(None);
+        };
+        let client = self.client.as_ref().and_then(|s| s.try_clone().ok());
+        Ok(Some(WatchTransport {
+            inner,
+            client,
+            cancelled: Arc::clone(&self.cancelled),
+        }))
+    }
+}
+
+struct WatchTransport<In: Transport> {
+    inner: In,
+    client: Option<TcpStream>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl<In: Transport> std::fmt::Debug for WatchTransport<In> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WatchTransport").finish()
+    }
+}
+
+impl<In: Transport> Transport for WatchTransport<In> {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.inner.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        if self.cancelled.load(Ordering::Acquire)
+            || self.client.as_ref().is_some_and(client_disconnected)
+        {
+            return Err(cancelled_io_err());
+        }
+        self.inner.transmit_output(amount, timeout)
+    }
+
+    fn maybe_await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        if self.cancelled.load(Ordering::Acquire)
+            || self.client.as_ref().is_some_and(client_disconnected)
+        {
+            return Err(cancelled_io_err());
+        }
+        if self.inner.buffers().can_use_input() {
+            return Ok(true);
+        }
+        self.await_input(timeout)
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        let start = Instant::now();
+        let total_budget = match timeout.after {
+            ureq_time::Duration::Exact(d) => Some(d),
+            ureq_time::Duration::NotHappening => None,
+        };
+        loop {
+            if self.cancelled.load(Ordering::Acquire)
+                || self.client.as_ref().is_some_and(client_disconnected)
+            {
+                return Err(cancelled_io_err());
+            }
+            let slice_dur = match total_budget {
+                Some(budget) => {
+                    let elapsed = start.elapsed();
+                    if elapsed >= budget {
+                        return Err(ureq::Error::Timeout(timeout.reason));
+                    }
+                    (budget - elapsed).min(CLIENT_WATCH_SLICE)
+                }
+                None => CLIENT_WATCH_SLICE,
+            };
+            let slice = NextTimeout {
+                after: ureq_time::Duration::Exact(slice_dur),
+                reason: timeout.reason,
+                per_read: None,
+                per_write: timeout.per_write,
+            };
+            match self.inner.await_input(slice) {
+                Ok(progressed) => return Ok(progressed),
+                Err(ureq::Error::Timeout(_)) => continue,
+                Err(ureq::Error::Io(ref err))
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::TimedOut
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn is_open(&mut self) -> bool {
+        !self.cancelled.load(Ordering::Acquire)
+            && !self.client.as_ref().is_some_and(client_disconnected)
+            && self.inner.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
+}
+
+struct IcyConnector {
+    raw_compressed: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for IcyConnector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IcyConnector").finish()
+    }
+}
+
+impl<In: Transport> Connector<In> for IcyConnector {
+    type Out = IcyTransport<In>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        let Some(inner) = chained else {
+            return Ok(None);
+        };
+        let buffers = LazyBuffers::new(
+            details.config.input_buffer_size(),
+            details.config.output_buffer_size(),
+        );
+        Ok(Some(IcyTransport {
+            inner,
+            buffers,
+            raw_compressed: Arc::clone(&self.raw_compressed),
+            head_checked: false,
+            prefix_buf: [0u8; 4],
+            prefix_len: 0,
+            header_done: false,
+            header_scan: Vec::new(),
+        }))
+    }
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        return Some(pos);
+    }
+    buf.windows(2).position(|w| w == b"\n\n")
+}
+
+fn raw_headers_have_compressed_encoding(raw: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(raw);
+    for line in text.split('\n').skip(1) {
+        let line = line.trim_end_matches('\r');
+        if let Some((name, val)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-encoding")
+            && val.split(',').any(|part| {
+                let token = part.trim();
+                !token.is_empty() && !token.eq_ignore_ascii_case("identity")
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+struct IcyTransport<In: Transport> {
+    inner: In,
+    buffers: LazyBuffers,
+    raw_compressed: Arc<AtomicBool>,
+    head_checked: bool,
+    prefix_buf: [u8; 4],
+    prefix_len: usize,
+    header_done: bool,
+    header_scan: Vec<u8>,
+}
+
+impl<In: Transport> std::fmt::Debug for IcyTransport<In> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IcyTransport")
+            .field("head_checked", &self.head_checked)
+            .field("header_done", &self.header_done)
+            .finish()
+    }
+}
+
+impl<In: Transport> IcyTransport<In> {
+    fn observe_header_bytes(&mut self, bytes: &[u8]) {
+        if self.header_done || bytes.is_empty() {
+            return;
+        }
+        let room = MAX_RESPONSE_HEADER_SCAN_BYTES.saturating_sub(self.header_scan.len());
+        let take = bytes.len().min(room);
+        self.header_scan.extend_from_slice(&bytes[..take]);
+        if let Some(end) = find_header_end(&self.header_scan) {
+            if raw_headers_have_compressed_encoding(&self.header_scan[..end]) {
+                self.raw_compressed.store(true, Ordering::Release);
+            }
+            self.header_done = true;
+            self.header_scan = Vec::new();
+        } else if self.header_scan.len() >= MAX_RESPONSE_HEADER_SCAN_BYTES {
+            if raw_headers_have_compressed_encoding(&self.header_scan) {
+                self.raw_compressed.store(true, Ordering::Release);
+            }
+            self.header_done = true;
+            self.header_scan = Vec::new();
+        }
+    }
+
+    fn drain_inner(&mut self) -> usize {
+        let mut appended = 0usize;
+        if !self.head_checked {
+            let need = 4 - self.prefix_len;
+            let take = {
+                let src = self.inner.buffers().input();
+                let n = need.min(src.len());
+                self.prefix_buf[self.prefix_len..self.prefix_len + n].copy_from_slice(&src[..n]);
+                n
+            };
+            if take > 0 {
+                self.inner.buffers().input_consume(take);
+                self.prefix_len += take;
+            }
+            if self.prefix_len < 4 {
+                return 0;
+            }
+            let prefix = self.prefix_buf;
+            let replacement: &[u8] = if &prefix == b"ICY " {
+                b"HTTP/1.0 "
+            } else {
+                &prefix
+            };
+            let dst = self.buffers.input_append_buf();
+            if dst.len() < replacement.len() {
+                return 0;
+            }
+            dst[..replacement.len()].copy_from_slice(replacement);
+            self.buffers.input_appended(replacement.len());
+            self.observe_header_bytes(replacement);
+            self.head_checked = true;
+            appended += replacement.len();
+        }
+        let copied = {
+            let src = self.inner.buffers().input();
+            let dst = self.buffers.input_append_buf();
+            let n = src.len().min(dst.len());
+            if n > 0 {
+                dst[..n].copy_from_slice(&src[..n]);
+            }
+            n
+        };
+        if copied > 0 {
+            if !self.header_done {
+                let src = self.inner.buffers().input();
+                let slice = src[..copied].to_vec();
+                self.observe_header_bytes(&slice);
+            }
+            self.inner.buffers().input_consume(copied);
+            self.buffers.input_appended(copied);
+            appended += copied;
+        }
+        appended
+    }
+
+    fn flush_prefix_on_eof(&mut self) -> usize {
+        if self.head_checked || self.prefix_len == 0 {
+            return 0;
+        }
+        let dst = self.buffers.input_append_buf();
+        let n = self.prefix_len.min(dst.len());
+        if n > 0 {
+            dst[..n].copy_from_slice(&self.prefix_buf[..n]);
+            self.buffers.input_appended(n);
+            self.prefix_len = 0;
+            self.head_checked = true;
+            self.header_done = true;
+            self.header_scan = Vec::new();
+        }
+        n
+    }
+}
+
+impl<In: Transport> Transport for IcyTransport<In> {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        &mut self.buffers
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        // Each `IcyTransport` serves a single HTTP request/response (`max_idle_connections(0)`),
+        // so `head_checked`/`header_done` intentionally do NOT reset here (preserving passthrough
+        // if `ConnectProxyConnector` reuses the underlying transport for a TLS tunnel after `200`).
+        let mut sent = 0usize;
+        while sent < amount {
+            let n = {
+                let dst = self.inner.buffers().output();
+                let n = (amount - sent).min(dst.len());
+                dst[..n].copy_from_slice(&self.buffers.output()[sent..sent + n]);
+                n
+            };
+            self.inner.transmit_output(n, timeout)?;
+            sent += n;
+        }
+        Ok(())
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        loop {
+            if self.drain_inner() > 0 {
+                return Ok(true);
+            }
+            let free = self.buffers.input_append_buf().len();
+            if free == 0 || (!self.head_checked && free < 9) {
+                return Ok(false);
+            }
+            match self.inner.await_input(timeout) {
+                Ok(true) => {
+                    if self.drain_inner() > 0 {
+                        return Ok(true);
+                    }
+                }
+                Ok(false) => {
+                    return Ok(self.flush_prefix_on_eof() > 0);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.inner.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
+}
+
+fn build_agent(
+    client: Option<TcpStream>,
+    cancelled: Arc<AtomicBool>,
+    raw_compressed: Arc<AtomicBool>,
+) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)
         .max_redirects_will_error(false)
+        .accept_encoding("identity")
+        .max_idle_connections(0)
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
-        .build()
-        .into()
+        .build();
+    let connector =
+        ().chain(ConnectProxyConnector::default())
+            .chain(TcpConnector::default())
+            .chain(WatchConnector { client, cancelled })
+            .chain(RustlsConnector::default())
+            .chain(IcyConnector { raw_compressed });
+    ureq::Agent::with_parts(config, connector, DefaultResolver::default())
 }
 
 /// Resolves initial redirect hops of an HLS playlist URL on a cancellable
@@ -69,12 +524,16 @@ pub(crate) fn resolve_hls_playlist_url(
     access: &nsh_engine::Access,
     source: &str,
     proxy: &SystemProxy,
-    cancelled: &AtomicBool,
+    cancelled: &Arc<AtomicBool>,
 ) -> Result<String, String> {
     if cancelled.load(Ordering::Acquire) {
         return Err("audio load was cancelled".into());
     }
-    let agent = build_agent();
+    let agent = build_agent(
+        None,
+        Arc::clone(cancelled),
+        Arc::new(AtomicBool::new(false)),
+    );
     let mut current_url = source.to_owned();
     let mut use_range = true;
     let mut hop = 0usize;
@@ -120,6 +579,88 @@ pub(crate) fn resolve_hls_playlist_url(
     Err("no audio response".into())
 }
 
+struct ActiveSession {
+    id: u64,
+    client: TcpStream,
+    agent: Option<ureq::Agent>,
+}
+
+#[derive(Default)]
+struct Sessions {
+    cancelled: bool,
+    next_id: u64,
+    entries: Vec<ActiveSession>,
+    relay_threads: Vec<ThreadId>,
+}
+
+struct ThreadGuard {
+    live_threads: Arc<(Mutex<usize>, Condvar)>,
+    sessions: Arc<Mutex<Sessions>>,
+    tid: ThreadId,
+}
+
+impl ThreadGuard {
+    fn enter(live_threads: Arc<(Mutex<usize>, Condvar)>, sessions: Arc<Mutex<Sessions>>) -> Self {
+        let tid = std::thread::current().id();
+        sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .relay_threads
+            .push(tid);
+        Self {
+            live_threads,
+            sessions,
+            tid,
+        }
+    }
+}
+
+impl Drop for ThreadGuard {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = guard.relay_threads.iter().position(|&id| id == self.tid) {
+                guard.relay_threads.swap_remove(pos);
+            }
+        }
+        let (lock, cvar) = &*self.live_threads;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        cvar.notify_all();
+    }
+}
+
+struct SessionGuard {
+    id: u64,
+    sessions: Arc<Mutex<Sessions>>,
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.entries.iter().position(|e| e.id == self.id) {
+            guard.entries.swap_remove(pos);
+        }
+    }
+}
+
+struct SlotGuard(Arc<AtomicUsize>);
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_slot(counter: &Arc<AtomicUsize>, limit: usize) -> Option<SlotGuard> {
+    counter
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            (count < limit).then_some(count + 1)
+        })
+        .ok()
+        .map(|_| SlotGuard(Arc::clone(counter)))
+}
+
 /// Per-player loopback HTTP relay that checks every redirect hop against
 /// `access.media_redirect` on `AVPlayer`'s own request without requesting the
 /// remote sound twice.
@@ -127,6 +668,8 @@ pub(crate) struct RestrictedAudioRelay {
     url: String,
     addr: SocketAddr,
     cancelled: Arc<AtomicBool>,
+    sessions: Arc<Mutex<Sessions>>,
+    live_threads: Arc<(Mutex<usize>, Condvar)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,15 +711,23 @@ impl RestrictedAudioRelay {
         let url = format!("http://127.0.0.1:{}/{token}/audio", addr.port());
         let expected_prefix = Arc::<str>::from(format!("/{token}/"));
         let cancelled = Arc::new(AtomicBool::new(false));
+        let sessions = Arc::new(Mutex::new(Sessions::default()));
+        let live_threads = Arc::new((Mutex::new(1usize), Condvar::new()));
         let resolved_target = Arc::new(Mutex::new(None::<ResolvedTarget>));
         let reported_error = Arc::new(AtomicBool::new(false));
+        let pending_handshakes = Arc::new(AtomicUsize::new(0));
         let active_conns = Arc::new(AtomicUsize::new(0));
         let callback: RedirectErrorCallback = Arc::from(on_redirect_error);
 
         let loop_cancel = Arc::clone(&cancelled);
-        std::thread::Builder::new()
-            .name("nsh-audio-relay".into())
+        let loop_sessions = Arc::clone(&sessions);
+        let loop_threads = Arc::clone(&live_threads);
+        let port = addr.port();
+        let spawned = std::thread::Builder::new()
+            .name(format!("nsh-ar-{port}"))
             .spawn(move || {
+                let _relay_guard =
+                    ThreadGuard::enter(Arc::clone(&loop_threads), Arc::clone(&loop_sessions));
                 for incoming in listener.incoming() {
                     if loop_cancel.load(Ordering::Acquire) {
                         break;
@@ -188,51 +739,105 @@ impl RestrictedAudioRelay {
                         continue;
                     };
                     if loop_cancel.load(Ordering::Acquire) {
+                        let _ = stream.shutdown(Shutdown::Both);
                         break;
                     }
-                    let prev = active_conns.fetch_add(1, Ordering::AcqRel);
-                    if prev >= MAX_ACTIVE_CONNECTIONS {
-                        active_conns.fetch_sub(1, Ordering::AcqRel);
+                    let Some(handshake_permit) =
+                        try_acquire_slot(&pending_handshakes, MAX_PENDING_HANDSHAKES)
+                    else {
                         let mut stream = stream;
                         let _ = write_simple_response(&mut stream, 503, "Service Unavailable");
                         continue;
+                    };
+                    let Ok(session_client) = stream.try_clone() else {
+                        continue;
+                    };
+                    let session_id = {
+                        let mut guard = loop_sessions.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.cancelled {
+                            let _ = stream.shutdown(Shutdown::Both);
+                            break;
+                        }
+                        guard.next_id = guard.next_id.wrapping_add(1);
+                        let id = guard.next_id;
+                        guard.entries.push(ActiveSession {
+                            id,
+                            client: session_client,
+                            agent: None,
+                        });
+                        id
+                    };
+
+                    {
+                        let (lock, _) = &*loop_threads;
+                        *lock.lock().unwrap_or_else(|e| e.into_inner()) += 1;
                     }
                     let conn_source = source.clone();
                     let conn_access = Arc::clone(&access);
                     let conn_proxy = proxy.clone();
                     let conn_prefix = Arc::clone(&expected_prefix);
                     let conn_cancel = Arc::clone(&loop_cancel);
+                    let conn_sessions = Arc::clone(&loop_sessions);
+                    let conn_threads = Arc::clone(&loop_threads);
                     let conn_resolved = Arc::clone(&resolved_target);
                     let conn_reported = Arc::clone(&reported_error);
                     let conn_callback = Arc::clone(&callback);
-                    let conn_counter = Arc::clone(&active_conns);
+                    let conn_active = Arc::clone(&active_conns);
                     let spawned = std::thread::Builder::new()
-                        .name("nsh-audio-conn".into())
+                        .name(format!("nsh-ac-{port}"))
                         .spawn(move || {
+                            let _thread_guard = ThreadGuard::enter(
+                                Arc::clone(&conn_threads),
+                                Arc::clone(&conn_sessions),
+                            );
+                            let _session_guard = SessionGuard {
+                                id: session_id,
+                                sessions: Arc::clone(&conn_sessions),
+                            };
                             handle_connection(
                                 stream,
+                                session_id,
+                                handshake_permit,
+                                &conn_active,
                                 &conn_source,
                                 &conn_access,
                                 &conn_proxy,
                                 &conn_prefix,
                                 &conn_cancel,
+                                &conn_sessions,
                                 &conn_resolved,
                                 &conn_reported,
                                 &conn_callback,
                             );
-                            conn_counter.fetch_sub(1, Ordering::AcqRel);
                         });
                     if spawned.is_err() {
-                        active_conns.fetch_sub(1, Ordering::AcqRel);
+                        {
+                            let mut guard = loop_sessions.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(pos) = guard.entries.iter().position(|e| e.id == session_id)
+                            {
+                                guard.entries.swap_remove(pos);
+                            }
+                        }
+                        let (lock, cvar) = &*loop_threads;
+                        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        *count = count.saturating_sub(1);
+                        cvar.notify_all();
                     }
                 }
-            })
-            .map_err(|e| format!("failed to spawn audio relay thread: {e}"))?;
+            });
+        if let Err(e) = spawned {
+            let (lock, cvar) = &*live_threads;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+            cvar.notify_all();
+            return Err(format!("failed to spawn audio relay thread: {e}"));
+        }
 
         Ok(Self {
             url,
             addr,
             cancelled,
+            sessions,
+            live_threads,
         })
     }
 
@@ -240,9 +845,38 @@ impl RestrictedAudioRelay {
         &self.url
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn live_thread_count(&self) -> usize {
+        *self
+            .live_threads
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(crate) fn cancel(&self) {
-        if !self.cancelled.swap(true, Ordering::AcqRel) {
-            let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(50));
+        if self.cancelled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let current_tid = std::thread::current().id();
+        let (to_shutdown, is_self_thread) = {
+            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            guard.cancelled = true;
+            let is_self = guard.relay_threads.contains(&current_tid);
+            let entries = std::mem::take(&mut guard.entries);
+            (entries, is_self)
+        };
+        for mut session in to_shutdown {
+            let _ = session.client.shutdown(Shutdown::Both);
+            if let Some(agent) = session.agent.take() {
+                agent.shutdown();
+            }
+        }
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(50));
+        if !is_self_thread {
+            let (lock, cvar) = &*self.live_threads;
+            let count = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = cvar.wait_timeout_while(count, CANCEL_JOIN_TIMEOUT, |c| *c > 0);
         }
     }
 }
@@ -253,7 +887,7 @@ impl Drop for RestrictedAudioRelay {
     }
 }
 
-struct ClientRequest {
+pub(crate) struct ClientRequest {
     is_head: bool,
     target: String,
     forwarded_headers: Vec<(String, String)>,
@@ -272,15 +906,46 @@ fn constant_time_prefix(target: &str, prefix: &str) -> bool {
     diff == 0
 }
 
-fn read_client_request(stream: &mut TcpStream) -> io::Result<Option<ClientRequest>> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+pub(crate) fn read_client_request_with_timeout(
+    stream: &mut TcpStream,
+    cancelled: &AtomicBool,
+    timeout: Duration,
+) -> io::Result<Option<ClientRequest>> {
+    let deadline = Instant::now() + timeout;
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     let header_end = loop {
-        let n = stream.read(&mut chunk)?;
-        if n == 0 {
+        if cancelled.load(Ordering::Acquire) {
             return Ok(None);
         }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "request headers timed out",
+            ));
+        };
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "request headers timed out",
+            ));
+        }
+        let _ = stream.set_read_timeout(Some(remaining.min(CLIENT_WATCH_SLICE)));
+        let n = match stream.read(&mut chunk) {
+            Ok(0) => return Ok(None),
+            Ok(n) => n,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         buf.extend_from_slice(&chunk[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos;
@@ -419,6 +1084,7 @@ fn status_reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         416 => "Range Not Satisfiable",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
@@ -435,7 +1101,13 @@ fn write_simple_response(stream: &mut TcpStream, status: u16, reason: &str) -> i
     stream.flush()
 }
 
-fn should_forward_response_header(name: &str) -> bool {
+fn should_forward_response_header(name: &str, omit_framing: bool) -> bool {
+    if omit_framing
+        && (name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("content-range"))
+    {
+        return false;
+    }
     name.eq_ignore_ascii_case("content-type")
         || name.eq_ignore_ascii_case("content-length")
         || name.eq_ignore_ascii_case("content-range")
@@ -448,49 +1120,101 @@ fn should_forward_response_header(name: &str) -> bool {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("icy-"))
 }
 
+fn has_compressed_content_encoding(headers: &ureq::http::HeaderMap) -> bool {
+    headers
+        .get_all("content-encoding")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|enc| {
+            enc.split(',').any(|part| {
+                let token = part.trim();
+                !token.is_empty() && !token.eq_ignore_ascii_case("identity")
+            })
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_connection(
     mut stream: TcpStream,
+    session_id: u64,
+    handshake_permit: SlotGuard,
+    active_conns: &Arc<AtomicUsize>,
     source: &str,
     access: &nsh_engine::Access,
     proxy: &SystemProxy,
     expected_prefix: &str,
-    cancelled: &AtomicBool,
+    cancelled: &Arc<AtomicBool>,
+    sessions: &Arc<Mutex<Sessions>>,
     resolved_target: &Mutex<Option<ResolvedTarget>>,
     reported_error: &AtomicBool,
     on_redirect_error: &RedirectErrorCallback,
 ) {
-    let request = match read_client_request(&mut stream) {
-        Ok(Some(req)) => req,
-        Ok(None) => return,
-        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-            let _ = write_simple_response(&mut stream, 405, "Method Not Allowed");
-            return;
-        }
-        Err(_) => {
-            let _ = write_simple_response(&mut stream, 400, "Bad Request");
-            return;
-        }
-    };
+    let request =
+        match read_client_request_with_timeout(&mut stream, cancelled, HEADER_READ_TIMEOUT) {
+            Ok(Some(req)) => req,
+            Ok(None) => return,
+            Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                let _ = write_simple_response(&mut stream, 405, "Method Not Allowed");
+                return;
+            }
+            Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+                let _ = write_simple_response(&mut stream, 408, "Request Timeout");
+                return;
+            }
+            Err(_) => {
+                let _ = write_simple_response(&mut stream, 400, "Bad Request");
+                return;
+            }
+        };
     if !constant_time_prefix(&request.target, expected_prefix) {
         let _ = write_simple_response(&mut stream, 403, "Forbidden");
         return;
     }
+    drop(handshake_permit);
 
-    let agent = build_agent();
-    let (mut current_url, mut cookie_host, mut cookies) = match resolved_target
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-    {
-        Some(target) => (target.url, target.cookie_host, target.cookies),
-        None => (source.to_owned(), host_of(source), Vec::new()),
+    let Some(_active_slot) = try_acquire_slot(active_conns, MAX_ACTIVE_CONNECTIONS) else {
+        let _ = write_simple_response(&mut stream, 503, "Service Unavailable");
+        return;
     };
 
-    for hop in 0..=MAX_REDIRECTS {
-        if cancelled.load(Ordering::Acquire) {
+    let watch_client = stream.try_clone().ok();
+    let raw_compressed = Arc::new(AtomicBool::new(false));
+    let agent = build_agent(
+        watch_client,
+        Arc::clone(cancelled),
+        Arc::clone(&raw_compressed),
+    );
+    {
+        let mut guard = sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.cancelled {
+            drop(guard);
+            agent.shutdown();
             return;
         }
+        if let Some(entry) = guard.entries.iter_mut().find(|e| e.id == session_id) {
+            entry.agent = Some(agent.clone());
+        }
+    }
+
+    let (mut current_url, mut cookie_host, mut cookies, mut failed_cached_url) =
+        match resolved_target
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            Some(target) => {
+                let redirected = (target.url != source).then(|| target.url.clone());
+                (target.url, target.cookie_host, target.cookies, redirected)
+            }
+            None => (source.to_owned(), host_of(source), Vec::new(), None),
+        };
+
+    let mut hop = 0usize;
+    while hop <= MAX_REDIRECTS {
+        if cancelled.load(Ordering::Acquire) || client_disconnected(&stream) {
+            return;
+        }
+        raw_compressed.store(false, Ordering::Release);
         let cookie_header = format_cookie_header(&current_url, cookie_host.as_deref(), &cookies);
         let response = if request.is_head {
             let mut req = agent.head(&current_url);
@@ -521,7 +1245,9 @@ fn handle_connection(
         let response = match response {
             Ok(resp) => resp,
             Err(_) => {
-                let _ = write_simple_response(&mut stream, 502, "Bad Gateway");
+                if !cancelled.load(Ordering::Acquire) && !client_disconnected(&stream) {
+                    let _ = write_simple_response(&mut stream, 502, "Bad Gateway");
+                }
                 return;
             }
         };
@@ -566,6 +1292,33 @@ fn handle_connection(
                 cookie_host = next_host;
             }
             current_url = next_url;
+            hop += 1;
+            continue;
+        }
+
+        if (400..500).contains(&status)
+            && status != 416
+            && let Some(failed_url) = failed_cached_url.take()
+        {
+            let replacement = {
+                let mut guard = resolved_target.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.as_ref().is_some_and(|t| t.url == failed_url) {
+                    *guard = None;
+                    None
+                } else {
+                    guard.clone()
+                }
+            };
+            if let Some(newer) = replacement {
+                current_url = newer.url;
+                cookie_host = newer.cookie_host;
+                cookies = newer.cookies;
+            } else {
+                current_url = source.to_owned();
+                cookie_host = host_of(&current_url);
+                cookies.clear();
+            }
+            hop = 0;
             continue;
         }
 
@@ -575,11 +1328,13 @@ fn handle_connection(
                 cookies.clear();
             }
             collect_same_host_cookies(&current_url, response.headers(), &mut cookies);
-            *resolved_target.lock().unwrap_or_else(|e| e.into_inner()) = Some(ResolvedTarget {
-                url: current_url.clone(),
-                cookie_host: final_host,
-                cookies: cookies.clone(),
-            });
+            if current_url != source || !cookies.is_empty() {
+                *resolved_target.lock().unwrap_or_else(|e| e.into_inner()) = Some(ResolvedTarget {
+                    url: current_url.clone(),
+                    cookie_host: final_host,
+                    cookies: cookies.clone(),
+                });
+            }
         }
 
         let content_type = response
@@ -598,10 +1353,16 @@ fn handle_connection(
             return;
         }
 
+        // `ureq` strips `Content-Encoding` and `Content-Length` before returning
+        // when it transparently decompresses `gzip`/`br`, leaving `Content-Range`
+        // behind. `raw_compressed` records the pre-ureq wire header so compressed
+        // framing is omitted while uncompressed chunked `206` preserves `Content-Range`.
+        let omit_framing = raw_compressed.load(Ordering::Acquire)
+            || has_compressed_content_encoding(response.headers());
         let mut head_out = format!("HTTP/1.1 {status} {}\r\n", status_reason(status));
         for (name, value) in response.headers() {
             let name_str = name.as_str();
-            if !should_forward_response_header(name_str) {
+            if !should_forward_response_header(name_str, omit_framing) {
                 continue;
             }
             let Ok(val_str) = value.to_str() else {
@@ -625,7 +1386,7 @@ fn handle_connection(
         let mut reader = response.into_body().into_reader();
         let mut buf = [0u8; STREAM_CHUNK_BYTES];
         loop {
-            if cancelled.load(Ordering::Acquire) {
+            if cancelled.load(Ordering::Acquire) || client_disconnected(&stream) {
                 return;
             }
             match reader.read(&mut buf) {
@@ -634,6 +1395,7 @@ fn handle_connection(
                     if cancelled.load(Ordering::Acquire) || stream.write_all(&buf[..n]).is_err() {
                         break;
                     }
+                    let _ = stream.flush();
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => break,

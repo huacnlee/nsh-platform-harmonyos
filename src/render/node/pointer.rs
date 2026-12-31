@@ -56,23 +56,19 @@ impl Node {
     }
     /// Whether `self` or an ancestor up to (not crossing) a `Modal` boundary is disabled.
     ///
-    /// A `Modal` itself may be disabled via its own `disabled` prop, but a disabled
-    /// background `<View>` never disables content inside a nested `<Dialog>` / `<Modal>`.
+    /// Maintained top-down in `applied_disabled` across `Props`, `Insert`, and `Remove`
+    /// so every lookup is O(1) using only the immediate parent's `applied_disabled`.
     pub(crate) fn is_disabled(&self) -> bool {
-        if self.interaction.is_disabled() {
-            return true;
-        }
-        if self.kind == ViewKind::Modal {
-            return false;
-        }
-        self.parent_node.borrow().upgrade().is_some_and(|parent| {
-            crate::input::intercept::is_disabled_in_modal_scope(
-                parent,
-                |n| n.interaction.is_disabled(),
-                |n| n.kind == ViewKind::Modal,
-                |n| n.parent_node.borrow().upgrade(),
-            )
-        })
+        let parent_disabled = self
+            .parent_node
+            .borrow()
+            .upgrade()
+            .is_some_and(|parent| parent.applied_disabled.get());
+        crate::input::intercept::effective_disabled(
+            self.interaction.is_disabled(),
+            self.kind == ViewKind::Modal,
+            parent_disabled,
+        )
     }
     /// Refreshes native `<Input>` editors and wrappers inside `self`'s subtree
     /// (stopping at child `Modal` boundaries) after a `disabled` transition or
