@@ -19,6 +19,38 @@ const PARAM_MARK = "nsh.notificationMark";
 const MAX_ACTION_BUTTONS = 2;
 const MAX_POSITIVE_INT32 = 0x7fffffff;
 const MAX_PREF_KEY_BYTES = 1024;
+const ERR_NOTIFICATION_DISABLED = 1600004;
+const ERR_NOTIFICATION_SLOT_DISABLED = 1600005;
+const ERR_NOTIFICATION_NOT_FOUND = 1600007;
+const ERR_NOTIFICATION_NO_PERMISSION = 1600014;
+const ERR_NOTIFICATION_PERMISSION_SETTINGS = 1600020;
+
+interface NotificationErrorCarrier {
+  code?: number;
+  message?: string;
+}
+
+function extractNotificationErrorCode(error: Object | undefined | null): number | undefined {
+  if (error === undefined || error === null || typeof error !== "object") {
+    return undefined;
+  }
+  const code = (error as NotificationErrorCarrier).code;
+  return typeof code === "number" && Number.isFinite(code) ? Math.trunc(code) : undefined;
+}
+
+function isNotificationSuppressedError(error: Object | undefined | null): boolean {
+  const code = extractNotificationErrorCode(error);
+  if (
+    code === ERR_NOTIFICATION_DISABLED ||
+    code === ERR_NOTIFICATION_SLOT_DISABLED ||
+    code === ERR_NOTIFICATION_NO_PERMISSION ||
+    code === ERR_NOTIFICATION_PERMISSION_SETTINGS
+  ) {
+    return true;
+  }
+  const text = error === undefined || error === null ? "" : String(error);
+  return text.includes("Notification disabled") || text.includes("Notification slot disabled");
+}
 
 interface PendingNotificationPress {
   id: string;
@@ -278,6 +310,17 @@ export class NativeNotifications implements NotificationsDriver {
     iconHeight?: number,
   ): Promise<NotificationReply> {
     return this.enqueue(async (): Promise<NotificationReply> => {
+      try {
+        const enabled = await notification.isNotificationEnabled();
+        if (!enabled) {
+          return { shown: false };
+        }
+      } catch (error) {
+        if (isNotificationSuppressedError(error as Object)) {
+          return { shown: false };
+        }
+        throw error instanceof Error ? error : new Error(String(error));
+      }
       const numId = this.id(name);
       const bodyParams: Record<string, Object> = {};
       bodyParams[PARAM_ID] = name;
@@ -376,6 +419,11 @@ export class NativeNotifications implements NotificationsDriver {
 
       try {
         await notification.publish(request);
+      } catch (error) {
+        if (isNotificationSuppressedError(error as Object)) {
+          return { shown: false };
+        }
+        throw error instanceof Error ? error : new Error(String(error));
       } finally {
         if (largeIcon !== undefined) {
           try {
@@ -415,7 +463,13 @@ export class NativeNotifications implements NotificationsDriver {
 
   async cancel(name: string): Promise<void> {
     await this.enqueue(async (): Promise<void> => {
-      await notification.cancel(this.id(name), name);
+      try {
+        await notification.cancel(this.id(name), name);
+      } catch (error) {
+        if (extractNotificationErrorCode(error as Object) !== ERR_NOTIFICATION_NOT_FOUND) {
+          throw error instanceof Error ? error : new Error(String(error));
+        }
+      }
     });
   }
 

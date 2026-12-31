@@ -159,6 +159,16 @@ impl PickedHandle {
 }
 
 #[cfg(unix)]
+pub(crate) fn rewind_picked_file(file: &mut std::fs::File) -> std::io::Result<()> {
+    use std::io::{Seek as _, SeekFrom};
+    match file.seek(SeekFrom::Start(0)) {
+        Ok(_) => Ok(()),
+        Err(err) if err.raw_os_error() == Some(libc::ESPIPE) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
 impl PickedDescriptor {
     pub(crate) fn retain(self) -> std::io::Result<PickedHandle> {
         if self.fd < 0 {
@@ -266,7 +276,11 @@ pub(crate) fn read_picked_images_with(
         .into_iter()
         .take(limit)
         .filter_map(|handle| {
-            let file = File::from(handle.descriptor);
+            let mut file = File::from(handle.descriptor);
+            if let Err(err) = rewind_picked_file(&mut file) {
+                log::warn!("OHOS picked image {} seek failed: {err}", handle.name);
+                return None;
+            }
             let metadata = file.metadata().ok();
             if metadata
                 .as_ref()
@@ -309,6 +323,10 @@ pub(crate) fn read_picked_files(
         .take(max_count)
         .filter_map(|handle| {
             let mut file = File::from(handle.descriptor);
+            if let Err(err) = rewind_picked_file(&mut file) {
+                log::warn!("OHOS picked file {} seek failed: {err}", handle.name);
+                return None;
+            }
             let metadata = file.metadata().ok();
             let modified = metadata.as_ref().and_then(|m| m.modified().ok());
             let initial_regular_len = metadata.as_ref().filter(|m| m.is_file()).map(|m| m.len());

@@ -216,12 +216,15 @@ impl Drop for MappedFile {
 /// Returns `Ok(None)` when `cancelled` becomes `true`.
 #[cfg(unix)]
 pub(crate) fn copy_and_map_picked_video(
-    reader: &mut impl std::io::Read,
+    reader: &mut (impl std::io::Read + std::io::Seek),
     dir: &std::path::Path,
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<Option<nsh_core::ImageData>, PhotosErrorKind> {
     use std::{
-        fs::OpenOptions, io::Write as _, os::unix::fs::OpenOptionsExt as _, sync::atomic::Ordering,
+        fs::OpenOptions,
+        io::{SeekFrom, Write as _},
+        os::unix::fs::OpenOptionsExt as _,
+        sync::atomic::Ordering,
     };
 
     const CHUNK: usize = 64 * 1024;
@@ -236,6 +239,13 @@ pub(crate) fn copy_and_map_picked_video(
 
     if cancelled.load(Ordering::Acquire) {
         return Ok(None);
+    }
+    // Reset any non-zero offset inherited via a duplicated open file description
+    // (e.g. after ArkTS metadata extraction); ignore ESPIPE for non-seekable streams.
+    match reader.seek(SeekFrom::Start(0)) {
+        Ok(_) => {}
+        Err(err) if err.raw_os_error() == Some(libc::ESPIPE) => {}
+        Err(err) => return Err(map_io(err)),
     }
     std::fs::create_dir_all(dir).map_err(map_io)?;
     let mut rand_bytes = [0u8; 8];

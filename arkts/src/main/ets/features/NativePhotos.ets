@@ -894,10 +894,32 @@ export class NativePhotos implements PhotosDriver {
       let orientation = 0;
       let durationMs = 0;
       let mimeType: string | undefined = undefined;
+      let metaFile: fs.File | undefined = undefined;
       let extractor: media.AVMetadataExtractor | undefined = undefined;
       try {
+        // Open a dedicated descriptor for AVMetadataExtractor: sharing `file.fd`
+        // advances its kernel file offset to EOF and violates MediaKit's FD exclusivity.
+        metaFile = await fs.open(uri, fs.OpenMode.READ_ONLY);
+        if (this.isRequestCancelled(requestId)) {
+          return;
+        }
+        let metaSize = 0;
+        try {
+          const stat = await fs.stat(metaFile.fd);
+          if (typeof stat?.size === "number" && Number.isFinite(stat.size) && stat.size > 0) {
+            metaSize = stat.size;
+          }
+        } catch {}
+        if (this.isRequestCancelled(requestId)) {
+          return;
+        }
         extractor = await media.createAVMetadataExtractor();
-        extractor.fdSrc = { fd: file.fd };
+        if (this.isRequestCancelled(requestId)) {
+          return;
+        }
+        const fdSrc: media.AVFileDescriptor =
+          metaSize > 0 ? { fd: metaFile.fd, offset: 0, length: metaSize } : { fd: metaFile.fd };
+        extractor.fdSrc = fdSrc;
         const meta = await extractor.fetchMetadata();
         width = parseMetaNumber(meta?.videoWidth);
         height = parseMetaNumber(meta?.videoHeight);
@@ -916,10 +938,22 @@ export class NativePhotos implements PhotosDriver {
             await extractor.release();
           } catch {}
         }
+        if (metaFile !== undefined) {
+          try {
+            await fs.close(metaFile);
+          } catch {
+            try {
+              fs.closeSync(metaFile);
+            } catch {}
+          }
+        }
       }
       if (this.isRequestCancelled(requestId)) {
         return;
       }
+      try {
+        fs.lseek(file.fd, 0, fs.WhenceType.SEEK_SET);
+      } catch {}
       const name = videoNameFromUri(uri);
       // Rust duplicates `file.fd` synchronously via `PickedDescriptor::retain()`
       // before this reply call returns; `finally` always closes ArkTS's descriptor.

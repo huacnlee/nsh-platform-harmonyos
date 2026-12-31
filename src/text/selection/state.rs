@@ -23,6 +23,33 @@ impl State {
         self.invalidate_menu();
         true
     }
+    /// Configures `desktop` and `menu` state after `selection_select_all_target`
+    /// populates a non-empty selection. Returns `true` when mobile handles/wrapper
+    /// and the floating selection menu should be shown (`!desktop`).
+    pub(crate) fn finish_select_all_target(&self, desktop: bool) -> bool {
+        self.desktop.set(desktop);
+        self.menu.set(false);
+        !desktop
+    }
+    /// Updates `menu` and `generation` after `Command::SelectAll`.
+    /// Only when triggered from the floating mobile selection menu (`from_floating_menu == true`)
+    /// with a non-empty selection does it keep/re-show the menu and bump `generation`
+    /// so "Select All" updates to disabled and the anchor repositions cleanly.
+    /// Keyboard/desktop `SelectAll` (`from_floating_menu == false`) always keeps the floating menu hidden.
+    pub(crate) fn finish_select_all_command(
+        &self,
+        has_selection: bool,
+        from_floating_menu: bool,
+    ) -> bool {
+        if !from_floating_menu || !has_selection {
+            self.menu.set(false);
+            false
+        } else {
+            self.menu.set(true);
+            self.invalidate_menu();
+            true
+        }
+    }
 }
 
 /// What a deactivating node should do with its selection state.
@@ -285,5 +312,39 @@ mod tests {
             ),
             (WIN_B, false, false)
         );
+    }
+
+    #[test]
+    fn mobile_select_all_opens_and_preserves_selection_menu_while_desktop_keeps_it_hidden() {
+        // Mobile programmatic ref.selectAll(): requests wrapper + floating menu.
+        let mobile = State::default();
+        assert!(mobile.finish_select_all_target(false));
+        assert!(!mobile.desktop.get());
+        assert!(!mobile.menu.get());
+        assert!(mobile.open_menu(true));
+        assert!(mobile.menu.get());
+        let gen1 = mobile.generation.get();
+        assert!(gen1 >= 1);
+
+        // Mobile "Select All" tapped inside floating menu: keeps menu open & bumps generation.
+        assert!(mobile.finish_select_all_command(true, true));
+        assert!(mobile.menu.get());
+        assert!(mobile.generation.get() > gen1);
+
+        // Keyboard Ctrl+A even on a touch-originated selection (`desktop == false`): hides menu.
+        assert!(!mobile.finish_select_all_command(true, false));
+        assert!(!mobile.menu.get());
+
+        // Floating-menu SelectAll when selection is empty: hides menu.
+        assert!(!mobile.finish_select_all_command(false, true));
+        assert!(!mobile.menu.get());
+
+        // Desktop ref.selectAll() and keyboard SelectAll: never open floating menu.
+        let desktop = State::default();
+        assert!(!desktop.finish_select_all_target(true));
+        assert!(desktop.desktop.get());
+        assert!(!desktop.menu.get());
+        assert!(!desktop.finish_select_all_command(true, false));
+        assert!(!desktop.menu.get());
     }
 }

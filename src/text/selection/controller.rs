@@ -421,13 +421,14 @@ impl Node {
         // unmount the owner while the selection spans off-viewport rows (#8260).
         *target_root.selection_area.borrow_mut() = Some(area);
         *target_root.selected_text.borrow_mut() = Some(Rc::downgrade(&target_root));
-        target_root.selection.desktop.set(desktop);
-        target_root.selection.menu.set(false);
+        let show_mobile_menu = target_root.selection.finish_select_all_target(desktop);
         target_root.sync_keyboard_selection();
-        if !desktop {
+        if show_mobile_menu {
             target_root.ensure_wrapper()?;
+            target_root.selection_menu_show(true)?;
+        } else {
+            target_root.update_wrapper()?;
         }
-        target_root.update_wrapper()?;
         Ok(true)
     }
     pub(crate) fn selection_set(&self, range: Range<usize>) -> Result<()> {
@@ -635,7 +636,7 @@ impl Node {
             items,
         })
     }
-    pub(crate) fn selection_action(&self, event: &NativeViewAction) -> Result<bool> {
+    pub(crate) fn selection_action(self: &Rc<Self>, event: &NativeViewAction) -> Result<bool> {
         if !self.visible_in_tree()
             || self.is_disabled()
             || event.generation != Some(self.selection.generation.get())
@@ -654,7 +655,7 @@ impl Node {
                 self.selection_command(Command::Copy)?;
             }
             Some("menu") if event.action == "select-all" => {
-                self.selection_command(Command::SelectAll)?;
+                self.select_all_command(true)?;
             }
             Some("menu") if event.action.starts_with("item:") => {
                 if let Ok(id) = event.action["item:".len()..].parse::<u32>()
@@ -670,6 +671,23 @@ impl Node {
         }
         Ok(true)
     }
+    fn select_all_command(self: &Rc<Self>, from_floating_menu: bool) -> Result<()> {
+        if let Some(area) = self.selection_area.borrow_mut().as_mut() {
+            area.update(self, |model, texts, _| {
+                model.select_all(texts);
+            })?;
+        }
+        self.sync_keyboard_selection();
+        if self
+            .selection
+            .finish_select_all_command(self.has_selection(), from_floating_menu)
+        {
+            self.ensure_wrapper()?;
+        } else {
+            self.update_wrapper()?;
+        }
+        Ok(())
+    }
     pub(crate) fn selection_focus_node(&self) -> Result<Option<Rc<Node>>> {
         let area = self.selection_area.borrow();
         let Some(area) = area.as_ref() else {
@@ -677,7 +695,7 @@ impl Node {
         };
         area.focus_node()
     }
-    pub(crate) fn selection_command(&self, command: Command) -> Result<()> {
+    pub(crate) fn selection_command(self: &Rc<Self>, command: Command) -> Result<()> {
         if !self.visible_in_tree() || self.is_disabled() {
             return Ok(());
         }
@@ -709,13 +727,7 @@ impl Node {
                 }
             }
             Command::SelectAll => {
-                if let Some(area) = self.selection_area.borrow_mut().as_mut() {
-                    area.update(self, |model, texts, _| {
-                        model.select_all(texts);
-                    })?;
-                }
-                self.sync_keyboard_selection();
-                self.selection_menu_show(false)?;
+                self.select_all_command(false)?;
             }
             Command::Clear => {
                 if !self.has_selection() {

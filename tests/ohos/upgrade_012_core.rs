@@ -417,7 +417,7 @@ function sliceBetween(src, from, until) {
 const mobileSrc = readEts('core/NativeMobileMenus');
 assert.ok(mobileSrc.includes('closeOnSelect?: boolean'), 'MobileMenuItemWire must declare closeOnSelect');
 assert.ok(mobileSrc.includes('wire.closeOnSelect !== false'), 'closeOnSelect must default to true');
-const MobileMenuClass = new Function('Placement', 'ComponentContent', 'wrapBuilder', 'mobileMenuBuilder', 'visibleLevelEntries',
+const MobileMenuClass = new Function('Placement', 'ThemeColorMode', 'BlurStyle', 'resolvePopupSurfaceColor', 'ComponentContent', 'wrapBuilder', 'mobileMenuBuilder', 'visibleLevelEntries',
   stripTypeScriptTypes(
     'class MobileMenu {\n' +
     sliceBetween(mobileSrc, '  protected openPopup(', '  setColorMode(') +
@@ -426,6 +426,9 @@ const MobileMenuClass = new Function('Placement', 'ComponentContent', 'wrapBuild
   ) + '\nreturn MobileMenu;'
 )(
   { BottomLeft: 0 },
+  { SYSTEM: 0, LIGHT: 1, DARK: 2 },
+  { COMPONENT_ULTRA_THICK: 1 },
+  (_ui, cm) => (cm === 2 ? '#e62c2c2e' : '#f2ffffff'),
   class FakeContent {
     constructor(_ui, _b, params) { this.params = params; this.updates = []; }
     update(next) { this.params = next; this.updates.push(next); }
@@ -438,11 +441,13 @@ const MobileMenuClass = new Function('Placement', 'ComponentContent', 'wrapBuild
 
 const emitted = [];
 let closeCalls = 0;
+let openPopupOpts = null;
 const menu = Object.assign(new MobileMenuClass(), {
   ui: {
     getPromptAction: () => ({
-      openMenu: () => Promise.resolve(),
-      closeMenu: () => { closeCalls += 1; return Promise.resolve(); },
+      openPopup: (_c, _t, opts) => { openPopupOpts = opts; return Promise.resolve(); },
+      updatePopup: () => Promise.resolve(),
+      closePopup: () => { closeCalls += 1; return Promise.resolve(); },
     }),
   },
   context: { emit: (name, data) => emitted.push([name, data]) },
@@ -460,6 +465,9 @@ const menu = Object.assign(new MobileMenuClass(), {
 });
 
 assert.equal(menu.openPopup(), true);
+assert.equal(openPopupOpts.mask, true, 'mobile menu popup must use transparent outside-dismiss mask');
+assert.equal(openPopupOpts.autoCancel, true, 'mobile menu popup must dismiss on outside tap');
+assert.equal(openPopupOpts.enableArrow, false);
 menu.lease.opened = true;
 // Choosing closeOnSelect=false emits selectOpen, keeps popup open, and does not close.
 assert.equal(menu.testChooseItem(['Pin']), null);
@@ -703,4 +711,457 @@ fn ancestor_disabled_propagates_to_descendant_inputs_and_stops_at_modal_boundary
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/render/mount.rs"))
             .unwrap();
     assert!(mount_rs.contains("Self::attribute(node.refresh_disabled_subtree());"));
+}
+
+#[test]
+fn phone_mobile_menus_and_selection_menu_avoid_arkui_menuitem_auto_dismiss_and_handle_select_all() {
+    let script = r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { stripTypeScriptTypes } = require('node:module');
+
+function sliceBetween(src, from, until) {
+  const a = src.indexOf(from);
+  const b = src.indexOf(until, a + from.length);
+  assert.ok(a >= 0 && b > a, 'Missing marker: ' + from + ' .. ' + until);
+  return src.slice(a, b);
+}
+
+// 1. NativeMobileMenus.ets: MobileMenuSubView must not use ArkUI Menu/MenuItem/MenuItemGroup,
+//    and BaseMobileMenu must present via promptAction.openPopup (never promptAction.openMenu,
+//    whose implicit MenuWrapper auto-dismisses on any internal Row click), use reactive
+//    @Computed/@Monitor state instead of pass-by-value @Builder helpers, encode unambiguous
+//    JSON ForEach row keys (including svgKey), and enforce authoritative submenu IDs.
+const mobileSrc = fs.readFileSync('arkts/src/main/ets/core/NativeMobileMenus.ets', 'utf8');
+assert.equal(mobileSrc.includes('.openMenu('), false, 'NativeMobileMenus must use openPopup, never auto-dismissing openMenu');
+const subViewSrc = sliceBetween(mobileSrc, 'struct MobileMenuSubView {', '@Builder\nfunction mobileMenuBuilder(');
+assert.equal(/\bMenu\s*\(/.test(subViewSrc), false, 'MobileMenuSubView must not call Menu()');
+assert.equal(/\bMenuItem\s*\(/.test(subViewSrc), false, 'MobileMenuSubView must not call MenuItem()');
+assert.equal(/\bMenuItemGroup\s*\(/.test(subViewSrc), false, 'MobileMenuSubView must not call MenuItemGroup()');
+assert.ok(subViewSrc.includes('@Computed\n  get resolvedLevel('), 'MobileMenuSubView must compute resolvedLevel reactively');
+assert.ok(subViewSrc.includes('@Computed\n  get menuRows('), 'MobileMenuSubView must compute menuRows reactively');
+assert.ok(subViewSrc.includes('@Monitor("items")'), 'MobileMenuSubView must normalize subPath on items updates');
+assert.equal(subViewSrc.includes('@Builder'), false, 'MobileMenuSubView must not hide ForEach inside pass-by-value @Builder');
+
+const helpersSrc = sliceBetween(
+  mobileSrc,
+  'function flattenMenuGroups(',
+  'function resolveMenuIconFilter(',
+);
+const { resolveMenuLevel, buildMobileMenuRows, estimateMobileMenuWidth } = new Function(
+  stripTypeScriptTypes(helpersSrc) +
+  '\nreturn { resolveMenuLevel, buildMobileMenuRows, estimateMobileMenuWidth };'
+)();
+
+const makeItems = (pinChecked, sortAz, includeSub = true) => {
+  const list = [
+    { id: 'pin', label: pinChecked ? 'Unpin' : 'Pin', svgKey: pinChecked ? '<svg id="b"/>' : '<svg id="a"/>', svgPixelMap: {}, checked: pinChecked, disabled: false, destructive: false, closeOnSelect: false, items: [], inline: false, singleSelection: false },
+    {
+      id: 'sort',
+      label: 'Sort',
+      disabled: false,
+      destructive: false,
+      closeOnSelect: true,
+      inline: true,
+      singleSelection: true,
+      items: [
+        { id: 'az', label: 'A-Z', checked: sortAz, disabled: false, destructive: false, closeOnSelect: false, items: [], inline: false, singleSelection: false },
+        { id: 'za', label: 'Z-A', checked: !sortAz, disabled: false, destructive: false, closeOnSelect: false, items: [], inline: false, singleSelection: false },
+      ],
+    },
+  ];
+  if (includeSub) {
+    list.push({
+      id: 'more',
+      label: 'More',
+      disabled: false,
+      destructive: false,
+      closeOnSelect: true,
+      inline: false,
+      singleSelection: true,
+      items: [
+        { id: 'opt1', label: 'Opt 1', checked: sortAz, disabled: false, destructive: false, closeOnSelect: false, items: [], inline: false, singleSelection: false },
+        { id: 'opt2', label: 'Opt 2', checked: !sortAz, disabled: false, destructive: false, closeOnSelect: false, items: [], inline: false, singleSelection: false },
+      ],
+    });
+  }
+  return list;
+};
+
+const rootBefore = buildMobileMenuRows(resolveMenuLevel('Actions', makeItems(false, true), false, []));
+const rootAfter = buildMobileMenuRows(resolveMenuLevel('Actions', makeItems(true, false), false, []));
+const pinBefore = rootBefore.find((r) => r.kind === 'item' && r.item.id === 'pin');
+const pinAfter = rootAfter.find((r) => r.kind === 'item' && r.item.id === 'pin');
+assert.notEqual(pinBefore.key, pinAfter.key, 'flat row key must change when checked/label changes');
+const azBefore = rootBefore.find((r) => r.kind === 'item' && r.item.id === 'az');
+const azAfter = rootAfter.find((r) => r.kind === 'item' && r.item.id === 'az');
+assert.notEqual(azBefore.key, azAfter.key, 'flat row key must change when radio checked changes');
+
+// Swapping SVG content while keeping label/id/pixelMap-presence identical must change key.
+const svgA = buildMobileMenuRows(resolveMenuLevel(undefined, [
+  { id: 'ico', label: 'Same', svgKey: '<svg>1</svg>', svgPixelMap: {}, disabled: false, destructive: false, closeOnSelect: false, items: [], inline: false, singleSelection: false },
+], false, []));
+const svgB = buildMobileMenuRows(resolveMenuLevel(undefined, [
+  { id: 'ico', label: 'Same', svgKey: '<svg>2</svg>', svgPixelMap: {}, disabled: false, destructive: false, closeOnSelect: false, items: [], inline: false, singleSelection: false },
+], false, []));
+assert.notEqual(svgA[0].key, svgB[0].key, 'swapping SVG markup must produce a distinct row key');
+
+// Colon-bearing id/label pairs must not collide in JSON-encoded keys.
+const colonRows = buildMobileMenuRows(resolveMenuLevel(undefined, [
+  { id: 'a:b', label: 'c', disabled: false, destructive: false, closeOnSelect: true, items: [], inline: false, singleSelection: false },
+  { id: 'a', label: 'b:c', disabled: false, destructive: false, closeOnSelect: true, items: [], inline: false, singleSelection: false },
+], false, []));
+assert.notEqual(
+  JSON.parse(colonRows[0].key)[4],
+  JSON.parse(colonRows[1].key)[4],
+  'JSON row key must prevent delimiter collisions',
+);
+
+// Submenu drill-down stays on submenu across live updates, never rebinds removed named ID by label.
+const subPath = [{ id: 'more', label: 'More', index: 3 }];
+const subBefore = resolveMenuLevel('Actions', makeItems(false, true, true), false, subPath);
+assert.equal(subBefore.activePath.length, 1);
+assert.equal(subBefore.backLabel, 'More');
+assert.equal(subBefore.singleSelection, true);
+const subRowsBefore = buildMobileMenuRows(subBefore);
+assert.equal(subRowsBefore[0].kind, 'back');
+const subAfter = resolveMenuLevel('Actions', makeItems(false, false, true), false, subPath);
+const subRowsAfter = buildMobileMenuRows(subAfter);
+assert.notEqual(
+  subRowsBefore.find((r) => r.item && r.item.id === 'opt1').key,
+  subRowsAfter.find((r) => r.item && r.item.id === 'opt1').key,
+);
+const subRemoved = resolveMenuLevel('Actions', makeItems(false, false, false), false, subPath);
+assert.equal(subRemoved.activePath.length, 0, 'removed submenu must cleanly fall back to root');
+
+const subDifferentIdSameLabel = resolveMenuLevel('Actions', [
+  {
+    id: 'other-more',
+    label: 'More',
+    disabled: false,
+    destructive: false,
+    closeOnSelect: true,
+    inline: false,
+    singleSelection: false,
+    items: [
+      { id: 'x', label: 'X', disabled: false, destructive: false, closeOnSelect: true, items: [], inline: false, singleSelection: false },
+    ],
+  },
+], false, subPath);
+assert.equal(
+  subDifferentIdSameLabel.activePath.length,
+  0,
+  'removed named submenu ID must not silently rebind to a different submenu sharing its label',
+);
+
+// Anonymous submenus sharing the same label across two inline sections ("Alpha" vs "Beta")
+// must stay bound to their own section when rows are prepended or inserted, and truncate when ambiguous.
+const anonItem = (id, label, items = [], inline = false) => ({
+  id,
+  label,
+  disabled: false,
+  destructive: false,
+  closeOnSelect: true,
+  items,
+  inline,
+  singleSelection: false,
+});
+const makeTwoSectionMenu = (prependUndo, insertInsideBeta) => {
+  const list = [];
+  if (prependUndo) list.push(anonItem('undo', 'Undo'));
+  list.push(anonItem('Alpha', 'Alpha', [anonItem('', 'More', [anonItem('AlphaChoice', 'Pin')])], true));
+  const betaChildren = [];
+  if (insertInsideBeta) betaChildren.push(anonItem('added', 'Added'));
+  betaChildren.push(anonItem('', 'More', [anonItem('BetaChoice', 'Pin')]));
+  list.push(anonItem('Beta', 'Beta', betaChildren, true));
+  return list;
+};
+const initialTwoRows = buildMobileMenuRows(resolveMenuLevel('Which', makeTwoSectionMenu(false, false), false, []));
+const betaMoreRow = initialTwoRows.filter((r) => r.kind === 'item' && r.label === 'More')[1];
+assert.ok(betaMoreRow && betaMoreRow.sectionKey.includes('Beta'));
+const betaStep = [{ id: '', label: 'More', index: betaMoreRow.stepIndex, sectionKey: betaMoreRow.sectionKey }];
+const betaAfterPrepend = resolveMenuLevel('Which', makeTwoSectionMenu(true, false), false, betaStep);
+assert.equal(betaAfterPrepend.activePath.length, 1);
+assert.equal(betaAfterPrepend.items[0].id, 'BetaChoice', 'prepending row above sections must not jump Beta->More to Alpha->More');
+const betaAfterInsert = resolveMenuLevel('Which', makeTwoSectionMenu(false, true), false, betaStep);
+assert.equal(betaAfterInsert.activePath.length, 1);
+assert.equal(betaAfterInsert.items[0].id, 'BetaChoice', 'inserting row inside Beta must keep Beta->More bound');
+const ambiguousSameSection = resolveMenuLevel('Which', [
+  anonItem('Beta', 'Beta', [
+    anonItem('', 'More', [anonItem('B1', 'One')]),
+    anonItem('', 'More', [anonItem('B2', 'Two')]),
+  ], true),
+], false, betaStep);
+assert.equal(ambiguousSameSection.activePath.length, 0, 'ambiguous duplicate anonymous submenus in same section must truncate to parent');
+
+// resolvePopupSurfaceColor resolves system dark mode when ThemeColorMode.SYSTEM is active.
+const tabBarSrc = fs.readFileSync('arkts/src/main/ets/core/NativeTabBar.ets', 'utf8');
+const surfaceColorStart = tabBarSrc.indexOf('export function resolvePopupSurfaceColor(');
+const surfaceColorEnd = tabBarSrc.indexOf('export function rasterizeSvgPixelMap(', surfaceColorStart);
+assert.ok(surfaceColorStart >= 0 && surfaceColorEnd > surfaceColorStart);
+const resolvePopupSurfaceColor = new Function(
+  'ThemeColorMode',
+  'resourceManager',
+  stripTypeScriptTypes(
+    tabBarSrc.slice(surfaceColorStart, surfaceColorEnd).replace('export function ', 'function ')
+  ) + '\nreturn resolvePopupSurfaceColor;'
+)({ SYSTEM: 0, LIGHT: 1, DARK: 2 }, { ColorMode: { DARK: 0, LIGHT: 1 } });
+const fakeUiWithSysMode = (sysMode) => ({
+  getHostContext: () => ({ resourceManager: { getConfigurationSync: () => ({ colorMode: sysMode }) } }),
+});
+assert.equal(resolvePopupSurfaceColor(fakeUiWithSysMode(0), 0), '#e62c2c2e', 'SYSTEM in dark mode must use dark popup surface');
+assert.equal(resolvePopupSurfaceColor(fakeUiWithSysMode(1), 0), '#f2ffffff', 'SYSTEM in light mode must use light popup surface');
+assert.equal(resolvePopupSurfaceColor(fakeUiWithSysMode(1), 2), '#e62c2c2e', 'explicit DARK must use dark popup surface');
+assert.equal(resolvePopupSurfaceColor(fakeUiWithSysMode(0), 1), '#f2ffffff', 'explicit LIGHT must use light popup surface');
+
+const w = estimateMobileMenuWidth(subBefore);
+assert.ok(w >= 188 && w <= 320, 'menu width must stay clamped to [188, 320]');
+
+// 2. NativeViews.ets: ViewMenuContent must not use Menu/MenuItem/MenuItemGroup,
+//    must keep .focusable(false) + MENU_ITEM accessibility role, and ViewEntry must present
+//    the floating selection toolbar via non-modal openPopup (mask:false, autoCancel:false,
+//    focusable:false) so outside taps (e.g. buttons & selection handles) pass through cleanly,
+//    while handling appeared/disappeared, frame.isAttached, in-place updatePopup, closing race,
+//    103303 recovery, and single ComponentContent disposal.
+const viewsSrc = fs.readFileSync('arkts/src/main/ets/core/NativeViews.ets', 'utf8');
+const viewMenuSrc = sliceBetween(viewsSrc, 'struct ViewMenuContent {', '@Builder\nfunction menuContent(');
+assert.equal(/\bMenu\s*\(/.test(viewMenuSrc), false, 'ViewMenuContent must not call Menu()');
+assert.equal(/\bMenuItem\s*\(/.test(viewMenuSrc), false, 'ViewMenuContent must not call MenuItem()');
+assert.equal(/\bMenuItemGroup\s*\(/.test(viewMenuSrc), false, 'ViewMenuContent must not call MenuItemGroup()');
+assert.ok(viewMenuSrc.includes('.accessibilityRole(AccessibilityRoleType.MENU_ITEM)'));
+assert.ok(viewMenuSrc.includes('.focusable(false)'));
+assert.ok(viewsSrc.includes('.onDisAppear((): void => {\n    params.entry.disappeared();'));
+
+const ViewMenuRuntime = new Function(
+  'ThemeColorMode',
+  'Placement',
+  'BlurStyle',
+  'DismissReason',
+  'resolvePopupSurfaceColor',
+  'ComponentContent',
+  'wrapBuilder',
+  'menuContent',
+  stripTypeScriptTypes(
+    'class ViewMenuHost {\n' +
+    sliceBetween(viewsSrc, '  appeared(): void {', '  focusLeafAppeared(): void {') +
+    sliceBetween(viewsSrc, '  private syncMenu(): void {', '  dispose(') +
+    '\n}'
+  ) + '\nreturn ViewMenuHost;'
+)(
+  { SYSTEM: 0, LIGHT: 1, DARK: 2 },
+  { TopLeft: 0 },
+  { COMPONENT_ULTRA_THICK: 1 },
+  { PRESS_BACK: 0, TOUCH_OUTSIDE: 1 },
+  resolvePopupSurfaceColor,
+  class FakeMenuContent {
+    constructor(_ui, _b, params) { this.params = params; this.updates = []; this.disposeCount = 0; }
+    update(next) { this.params = next; this.updates.push(next); }
+    dispose() { this.disposeCount += 1; }
+  },
+  (fn) => fn,
+  () => {},
+);
+
+(async () => {
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+
+  const openCalls = [];
+  const updatePopupCalls = [];
+  const closeCalls = [];
+  const viewActions = [];
+  let frameAttached = false;
+  let nextUpdateError = null;
+  let hostColorMode = 1;
+
+  const host = Object.assign(new ViewMenuRuntime(), {
+    closed: false,
+    appearedReady: false,
+    focusPending: false,
+    focusLeafReady: false,
+    menuLease: undefined,
+    state: { settings: { targetId: 9, menu: { generation: 1, visible: true, x: 10, y: 20, items: [{ kind: 'action', name: 'select-all', label: 'Select All', enabled: true }] } } },
+    get settings() { return this.state.settings; },
+    context: {
+      isActive: () => true,
+      colorMode: () => hostColorMode,
+      viewAction: (e) => { viewActions.push(e); return true; },
+    },
+    menus: {
+      retire: (_lease, opening, closeFn, disposeFn) => {
+        opening.then(closeFn).finally(disposeFn);
+      },
+    },
+    pruneMenuIcons: () => {},
+    releaseMenuIcons: () => {},
+    focusTargetNode: () => ({ getUniqueId: () => 77, isAttached: () => frameAttached }),
+    node: { getFrameNode: () => ({ getUniqueId: () => 77, isAttached: () => frameAttached }) },
+    viewId: () => 'nsh-view-9',
+    viewUIContext: () => ({
+      getFocusController: () => ({ requestFocus: () => {} }),
+      getPromptAction: () => ({
+        openPopup: (content, target, opts) => { openCalls.push({ content, target, opts }); return Promise.resolve(); },
+        updatePopup: (content, opts, partial) => {
+          updatePopupCalls.push({ content, opts, partial });
+          if (nextUpdateError) {
+            const err = nextUpdateError;
+            nextUpdateError = null;
+            return Promise.reject(err);
+          }
+          return Promise.resolve();
+        },
+        closePopup: (content) => { closeCalls.push(content); return Promise.resolve(); },
+      }),
+    }),
+  });
+
+  // 1) Before appeared(), syncMenu() defers openPopup.
+  host.syncMenu();
+  assert.equal(openCalls.length, 0, 'openPopup must not run before appeared()');
+
+  // 2) While frame.isAttached() is false, openPopup is skipped cleanly.
+  host.appeared();
+  assert.equal(openCalls.length, 0, 'detached frame must not call openPopup');
+
+  // 3) Once frame is attached, appeared() opens a non-modal floating popup once.
+  frameAttached = true;
+  host.appeared();
+  assert.equal(openCalls.length, 1, 'appeared() must open pending selection popup');
+  assert.equal(openCalls[0].opts.mask, false, 'selection popup must be non-modal (mask:false)');
+  assert.equal(openCalls[0].opts.autoCancel, false, 'selection popup must not intercept outside taps');
+  assert.equal(openCalls[0].opts.focusable, false, 'selection popup must not steal wrapper focus');
+  assert.equal(host.menuLease.generation, 1);
+
+  // 4) SelectAll bumps generation (1 -> 2) and shifts anchor (10,20 -> 4,12): updates in-place.
+  host.state.settings.menu = {
+    generation: 2,
+    visible: true,
+    x: 4,
+    y: 12,
+    items: [
+      { kind: 'action', name: 'copy', label: 'Copy', enabled: true },
+      { kind: 'action', name: 'select-all', label: 'Select All', enabled: false },
+    ],
+  };
+  host.syncMenu();
+  assert.equal(openCalls.length, 1, 'in-place update must not reopen popup');
+  assert.equal(closeCalls.length, 0, 'in-place update must not close popup');
+  assert.equal(host.menuLease.generation, 2);
+  assert.equal(host.menuLease.content.updates.length, 1);
+  assert.equal(host.action('copy', 'menu', 2), true);
+  assert.equal(viewActions[viewActions.length - 1].action, 'copy');
+  await flush();
+  assert.equal(updatePopupCalls.length, 1, 'moved popup must call promptAction.updatePopup');
+  assert.deepEqual(updatePopupCalls[0].opts.offset, { x: 4, y: 12 });
+  assert.equal(updatePopupCalls[0].partial, true);
+  assert.equal(host.menuLease.appliedX, 4);
+  assert.equal(host.menuLease.appliedY, 12);
+
+  // 4b) Theme switch (LIGHT -> DARK) without moving (x, y) must still update popupColor via updatePopup.
+  hostColorMode = 2;
+  host.syncMenu();
+  await flush();
+  assert.equal(updatePopupCalls.length, 2, 'theme change without anchor move must call updatePopup');
+  assert.equal(updatePopupCalls[1].opts.popupColor, '#e62c2c2e');
+  hostColorMode = 1;
+
+  // 5) onWillDismiss PRESS_BACK marks closing; same-generation anchor refresh during exit animation
+  //    MUST NOT reopen the popup, while a newer generation (gen 3) still opens cleanly.
+  let dismissedByTouch = false;
+  openCalls[0].opts.onWillDismiss({ reason: 1, dismiss: () => { dismissedByTouch = true; } });
+  assert.equal(dismissedByTouch, false, 'TOUCH_OUTSIDE must not dismiss selection popup');
+  let dismissedByBack = false;
+  const gen2Content = openCalls[0].content;
+  openCalls[0].opts.onWillDismiss({ reason: 0, dismiss: () => { dismissedByBack = true; } });
+  assert.equal(dismissedByBack, true, 'PRESS_BACK must dismiss selection popup');
+  // Same-generation refresh (e.g. layout/scroll shift before onStateChange arrives) must be ignored.
+  host.state.settings.menu = {
+    generation: 2,
+    visible: true,
+    x: 8,
+    y: 16,
+    items: [{ kind: 'action', name: 'copy', label: 'Copy', enabled: true }],
+  };
+  host.syncMenu();
+  assert.equal(openCalls.length, 1, 'same-generation refresh during Back dismissal must not reopen popup');
+  assert.equal(gen2Content.disposeCount, 0, 'closing lease must stay until onStateChange completes');
+  // Now a genuinely newer generation (gen 3) replaces the closing gen 2 lease cleanly.
+  host.state.settings.menu = {
+    generation: 3,
+    visible: true,
+    x: 20,
+    y: 30,
+    items: [{ kind: 'action', name: 'copy', label: 'Copy', enabled: true }],
+  };
+  host.syncMenu();
+  assert.equal(openCalls.length, 2, 'gen 3 must open a fresh popup when gen 2 is closing');
+  assert.equal(host.menuLease.generation, 3);
+  const gen3Lease = host.menuLease;
+  const actionsBeforeOldDisappear = viewActions.length;
+  openCalls[0].opts.onStateChange({ isVisible: false });
+  await flush();
+  assert.equal(host.menuLease, gen3Lease, 'old onStateChange must not clear active gen 3 lease');
+  assert.equal(viewActions.length, actionsBeforeOldDisappear, 'old gen 2 dismiss must be ignored while gen 3 is active');
+  assert.equal(gen2Content.disposeCount, 1, 'gen 2 ComponentContent must be disposed exactly once');
+
+  // 6) updatePopup 103303 error (popup missing) must retire stale lease and cleanly reopen at new coords.
+  nextUpdateError = { code: 103303, message: 'popup does not exist' };
+  const gen3Content = openCalls[1].content;
+  host.state.settings.menu = {
+    generation: 4,
+    visible: true,
+    x: 50,
+    y: 60,
+    items: [{ kind: 'action', name: 'copy', label: 'Copy', enabled: true }],
+  };
+  host.syncMenu();
+  await flush();
+  assert.equal(openCalls.length, 3, '103303 updatePopup failure must reopen popup');
+  assert.equal(gen3Content.disposeCount, 1, 'stale gen 3 content must be disposed on 103303 recovery');
+  assert.equal(host.menuLease.appliedX, 50);
+  assert.equal(host.menuLease.appliedY, 60);
+
+  // 7) Normal dismissal via onStateChange({ isVisible: false }) disposes ComponentContent once and emits menu-dismiss for gen 4.
+  const gen4Content = openCalls[2].content;
+  openCalls[2].opts.onStateChange({ isVisible: false });
+  await flush();
+  assert.equal(host.menuLease, undefined);
+  assert.equal(gen4Content.disposeCount, 1, 'dismissed ComponentContent must be disposed once');
+  assert.equal(viewActions[viewActions.length - 1].kind, 'menu-dismiss');
+  assert.equal(viewActions[viewActions.length - 1].generation, 4);
+
+  // 8) disappeared() resets appearedReady and retires active popup; syncMenu() waits for next appeared().
+  host.state.settings.menu = {
+    generation: 5,
+    visible: true,
+    x: 1,
+    y: 2,
+    items: [{ kind: 'action', name: 'copy', label: 'Copy', enabled: true }],
+  };
+  host.syncMenu();
+  assert.equal(openCalls.length, 4);
+  const gen5Content = openCalls[3].content;
+  host.disappeared();
+  await flush();
+  assert.equal(host.menuLease, undefined);
+  assert.equal(gen5Content.disposeCount, 1);
+  host.syncMenu();
+  assert.equal(openCalls.length, 4, 'syncMenu after disappeared() must defer until next appeared()');
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+
+    let output = std::process::Command::new("node")
+        .arg("-e")
+        .arg(script)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("run node for phone menu & selection fixes");
+    assert!(
+        output.status.success(),
+        "phone menu & selection contract test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
 }

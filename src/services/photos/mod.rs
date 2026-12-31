@@ -332,7 +332,12 @@ mod extra {
             return None;
         }
         let (fd, name) = handle.into_parts();
-        let file = File::from(fd);
+        let mut file = File::from(fd);
+        if let Err(err) = crate::services::system::rewind_picked_file(&mut file) {
+            return Some(Err(PhotosError::failed(format!(
+                "the photo cannot be read: {err}"
+            ))));
+        }
         let metadata = file.metadata().ok();
         if metadata
             .as_ref()

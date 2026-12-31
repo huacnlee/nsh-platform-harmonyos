@@ -16,7 +16,8 @@ use nsh_core::{Command, EventKind, EventPayload, PayloadValue};
 pub(crate) use self::core::{
     MAX_NOTIFICATION_ICON_DIM, OPEN_PATH_SNIFF_BYTES, PickedHandle, downscale_rgba_premul,
     format_ohos_open_filters, format_ohos_save_choices, is_utf8_text, open_path_mime_candidates,
-    parse_file_request_paths, prepare_notification_actions, validate_existing_file_request_path,
+    parse_file_request_paths, prepare_notification_actions, rewind_picked_file,
+    validate_existing_file_request_path,
 };
 use self::core::{Request, insert_request};
 use crate::app::{

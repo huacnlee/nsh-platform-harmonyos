@@ -226,6 +226,19 @@ export function resolveSystemThemeColor(
   return (isDark ? fallbackDark : fallbackLight) >>> 0;
 }
 
+export function resolvePopupSurfaceColor(ui: UIContext, colorMode: ThemeColorMode): string {
+  let isDark = colorMode === ThemeColorMode.DARK;
+  if (!isDark && colorMode === ThemeColorMode.SYSTEM) {
+    try {
+      const resMgr = ui.getHostContext()?.resourceManager;
+      if (resMgr !== undefined) {
+        isDark = resMgr.getConfigurationSync().colorMode === resourceManager.ColorMode.DARK;
+      }
+    } catch {}
+  }
+  return isDark ? "#e62c2c2e" : "#f2ffffff";
+}
+
 export function rasterizeSvgPixelMap(
   context: TabBarContext,
   markup: string,

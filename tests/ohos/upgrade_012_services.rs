@@ -775,6 +775,63 @@ fn photos_pick_video_maps_unlinked_temp_file_handles_empty_cancel_and_enospc() {
         .expect("not cancelled");
     assert!(empty_data.is_empty());
 
+    // Real file descriptor seeked to EOF or mid-file (mirroring AVMetadataExtractor
+    // advancing a shared kernel file offset before PickedDescriptor::retain) must
+    // rewind to byte 0 instead of returning 0 bytes or truncated content.
+    #[cfg(unix)]
+    {
+        use std::{
+            io::{Seek as _, SeekFrom, Write as _},
+            os::fd::AsRawFd as _,
+        };
+        let src_path = dir.join("real-source.mp4");
+        fs::create_dir_all(&dir).expect("create dir");
+        {
+            let mut out = fs::File::create(&src_path).expect("create source video");
+            out.write_all(&video_bytes).expect("write source video");
+        }
+        for seek_pos in [SeekFrom::End(0), SeekFrom::Start(1234)] {
+            let mut src = fs::File::open(&src_path).expect("open source video");
+            src.seek(seek_pos).expect("advance source fd");
+            let handle =
+                system::retain_picked_fd(src.as_raw_fd(), "clip.mp4".into()).expect("retain fd");
+            drop(src);
+            let mut dup_file = handle.into_file();
+            let copied = photos::copy_and_map_picked_video(&mut dup_file, &dir, &cancelled)
+                .expect("copy from seeked fd")
+                .expect("not cancelled");
+            assert_eq!(copied.bytes(), video_bytes.as_slice());
+        }
+
+        // All other PickedHandle readers (read_picked_files, read_picked_images_with)
+        // must also rewind EOF-seeked descriptors cleanly.
+        let mut src = fs::File::open(&src_path).expect("open for file pick");
+        src.seek(SeekFrom::End(0)).expect("seek to EOF");
+        let handle = system::retain_picked_fd(src.as_raw_fd(), "doc.bin".into()).expect("retain");
+        let files =
+            system::read_picked_files(vec![handle], &nsh_core::picker::FilePickRequest::default());
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].data.bytes(), video_bytes.as_slice());
+
+        src.seek(SeekFrom::End(0)).expect("seek to EOF again");
+        let img_handle =
+            system::retain_picked_fd(src.as_raw_fd(), "pic.png".into()).expect("retain");
+        let imgs = system::read_picked_images_with(
+            vec![img_handle],
+            &nsh_core::picker::PickRequest::default(),
+            |bytes, name, _| {
+                let mut picked = nsh_core::picker::PickedFile::default();
+                picked.name = name.to_owned();
+                picked.data = bytes.into();
+                Some(picked)
+            },
+        );
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].data.bytes(), video_bytes.as_slice());
+
+        let _ = fs::remove_file(&src_path);
+    }
+
     // Cancelled copy -> returns Ok(None) and leaves no file on disk.
     cancelled.store(true, Ordering::Release);
     let mut cursor2 = std::io::Cursor::new(vec![1u8; 4096]);
@@ -844,9 +901,230 @@ assert.ok(prefNotificationIdKey('界'.repeat(341)).startsWith('idh:'));
 assert.ok(Buffer.byteLength(prefNotificationIdKey('界'.repeat(341)), 'utf8') <= 1024);
 assert.ok(prefNotificationIdKey('😀'.repeat(256)).startsWith('idh:'));
 
-// 3. NativePhotos.ets: pickVideo must always deliver a terminal reply in finally.
+// 3. NativePhotos.ets: pickVideo uses a dedicated metadata fd with offset/length,
+//    rewinds the delivered fd, and always delivers a terminal reply in finally.
 const photosSrc = fs.readFileSync('arkts/src/main/ets/features/NativePhotos.ets', 'utf8');
 assert.ok(photosSrc.includes('sendReply({ cancelled: true });'), 'pickVideo finally must send terminal cancelled reply');
+assert.equal(photosSrc.includes('fs.openSync('), false, 'NativePhotos must remain async fs.open only');
+
+const pickVideoStart = photosSrc.indexOf('  async pickVideo(');
+const pickVideoEnd = photosSrc.indexOf('  close(): void {', pickVideoStart);
+assert.ok(pickVideoStart >= 0 && pickVideoEnd > pickVideoStart);
+const runPickVideoBody = photosSrc.slice(pickVideoStart, pickVideoEnd);
+
+// Execute runPickVideo in Node with mock fs + media.AVMetadataExtractor that advances its fd to EOF.
+const openFiles = [];
+const closedFds = [];
+let nextFd = 100;
+let extractorSrc = null;
+let extractorCreateCalls = 0;
+let cancelDuringStat = false;
+const deliveredReplies = [];
+
+const MockPhotoHost = new Function(
+  'photoAccessHelper',
+  'fs',
+  'media',
+  'parseMetaNumber',
+  'videoNameFromUri',
+  'extractErrorCode',
+  'classifyErrorKind',
+  'extractErrorMessage',
+  stripTypeScriptTypes(
+    'class MockPhotos {\n' +
+    runPickVideoBody +
+    '\n}'
+  ) + '\nreturn MockPhotos;'
+)(
+  {
+    PhotoViewPicker: class {
+      async select() { return { photoUris: ['file://media/Photo/1/clip.mp4'] }; }
+    },
+    PhotoSelectOptions: class {},
+    PhotoViewMIMETypes: { VIDEO_TYPE: 'VIDEO' },
+  },
+  {
+    OpenMode: { READ_ONLY: 0 },
+    WhenceType: { SEEK_SET: 0 },
+    async open() {
+      const f = { fd: nextFd++, offset: 0, size: 2246 };
+      openFiles.push(f);
+      return f;
+    },
+    async stat(fd) {
+      if (cancelDuringStat) {
+        cancelDuringStat();
+      }
+      const f = openFiles.find((x) => x.fd === fd);
+      return { size: f ? f.size : 0 };
+    },
+    lseek(fd, off) {
+      const f = openFiles.find((x) => x.fd === fd);
+      if (f) f.offset = off;
+      return off;
+    },
+    async close(f) { closedFds.push(f.fd); },
+    closeSync(f) { closedFds.push(f.fd); },
+  },
+  {
+    async createAVMetadataExtractor() {
+      extractorCreateCalls += 1;
+      return {
+        set fdSrc(v) { extractorSrc = v; },
+        async fetchMetadata() {
+          const f = openFiles.find((x) => x.fd === extractorSrc.fd);
+          if (f) f.offset = f.size; // Simulate real HarmonyOS AVMetadataExtractor advancing to EOF
+          return { videoWidth: '64', videoHeight: '64', duration: '1000', mimeType: 'video/mp4' };
+        },
+        async release() {},
+      };
+    },
+  },
+  (v) => Number(v) || 0,
+  () => 'clip.mp4',
+  () => 0,
+  () => 'failed',
+  (_e, d) => d,
+);
+
+// 4. NativeNotifications.ets: pre-check isNotificationEnabled and suppress 1600004/1600005/1600014/1600020
+//    without leaking largeIcon or emitting system service errors; unexpected preflight errors propagate;
+//    cancel ignores 1600007.
+const notifHelpersStart = notifSrc.indexOf('const ERR_NOTIFICATION_DISABLED');
+const notifHelpersEnd = notifSrc.indexOf('interface PendingNotificationPress');
+assert.ok(notifHelpersStart >= 0 && notifHelpersEnd > notifHelpersStart);
+const notifClassStart = notifSrc.indexOf('  async show(');
+const notifClassEnd = notifSrc.indexOf('  async cancelAll(', notifClassStart);
+assert.ok(notifClassStart >= 0 && notifClassEnd > notifClassStart);
+
+let notifEnabled = false;
+let preflightErr = null;
+let publishErr = null;
+let cancelErr = null;
+let publishCalls = 0;
+let wantAgentCalls = 0;
+let pixelMapCreates = 0;
+let pixelMapReleases = 0;
+
+const MockNotifHost = new Function(
+  'notification',
+  'wantAgent',
+  'image',
+  'PARAM_ID',
+  'PARAM_ACTION',
+  'PARAM_MARK',
+  'MAX_ACTION_BUTTONS',
+  'MAX_POSITIVE_INT32',
+  'prefNotificationIdKey',
+  stripTypeScriptTypes(
+    notifSrc.slice(notifHelpersStart, notifHelpersEnd) +
+    '\nclass MockNotif {\n' +
+    '  constructor() { this.queue = Promise.resolve(); this.mark = "m"; this.context = { abilityInfo: { bundleName: "b", name: "a" } }; this.store = new Map(); this.settings = { getSync: (k, d) => this.store.has(k) ? this.store.get(k) : d, putSync: (k, v) => this.store.set(k, v), flush: () => Promise.resolve() }; }\n' +
+    '  enqueue(work) { const next = this.queue.then(work, work); this.queue = next.then(() => {}, () => {}); return next; }\n' +
+    notifSrc.slice(notifClassStart, notifClassEnd) +
+    '\n}'
+  ) + '\nreturn MockNotif;'
+)(
+  {
+    SlotType: { OTHER_TYPES: 0, SERVICE_INFORMATION: 1 },
+    ContentType: { NOTIFICATION_CONTENT_BASIC_TEXT: 0 },
+    async isNotificationEnabled() {
+      if (preflightErr) throw preflightErr;
+      return notifEnabled;
+    },
+    async publish() { publishCalls += 1; if (publishErr) throw publishErr; },
+    async cancel() { if (cancelErr) throw cancelErr; },
+  },
+  {
+    OperationType: { START_ABILITY: 1 },
+    WantAgentFlags: { UPDATE_PRESENT_FLAG: 1 },
+    async getWantAgent() { wantAgentCalls += 1; return {}; },
+  },
+  {
+    PixelMapFormat: { RGBA_8888: 3 },
+    AlphaType: { PREMUL: 2 },
+    async createPixelMap() {
+      pixelMapCreates += 1;
+      return { async release() { pixelMapReleases += 1; } };
+    },
+  },
+  'nsh.notification',
+  'nsh.notificationAction',
+  'nsh.notificationMark',
+  2,
+  0x7fffffff,
+  (n) => 'id:' + n,
+);
+
+(async () => {
+  const photos = Object.assign(new MockPhotoHost(), {
+    closed: false,
+    activeRequests: new Set(),
+    cancelledRequests: new Set(),
+    beginInFlight: () => {},
+    endInFlight: () => {},
+    isRequestCancelled(id) { return this.cancelledRequests.has(id); },
+  });
+  await photos.pickVideo(1, (reply) => {
+    const delivered = openFiles.find((x) => x.fd === reply.fd);
+    deliveredReplies.push({ reply, offsetAtDelivery: delivered ? delivered.offset : -1 });
+  });
+  assert.equal(openFiles.length, 2, 'pickVideo must open separate FDs for delivery and metadata');
+  assert.equal(extractorCreateCalls, 1);
+  assert.notEqual(extractorSrc.fd, deliveredReplies[0].reply.fd, 'extractor must not share delivered fd');
+  assert.deepEqual(extractorSrc, { fd: openFiles[1].fd, offset: 0, length: 2246 });
+  assert.equal(deliveredReplies[0].offsetAtDelivery, 0, 'delivered fd must be at offset 0');
+  assert.equal(deliveredReplies[0].reply.width, 64);
+  assert.ok(closedFds.includes(openFiles[0].fd) && closedFds.includes(openFiles[1].fd), 'both FDs must be closed');
+
+  // Cancellation during metaFile stat must skip AVMetadataExtractor, close both FDs, and send terminal cancelled reply.
+  const cancelledReplies = [];
+  cancelDuringStat = () => { photos.cancelledRequests.add(2); };
+  await photos.pickVideo(2, (reply) => cancelledReplies.push(reply));
+  cancelDuringStat = false;
+  assert.equal(extractorCreateCalls, 1, 'cancelled request must not create AVMetadataExtractor');
+  assert.deepEqual(cancelledReplies, [{ cancelled: true }]);
+  assert.ok(closedFds.includes(openFiles[2].fd) && closedFds.includes(openFiles[3].fd), 'cancelled pick must close both FDs');
+
+  const notif = new MockNotifHost();
+  const icon = new Uint8Array(4);
+  // 1) Disabled pre-check returns { shown: false } without creating WantAgent/PixelMap/publish.
+  notifEnabled = false;
+  assert.deepEqual(await notif.show('n1', 'T', 'B', false, undefined, icon, 1, 1), { shown: false });
+  assert.equal(publishCalls, 0);
+  assert.equal(wantAgentCalls, 0);
+  assert.equal(pixelMapCreates, 0);
+
+  // 1b) Suppressed preflight error (1600004) returns { shown: false }, while unexpected preflight
+  //     error (1600003) propagates instead of silently masking a service failure.
+  preflightErr = { code: 1600004, message: 'Notification disabled' };
+  assert.deepEqual(await notif.show('n1b', 'T', 'B', false, undefined, icon, 1, 1), { shown: false });
+  preflightErr = { code: 1600003, message: 'Failed to connect to service' };
+  await assert.rejects(() => notif.show('n1c', 'T', 'B', false, undefined, icon, 1, 1));
+  preflightErr = null;
+
+  // 2) Mid-flight 1600004 Notification disabled returns { shown: false } and releases largeIcon.
+  notifEnabled = true;
+  publishErr = { code: 1600004, message: 'Notification disabled' };
+  assert.deepEqual(await notif.show('n2', 'T', 'B', false, undefined, icon, 1, 1), { shown: false });
+  assert.equal(pixelMapCreates, 1);
+  assert.equal(pixelMapReleases, 1);
+
+  // 3) Unexpected error still releases largeIcon and rethrows.
+  publishErr = { code: 1600001, message: 'Internal error' };
+  await assert.rejects(() => notif.show('n3', 'T', 'B', false, undefined, icon, 1, 1));
+  assert.equal(pixelMapCreates, 2);
+  assert.equal(pixelMapReleases, 2);
+
+  // 4) cancel ignores 1600007 not-found error and rethrows unexpected errors.
+  cancelErr = { code: 1600007, message: 'The notification does not exist' };
+  await notif.cancel('n1');
+  cancelErr = { code: 1600001, message: 'Internal error' };
+  await assert.rejects(() => notif.cancel('n1'));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
 "#;
     let output = std::process::Command::new("node")
         .arg("-e")
