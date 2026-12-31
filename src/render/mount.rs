@@ -3669,7 +3669,6 @@ impl Mounter {
                         if let Some(scroll) = parent.scroll.borrow().as_ref() {
                             Self::attribute(scroll.sync_inferred_size());
                         }
-                        let was_disabled = node.is_disabled();
                         parent.accessibility_state.changed(parent);
                         node.parent.set(Some(parent.id));
                         *node.parent_node.borrow_mut() = Rc::downgrade(parent);
@@ -3694,7 +3693,7 @@ impl Mounter {
                                 .pointer(node, parent.interaction.blocks_children()),
                         );
                         if node.kind != ViewKind::Modal
-                            && (was_disabled || parent.is_disabled() || !node.batch_created.get())
+                            && node.is_disabled() != node.applied_disabled.get()
                         {
                             Self::attribute(node.refresh_disabled_subtree());
                         }
@@ -3737,13 +3736,14 @@ impl Mounter {
                         }
                     }
                     MountItem::Remove { id } => {
-                        if motion.is_created_in_batch(id) {
+                        let unlinked = if motion.is_created_in_batch(id) {
                             let node = self.node(id)?;
                             if node.live.borrow_mut().take().is_some() {
                                 self.animator.remove(id);
                                 Self::attribute(node.finish_removal());
                             }
                             self.unlink(id, true)?;
+                            true
                         } else if !self.frozen(id)
                             && !self
                                 .node(id)?
@@ -3754,6 +3754,17 @@ impl Mounter {
                                 })
                         {
                             self.unlink(id, true)?;
+                            true
+                        } else {
+                            false
+                        };
+                        if unlinked
+                            && !matches!(queue.front(), Some(MountItem::Delete { id: del }) if *del == id)
+                            && let Ok(node) = self.node(id)
+                            && node.kind != ViewKind::Modal
+                            && node.is_disabled() != node.applied_disabled.get()
+                        {
+                            Self::attribute(node.refresh_disabled_subtree());
                         }
                     }
                     MountItem::Delete { id } => {
@@ -3830,10 +3841,11 @@ impl Mounter {
                                 .ok_or(Error::Unsupported("foreign text layout"))?;
                             let links_changed =
                                 node.text(raster, content.into(), layout.clone())?;
-                            let shown: Arc<str> = Arc::from(
-                                node.spoken_text()
-                                    .unwrap_or_else(|| raster.source.visible_text().into_owned()),
-                            );
+                            let shown: Arc<str> = if raster.source.attachments.is_empty() {
+                                Arc::from(raster.source.visible_text())
+                            } else {
+                                Arc::from(node.spliced_spoken_text(&raster.source))
+                            };
                             node.accessibility_state.text(node, &shown);
                             node.interaction.text(node, &shown)?;
                             if self.focused_text_link.get().is_some_and(|(tid, lid)| {

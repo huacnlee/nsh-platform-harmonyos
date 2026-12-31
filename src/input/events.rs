@@ -1120,11 +1120,13 @@ impl Interaction {
         self.state(owner, state::DISABLED, disabled)?;
         self.apply_label(owner)?;
         self.apply_opacity(owner)?;
-        if disabled_changed {
+        if owner.is_disabled() != owner.applied_disabled.get() {
             owner.refresh_disabled_subtree()?;
-            if disabled {
+            if owner.is_disabled() {
                 owner.clear_focus_within()?;
             }
+        } else if disabled_changed && disabled {
+            owner.clear_focus_within()?;
         }
         if menu_changed
             && let Some(active) = owner

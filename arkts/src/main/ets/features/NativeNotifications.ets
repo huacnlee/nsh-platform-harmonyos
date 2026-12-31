@@ -63,7 +63,7 @@ const instancesByContext: Map<common.UIAbilityContext, NativeNotifications[]> = 
 const instancesByAbility: Map<string, NativeNotifications[]> = new Map();
 let cachedMark: string | undefined = undefined;
 
-function getOrInitMark(context?: common.UIAbilityContext): string | undefined {
+function readStoredMark(context?: common.UIAbilityContext): string | undefined {
   if (cachedMark !== undefined && cachedMark.length > 0) {
     return cachedMark;
   }
@@ -77,6 +77,20 @@ function getOrInitMark(context?: common.UIAbilityContext): string | undefined {
       cachedMark = existing;
       return existing;
     }
+  } catch {}
+  return undefined;
+}
+
+function getOrInitMark(context?: common.UIAbilityContext): string | undefined {
+  const existing = readStoredMark(context);
+  if (existing !== undefined) {
+    return existing;
+  }
+  if (context === undefined) {
+    return undefined;
+  }
+  try {
+    const store = preferences.getPreferencesSync(context, { name: PREFS_NAME });
     const mark = util.generateRandomUUID(true);
     store.putSync("mark", mark);
     store.flush().catch((): void => {});
@@ -128,6 +142,11 @@ function prefNotificationIdKey(name: string): string {
   return utf8ByteLength(direct) <= MAX_PREF_KEY_BYTES ? direct : `idh:${fnv1a64Hex(name)}`;
 }
 
+function prefNotificationMarkedKey(name: string): string {
+  const direct = `mk:${name}`;
+  return utf8ByteLength(direct) <= MAX_PREF_KEY_BYTES ? direct : `mkh:${fnv1a64Hex(name)}`;
+}
+
 function lookupNotificationId(context: common.UIAbilityContext, name: string): number {
   try {
     const store = preferences.getPreferencesSync(context, { name: PREFS_NAME });
@@ -136,6 +155,23 @@ function lookupNotificationId(context: common.UIAbilityContext, name: string): n
   } catch {
     return 0;
   }
+}
+
+function isNotificationMarked(context: common.UIAbilityContext, name: string): boolean {
+  try {
+    const store = preferences.getPreferencesSync(context, { name: PREFS_NAME });
+    return store.getSync(prefNotificationMarkedKey(name), false) === true;
+  } catch {
+    return false;
+  }
+}
+
+function setNotificationMarked(context: common.UIAbilityContext, name: string): void {
+  try {
+    const store = preferences.getPreferencesSync(context, { name: PREFS_NAME });
+    store.putSync(prefNotificationMarkedKey(name), true);
+    store.flush().catch((): void => {});
+  } catch {}
 }
 
 function pickReceiver(list: NativeNotifications[] | undefined): NativeNotifications | undefined {
@@ -182,7 +218,7 @@ export function onNotificationWant(want: Want, context?: common.UIAbilityContext
   }
   const name = params[PARAM_ID];
   const rawAction = params[PARAM_ACTION];
-  const mark = params[PARAM_MARK];
+  const rawMark = params[PARAM_MARK];
   // Consume notification parameters on first read so Ability recreation never replays them (#7811).
   params[PARAM_ID] = "";
   params[PARAM_ACTION] = "";
@@ -190,13 +226,25 @@ export function onNotificationWant(want: Want, context?: common.UIAbilityContext
   if (typeof name !== "string" || name.length === 0) {
     return false;
   }
-  const expectedMark = getOrInitMark(context);
-  if (
-    typeof mark !== "string" ||
-    mark.length === 0 ||
-    expectedMark === undefined ||
-    mark !== expectedMark
-  ) {
+  const expectedMark = readStoredMark(context);
+  if (typeof rawMark === "string" && rawMark.length > 0) {
+    if (expectedMark === undefined || rawMark !== expectedMark) {
+      return false;
+    }
+  } else if (rawMark === undefined) {
+    // Allow a one-shot tap for notifications published prior to 0.12.0 (before
+    // `nsh.notificationMark` and action buttons existed) whose ID is already
+    // persisted and unmarked.
+    if (
+      context === undefined ||
+      (typeof rawAction === "string" && rawAction.length > 0) ||
+      lookupNotificationId(context, name) <= 0 ||
+      isNotificationMarked(context, name)
+    ) {
+      return false;
+    }
+    setNotificationMarked(context, name);
+  } else {
     return false;
   }
   const action = typeof rawAction === "string" && rawAction.length > 0 ? rawAction : undefined;
@@ -431,6 +479,11 @@ export class NativeNotifications implements NotificationsDriver {
           } catch {}
         }
       }
+      const markedKey = prefNotificationMarkedKey(name);
+      if (this.settings.getSync(markedKey, false) !== true) {
+        this.settings.putSync(markedKey, true);
+        this.settings.flush().catch((): void => {});
+      }
       return { shown: true };
     });
   }
@@ -463,8 +516,17 @@ export class NativeNotifications implements NotificationsDriver {
 
   async cancel(name: string): Promise<void> {
     await this.enqueue(async (): Promise<void> => {
+      const existingId = this.settings.getSync(prefNotificationIdKey(name), 0) as number;
+      if (!(typeof existingId === "number" && existingId > 0)) {
+        return;
+      }
+      const markedKey = prefNotificationMarkedKey(name);
+      if (this.settings.getSync(markedKey, false) !== true) {
+        this.settings.putSync(markedKey, true);
+        this.settings.flush().catch((): void => {});
+      }
       try {
-        await notification.cancel(this.id(name), name);
+        await notification.cancel(existingId, name);
       } catch (error) {
         if (extractNotificationErrorCode(error as Object) !== ERR_NOTIFICATION_NOT_FOUND) {
           throw error instanceof Error ? error : new Error(String(error));

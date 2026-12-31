@@ -662,6 +662,17 @@ impl Node {
         }
         Ok(())
     }
+    pub(super) fn needs_border_radius_clamp(&self) -> bool {
+        if self.applied.get().border_radius != [0.0; 4] || self.modal.borrow().is_some() {
+            return true;
+        }
+        let style = self.style.borrow();
+        style.border_radius.0 > 0.0
+            || style.corner_radius.top_left.is_some_and(|v| v.0 > 0.0)
+            || style.corner_radius.top_right.is_some_and(|v| v.0 > 0.0)
+            || style.corner_radius.bottom_left.is_some_and(|v| v.0 > 0.0)
+            || style.corner_radius.bottom_right.is_some_and(|v| v.0 > 0.0)
+    }
     pub(super) fn apply_borders(&self, style: &ViewStyle) -> Result<()> {
         let corners = style
             .corner_radius

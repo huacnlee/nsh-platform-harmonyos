@@ -439,6 +439,11 @@ impl WebView {
         let mut route = None;
         let mut route_ref = None;
         if owner.host.check().is_ok() {
+            let bridge_token = new_bridge_token().map_err(|_| {
+                crate::render::node::Error::Unsupported(
+                    "CSPRNG unavailable for WebView bridge token",
+                )
+            })?;
             let attachment = NativeAttachment::new(&native)?;
             let id = attachment.id();
             let entry = Rc::new(Route {
@@ -450,7 +455,7 @@ impl WebView {
                 assets: owner.assets.clone(),
                 host: owner.host.clone(),
                 url_schemes: Vec::new(),
-                bridge_token: new_bridge_token(),
+                bridge_token,
                 app_page: RefCell::new(AppPage::default()),
                 opened_sites: RefCell::default(),
                 current_page_url: Arc::new(Mutex::new(String::new())),
@@ -872,6 +877,9 @@ impl WebView {
                 )
             })
             .unwrap_or_default();
+        let bridge_token = new_bridge_token().map_err(|_| {
+            crate::render::node::Error::Unsupported("CSPRNG unavailable for WebView bridge token")
+        })?;
         let entry = Rc::new(Route {
             node: self.node.clone(),
             dispatcher: node.dispatcher.clone(),
@@ -881,7 +889,7 @@ impl WebView {
             assets: node.assets.clone(),
             host: node.host.clone(),
             url_schemes,
-            bridge_token: new_bridge_token(),
+            bridge_token,
             app_page: RefCell::new(AppPage::default()),
             opened_sites: RefCell::default(),
             current_page_url: Arc::new(Mutex::new(String::new())),
@@ -1039,7 +1047,11 @@ impl WebView {
             }
             route.bridge_token.clone()
         } else {
-            new_bridge_token()
+            new_bridge_token().map_err(|_| {
+                crate::render::node::Error::Unsupported(
+                    "CSPRNG unavailable for WebView bridge token",
+                )
+            })?
         };
         let document_start_script =
             build_document_start_script(&bridge_token, props.injected_js_before.as_deref());

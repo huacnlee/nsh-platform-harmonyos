@@ -48,7 +48,8 @@ impl crate::render::mount::UiContext {
         pending.editors.retain(|update| update.target_id != id);
         pending.commands.retain(|command| command.target_id != id);
         drop(pending);
-        let target = self.retire_unattached(target, false);
+        // ArkTS defers below-viewport editors in `NativeEditors.pending` until `onIdle`.
+        let target = self.retire_unattached(target, true);
         if let Some(target) = target {
             let mut pending = self.arkui.borrow_mut();
             if !pending.remove_editors.contains(&id) {

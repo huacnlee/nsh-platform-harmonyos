@@ -27,15 +27,15 @@ pub(crate) fn is_script_address(url: &str) -> bool {
 
 /// Generates a 128-bit CSPRNG lowercase hex token for a WebView route's native
 /// JS bridge (`#8307`).
-pub(crate) fn new_bridge_token() -> String {
+pub(crate) fn new_bridge_token() -> Result<String, getrandom::Error> {
     let mut bytes = [0u8; 16];
-    let _ = getrandom::fill(&mut bytes);
+    getrandom::fill(&mut bytes)?;
     let mut out = String::with_capacity(32);
     for b in bytes {
         use std::fmt::Write as _;
         let _ = write!(&mut out, "{b:02x}");
     }
-    out
+    Ok(out)
 }
 
 /// Builds the top-frame-only document-start script that seals `window.__nshNative`

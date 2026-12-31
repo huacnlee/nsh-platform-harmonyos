@@ -813,10 +813,10 @@ class EditorEntry {
         this.settings.targetId,
         this.node.getFrameNode(),
       );
+      this.attached = accepted;
       if (!accepted || this.closed) {
         throw new Error("Native editor target is no longer live");
       }
-      this.attached = true;
     } catch (error) {
       this.dispose();
       throw new Error(String(error));
@@ -2658,10 +2658,11 @@ class EditorEntry {
     this.closed = true;
     try {
       if (!this.retired) {
-        if (!cleanup.retireNativeNode(this.settings.targetId)) {
+        if (cleanup.retireNativeNode(this.settings.targetId)) {
+          this.retired = true;
+        } else if (this.attached) {
           throw new Error("Native editor retirement was rejected");
         }
-        this.retired = true;
       }
       if (this.sdkBusy) {
         this.disposePending = true;
@@ -2721,7 +2722,13 @@ export class NativeEditors implements EditorsDriver {
       const until = Date.now() + Math.min(3, timeLeft / 1000000);
       try {
         for (const state of this.pending.values()) {
-          this.create(state, context);
+          try {
+            this.create(state, context);
+          } catch (error) {
+            console.warn(
+              `[NSH] Deferred editor ${state.targetId} creation skipped: ${String(error)}`,
+            );
+          }
           if (Date.now() >= until || !context.isActive()) break;
         }
       } finally {

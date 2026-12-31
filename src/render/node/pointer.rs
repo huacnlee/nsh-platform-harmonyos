@@ -85,6 +85,10 @@ impl Node {
                 continue;
             }
             is_root = false;
+            let now_disabled = node.is_disabled();
+            if node.applied_disabled.replace(now_disabled) == now_disabled {
+                continue;
+            }
             if let Some(input) = node.input.borrow().as_ref() {
                 input.update();
             }
@@ -211,16 +215,11 @@ impl Node {
         }
         found
     }
-    /// Splices visible inline child views' accessible labels into `Text` spoken
-    /// text in place of `\u{FFFC}` attachment placeholders (#7953).
+    /// Splices visible inline child views' accessible labels into `source`
+    /// in place of `\u{FFFC}` attachment placeholders (#7953).
     /// Matches `\u{FFFC}` placeholders against `self.children` *before* stripping
     /// hidden spans so a hidden span's attachment never shifts `child_idx`.
-    pub(crate) fn spoken_text(&self) -> Option<String> {
-        let raster = self.raster.borrow();
-        let native = raster.as_ref()?.0.downcast_ref::<NativeText>()?;
-        if !native.source.text.contains('\u{FFFC}') {
-            return Some(native.source.visible_text().into_owned());
-        }
+    pub(crate) fn spliced_spoken_text(&self, source: &nsh_core::AttributedText) -> String {
         let children: Vec<Rc<Node>> = self
             .children
             .borrow()
@@ -239,10 +238,15 @@ impl Node {
             })
             .collect();
         let label_refs: Vec<Option<&str>> = child_labels.iter().map(|s| s.as_deref()).collect();
-        Some(crate::accessibility::value::splice_spoken_text(
-            &native.source,
-            &label_refs,
-        ))
+        crate::accessibility::value::splice_spoken_text(source, &label_refs)
+    }
+    pub(crate) fn spoken_text(&self) -> Option<String> {
+        let raster = self.raster.borrow();
+        let native = raster.as_ref()?.0.downcast_ref::<NativeText>()?;
+        if native.source.attachments.is_empty() {
+            return Some(native.source.visible_text().into_owned());
+        }
+        Some(self.spliced_spoken_text(&native.source))
     }
     /// Scrolls ancestor `Scroller`s so `rect` (in `self`'s local coordinates) is visible.
     pub(crate) fn scroll_rect_into_view(

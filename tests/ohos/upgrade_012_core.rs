@@ -698,7 +698,7 @@ fn ancestor_disabled_propagates_to_descendant_inputs_and_stops_at_modal_boundary
     assert!(check(8), "<Input disabled /> must be disabled");
 
     // Verify native editor, Interaction::props, and MountItem::Insert use ancestor-aware
-    // `is_disabled()` and `refresh_disabled_subtree()`.
+    // `is_disabled()` with `applied_disabled` gating and `refresh_disabled_subtree()`.
     let editor_rs =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/input/editor.rs"))
             .unwrap();
@@ -706,11 +706,225 @@ fn ancestor_disabled_propagates_to_descendant_inputs_and_stops_at_modal_boundary
     let events_rs =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/input/events.rs"))
             .unwrap();
+    assert!(events_rs.contains("owner.is_disabled() != owner.applied_disabled.get()"));
     assert!(events_rs.contains("owner.refresh_disabled_subtree()?;"));
+    let pointer_rs = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/render/node/pointer.rs"
+    ))
+    .unwrap();
+    assert!(pointer_rs.contains("node.applied_disabled.replace(now_disabled) == now_disabled"));
+    assert!(pointer_rs.contains("native.source.attachments.is_empty()"));
     let mount_rs =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/render/mount.rs"))
             .unwrap();
+    assert!(mount_rs.contains("node.is_disabled() != node.applied_disabled.get()"));
     assert!(mount_rs.contains("Self::attribute(node.refresh_disabled_subtree());"));
+    assert!(mount_rs.contains("raster.source.attachments.is_empty()"));
+    let layout_rs = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/render/node/layout.rs"
+    ))
+    .unwrap();
+    assert!(layout_rs.contains("if self.needs_border_radius_clamp()"));
+    let scroll_rs = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/scroll/controller.rs"
+    ))
+    .unwrap();
+    assert!(scroll_rs.contains("pub(crate) fn takes_mouse_wheel(&self) -> bool"));
+    assert!(scroll_rs.contains("if notches.is_some() && !self.takes_mouse_wheel()"));
+    assert!(scroll_rs.contains("const WHEEL_IDLE_MS: f64 = 150.0;"));
+    assert!(scroll_rs.contains("EventKind::ScrollEnd"));
+}
+
+#[test]
+fn deferred_editor_teardown_queues_remove_and_never_crashes_on_idle() {
+    // 1. Rust side: `UiContext::editor_remove` must pass `mount_can_be_deferred = true`
+    //    to `retire_unattached` so unattached below-viewport editors still queue their
+    //    `target_id` into `batch.remove_editors` while the host is active.
+    let arkui_rs =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/render/arkui.rs"))
+            .unwrap();
+    let editor_remove_fn = arkui_rs
+        .split("pub(crate) fn editor_remove(")
+        .nth(1)
+        .and_then(|rest| rest.split("pub(crate) fn web_update(").next())
+        .expect("editor_remove function");
+    assert!(
+        editor_remove_fn.contains("self.retire_unattached(target, true)"),
+        "editor_remove must retain unattached deferred targets so ArkTS receives remove_editors"
+    );
+    assert!(editor_remove_fn.contains("pending.remove_editors.push(id)"));
+
+    // 2. ArkTS side: execute real `EditorEntry.dispose` and `NativeEditors.schedule` in Node.
+    let script = r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { stripTypeScriptTypes } = require('node:module');
+
+const edSrc = fs.readFileSync('arkts/src/main/ets/features/NativeEditors.ets', 'utf8');
+
+// Extract EditorEntry.create body
+const createStart = edSrc.indexOf('  create(): void {');
+const createEnd = edSrc.indexOf('\n  update(settings: EditorSettings): void {', createStart);
+assert.ok(createStart >= 0 && createEnd > createStart);
+const createMethod = edSrc.slice(createStart, createEnd);
+
+// Extract EditorEntry.dispose body
+const disposeStart = edSrc.indexOf('  dispose(cleanup: NshRuntimeContext = this.context): void {');
+const disposeEnd = edSrc.indexOf('\nfunction retryQuarantinedEditors(', disposeStart);
+assert.ok(disposeStart >= 0 && disposeEnd > disposeStart);
+const disposeMethod = edSrc.slice(disposeStart, disposeEnd).replace(/\n\}\s*$/, '');
+
+// Extract NativeEditors.schedule body
+const schedStart = edSrc.indexOf('  private schedule(context: NshRuntimeContext): void {');
+const schedEnd = edSrc.indexOf('  private entries: Map<number, EditorEntry>', schedStart);
+assert.ok(schedStart >= 0 && schedEnd > schedStart);
+const schedMethod = edSrc.slice(schedStart, schedEnd).replace('  private schedule(', '  schedule(');
+
+const harness = stripTypeScriptTypes(`
+const quarantinedEditors = new Set();
+const activeEditorsByContext = new Map();
+const editorContent = () => {};
+const wrapBuilder = (fn) => fn;
+class EditorBuildCallback {
+  constructor(build) { this.build = build; }
+  onIdle(timeLeft) { this.build(timeLeft); }
+}
+class TestEntry {
+  constructor(targetId, attached, retireOk, opts = {}) {
+    this.settings = { targetId };
+    this.attached = attached;
+    this.retired = false;
+    this.disposed = false;
+    this.closed = false;
+    this.updating = false;
+    this.sdkBusy = false;
+    this.disposePending = false;
+    this.released = 0;
+    this.retireCalls = 0;
+    this.releasedWhileRetired = null;
+    this.node = {
+      build: () => {},
+      getFrameNode: () => ({ id: targetId }),
+    };
+    this.context = {
+      isActive: () => true,
+      attachNativeNode: opts.attachNativeNode ?? (() => false),
+      retireNativeNode: opts.retireNativeNode ?? (() => { this.retireCalls += 1; return retireOk; }),
+    };
+  }
+  autoFocus() {}
+  clearMenuInteraction() {}
+  release() {
+    this.released += 1;
+    this.releasedWhileRetired = this.retired;
+    this.disposed = true;
+  }
+${createMethod}
+${disposeMethod}
+}
+class TestEditors {
+  constructor(failId) {
+    this.pending = new Map();
+    this.scheduled = false;
+    this.created = [];
+    this.failId = failId;
+  }
+  create(state, _context) {
+    this.pending.delete(state.targetId);
+    if (state.targetId === this.failId) {
+      throw new Error('Native editor target is no longer live');
+    }
+    this.created.push(state.targetId);
+  }
+${schedMethod}
+}
+`) + '\nreturn { TestEntry, TestEditors, quarantinedEditors };';
+
+const warnings = [];
+const mod = new Function('console', harness)({ warn: (m) => warnings.push(String(m)) });
+
+// (a) Unattached entry whose target was already retired/dropped disposes cleanly without throwing or quarantining.
+const unattached = new mod.TestEntry(101, false, false);
+assert.doesNotThrow(() => unattached.dispose());
+assert.equal(unattached.retired, false);
+assert.equal(unattached.released, 1);
+assert.equal(unattached.retireCalls, 1);
+assert.equal(mod.quarantinedEditors.has(unattached), false);
+
+// (b) Attached entry whose retirement is rejected STILL throws and quarantines to protect live ArkUI ownership.
+const attached = new mod.TestEntry(102, true, false);
+assert.throws(() => attached.dispose(), /Native editor retirement was rejected/);
+assert.equal(attached.retired, false);
+assert.equal(attached.released, 0);
+assert.equal(mod.quarantinedEditors.has(attached), true);
+
+// (c) Reentrant remove during attachNativeNode (Busy on first retire, succeeds after attach returns true):
+//     create() must retry retireNativeNode after attachNativeNode completes and retire BEFORE release().
+let attachBusy = false;
+let rustAttached = false;
+const events = [];
+const reentrant = new mod.TestEntry(103, false, false, {
+  attachNativeNode: () => {
+    attachBusy = true;
+    events.push('attach-start');
+    // Simulate reentrant NativeEditors.remove([103]) arriving mid-attach.
+    reentrant.dispose();
+    rustAttached = true;
+    attachBusy = false;
+    events.push('attach-end');
+    return true;
+  },
+  retireNativeNode: () => {
+    reentrant.retireCalls += 1;
+    if (attachBusy) {
+      events.push('retire-busy');
+      return false;
+    }
+    events.push('retire-ok');
+    rustAttached = false;
+    return true;
+  },
+});
+assert.throws(() => reentrant.create(), /Native editor target is no longer live/);
+assert.equal(rustAttached, false, 'attached FrameNode must be retired before BuilderNode release');
+assert.equal(reentrant.retired, true);
+assert.equal(reentrant.released, 1);
+assert.equal(reentrant.releasedWhileRetired, true);
+assert.equal(mod.quarantinedEditors.has(reentrant), false);
+assert.deepEqual(events, ['attach-start', 'retire-busy', 'attach-end', 'retire-ok']);
+
+// (d) NativeEditors.schedule catches a failing stale deferred editor in onIdle, warns, and proceeds to the next.
+const editors = new mod.TestEditors(201);
+editors.pending.set(201, { targetId: 201 });
+editors.pending.set(202, { targetId: 202 });
+let postedCallback = null;
+const ctx = {
+  isActive: () => true,
+  getUIContext: () => ({ postFrameCallback: (cb) => { postedCallback = cb; } }),
+};
+editors.schedule(ctx);
+assert.ok(postedCallback !== null);
+assert.doesNotThrow(() => postedCallback.onIdle(10_000_000));
+assert.deepEqual(editors.created, [202]);
+assert.equal(editors.pending.size, 0);
+assert.ok(warnings.some((w) => w.includes('Deferred editor 201 creation skipped')));
+"#;
+
+    let output = std::process::Command::new("node")
+        .arg("-e")
+        .arg(script)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("run node for deferred editor teardown test");
+    assert!(
+        output.status.success(),
+        "deferred editor teardown Node test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
 }
 
 #[test]

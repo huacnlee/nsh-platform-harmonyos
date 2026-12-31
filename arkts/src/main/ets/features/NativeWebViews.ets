@@ -188,7 +188,8 @@ struct WebViewHost {
         if (!event || !event.request.isMainFrame()) {
           return null;
         }
-        if (event.request.getRequestMethod().toUpperCase() === "GET") {
+        const method = event.request.getRequestMethod();
+        if (method === "GET" || method === "get") {
           return null;
         }
         return this.entry.onPostIntercept(event.request.getRequestUrl())

@@ -148,6 +148,10 @@ mod network_monitor;
 #[allow(dead_code)]
 mod net;
 
+#[path = "../../src/services/audio_relay.rs"]
+#[allow(dead_code)]
+mod audio_relay;
+
 #[path = "../../src/services/speech/registry.rs"]
 #[allow(dead_code)]
 mod speech;
@@ -174,6 +178,7 @@ mod share;
 
 mod services {
     pub(crate) use super::desktop;
+    pub(crate) use super::net;
 }
 
 #[path = "../../src/input/pan.rs"]

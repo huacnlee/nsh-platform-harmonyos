@@ -13,14 +13,22 @@ const STAGED_CLIPBOARD_SUBDIR = "nsh-clipboard-files";
 const STAGED_COPY_CHUNK_BYTES = 64 * 1024;
 const STAGED_BATCH_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const STAGED_CACHE_MAX_BYTES = 1024 * 1024 * 1024;
+const MAX_STAGED_FILE_BYTES = 256 * 1024 * 1024;
+const MAX_STAGED_BATCH_BYTES = 512 * 1024 * 1024;
 let clipboardStageSeq = 0;
 const activeClipboardStageBatches: Set<string> = new Set();
 
 interface StagedClipboardItem {
   index: number;
+  uri: string;
   directUrl?: string;
   file?: fs.File;
   name: string;
+}
+
+interface CopyFdResult {
+  status: "ok" | "cancelled" | "too-large";
+  bytes: number;
 }
 
 interface BatchMeta {
@@ -172,22 +180,30 @@ function pruneClipboardStageCache(cacheRoot: string): void {
 async function copyFdChunked(
   srcFd: number,
   destPath: string,
+  maxBytes: number,
   live: () => boolean,
-): Promise<boolean> {
+): Promise<CopyFdResult> {
   const dst = fs.openSync(
     destPath,
     fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC,
   );
+  let total = 0;
+  let exceeded = false;
+  let cancelled = false;
   try {
     const buf = new ArrayBuffer(STAGED_COPY_CHUNK_BYTES);
-    let offset = 0;
     while (true) {
       if (!live()) {
-        return false;
+        cancelled = true;
+        return { status: "cancelled", bytes: total };
       }
-      const n = await fs.read(srcFd, buf, { offset, length: STAGED_COPY_CHUNK_BYTES });
+      const n = await fs.read(srcFd, buf, { offset: total, length: STAGED_COPY_CHUNK_BYTES });
       if (n <= 0) {
-        return true;
+        return { status: "ok", bytes: total };
+      }
+      if (total + n > maxBytes) {
+        exceeded = true;
+        return { status: "too-large", bytes: total };
       }
       let written = 0;
       while (written < n) {
@@ -198,12 +214,17 @@ async function copyFdChunked(
         }
         written += w;
       }
-      offset += n;
+      total += n;
     }
   } finally {
     try {
       fs.closeSync(dst);
     } catch {}
+    if (exceeded || cancelled) {
+      try {
+        fs.unlinkSync(destPath);
+      } catch {}
+    }
   }
 }
 
@@ -694,16 +715,21 @@ export class NativeClipboard implements ClipboardDriver {
         }
         const direct = localSandboxFileUrl(uri, cacheDir, filesDir);
         if (direct !== undefined) {
-          items.push({ index: i, directUrl: direct, name: "" });
+          items.push({ index: i, uri, directUrl: direct, name: "" });
           continue;
         }
         try {
           const file = fs.openSync(uri, fs.OpenMode.READ_ONLY);
           const name = sanitizeStagedFilename(uri, `file_${i}`);
-          items.push({ index: i, file, name });
+          items.push({ index: i, uri, file, name });
           needsStaging = true;
         } catch (error) {
-          console.warn(`[NSH] clipboard file open failed: ${String(error)}`);
+          const msg = String(error);
+          if (msg.includes("EISDIR") || msg.includes("13900019")) {
+            console.warn(`[NSH] skipping non-regular file or folder on clipboard: ${uri}`);
+          } else {
+            console.warn(`[NSH] clipboard file open failed: ${msg}`);
+          }
         }
       }
 
@@ -719,6 +745,7 @@ export class NativeClipboard implements ClipboardDriver {
       }
 
       const fileUrls: string[] = [];
+      let remainingBatchBytes = MAX_STAGED_BATCH_BYTES;
       for (let i = 0; i < items.length; i++) {
         if (this.closed || !live()) {
           throw new Error("clipboard request cancelled");
@@ -733,10 +760,25 @@ export class NativeClipboard implements ClipboardDriver {
           continue;
         }
         let isRegular = false;
+        let fileSize = 0;
         try {
-          isRegular = (await fs.stat(srcFile.fd)).isFile();
+          const stat = await fs.stat(srcFile.fd);
+          isRegular = stat.isFile();
+          fileSize = Math.max(0, stat.size);
         } catch {}
         if (!isRegular) {
+          console.warn(`[NSH] skipping non-regular file or folder on clipboard: ${item.uri}`);
+          item.file = undefined;
+          try {
+            fs.closeSync(srcFile);
+          } catch {}
+          continue;
+        }
+        const budget = Math.min(MAX_STAGED_FILE_BYTES, remainingBatchBytes);
+        if (budget <= 0 || fileSize > budget) {
+          console.warn(
+            `[NSH] skipping oversized clipboard file (${fileSize} bytes > ${budget} byte limit): ${item.uri}`,
+          );
           item.file = undefined;
           try {
             fs.closeSync(srcFile);
@@ -746,18 +788,27 @@ export class NativeClipboard implements ClipboardDriver {
         const itemDir = `${batchDir}/${item.index}`;
         const destPath = `${itemDir}/${item.name}`;
         fs.mkdirSync(itemDir, true);
-        const ok = await copyFdChunked(
+        const result = await copyFdChunked(
           srcFile.fd,
           destPath,
+          budget,
           (): boolean => !this.closed && live(),
         );
         item.file = undefined;
         try {
           fs.closeSync(srcFile);
         } catch {}
-        if (!ok) {
+        if (result.status === "cancelled") {
           throw new Error("clipboard request cancelled");
         }
+        if (result.status === "too-large") {
+          console.warn(
+            `[NSH] skipping oversized clipboard file (exceeded ${budget} byte limit): ${item.uri}`,
+          );
+          removeRecursive(itemDir);
+          continue;
+        }
+        remainingBatchBytes = Math.max(0, remainingBatchBytes - result.bytes);
         fileUrls.push(pathToFileUrl(destPath));
       }
 

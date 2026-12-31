@@ -867,11 +867,10 @@ fn release_package_profiles() -> String {
         .collect()
 }
 
+const TARGET_NSH_VERSION: semver::Version = semver::Version::new(0, 12, 0);
+
 fn target_nsh_version() -> semver::Version {
-    const MIN_NSH_VERSION: semver::Version = semver::Version::new(0, 12, 0);
-    let parsed = semver::Version::parse(env!("CARGO_PKG_VERSION"))
-        .expect("CARGO_PKG_VERSION must be valid semver");
-    semver::Version::new(parsed.major, parsed.minor, parsed.patch).max(MIN_NSH_VERSION)
+    TARGET_NSH_VERSION
 }
 
 fn target_nsh_minor() -> String {
@@ -1308,7 +1307,7 @@ impl HarmonyNsh {
     fn crate_source(&self, package: &str) -> crate::nshm::CrateSource {
         match self {
             HarmonyNsh::Registry(version) => crate::nshm::CrateSource::Registry {
-                version: format!("={version}"),
+                version: format!("{}.{}", version.major, version.minor),
                 registry: None,
             },
             HarmonyNsh::LocalPath(ws) => {
@@ -1491,7 +1490,7 @@ fn retarget_tsx_crates_with_nsh(
             {
                 next.source = match harmony_nsh {
                     HarmonyNsh::Registry(ver) => crate::nshm::CrateSource::Registry {
-                        version: format!("={ver}"),
+                        version: format!("{}.{}", ver.major, ver.minor),
                         registry: registry.clone(),
                     },
                     other => other.crate_source(&krate.package),
@@ -3342,7 +3341,7 @@ pub(crate) use stat_impl::stat_impl;
         let retarget_root = root.join("runner/retargeted");
         fs::create_dir_all(&ws).unwrap();
 
-        // 1. Local 0.10.0 `nsh-extra` switches to Registry("=0.12.0") and drops stale lock/workspace patches.
+        // 1. Local 0.10.0 `nsh-extra` switches to Registry("0.12") and drops stale lock/workspace patches.
         let old_extra = root.join("old-extra");
         fs::create_dir_all(old_extra.join("src")).unwrap();
         fs::write(
@@ -3365,7 +3364,7 @@ pub(crate) use stat_impl::stat_impl;
             package: "nsh-extra".into(),
             path: old_extra.clone(),
         }];
-        let expected_exact = format!("={}", target_nsh_version());
+        let expected_minor = target_nsh_minor();
         let (out_crates, out_patches, dropped) = retarget_tsx_crates(
             std::slice::from_ref(&old_linked),
             &old_lock_patches,
@@ -3376,7 +3375,7 @@ pub(crate) use stat_impl::stat_impl;
         assert_eq!(
             out_crates[0].source,
             crate::nshm::CrateSource::Registry {
-                version: expected_exact.clone(),
+                version: expected_minor.clone(),
                 registry: None,
             }
         );
@@ -3403,7 +3402,7 @@ pub(crate) use stat_impl::stat_impl;
         let old_runner_toml = fs::read_to_string(runner_old.join("Cargo.toml")).unwrap();
         assert!(
             old_runner_toml.contains(&format!(
-                "app_0 = {{ package = \"nsh-extra\", version = \"{expected_exact}\" }}"
+                "app_0 = {{ package = \"nsh-extra\", version = \"{expected_minor}\" }}"
             )),
             "{old_runner_toml}"
         );
@@ -3426,7 +3425,7 @@ pub(crate) use stat_impl::stat_impl;
             "{old_runner_toml}"
         );
 
-        // 1b. Local 0.11.1 `nsh-extra` (below the 0.12.0 floor) also switches to Registry("=0.12.0").
+        // 1b. Local 0.11.1 `nsh-extra` (below the 0.12.0 floor) also switches to Registry("0.12").
         let old_floor_extra = root.join("old-floor-extra");
         fs::create_dir_all(old_floor_extra.join("src")).unwrap();
         fs::write(
@@ -3451,7 +3450,7 @@ pub(crate) use stat_impl::stat_impl;
         assert_eq!(
             out_crates[0].source,
             crate::nshm::CrateSource::Registry {
-                version: expected_exact.clone(),
+                version: expected_minor.clone(),
                 registry: None,
             }
         );
@@ -3502,10 +3501,20 @@ pub(crate) use stat_impl::stat_impl;
         assert_eq!(
             reg_crates[0].source,
             crate::nshm::CrateSource::Registry {
-                version: "=0.12.0".into(),
+                version: "0.12".into(),
                 registry: None,
             }
         );
+        // Even if a future platform patch version is 0.12.1, Registry resolves to minor "0.12"
+        // and target_nsh_version() stays pinned to TARGET_NSH_VERSION (0.12.0).
+        assert_eq!(
+            HarmonyNsh::Registry(semver::Version::new(0, 12, 1)).crate_source("nsh-extra"),
+            crate::nshm::CrateSource::Registry {
+                version: "0.12".into(),
+                registry: None,
+            }
+        );
+        assert_eq!(target_nsh_version(), semver::Version::new(0, 12, 0));
         assert!(reg_patches.is_empty(), "{reg_patches:?}");
         assert!(reg_dropped.contains("nsh-extra"));
 

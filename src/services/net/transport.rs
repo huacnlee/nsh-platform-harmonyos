@@ -46,6 +46,7 @@ const MAX_REDIRECTS: u32 = 20;
 const MAX_CONCURRENT_REQUESTS: usize = 32;
 
 /// Worker-side snapshot of the host's current native proxy policy.
+#[derive(Clone)]
 pub(crate) struct SystemProxy {
     proxy: Option<ureq::Proxy>,
 }
@@ -67,6 +68,15 @@ impl SystemProxy {
             self.proxy.clone()
         }
     }
+}
+
+/// Whether `access` restricts outbound network hosts (i.e. neither declared
+/// nor granted capabilities allow wildcard `"*"`). Matches upstream Android
+/// `host.rs`.
+pub(crate) fn restricts_hosts(access: &nsh_engine::Access) -> bool {
+    let restricts =
+        |c: &nsh_core::access::Capabilities| !c.network.hosts.iter().any(|h| h.as_str() == "*");
+    restricts(&access.declared) || access.granted.as_ref().is_some_and(restricts)
 }
 
 /// Returns `true` when `url` targets a loopback host (`localhost`, `127.0.0.0/8`, `[::1]`)

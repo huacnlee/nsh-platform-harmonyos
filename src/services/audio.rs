@@ -157,6 +157,11 @@ enum WorkerEvent {
         generation: u64,
         result: Result<CString, String>,
     },
+    PlayerRedirectFailed {
+        id: u32,
+        generation: u64,
+        message: String,
+    },
     Shutdown,
 }
 
@@ -355,6 +360,7 @@ struct ManagedPlayer {
     src: String,
     settings: PlayerSettings,
     loading_cancel: Option<Arc<AtomicBool>>,
+    relay: Option<crate::services::audio_relay::RestrictedAudioRelay>,
     temp_file: Option<TempAudioFile>,
     av: Option<OwnedAvPlayer>,
     prepared: bool,
@@ -433,6 +439,9 @@ impl ManagedPlayer {
         if let Some(cancel) = self.loading_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
+        if let Some(relay) = self.relay.take() {
+            relay.cancel();
+        }
         self.prepared = false;
         self.live = false;
         self.applied_looping = false;
@@ -486,6 +495,19 @@ impl AudioWorker {
                     generation,
                     result,
                 }) => self.on_player_source_loaded(id, generation, result),
+                Ok(WorkerEvent::PlayerRedirectFailed {
+                    id,
+                    generation,
+                    message,
+                }) => {
+                    if self
+                        .players
+                        .get(&id)
+                        .is_some_and(|p| p.generation == generation && !p.failed)
+                    {
+                        self.fail_player(id, message);
+                    }
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             self.tick();
@@ -577,6 +599,7 @@ impl AudioWorker {
                         src,
                         settings,
                         loading_cancel: None,
+                        relay: None,
                         temp_file: None,
                         av: None,
                         prepared: false,
@@ -752,28 +775,83 @@ impl AudioWorker {
             return;
         };
         if (src.starts_with("http://") || src.starts_with("https://"))
-            && !self.access.is_unrestricted()
+            && crate::services::net::restricts_hosts(&self.access)
         {
-            let cancel = Arc::new(AtomicBool::new(false));
-            if let Some(p) = self.players.get_mut(&id) {
-                p.loading_cancel = Some(cancel.clone());
+            if crate::services::audio_relay::is_hls_playlist_url(&src) {
+                let cancel = Arc::new(AtomicBool::new(false));
+                if let Some(p) = self.players.get_mut(&id) {
+                    p.loading_cancel = Some(cancel.clone());
+                }
+                let access = Arc::clone(&self.access);
+                let tx = self.tx.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("nsh-audio-check".into())
+                    .spawn(move || {
+                        let result = crate::services::net::SystemProxy::read()
+                            .map_err(|e| e.to_string())
+                            .and_then(|proxy| {
+                                crate::services::audio_relay::resolve_hls_playlist_url(
+                                    &access, &src, &proxy, &cancel,
+                                )
+                            })
+                            .and_then(|url| {
+                                CString::new(url).map_err(|_| "invalid audio URL".to_owned())
+                            });
+                        if !cancel.load(Ordering::Acquire) {
+                            let _ = tx.send(WorkerEvent::PlayerSourceLoaded {
+                                id,
+                                generation: g,
+                                result,
+                            });
+                        }
+                    });
+                if let Err(err) = spawned {
+                    self.fail_player(id, err.to_string());
+                }
+                return;
             }
-            let access = Arc::clone(&self.access);
+            let proxy = match crate::services::net::SystemProxy::read() {
+                Ok(proxy) => proxy,
+                Err(err) => {
+                    self.fail_player(id, err.to_string());
+                    return;
+                }
+            };
             let tx = self.tx.clone();
-            let spawned = std::thread::Builder::new()
-                .name("nsh-audio-check".into())
-                .spawn(move || {
-                    let result = resolve_restricted_audio_url(&access, &src, &cancel);
-                    if !cancel.load(Ordering::Acquire) {
-                        let _ = tx.send(WorkerEvent::PlayerSourceLoaded {
-                            id,
-                            generation: g,
-                            result,
-                        });
+            let relay = match crate::services::audio_relay::RestrictedAudioRelay::start(
+                src.clone(),
+                Arc::clone(&self.access),
+                proxy,
+                Box::new(move |message| {
+                    let _ = tx.send(WorkerEvent::PlayerRedirectFailed {
+                        id,
+                        generation: g,
+                        message,
+                    });
+                }),
+            ) {
+                Ok(relay) => relay,
+                Err(err) => {
+                    self.fail_player(id, err);
+                    return;
+                }
+            };
+            let relay_url = relay.url().to_owned();
+            match self.open_player_source(id, &relay_url, Target::Player(id, g)) {
+                Ok((av, temp)) => {
+                    if let Some(p) = self.players.get_mut(&id) {
+                        p.relay = Some(relay);
+                        p.temp_file = temp;
+                        p.av = Some(av);
+                    } else {
+                        relay.cancel();
+                        av.close();
                     }
-                });
-            if let Err(err) = spawned {
-                self.fail_player(id, err.to_string());
+                }
+                Err(msg) => {
+                    relay.cancel();
+                    self.fail_player(id, msg);
+                }
             }
             return;
         }
@@ -1158,62 +1236,6 @@ impl AudioWorker {
             _ => {}
         }
     }
-}
-
-/// Verifies every HTTP redirect hop against `access.media_redirect` (#8991)
-/// using response headers only, dropping the body stream as soon as final `2xx`
-/// headers arrive so live audio streams start immediately without buffering.
-fn resolve_restricted_audio_url(
-    access: &nsh_engine::Access,
-    source: &str,
-    cancelled: &AtomicBool,
-) -> Result<CString, String> {
-    if cancelled.load(Ordering::Acquire) {
-        return Err("audio load was cancelled".into());
-    }
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .max_redirects_will_error(false)
-        .timeout_connect(Some(Duration::from_secs(30)))
-        .timeout_recv_response(Some(Duration::from_secs(60)))
-        .build()
-        .into();
-    let proxy = crate::services::net::SystemProxy::read().map_err(|e| e.to_string())?;
-    let mut current_url = source.to_owned();
-    for hop in 0..=20 {
-        if cancelled.load(Ordering::Acquire) {
-            return Err("audio load was cancelled".into());
-        }
-        let response = agent
-            .get(&current_url)
-            .config()
-            .proxy(proxy.for_url(&current_url))
-            .build()
-            .call()
-            .map_err(|e| e.to_string())?;
-        let status = response.status().as_u16();
-        if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            if hop == 20 {
-                return Err("too many audio redirects".into());
-            }
-            let location = response
-                .headers()
-                .get("location")
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| "audio redirect without a Location".to_owned())?;
-            current_url = access
-                .media_redirect(&current_url, location)
-                .map_err(|_| "audio redirect is not granted by capabilities".to_owned())?;
-            continue;
-        }
-        if !(200..300).contains(&status) {
-            return Err(format!("audio HTTP status {status}"));
-        }
-        drop(response);
-        return CString::new(current_url).map_err(|_| "invalid audio URL".to_owned());
-    }
-    Err("no audio response".into())
 }
 
 fn decode_audio_data_uri(uri: &str) -> Result<Vec<u8>, String> {

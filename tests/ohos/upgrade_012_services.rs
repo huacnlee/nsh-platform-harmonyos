@@ -340,10 +340,12 @@ fn video_and_audio_enforce_012_media_contracts() {
     assert!(player.contains("playback.prepared && self.paused && !playback.seeking"));
 
     let audio = read_repo_file("src/services/audio.rs");
-    assert!(audio.contains(".media_redirect("));
-    assert!(audio.contains("audio redirect is not granted by capabilities"));
+    let audio_relay = read_repo_file("src/services/audio_relay.rs");
+    assert!(audio_relay.contains(".media_redirect("));
+    assert!(audio_relay.contains("audio redirect is not granted by capabilities"));
     assert!(audio.contains("nsh-audio-check"));
-    assert!(audio.contains("resolve_restricted_audio_url("));
+    assert!(audio.contains("resolve_hls_playlist_url("));
+    assert!(audio.contains("RestrictedAudioRelay::start("));
 }
 
 // ---------------------------------------------------------------------------
@@ -382,14 +384,17 @@ fn webview_rejects_javascript_schemes_case_insensitively() {
 
 #[test]
 fn webview_document_start_script_seals_bridge_to_top_frame() {
-    let token = web_policy::new_bridge_token();
+    let token = web_policy::new_bridge_token().expect("bridge token");
     assert_eq!(token.len(), 32);
     assert!(
         token
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
     );
-    assert_ne!(token, web_policy::new_bridge_token());
+    assert_ne!(
+        token,
+        web_policy::new_bridge_token().expect("second bridge token")
+    );
 
     let script = web_policy::build_document_start_script(&token, Some("window.__ran = 1;"));
     assert!(script.contains("window===window.top"));
@@ -1016,6 +1021,7 @@ const MockNotifHost = new Function(
   'MAX_ACTION_BUTTONS',
   'MAX_POSITIVE_INT32',
   'prefNotificationIdKey',
+  'prefNotificationMarkedKey',
   stripTypeScriptTypes(
     notifSrc.slice(notifHelpersStart, notifHelpersEnd) +
     '\nclass MockNotif {\n' +
@@ -1054,6 +1060,7 @@ const MockNotifHost = new Function(
   2,
   0x7fffffff,
   (n) => 'id:' + n,
+  (n) => 'mk:' + n,
 );
 
 (async () => {
@@ -1116,11 +1123,14 @@ const MockNotifHost = new Function(
   assert.equal(pixelMapCreates, 2);
   assert.equal(pixelMapReleases, 2);
 
-  // 4) cancel ignores 1600007 not-found error and rethrows unexpected errors.
+  // 4) cancel skips never-posted IDs without allocating, ignores 1600007 not-found on
+  //    existing IDs, and rethrows unexpected errors on existing IDs.
+  await notif.cancel('never-posted');
+  assert.equal(notif.store.has('id:never-posted'), false);
   cancelErr = { code: 1600007, message: 'The notification does not exist' };
-  await notif.cancel('n1');
+  await notif.cancel('n2');
   cancelErr = { code: 1600001, message: 'Internal error' };
-  await assert.rejects(() => notif.cancel('n1'));
+  await assert.rejects(() => notif.cancel('n2'));
 })().catch((err) => {
   console.error(err);
   process.exit(1);
@@ -1157,8 +1167,17 @@ const MockNotifHost = new Function(
     ))
     .unwrap();
     assert!(audio_rs.contains("nsh-audio-check"));
-    assert!(audio_rs.contains("resolve_restricted_audio_url"));
+    assert!(audio_rs.contains("resolve_hls_playlist_url"));
+    assert!(audio_rs.contains("RestrictedAudioRelay::start"));
+    assert!(audio_rs.contains("restricts_hosts"));
     assert!(!audio_rs.contains("Executor::fetch"));
+
+    let video_rs = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/media/video/player.rs"
+    ))
+    .unwrap();
+    assert!(video_rs.contains("restricts_hosts"));
 
     let photos_rs = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -1175,4 +1194,491 @@ const MockNotifHost = new Function(
     mailbox.set_background(true);
     let batch = handle.join().expect("worker wakes on background command");
     assert_eq!(batch.background, Some(true));
+}
+
+#[test]
+fn restricted_audio_relay_single_fetch_redirects_and_host_policy() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    use nsh_core::access::Capabilities;
+    use nsh_engine::Policy;
+
+    let caps = |hosts: &[&str]| {
+        Capabilities::from_json(&serde_json::json!({
+            "network": { "hosts": hosts }
+        }))
+        .expect("valid capabilities")
+    };
+    let make_access = |declared: Capabilities, granted: Option<Capabilities>| {
+        Policy {
+            harden: true,
+            declared: Some(declared),
+            granted,
+        }
+        .access()
+    };
+
+    // 4. App with wildcard network hosts ("*") does not restrict hosts and bypasses the relay.
+    let wildcard = make_access(caps(&["*"]), None);
+    assert!(!crate::net::restricts_hosts(&wildcard));
+    let restricted = make_access(caps(&["127.0.0.1"]), None);
+    assert!(crate::net::restricts_hosts(&restricted));
+    let granted_narrows = make_access(caps(&["*"]), Some(caps(&["127.0.0.1"])));
+    assert!(crate::net::restricts_hosts(&granted_narrows));
+
+    // Helper: spawn a minimal single-accept (or multi-accept) local HTTP server counting hits.
+    let spawn_server = |responses: Vec<String>| -> (u16, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for response in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                hits_bg.fetch_add(1, Ordering::AcqRel);
+                let mut req = [0u8; 2048];
+                let _ = stream.read(&mut req);
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (port, hits)
+    };
+
+    let fetch_relay = |url: &str| -> (u16, Vec<u8>) {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .build()
+            .into();
+        let mut resp = agent.get(url).call().expect("call relay");
+        let status = resp.status().as_u16();
+        let body = resp.body_mut().read_to_vec().expect("read relay body");
+        (status, body)
+    };
+
+    // 1. Non-redirecting sound in a host-restricted app hits the upstream server strictly ONCE.
+    let (single_port, single_hits) = spawn_server(vec![
+        "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 9\r\nConnection: close\r\n\r\nONCEAUDIO"
+            .to_owned(),
+    ]);
+    let relay1 = crate::audio_relay::RestrictedAudioRelay::start(
+        format!("http://127.0.0.1:{single_port}/once.mp3"),
+        Arc::new(make_access(caps(&["127.0.0.1"]), None)),
+        crate::net::SystemProxy::none(),
+        Box::new(|err| panic!("unexpected redirect error: {err}")),
+    )
+    .expect("start relay 1");
+    let (status1, body1) = fetch_relay(relay1.url());
+    assert_eq!(status1, 200);
+    assert_eq!(body1, b"ONCEAUDIO");
+    assert_eq!(
+        single_hits.load(Ordering::Acquire),
+        1,
+        "single-use audio URL must only be requested once"
+    );
+    relay1.cancel();
+
+    // 2. Redirect to another granted host validates media_redirect and hits each hop ONCE.
+    let (target_port, target_hits) = spawn_server(vec![
+        "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 10\r\nConnection: close\r\n\r\nFINALAUDIO"
+            .to_owned(),
+    ]);
+    let (jump_port, jump_hits) = spawn_server(vec![format!(
+        "HTTP/1.1 302 Found\r\nLocation: http://localhost:{target_port}/final.mp3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )]);
+    let relay2 = crate::audio_relay::RestrictedAudioRelay::start(
+        format!("http://127.0.0.1:{jump_port}/start"),
+        Arc::new(make_access(caps(&["127.0.0.1", "localhost"]), None)),
+        crate::net::SystemProxy::none(),
+        Box::new(|err| panic!("unexpected redirect error: {err}")),
+    )
+    .expect("start relay 2");
+    let (status2, body2) = fetch_relay(relay2.url());
+    assert_eq!(status2, 200);
+    assert_eq!(body2, b"FINALAUDIO");
+    assert_eq!(jump_hits.load(Ordering::Acquire), 1);
+    assert_eq!(target_hits.load(Ordering::Acquire), 1);
+    relay2.cancel();
+
+    // 3. Redirect to an ungranted host is blocked BEFORE contacting the ungranted host (0 hits!)
+    //    and fires the redirect error callback (mapped to AudioError::Network).
+    let (blocked_port, blocked_hits) = spawn_server(vec![
+        "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nSECRET".to_owned(),
+    ]);
+    let (evil_jump_port, evil_jump_hits) = spawn_server(vec![format!(
+        "HTTP/1.1 302 Found\r\nLocation: http://localhost:{blocked_port}/secret.mp3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )]);
+    let reported_error = Arc::new(Mutex::new(None::<String>));
+    let err_slot = Arc::clone(&reported_error);
+    let relay3 = crate::audio_relay::RestrictedAudioRelay::start(
+        format!("http://127.0.0.1:{evil_jump_port}/start"),
+        Arc::new(make_access(caps(&["127.0.0.1"]), None)),
+        crate::net::SystemProxy::none(),
+        Box::new(move |msg| {
+            *err_slot.lock().unwrap() = Some(msg);
+        }),
+    )
+    .expect("start relay 3");
+    let (status3, _body3) = fetch_relay(relay3.url());
+    assert_eq!(status3, 403);
+    assert_eq!(evil_jump_hits.load(Ordering::Acquire), 1);
+    assert_eq!(
+        blocked_hits.load(Ordering::Acquire),
+        0,
+        "ungranted redirect target must never be contacted"
+    );
+    assert!(
+        reported_error
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|m| m.contains("not granted")),
+        "redirect failure callback must report capability denial"
+    );
+    relay3.cancel();
+
+    // 5. Redirect setting `Set-Cookie` preserves cookies across a subsequent `Range` connection.
+    let cookie_listener = TcpListener::bind("127.0.0.1:0").expect("bind cookie server");
+    let cookie_port = cookie_listener.local_addr().unwrap().port();
+    let cookie_hits = Arc::new(AtomicUsize::new(0));
+    let cookie_hits_bg = Arc::clone(&cookie_hits);
+    std::thread::spawn(move || {
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = cookie_listener.accept() else {
+                break;
+            };
+            cookie_hits_bg.fetch_add(1, Ordering::AcqRel);
+            let mut req_buf = [0u8; 4096];
+            let n = stream.read(&mut req_buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let first_line = req.lines().next().unwrap_or("");
+            let has_cookie = req
+                .lines()
+                .any(|l| l.to_ascii_lowercase().starts_with("cookie:") && l.contains("sid=abc123"));
+            let has_range = req
+                .lines()
+                .any(|l| l.to_ascii_lowercase().starts_with("range:") && l.contains("bytes=4-"));
+            let resp = if first_line.starts_with("GET /start ") {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{cookie_port}/track.mp3\r\nSet-Cookie: sid=abc123; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            } else if first_line.starts_with("GET /track.mp3 ") && has_cookie && has_range {
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mpeg\r\nContent-Range: bytes 4-9/10\r\nContent-Length: 6\r\nConnection: close\r\n\r\nRANGE!"
+                    .to_owned()
+            } else if first_line.starts_with("GET /track.mp3 ") && has_cookie {
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123RANGE!"
+                    .to_owned()
+            } else {
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned()
+            };
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    let relay4 = crate::audio_relay::RestrictedAudioRelay::start(
+        format!("http://127.0.0.1:{cookie_port}/start"),
+        Arc::new(make_access(caps(&["127.0.0.1"]), None)),
+        crate::net::SystemProxy::none(),
+        Box::new(|err| panic!("unexpected redirect error: {err}")),
+    )
+    .expect("start relay 4");
+    let (status4a, body4a) = fetch_relay(relay4.url());
+    assert_eq!(status4a, 200);
+    assert_eq!(body4a, b"0123RANGE!");
+    // Second connection with Range: bytes=4- hits cached /track.mp3 WITH sid=abc123 cookie!
+    let range_agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .build()
+        .into();
+    let mut range_resp = range_agent
+        .get(relay4.url())
+        .header("Range", "bytes=4-")
+        .call()
+        .expect("call relay range");
+    assert_eq!(range_resp.status().as_u16(), 206);
+    assert_eq!(range_resp.body_mut().read_to_vec().unwrap(), b"RANGE!");
+    // 1 hit to /start + 1 initial hit to /track.mp3 + 1 range hit to /track.mp3 = 3 hits total.
+    assert_eq!(cookie_hits.load(Ordering::Acquire), 3);
+    relay4.cancel();
+
+    // 6. HTTPS-origin or Secure cookies are NOT sent on HTTP downgrade on the same host.
+    let https_cookie =
+        crate::audio_relay::parse_set_cookie("https://cdn.example.com/start", "tok=secret; Path=/")
+            .expect("parse https cookie");
+    assert!(https_cookie.secure_only);
+    assert_eq!(
+        crate::audio_relay::format_cookie_header(
+            "https://cdn.example.com/audio.mp3",
+            Some("cdn.example.com"),
+            std::slice::from_ref(&https_cookie),
+        )
+        .as_deref(),
+        Some("tok=secret")
+    );
+    assert_eq!(
+        crate::audio_relay::format_cookie_header(
+            "http://cdn.example.com/audio.mp3",
+            Some("cdn.example.com"),
+            std::slice::from_ref(&https_cookie),
+        ),
+        None,
+        "HTTPS cookie must not be sent over plain HTTP"
+    );
+    let secure_flag_cookie = crate::audio_relay::parse_set_cookie(
+        "http://cdn.example.com/start",
+        "s=1; Secure; HttpOnly",
+    )
+    .expect("parse Secure cookie");
+    assert!(secure_flag_cookie.secure_only);
+    assert_eq!(
+        crate::audio_relay::format_cookie_header(
+            "http://cdn.example.com/audio.mp3",
+            Some("cdn.example.com"),
+            std::slice::from_ref(&secure_flag_cookie),
+        ),
+        None
+    );
+
+    // 7. `is_hls_playlist_url` checks only the path extension, never query strings.
+    assert!(crate::audio_relay::is_hls_playlist_url(
+        "https://cdn.example.com/live/stream.m3u8?token=abc"
+    ));
+    assert!(crate::audio_relay::is_hls_playlist_url(
+        "https://cdn.example.com/live/stream.M3U"
+    ));
+    assert!(!crate::audio_relay::is_hls_playlist_url(
+        "https://cdn.example.com/track.mp3?m3u8=false"
+    ));
+}
+
+#[test]
+fn pre_upgrade_markless_notification_tap_and_clipboard_limits_in_node() {
+    let script = r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { stripTypeScriptTypes } = require('node:module');
+
+// A. NativeNotifications.ets: pre-0.12.0 markless notification works once even after
+//    "mark" is initialized, while a second markless tap and unknown forged Wants fail.
+const notifSrc = fs.readFileSync('arkts/src/main/ets/features/NativeNotifications.ets', 'utf8');
+const bodyStart = notifSrc.indexOf('const PREFS_NAME =');
+assert.ok(bodyStart >= 0);
+const strippedNotif = stripTypeScriptTypes(
+  notifSrc
+    .slice(bodyStart)
+    .replaceAll('export function ', 'function ')
+    .replaceAll('export class ', 'class ')
+);
+
+const storeMap = new Map([['id:legacy', 7], ['id:legacy-suppressed', 8], ['id:legacy-action', 9], ['id:legacy-cancel', 10]]);
+const delivered = [];
+let publishShouldFail = null;
+const canceledCalls = [];
+const mockPrefs = {
+  getPreferencesSync: () => ({
+    getSync: (k, d) => (storeMap.has(k) ? storeMap.get(k) : d),
+    putSync: (k, v) => storeMap.set(k, v),
+    flush: async () => {},
+  }),
+};
+const mockNotification = {
+  isNotificationEnabled: async () => true,
+  publish: async () => { if (publishShouldFail) throw publishShouldFail; },
+  cancel: async (id, label) => { canceledCalls.push({ id, label }); },
+  cancelAll: async () => {},
+  SlotType: { OTHER_TYPES: 0, SERVICE_INFORMATION: 1 },
+  ContentType: { NOTIFICATION_CONTENT_BASIC_TEXT: 0 },
+};
+const mockWantAgent = {
+  getWantAgent: async () => ({}),
+  OperationType: { START_ABILITY: 1 },
+  WantAgentFlags: { UPDATE_PRESENT_FLAG: 1 },
+};
+const mockUtil = { generateRandomUUID: () => 'uuid-012-mark' };
+const mockImage = {
+  createPixelMap: async () => ({ release: async () => {} }),
+  PixelMapFormat: { RGBA_8888: 3 },
+  AlphaType: { PREMUL: 2 },
+};
+
+const notifMod = new Function(
+  'preferences',
+  'notification',
+  'wantAgent',
+  'util',
+  'image',
+  strippedNotif + '\nreturn { NativeNotifications, onNotificationWant, isNotificationWant };'
+)(mockPrefs, mockNotification, mockWantAgent, mockUtil, mockImage);
+
+const ctx = {
+  abilityInfo: { bundleName: 'com.test.app', name: 'EntryAbility' },
+  eventHub: { emit: () => {} },
+};
+
+// Initialize NativeNotifications (creates & persists "mark" = 'uuid-012-mark').
+const driver = new notifMod.NativeNotifications(ctx);
+driver.listen((reply) => delivered.push(reply));
+assert.equal(storeMap.get('mark'), 'uuid-012-mark');
+
+// 1) Pre-upgrade notification 'legacy' (in prefs as id:legacy=7, not yet marked) with no mark:
+const legacyWant = { parameters: { 'nsh.notification': 'legacy' } };
+assert.equal(notifMod.onNotificationWant(legacyWant, ctx), true);
+assert.deepEqual(delivered, [{ pressed: 'legacy' }]);
+// Parameters were cleared on first read:
+assert.equal(legacyWant.parameters['nsh.notification'], '');
+assert.equal(notifMod.isNotificationWant(legacyWant), false);
+
+// 2) Second markless spoofed Want for 'legacy' is rejected (one-shot allowance consumed):
+assert.equal(
+  notifMod.onNotificationWant({ parameters: { 'nsh.notification': 'legacy' } }, ctx),
+  false
+);
+assert.equal(delivered.length, 1);
+
+// 3) Unknown / forged markless Want is rejected:
+assert.equal(
+  notifMod.onNotificationWant({ parameters: { 'nsh.notification': 'forged' } }, ctx),
+  false
+);
+assert.equal(delivered.length, 1);
+
+// 4) Markless Want carrying an action button is rejected even for a legacy ID
+//    (pre-0.12.0 notifications never had action buttons):
+assert.equal(
+  notifMod.onNotificationWant(
+    { parameters: { 'nsh.notification': 'legacy-action', 'nsh.notificationAction': 'reply' } },
+    ctx
+  ),
+  false
+);
+assert.equal(delivered.length, 1);
+assert.equal(storeMap.has('mk:legacy-action'), false);
+
+// B. NativeClipboard.ets: directory warnings & MAX_STAGED_FILE_BYTES enforcement.
+const clipSrc = fs.readFileSync('arkts/src/main/ets/features/NativeClipboard.ets', 'utf8');
+assert.ok(clipSrc.includes('const MAX_STAGED_FILE_BYTES = 256 * 1024 * 1024;'));
+assert.ok(clipSrc.includes('const MAX_STAGED_BATCH_BYTES = 512 * 1024 * 1024;'));
+assert.ok(clipSrc.includes('skipping non-regular file or folder on clipboard'));
+
+const clipFnStart = clipSrc.indexOf('const STAGED_CLIPBOARD_SUBDIR =');
+const clipFnEnd = clipSrc.indexOf('interface PastedFileDescriptor');
+assert.ok(clipFnStart >= 0 && clipFnEnd > clipFnStart);
+const strippedClip = stripTypeScriptTypes(clipSrc.slice(clipFnStart, clipFnEnd));
+
+const warns = [];
+const unlinked = [];
+const mockFs = {
+  OpenMode: { READ_WRITE: 1, CREATE: 2, TRUNC: 4 },
+  statSync: (p) => ({
+    isDirectory: () => p.endsWith('/folder'),
+    isFile: () => p.endsWith('/ok.txt'),
+    size: 10,
+    mtime: 0,
+  }),
+  openSync: () => ({ fd: 99 }),
+  closeSync: () => {},
+  unlinkSync: (p) => unlinked.push(p),
+  read: async (_fd, buf, opts) => {
+    const remaining = 200 - opts.offset;
+    if (remaining <= 0) return 0;
+    const chunk = Math.min(remaining, 80, opts.length);
+    new Uint8Array(buf, 0, chunk).fill(65);
+    return chunk;
+  },
+  write: async (_fd, _buf, opts) => opts.length,
+};
+
+const clipHelpers = new Function(
+  'fs',
+  'console',
+  strippedClip + '\nreturn { localSandboxFileUrl, copyFdChunked };'
+)(mockFs, { warn: (m) => warns.push(String(m)) });
+
+(async () => {
+  // cancel('never-posted') does NOT allocate an unmarked ID or call notification.cancel:
+  await driver.cancel('never-posted');
+  assert.equal(storeMap.has('id:never-posted'), false);
+  assert.equal(canceledCalls.length, 0);
+
+  // cancel('legacy-cancel') marks the legacy ID so subsequent markless taps are rejected:
+  await driver.cancel('legacy-cancel');
+  assert.equal(canceledCalls.length, 1);
+  assert.deepEqual(canceledCalls[0], { id: 10, label: 'legacy-cancel' });
+  assert.equal(storeMap.get('mk:legacy-cancel'), true);
+  assert.equal(
+    notifMod.onNotificationWant({ parameters: { 'nsh.notification': 'legacy-cancel' } }, ctx),
+    false
+  );
+
+  // Suppressed publish (1600005) does NOT mark a still-visible pre-upgrade notification:
+  publishShouldFail = { code: 1600005, message: 'Notification slot disabled' };
+  assert.deepEqual(await driver.show('legacy-suppressed', 'T', 'B'), { shown: false });
+  publishShouldFail = null;
+  assert.equal(storeMap.has('mk:legacy-suppressed'), false);
+  assert.equal(
+    notifMod.onNotificationWant({ parameters: { 'nsh.notification': 'legacy-suppressed' } }, ctx),
+    true
+  );
+  assert.deepEqual(delivered[1], { pressed: 'legacy-suppressed' });
+
+  // 0.12.0 show('fresh') marks 'fresh' after publish succeeds so markless Wants are rejected,
+  // while matching mark succeeds:
+  await driver.show('fresh', 'Hi', 'Body');
+  assert.equal(
+    notifMod.onNotificationWant({ parameters: { 'nsh.notification': 'fresh' } }, ctx),
+    false
+  );
+  assert.equal(
+    notifMod.onNotificationWant(
+      { parameters: { 'nsh.notification': 'fresh', 'nsh.notificationMark': 'uuid-012-mark' } },
+      ctx
+    ),
+    true
+  );
+  assert.deepEqual(delivered[2], { pressed: 'fresh' });
+
+  // Local sandbox directory remains readable (matching Rust fast path in clipboard.rs):
+  const dirRes = clipHelpers.localSandboxFileUrl('file:///cache/folder', '/cache', '/files');
+  assert.equal(dirRes, 'file:///cache/folder');
+  assert.equal(warns.length, 0);
+
+  // Sandbox regular file succeeds:
+  const fileRes = clipHelpers.localSandboxFileUrl('file:///cache/ok.txt', '/cache', '/files');
+  assert.equal(fileRes, 'file:///cache/ok.txt');
+
+  // Streaming provider fd exceeding maxBytes aborts and unlinks partial destination:
+  const copyRes = await clipHelpers.copyFdChunked(42, '/tmp/staged-big.bin', 100, () => true);
+  assert.equal(copyRes.status, 'too-large');
+  assert.ok(unlinked.includes('/tmp/staged-big.bin'));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+    let output = std::process::Command::new("node")
+        .arg("-e")
+        .arg(script)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("run node for notification migration & clipboard limit tests");
+    assert!(
+        output.status.success(),
+        "Node test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
 }

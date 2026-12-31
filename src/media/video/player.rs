@@ -1046,7 +1046,7 @@ fn read_source_task(
     }
     // Native streaming can follow redirects and HLS segment URLs. Restricted
     // capabilities retain Rust-checked redirects and a streaming disk cache.
-    if access.is_unrestricted() {
+    if !crate::services::net::restricts_hosts(access) {
         return CString::new(source)
             .map(|url| (None, Some(url)))
             .map_err(|e| e.to_string());
