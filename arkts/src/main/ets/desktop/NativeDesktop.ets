@@ -1708,6 +1708,19 @@ class SubWindowHost {
     }
   }
 
+  getPlatformWindowId(): number | undefined {
+    const sub = this.win;
+    if (!sub || this.destroyed) {
+      return undefined;
+    }
+    try {
+      const id = sub.getWindowProperties().id;
+      return typeof id === "number" && id > 0 ? id : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   updateCursor(style?: pointer.PointerStyle): void {
     const ui = this.ui;
     if (!ui || this.destroyed) {
@@ -3474,6 +3487,11 @@ export class NativeDesktop {
         } catch {}
       });
     }
+  }
+
+  platformWindowId(windowId: number): number | undefined {
+    const host = this.subWindows.get(windowId);
+    return host !== undefined ? host.getPlatformWindowId() : undefined;
   }
 
   updateWindowCursor(windowId: number, style?: pointer.PointerStyle): void {

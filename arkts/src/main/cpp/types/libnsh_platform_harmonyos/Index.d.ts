@@ -116,9 +116,13 @@ export interface EditorSettings {
   caretColor: number
   selectionColor: number
   editable: boolean
+  disabled: boolean
   autoCorrect: boolean
+  spellCheck: boolean
+  lineHeight: number
   reportPaste: boolean
   listensPaste: boolean
+  testClipboard: boolean
   pasteMaxSize?: number
   editActions?: boolean
   selectTextOnFocus: boolean
@@ -205,6 +209,14 @@ export interface MenuItem {
   name: string
   label: string
   kind: string
+  enabled?: boolean
+  destructive?: boolean
+  icon?: string
+}
+
+export interface NotificationActionWire {
+  id: string
+  label: string
 }
 
 /**
@@ -388,6 +400,10 @@ export interface PhotosReadReply {
   name?: string
   width?: number
   height?: number
+  orientation?: number
+  durationMs?: number
+  mimeType?: string
+  cancelled?: boolean
   errorCode?: number
   errorKind?: string
   errorMessage?: string
@@ -438,6 +454,10 @@ export interface SystemCommand {
   title?: string
   body?: string
   silent?: boolean
+  actions?: Array<NotificationActionWire>
+  iconRgba?: Uint8Array
+  iconWidth?: number
+  iconHeight?: number
   count?: number
   maxBytes?: number
   ask?: boolean
@@ -452,6 +472,7 @@ export interface SystemEvent {
   shown?: boolean
   opened?: boolean
   pressed?: string
+  action?: string
   has?: boolean
   denied?: boolean
   text?: string
@@ -669,7 +690,7 @@ export declare function nshWebDownloadAllowed(targetId: number, url: string): bo
 
 export declare function nshWebEvent(event: WebEvent): boolean
 
-export declare function nshWebMediaAllowed(targetId: number, kind: string): boolean
+export declare function nshWebMediaAllowed(targetId: number, kind: string, origin?: string | undefined | null): boolean
 
 export declare function nshWebNavigate(targetId: number, url: string): boolean
 

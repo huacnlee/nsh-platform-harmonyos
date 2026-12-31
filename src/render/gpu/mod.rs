@@ -21,33 +21,65 @@ use helpers::{
 
 #[cfg(not(feature = "gpu"))]
 mod runtime {
-    use std::{rc::Rc, sync::Arc};
+    use std::{
+        cell::RefCell,
+        rc::{Rc, Weak},
+        sync::Arc,
+    };
 
-    use nsh_core::{JsonValue, NodeId, animation::AnimatedPropValue, gpu::GpuSource};
+    use nsh_core::{
+        EventKind, EventPayload, JsonValue, NodeId, animation::AnimatedPropValue, gpu::GpuSource,
+    };
+    use rustc_hash::FxHashSet;
 
     use crate::{
-        app::{frame_rate::FrameRate, runtime::Dispatcher},
+        app::{
+            frame_rate::FrameRate,
+            runtime::{Dispatcher, Message},
+        },
         render::node::{NativeNode, Node, Result},
     };
 
     /// No-op GPU view coordinator when built without the `gpu` feature.
-    pub(crate) struct GpuViews;
+    /// Reports `EventKind::Error` once per mounted view, matching `nsh_engine::gpu_off`.
+    pub(crate) struct GpuViews {
+        dispatcher: std::sync::Weak<Dispatcher>,
+        mounted: RefCell<FxHashSet<NodeId>>,
+        pending_errors: RefCell<Vec<(Weak<Node>, NodeId)>>,
+    }
 
     impl GpuViews {
-        pub(crate) fn new(_dispatcher: std::sync::Weak<Dispatcher>, _rate: Arc<FrameRate>) -> Self {
-            Self
+        pub(crate) fn new(dispatcher: std::sync::Weak<Dispatcher>, _rate: Arc<FrameRate>) -> Self {
+            Self {
+                dispatcher,
+                mounted: RefCell::default(),
+                pending_errors: RefCell::default(),
+            }
         }
 
-        pub(crate) fn set(&self, _owner: &Rc<Node>, source: Option<GpuSource>) -> Result<()> {
-            if source.is_some() {
-                static WARNED: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    log::warn!(
-                        "nsh: GpuView requires the `gpu` feature on nsh-platform-harmonyos; \
-                         rendering container children only"
-                    );
-                }
+        pub(crate) fn set(&self, owner: &Rc<Node>, source: Option<GpuSource>) -> Result<()> {
+            let id = owner.id;
+            if source.is_none() {
+                self.remove(id);
+                return Ok(());
+            }
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                log::warn!(
+                    "nsh: GpuView requires the `gpu` feature on nsh-platform-harmonyos; \
+                     rendering container children only"
+                );
+            }
+            self.mounted.borrow_mut().insert(id);
+            {
+                let mut pending = self.pending_errors.borrow_mut();
+                pending.retain(|(_, eid)| *eid != id);
+                pending.push((Rc::downgrade(owner), id));
+            }
+            if let Some(route) = self.dispatcher.upgrade() {
+                route.send(Message::Gpu);
+                route.request_frame();
             }
             Ok(())
         }
@@ -77,19 +109,46 @@ mod runtime {
             false
         }
 
-        pub(crate) fn remove(&self, _id: NodeId) {}
+        pub(crate) fn remove(&self, id: NodeId) {
+            self.mounted.borrow_mut().remove(&id);
+            self.pending_errors
+                .borrow_mut()
+                .retain(|(_, eid)| *eid != id);
+        }
 
         pub(crate) fn reveal(&self) {}
 
         pub(crate) fn frame(&self) -> Result<bool> {
+            self.collect()?;
             Ok(false)
         }
 
         pub(crate) fn collect(&self) -> Result<()> {
+            let pending = std::mem::take(&mut *self.pending_errors.borrow_mut());
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let mounted = self.mounted.borrow();
+            for (weak, id) in pending {
+                if !mounted.contains(&id) {
+                    continue;
+                }
+                if let Some(node) = weak.upgrade() {
+                    node.control.dispatch_event(
+                        id,
+                        EventKind::Error,
+                        EventPayload::Error {
+                            message: "This build has no GPU renderer".into(),
+                        },
+                    );
+                }
+            }
             Ok(())
         }
 
         pub(crate) fn close(&self) -> Result<()> {
+            self.mounted.borrow_mut().clear();
+            self.pending_errors.borrow_mut().clear();
             Ok(())
         }
     }
@@ -985,10 +1044,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             self.swapchain.as_mut()
         }
 
-        fn destroy(mut self, device: &wgpu::Device, presenter: &VulkanPresenter) {
+        fn destroy_swapchain(&mut self, device: &wgpu::Device, presenter: &VulkanPresenter) {
             if let Some(sc) = self.swapchain.take() {
                 sc.destroy(device, presenter);
             }
+        }
+
+        fn destroy(mut self, device: &wgpu::Device, presenter: &VulkanPresenter) {
+            self.destroy_swapchain(device, presenter);
             if self.vk_surface != vk::SurfaceKHR::null() {
                 // SAFETY: swapchain is already destroyed and queue is idle.
                 unsafe {
@@ -1320,6 +1383,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         None
     }
 
+    type OnError = Box<dyn FnOnce(&'static str) + Send>;
+
     #[derive(Default)]
     struct Shared {
         due: AtomicBool,
@@ -1330,10 +1395,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     #[derive(Default)]
     struct Outbox {
         events: Vec<(NodeId, Arc<str>, JsonValue)>,
+        errors: Vec<(NodeId, std::sync::Weak<()>, &'static str)>,
     }
 
     enum Command {
-        Set(NodeId, Arc<Shared>, Option<GpuSource>),
+        Set(NodeId, Arc<Shared>, Option<GpuSource>, Option<OnError>),
         Props(NodeId, Vec<(Arc<str>, Option<JsonValue>)>),
         Number(NodeId, Arc<str>, f64),
         Color(NodeId, Arc<str>, Rgba),
@@ -1388,10 +1454,45 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
+    /// App-authored renderer wrapper that isolates panics during `Drop` as well
+    /// as during method calls (matching `nsh_engine::gpu::Renderer`).
+    struct GuardedRenderer {
+        view: NodeId,
+        inner: Option<Box<dyn GpuRenderer>>,
+    }
+
+    impl GuardedRenderer {
+        fn new(view: NodeId, renderer: Box<dyn GpuRenderer>) -> Self {
+            Self {
+                view,
+                inner: Some(renderer),
+            }
+        }
+
+        fn as_mut(&mut self) -> Option<&mut dyn GpuRenderer> {
+            self.inner.as_deref_mut()
+        }
+    }
+
+    impl Drop for GuardedRenderer {
+        fn drop(&mut self) {
+            let renderer = self.inner.take();
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(renderer)))
+                .is_err()
+            {
+                log::error!(
+                    "OHOS GPU views: dropping view {}'s renderer panicked",
+                    self.view
+                );
+            }
+        }
+    }
+
     struct RenderView {
         shared: Arc<Shared>,
-        renderer: Option<Box<dyn GpuRenderer>>,
+        renderer: Option<GuardedRenderer>,
         prepared: bool,
+        report: Option<OnError>,
         // Replaced with the renderer so older wakers cannot dirty its successor.
         external_dirty: Arc<AtomicBool>,
         made: Instant,
@@ -1404,11 +1505,38 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     impl RenderView {
-        fn update_flags(&self) {
+        fn fail(&mut self, message: &'static str) {
+            if let Some(report) = self.report.take() {
+                report(message);
+            }
+            self.renderer = None;
+            self.prepared = false;
+            self.target = None;
+            self.dirty = false;
+            self.external_dirty.store(false, Ordering::Release);
+            self.shared.due.store(false, Ordering::Release);
+        }
+
+        fn call<R>(&mut self, f: impl FnOnce(&mut dyn GpuRenderer) -> R) -> Option<R> {
+            let renderer = self.renderer.as_mut()?.as_mut()?;
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(renderer))) {
+                Ok(value) => Some(value),
+                Err(_) => {
+                    log::error!("OHOS GPU views: GPU renderer panicked");
+                    self.fail("The GPU renderer panicked");
+                    None
+                }
+            }
+        }
+
+        fn update_flags(&mut self) {
+            let animating = if self.renderer.is_some() {
+                self.call(|r| r.animating()).unwrap_or(false)
+            } else {
+                false
+            };
             let due = self.renderer.is_some()
-                && (self.dirty
-                    || self.external_dirty.load(Ordering::Acquire)
-                    || self.renderer.as_ref().is_some_and(|r| r.animating()));
+                && (self.dirty || self.external_dirty.load(Ordering::Acquire) || animating);
             self.shared.due.store(due, Ordering::Release);
             self.shared
                 .has_window
@@ -1512,7 +1640,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     events.push((id, ev.name, ev.data));
                 });
             }
-            for view in views.values() {
+            for view in views.values_mut() {
                 view.update_flags();
             }
             if request_retry && let Some(route) = dispatcher.upgrade() {
@@ -1539,16 +1667,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         drop(device);
     }
 
-    fn prepare_renderer(
-        renderer: &mut dyn GpuRenderer,
+    fn prepare_view_renderer(
+        view: &mut RenderView,
         dev: &Device,
-        dirty: &Arc<AtomicBool>,
         worker: &Arc<WorkerShared>,
-    ) {
+    ) -> bool {
         if let Some(BackendPresenter::Gles(egl)) = dev.presenter.as_ref() {
             egl.make_pbuffer_current();
         }
-        let dirty = Arc::downgrade(dirty);
+        let dirty = Arc::downgrade(&view.external_dirty);
         let worker = Arc::downgrade(worker);
         let waker = nsh_gpu::GpuWaker::new(move || {
             if let Some(dirty) = dirty.upgrade()
@@ -1558,7 +1685,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 worker.request_frame();
             }
         });
-        renderer.prepare(&GpuContext::new(&dev.device, &dev.queue).with_waker(waker));
+        view.call(|renderer| {
+            renderer.prepare(&GpuContext::new(&dev.device, &dev.queue).with_waker(waker));
+        })
+        .is_some()
     }
 
     fn apply_command(
@@ -1568,25 +1698,38 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         command: Command,
     ) -> bool {
         match command {
-            Command::Set(id, shared, source) => {
+            Command::Set(id, shared, source, report) => {
+                let had_source = source.is_some();
+                let mut make_panicked = false;
                 let renderer = source.as_ref().and_then(|s| {
-                    let made = nsh_gpu::make_renderer(s);
-                    if made.is_none() {
-                        log::warn!("OHOS GPU views: view {id}'s renderer is no GPU renderer");
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        nsh_gpu::make_renderer(s)
+                    })) {
+                        Ok(Some(made)) => Some(GuardedRenderer::new(id, made)),
+                        Ok(None) => {
+                            log::warn!("OHOS GPU views: view {id}'s renderer is no GPU renderer");
+                            None
+                        }
+                        Err(_) => {
+                            log::error!("OHOS GPU views: making view {id}'s renderer panicked");
+                            make_panicked = true;
+                            None
+                        }
                     }
-                    made
                 });
                 let view = match views.entry(id) {
                     Entry::Occupied(entry) => {
                         let view = entry.into_mut();
                         view.shared = shared;
                         view.external_dirty = Arc::default();
+                        view.report = report;
                         view
                     }
                     Entry::Vacant(entry) => entry.insert(RenderView {
                         shared,
                         renderer: None,
                         prepared: false,
+                        report,
                         external_dirty: Arc::default(),
                         made: Instant::now(),
                         pixels: (0, 0),
@@ -1604,48 +1747,52 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 view.retry_count = 0;
                 if view.renderer.is_none() {
                     view.target = None;
-                } else if let (Some(dev), Some(renderer)) = (device, view.renderer.as_mut()) {
-                    prepare_renderer(renderer.as_mut(), dev, &view.external_dirty, worker);
-                    view.prepared = true;
+                    if make_panicked {
+                        view.fail("The GPU renderer panicked");
+                    } else if had_source {
+                        view.fail("Could not create the GPU renderer");
+                    }
+                } else if let Some(dev) = device {
+                    if prepare_view_renderer(view, dev, worker) {
+                        view.prepared = true;
+                    }
+                } else {
+                    view.fail("No GPU device is available");
                 }
                 view.update_flags();
                 view.window.is_some() && view.renderer.is_some()
             }
             Command::Props(id, props) => {
                 if let Some(view) = views.get_mut(&id) {
-                    if let Some(renderer) = view.renderer.as_mut() {
+                    view.call(|renderer| {
                         for (name, value) in &props {
                             renderer.set_prop(name, value.as_ref());
                         }
-                    }
+                    });
                     view.dirty = true;
                     view.retry_count = 0;
                     view.update_flags();
-                    return view.window.is_some();
+                    return view.window.is_some() && view.renderer.is_some();
                 }
                 false
             }
             Command::Number(id, name, value) => {
                 if let Some(view) = views.get_mut(&id) {
-                    if let Some(renderer) = view.renderer.as_mut() {
-                        renderer.set_animated_number(&name, value);
-                    }
+                    view.call(|renderer| renderer.set_animated_number(&name, value));
                     view.dirty = true;
                     view.retry_count = 0;
                     view.update_flags();
-                    return view.window.is_some();
+                    return view.window.is_some() && view.renderer.is_some();
                 }
                 false
             }
             Command::Color(id, name, color) => {
                 if let Some(view) = views.get_mut(&id) {
-                    if let Some(renderer) = view.renderer.as_mut() {
-                        renderer.set_animated_color(&name, color);
-                    }
+                    view.call(|renderer| renderer.set_animated_color(&name, color));
                     view.dirty = true;
                     view.retry_count = 0;
                     view.update_flags();
-                    return view.window.is_some();
+                    return view.window.is_some() && view.renderer.is_some();
                 }
                 false
             }
@@ -1677,6 +1824,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         }
                         None => None,
                     };
+                    if device.is_some() && view.window.is_none() {
+                        view.fail("Could not create the GPU surface");
+                    }
                     view.dirty = true;
                     view.retry_count = 0;
                     view.update_flags();
@@ -1727,21 +1877,21 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         pending: &Arc<AtomicUsize>,
         mut emit: impl FnMut(GpuEvent),
     ) -> bool {
-        if !has_area(view.pixels) || view.window.is_none() {
+        if !has_area(view.pixels) || view.window.is_none() || view.renderer.is_none() {
             return false;
         }
-        let Some(renderer) = view.renderer.as_mut() else {
-            return false;
-        };
         if view.shared.hidden.load(Ordering::Acquire) {
             return false;
         }
         if !view.prepared {
-            prepare_renderer(renderer.as_mut(), dev, &view.external_dirty, worker);
+            if !prepare_view_renderer(view, dev, worker) {
+                return false;
+            }
             view.prepared = true;
         }
         view.dirty |= view.external_dirty.swap(false, Ordering::AcqRel);
-        if !view.dirty && !renderer.animating() {
+        let animating = view.call(|r| r.animating()).unwrap_or(false);
+        if view.renderer.is_none() || (!view.dirty && !animating) {
             return false;
         }
         let (width, height) = view.pixels;
@@ -1758,36 +1908,60 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
         let mut events = Vec::new();
         let mut callbacks = Vec::new();
-        let outcome = match (dev.presenter.as_mut(), view.window.as_mut()) {
-            (Some(BackendPresenter::Vulkan(vk)), Some(PresenterWindow::Vulkan(vk_win))) => {
-                present_vulkan(
-                    &dev.device,
-                    &dev.queue,
-                    vk,
-                    vk_win,
-                    target,
-                    renderer.as_mut(),
-                    view.scale,
-                    view.made.elapsed(),
-                    &mut events,
-                    &mut callbacks,
-                )
+        let outcome = {
+            let Some(renderer) = view.renderer.as_mut().and_then(GuardedRenderer::as_mut) else {
+                return false;
+            };
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                match (dev.presenter.as_mut(), view.window.as_mut()) {
+                    (Some(BackendPresenter::Vulkan(vk)), Some(PresenterWindow::Vulkan(vk_win))) => {
+                        Some(present_vulkan(
+                            &dev.device,
+                            &dev.queue,
+                            vk,
+                            vk_win,
+                            target,
+                            renderer,
+                            view.scale,
+                            view.made.elapsed(),
+                            &mut events,
+                            &mut callbacks,
+                        ))
+                    }
+                    (Some(BackendPresenter::Gles(egl)), Some(PresenterWindow::Gles(gles_win))) => {
+                        Some(present_gles(
+                            &dev.device,
+                            &dev.queue,
+                            egl,
+                            gles_win,
+                            target,
+                            renderer,
+                            view.scale,
+                            view.made.elapsed(),
+                            &mut events,
+                            &mut callbacks,
+                        ))
+                    }
+                    _ => None,
+                }
+            })) {
+                Ok(Some(outcome)) => outcome,
+                Ok(None) => return false,
+                Err(_) => {
+                    log::error!("OHOS GPU views: GPU renderer panicked during render");
+                    // Drop any swapchain that may have acquired an image before the panic
+                    // so replacing `source` on this view recreates a clean swapchain.
+                    if let (
+                        Some(BackendPresenter::Vulkan(vk)),
+                        Some(PresenterWindow::Vulkan(vk_win)),
+                    ) = (dev.presenter.as_ref(), view.window.as_mut())
+                    {
+                        vk_win.destroy_swapchain(&dev.device, vk);
+                    }
+                    view.fail("The GPU renderer panicked");
+                    return false;
+                }
             }
-            (Some(BackendPresenter::Gles(egl)), Some(PresenterWindow::Gles(gles_win))) => {
-                present_gles(
-                    &dev.device,
-                    &dev.queue,
-                    egl,
-                    gles_win,
-                    target,
-                    renderer.as_mut(),
-                    view.scale,
-                    view.made.elapsed(),
-                    &mut events,
-                    &mut callbacks,
-                )
-            }
-            _ => return false,
         };
 
         if !callbacks.is_empty() {
@@ -1795,7 +1969,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             pending.fetch_add(1, Ordering::AcqRel);
             dev.queue.on_submitted_work_done(move || {
                 for done in callbacks {
-                    done();
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(done)).is_err() {
+                        log::error!("OHOS GPU views: an `on_gpu_done` callback panicked");
+                    }
                 }
                 pending.fetch_sub(1, Ordering::AcqRel);
             });
@@ -2494,6 +2670,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         parent: NativeNode,
         surface: GpuXComponent,
         shared: Arc<Shared>,
+        generation: Arc<()>,
         cached_pixels: (u32, u32),
         scale: f32,
     }
@@ -2506,6 +2683,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
+    type FailedView = (Weak<Node>, Arc<()>);
+
     /// Surface-level coordinator for all mounted `MountItem::GpuView` nodes on the UI thread.
     pub(crate) struct GpuViews {
         dispatcher: std::sync::Weak<Dispatcher>,
@@ -2513,6 +2692,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         outbox: Arc<Mutex<Outbox>>,
         worker: RefCell<Option<WorkerHandle>>,
         views: RefCell<FxHashMap<NodeId, UiView>>,
+        failed_views: RefCell<FxHashMap<NodeId, FailedView>>,
         vote: RefCell<Vote>,
     }
 
@@ -2525,8 +2705,39 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 outbox: Arc::default(),
                 worker: RefCell::default(),
                 views: RefCell::default(),
+                failed_views: RefCell::default(),
                 vote: RefCell::new(vote),
             }
+        }
+
+        fn make_error_reporter(&self, id: NodeId, generation: &Arc<()>) -> OnError {
+            let outbox = self.outbox.clone();
+            let dispatcher = self.dispatcher.clone();
+            let generation = Arc::downgrade(generation);
+            Box::new(move |message: &'static str| {
+                outbox
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .errors
+                    .push((id, generation, message));
+                if let Some(route) = dispatcher.upgrade() {
+                    route.send(Message::Gpu);
+                }
+            })
+        }
+
+        fn report_immediate_error(
+            &self,
+            owner: &Rc<Node>,
+            generation: Arc<()>,
+            message: &'static str,
+        ) {
+            let id = owner.id;
+            let report = self.make_error_reporter(id, &generation);
+            self.failed_views
+                .borrow_mut()
+                .insert(id, (Rc::downgrade(owner), generation));
+            report(message);
         }
 
         fn ensure_worker(&self) -> Arc<WorkerShared> {
@@ -2553,40 +2764,52 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
         pub(crate) fn set(&self, owner: &Rc<Node>, source: Option<GpuSource>) -> Result<()> {
             let id = owner.id;
+            self.failed_views.borrow_mut().remove(&id);
             let Some(source) = source else {
                 self.remove(id);
                 return Ok(());
             };
             let worker = self.ensure_worker();
+            let generation = Arc::new(());
+            if worker.exited.load(Ordering::Acquire) {
+                self.report_immediate_error(
+                    owner,
+                    generation,
+                    "The GPU render thread is unavailable",
+                );
+                return Ok(());
+            }
+            let report = self.make_error_reporter(id, &generation);
             let existing_shared = {
                 let mut views = self.views.borrow_mut();
                 views.get_mut(&id).map(|existing| {
                     existing.owner = Rc::downgrade(owner);
+                    existing.generation = generation.clone();
                     existing.shared.due.store(true, Ordering::Release);
                     existing.shared.clone()
                 })
             };
             if let Some(shared) = existing_shared {
                 owner.invalidate_composites();
-                worker.push(Command::Set(id, shared, Some(source)));
+                worker.push(Command::Set(id, shared, Some(source), Some(report)));
                 owner.animator.request_frame();
                 return Ok(());
             }
 
-            let shared = Arc::new(Shared::default());
-            shared.due.store(true, Ordering::Release);
-            worker.push(Command::Set(id, shared.clone(), Some(source)));
-
             let surface = match GpuXComponent::new(id, worker.clone(), self.dispatcher.clone()) {
                 Ok(surface) => surface,
                 Err(err) => {
-                    worker.push(Command::Remove(id, TeardownBarrier::default()));
+                    self.report_immediate_error(
+                        owner,
+                        generation,
+                        "Could not create the GPU surface",
+                    );
                     return Err(err);
                 }
             };
             if let Err(err) = owner.promote_direct_paint() {
                 callback(|| surface.dispose(None));
-                worker.push(Command::Remove(id, TeardownBarrier::default()));
+                self.report_immediate_error(owner, generation, "Could not create the GPU surface");
                 return Err(err);
             }
             let index = owner.child_index(0);
@@ -2596,9 +2819,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 .insert_child(surface.native.clone(), index)
             {
                 callback(|| surface.dispose(None));
-                worker.push(Command::Remove(id, TeardownBarrier::default()));
+                self.report_immediate_error(owner, generation, "Could not create the GPU surface");
                 return Err(err.into());
             }
+            let shared = Arc::new(Shared::default());
+            shared.due.store(true, Ordering::Release);
+            worker.push(Command::Set(id, shared.clone(), Some(source), Some(report)));
             self.views.borrow_mut().insert(
                 id,
                 UiView {
@@ -2606,6 +2832,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     parent: owner.native.clone(),
                     surface,
                     shared,
+                    generation,
                     cached_pixels: (0, 0),
                     scale: 0.0,
                 },
@@ -2681,6 +2908,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
 
         pub(crate) fn remove(&self, id: NodeId) {
+            self.failed_views.borrow_mut().remove(&id);
             let Some(view) = self.views.borrow_mut().remove(&id) else {
                 return;
             };
@@ -2794,26 +3022,62 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
 
         pub(crate) fn collect(&self) -> Result<()> {
-            let events = {
+            let (events, errors) = {
                 let mut guard = self.outbox.lock().unwrap_or_else(PoisonError::into_inner);
-                std::mem::take(&mut guard.events)
+                (
+                    std::mem::take(&mut guard.events),
+                    std::mem::take(&mut guard.errors),
+                )
             };
-            if !events.is_empty() {
-                let mut control = None;
+            if !events.is_empty() || !errors.is_empty() {
+                let mut control: Option<nsh_engine::EngineControl> = None;
+                let mut resolve_control = |id: NodeId| -> Option<nsh_engine::EngineControl> {
+                    if let Some(ctrl) = control.as_ref() {
+                        return Some(ctrl.clone());
+                    }
+                    let found = self
+                        .views
+                        .borrow()
+                        .get(&id)
+                        .and_then(|v| v.owner.upgrade())
+                        .or_else(|| {
+                            self.failed_views
+                                .borrow()
+                                .get(&id)
+                                .and_then(|(w, _)| w.upgrade())
+                        })
+                        .or_else(|| self.views.borrow().values().find_map(|v| v.owner.upgrade()))
+                        .map(|n| n.control.clone());
+                    if let Some(c) = found {
+                        control = Some(c.clone());
+                        Some(c)
+                    } else {
+                        None
+                    }
+                };
                 for (id, name, data) in events {
-                    let ctrl = control.get_or_insert_with(|| {
-                        self.views
-                            .borrow()
-                            .values()
-                            .find_map(|v| v.owner.upgrade().map(|n| n.control.clone()))
-                    });
-                    if let Some(ctrl) = ctrl.as_ref() {
+                    if let Some(ctrl) = resolve_control(id) {
                         ctrl.dispatch_event(
                             id,
                             EventKind::NativeEvent,
                             EventPayload::Native { name, data },
                         );
                     }
+                }
+                for (id, generation, message) in errors {
+                    if generation.strong_count() == 0 {
+                        continue;
+                    }
+                    if let Some(ctrl) = resolve_control(id) {
+                        ctrl.dispatch_event(
+                            id,
+                            EventKind::Error,
+                            EventPayload::Error {
+                                message: message.into(),
+                            },
+                        );
+                    }
+                    self.failed_views.borrow_mut().remove(&id);
                 }
             }
             let keep_ticking = self.views.borrow().values().any(UiView::wants_frame);
@@ -2823,6 +3087,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
         pub(crate) fn close(&self) -> Result<()> {
             self.update_vote(false);
+            self.failed_views.borrow_mut().clear();
             let drained: Vec<UiView> = self.views.borrow_mut().drain().map(|(_, v)| v).collect();
             for view in &drained {
                 view.surface.hide();
@@ -2834,11 +3099,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             for view in drained {
                 callback(|| view.surface.dispose(Some(&view.parent)));
             }
-            self.outbox
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .events
-                .clear();
+            let mut outbox = self.outbox.lock().unwrap_or_else(PoisonError::into_inner);
+            outbox.events.clear();
+            outbox.errors.clear();
             Ok(())
         }
 

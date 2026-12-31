@@ -69,12 +69,16 @@ pub(crate) fn download_allowed(_target_id: u32, _url: &str) -> napi_ohos::Result
     Ok(false)
 }
 
-pub(crate) fn media_allowed(_target_id: u32, _kind: &str) -> napi_ohos::Result<bool> {
+pub(crate) fn media_allowed(
+    _target_id: u32,
+    _kind: &str,
+    _origin: Option<&str>,
+) -> napi_ohos::Result<bool> {
     Ok(false)
 }
 
-pub(crate) fn on_event(_event: WebEvent) -> napi_ohos::Result<bool> {
-    Ok(false)
+pub(crate) fn on_event(event: WebEvent) -> napi_ohos::Result<bool> {
+    Ok(event.phase == "shows")
 }
 
 pub(crate) fn abort_evaluation(

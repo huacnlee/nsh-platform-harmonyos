@@ -304,9 +304,10 @@ pub(crate) fn snap_rect(rect: Rect, scale: f32) -> PixelRect {
 }
 
 /// Clamps corner radii `[top_left, top_right, bottom_left, bottom_right]` in
-/// `vp` so circular/pill radii (`>= min(width, height) / 2`, such as `999.0` or
-/// `rounded_full()`'s `9999.0`) resolve to the pixel-snapped half-short-side
-/// rather than reaching ArkUI unclamped.
+/// `vp` using CSS Backgrounds 3 §4.5 proportional corner fitting
+/// (`nsh_core::canvas::fit_radii`), and snaps pill ends (two equal corners
+/// spanning an axis) to the physical pixel half-extent so ArkUI's rounded clip
+/// has zero seam on fractional DPI displays (#8696).
 #[allow(dead_code)]
 pub(crate) fn clamp_border_radii(
     mut radii: [f32; 4],
@@ -320,20 +321,49 @@ pub(crate) fn clamp_border_radii(
         }
     }
     if size.width > 0.0 && size.height > 0.0 {
+        let fitted = nsh_core::canvas::fit_radii(
+            nsh_core::Size::new(nsh_core::Points(size.width), nsh_core::Points(size.height)),
+            nsh_core::Corners {
+                top_left: nsh_core::Points(radii[0]),
+                top_right: nsh_core::Points(radii[1]),
+                bottom_right: nsh_core::Points(radii[3]),
+                bottom_left: nsh_core::Points(radii[2]),
+            },
+        );
+        radii = [
+            fitted.top_left.0,
+            fitted.top_right.0,
+            fitted.bottom_left.0,
+            fitted.bottom_right.0,
+        ];
         let scale = if scale.is_finite() && scale > 0.0 {
             scale
         } else {
             1.0
         };
-        let short = size.width.min(size.height);
-        let half = short * 0.5;
-        let short_px = snapped_px
-            .filter(|&(w, h)| w > 0 && h > 0)
-            .map_or_else(|| (short * scale).round(), |(w, h)| w.min(h) as f32);
-        let snapped_half = (short_px * 0.5) / scale;
-        for r in &mut radii {
-            if *r >= half - 1e-4 {
-                *r = snapped_half;
+        let (w_px, h_px) = snapped_px.filter(|&(w, h)| w > 0 && h > 0).map_or_else(
+            || ((size.width * scale).round(), (size.height * scale).round()),
+            |(w, h)| (w as f32, h as f32),
+        );
+        let half_w = size.width * 0.5;
+        let half_h = size.height * 0.5;
+        let snap_w = (w_px * 0.5) / scale;
+        let snap_h = (h_px * 0.5) / scale;
+        let mut snapped = [None; 4];
+        let mut consider = |a: usize, b: usize, half: f32, value: f32| {
+            if (radii[a] - radii[b]).abs() <= 1e-4 && (radii[a] - half).abs() <= 1e-3 {
+                for idx in [a, b] {
+                    snapped[idx] = Some(snapped[idx].map_or(value, |prev: f32| prev.min(value)));
+                }
+            }
+        };
+        consider(0, 1, half_w, snap_w);
+        consider(2, 3, half_w, snap_w);
+        consider(0, 2, half_h, snap_h);
+        consider(1, 3, half_h, snap_h);
+        for (r, s) in radii.iter_mut().zip(snapped) {
+            if let Some(value) = s {
+                *r = value;
             }
         }
     }
@@ -893,6 +923,26 @@ mod tests {
                 2.0,
             ),
             [8.0, 12.0, 0.0, 0.0]
+        );
+        // Asymmetric single corner scales to full box height (`16`), not half (`8`).
+        assert_eq!(
+            clamp_border_radii(
+                [20.0, 0.0, 0.0, 0.0],
+                Size::new(40.0, 16.0),
+                Some((80, 32)),
+                2.0,
+            ),
+            [16.0, 0.0, 0.0, 0.0]
+        );
+        // Overlapping adjacent corners scale proportionally (`15 + 9 = 24` in `20` -> `12.5, 7.5`).
+        assert_eq!(
+            clamp_border_radii(
+                [15.0, 9.0, 0.0, 0.0],
+                Size::new(20.0, 40.0),
+                Some((40, 80)),
+                2.0,
+            ),
+            [12.5, 7.5, 0.0, 0.0]
         );
         // Unmeasured 0x0 frame keeps positive explicit radii until laid out.
         assert_eq!(

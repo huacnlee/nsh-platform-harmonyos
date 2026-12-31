@@ -27,6 +27,7 @@ pub(crate) struct Session {
     pub(crate) limits: Option<nsh_engine::Limits>,
     pub(crate) running: Option<(u64, u64)>,
     pub(crate) origin: String,
+    host_token: Option<String>,
     token: u64,
     queue: Weak<Queue>,
 }
@@ -49,6 +50,15 @@ impl Session {
         {
             return Err(error("development server must be a ws:// or wss:// URL"));
         }
+        let host_token = url
+            .query_pairs()
+            .find(|(k, _)| k == nsh_dev::protocol::HOST_TOKEN_QUERY)
+            .map(|(_, v)| v.into_owned())
+            .filter(|v| !v.is_empty());
+        log::info!(
+            "OHOS dev client connecting to {}",
+            nsh_dev::protocol::shown_url(&address)
+        );
         let mut origin = url.clone();
         origin
             .set_scheme(if url.scheme() == "wss" {
@@ -110,6 +120,7 @@ impl Session {
             limits: None,
             running: None,
             origin: origin.to_string(),
+            host_token,
             queue,
             token,
         })
@@ -135,6 +146,8 @@ impl Session {
         .with_url_schemes(url_schemes)
         .with_app_id(app_id.as_deref());
         bundle.source_map = map.map(Into::into);
+        // Never let `nsh dev` read `/assets/nsh-updater.json` from the dev server.
+        bundle.updater_config = Some(Default::default());
         if let Some(window) = window.as_deref() {
             let value: serde_json::Value = serde_json::from_str(window).map_err(error)?;
             bundle.main_window =
@@ -155,6 +168,7 @@ impl Session {
             bundle,
             Arc::new(Assets {
                 origin: self.origin.clone(),
+                host_token: self.host_token.clone(),
             }),
         );
         app.limits = self.limits;
@@ -164,6 +178,7 @@ impl Session {
 }
 struct Assets {
     origin: String,
+    host_token: Option<String>,
 }
 impl crate::services::assets::StreamAssets for Assets {}
 impl nsh_engine::Assets for Assets {
@@ -178,6 +193,11 @@ impl nsh_engine::Assets for Assets {
             .map_err(|_| "invalid asset URL")?
             .pop_if_empty()
             .extend(name.split('/'));
+        if let Some(token) = &self.host_token {
+            target
+                .query_pairs_mut()
+                .append_pair(nsh_dev::protocol::HOST_TOKEN_QUERY, token);
+        }
         let mut response = ureq::get(target.as_str())
             .call()
             .map_err(|e| e.to_string())?;

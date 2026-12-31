@@ -100,6 +100,29 @@ impl Node {
             .map(|world| self.input_to_parent(&parent).map(|m| m.mul(&world)))
             .transpose()
     }
+    /// Layout-space transform to `root`: includes mounted layout frames and
+    /// native scroll offsets, excluding visual CSS `transform` matrices.
+    #[cfg(feature = "dev")]
+    pub(crate) fn layout_in_root(&self, root: &Node) -> Result<Option<nsh_core::Matrix>> {
+        use nsh_core::{Matrix, TransformKind as K};
+        if self.id == root.id {
+            return Ok(Some(Matrix::IDENTITY));
+        }
+        let Some(parent) = self.parent_node.borrow().upgrade() else {
+            return Ok(None);
+        };
+        parent
+            .layout_in_root(root)?
+            .map(|world| {
+                let position = self.mounted().borrow().layout_position()?;
+                let scale = self.scale.get() as f64;
+                let local = Matrix::of(K::TranslateX, position.x as f64 / scale)
+                    .mul(&Matrix::of(K::TranslateY, position.y as f64 / scale))
+                    .mul(&parent.input_children_transform()?);
+                Ok(local.mul(&world))
+            })
+            .transpose()
+    }
     pub(crate) fn pin(&self, x: f32, y: f32) -> Result<()> {
         if self.pinned.replace((x, y)) != (x, y) {
             self.apply_z_index()?;

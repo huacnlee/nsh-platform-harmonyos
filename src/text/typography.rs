@@ -792,8 +792,22 @@ impl OhosTextEngine {
     }
 }
 
+/// Snaps a multiline `<Input>` `lineHeight` to the surface's physical pixel
+/// grid so ArkUI's `TextArea.lineHeight` matches `nsh-core` layout (#8745).
+pub(crate) fn round_input_line_height_for_scale(line_height: Points, scale: f32) -> Points {
+    if line_height.0.is_finite() && line_height.0 > 0.0 && scale.is_finite() && scale > 0.0 {
+        Points((line_height.0 * scale).round().max(1.0) / scale)
+    } else {
+        line_height
+    }
+}
+
 impl TextEngine for OhosTextEngine {
     type Prepared = Prepared;
+
+    fn round_input_line_height(&self, line_height: Points) -> Points {
+        round_input_line_height_for_scale(line_height, self.scale())
+    }
 
     fn lines(&self, layout: &TextLayout) -> Vec<nsh_core::TextLine> {
         let Some(raster) = layout.0.downcast_ref::<EngineText>() else {

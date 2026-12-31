@@ -15,6 +15,7 @@ pub(crate) struct State {
     dirty: Cell<bool>,
     spec_dirty: Cell<bool>,
     has_live_region: Cell<bool>,
+    was_hidden: Cell<bool>,
     announced: RefCell<Option<String>>,
     #[cfg(feature = "api-23")]
     hidden_by_provider: Cell<bool>,
@@ -27,6 +28,7 @@ impl Default for State {
             dirty: Cell::new(false),
             spec_dirty: Cell::new(false),
             has_live_region: Cell::new(false),
+            was_hidden: Cell::new(true),
             announced: RefCell::new(None),
             #[cfg(feature = "api-23")]
             hidden_by_provider: Cell::new(false),
@@ -142,14 +144,18 @@ impl State {
         if let Some(label) = &self.spec.borrow().label {
             return label.to_string();
         }
+        if owner.kind == nsh_core::ViewKind::Text
+            && let Some(spoken) = owner.spoken_text()
+            && !spoken.is_empty()
+        {
+            return spoken;
+        }
         if !self.text.borrow().is_empty() {
             return self.text.borrow().to_string();
         }
         owner
-            .children
-            .borrow()
-            .iter()
-            .filter_map(std::rc::Weak::upgrade)
+            .children_in_reading_order()
+            .into_iter()
             .filter(|child| {
                 !child.style.borrow().hidden && !child.accessibility_state.spec.borrow().hidden
             })
@@ -197,6 +203,7 @@ impl State {
         let spec = self.spec.borrow();
         let live_region = effective_live_region(&spec);
         if live_region == LiveRegion::None || spec.hidden || !owner.visible_in_tree() {
+            self.was_hidden.set(true);
             self.announced.borrow_mut().take();
             return Ok(());
         }
@@ -210,8 +217,36 @@ impl State {
             }
             text.push_str(&value);
         }
+        let unhid = self.was_hidden.replace(false);
+        // On mount or when a recycled `<List>` cell unhides (`hidden: true -> false`),
+        // seed `announced` without speaking (except `Role::Alert`, which speaks on
+        // appearance), preventing recycled list cell announcement spam (#7921, #8695).
+        if unhid && spec.role != nsh_core::AccessibilityRole::Alert {
+            *self.announced.borrow_mut() = (!text.is_empty()).then_some(text);
+            return Ok(());
+        }
+        // Avoid double-announcing when a labelled accessible container or an alert
+        // ancestor already owns the announcement for this subtree (#8695).
+        let suppressed_by_ancestor = {
+            let mut ancestor = owner.parent_node.borrow().upgrade();
+            let mut covered = false;
+            while let Some(node) = ancestor {
+                let a = node.accessibility_state.spec.borrow();
+                if a.role == nsh_core::AccessibilityRole::Alert
+                    || (a.accessible == Some(true)
+                        && a.label.as_deref().is_some_and(|l| !l.is_empty()))
+                {
+                    covered = true;
+                    break;
+                }
+                drop(a);
+                ancestor = node.parent_node.borrow().upgrade();
+            }
+            covered
+        };
         let previous = self.announced.borrow_mut().replace(text.clone());
-        if !text.is_empty() && previous.as_deref() != Some(text.as_str()) {
+        if !suppressed_by_ancestor && !text.is_empty() && previous.as_deref() != Some(text.as_str())
+        {
             owner.host.accessibility_live(
                 owner.dispatcher.clone(),
                 text,
@@ -269,6 +304,15 @@ impl State {
                     M::Enabled
                 } else if owner.input.borrow().is_some() {
                     M::Disabled
+                } else if matches!(
+                    spec.role,
+                    nsh_core::AccessibilityRole::RowGroup
+                        | nsh_core::AccessibilityRole::Row
+                        | nsh_core::AccessibilityRole::Cell
+                        | nsh_core::AccessibilityRole::ColumnHeader
+                        | nsh_core::AccessibilityRole::Grid
+                ) {
+                    M::Auto
                 } else {
                     match spec.accessible {
                         Some(true) => M::Enabled,

@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Weak,
-        atomic::{AtomicI32, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -152,6 +152,11 @@ enum AvNotice {
 enum WorkerEvent {
     Command(AudioCommand),
     Notice(Target, AvNotice),
+    PlayerSourceLoaded {
+        id: u32,
+        generation: u64,
+        result: Result<CString, String>,
+    },
     Shutdown,
 }
 
@@ -349,6 +354,7 @@ struct ManagedPlayer {
     generation: u64,
     src: String,
     settings: PlayerSettings,
+    loading_cancel: Option<Arc<AtomicBool>>,
     temp_file: Option<TempAudioFile>,
     av: Option<OwnedAvPlayer>,
     prepared: bool,
@@ -424,6 +430,9 @@ impl ManagedPlayer {
     }
 
     fn release(&mut self) {
+        if let Some(cancel) = self.loading_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
         self.prepared = false;
         self.live = false;
         self.applied_looping = false;
@@ -431,6 +440,7 @@ impl ManagedPlayer {
         if let Some(av) = self.av.take() {
             av.close();
         }
+        self.temp_file = None;
     }
 }
 
@@ -438,6 +448,7 @@ struct AudioWorker {
     host: Arc<Services>,
     route: Weak<Dispatcher>,
     assets: Arc<dyn StreamAssets>,
+    access: Arc<nsh_engine::Access>,
     tx: mpsc::Sender<WorkerEvent>,
     rx: mpsc::Receiver<WorkerEvent>,
     next_gen: u64,
@@ -470,6 +481,11 @@ impl AudioWorker {
                 Ok(WorkerEvent::Notice(Target::Probe(id, g), n)) => self.on_probe(id, g, n),
                 Ok(WorkerEvent::Notice(Target::Voice(id), n)) => self.on_voice(id, n),
                 Ok(WorkerEvent::Notice(Target::Player(id, g), n)) => self.on_player(id, g, n),
+                Ok(WorkerEvent::PlayerSourceLoaded {
+                    id,
+                    generation,
+                    result,
+                }) => self.on_player_source_loaded(id, generation, result),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             self.tick();
@@ -560,6 +576,7 @@ impl AudioWorker {
                         generation: self.next_gen,
                         src,
                         settings,
+                        loading_cancel: None,
                         temp_file: None,
                         av: None,
                         prepared: false,
@@ -729,15 +746,82 @@ impl AudioWorker {
         let Some((src, g)) = self
             .players
             .get(&id)
-            .filter(|p| p.av.is_none() && !p.failed)
+            .filter(|p| p.av.is_none() && p.loading_cancel.is_none() && !p.failed)
             .map(|p| (p.src.clone(), p.generation))
         else {
             return;
         };
+        if (src.starts_with("http://") || src.starts_with("https://"))
+            && !self.access.is_unrestricted()
+        {
+            let cancel = Arc::new(AtomicBool::new(false));
+            if let Some(p) = self.players.get_mut(&id) {
+                p.loading_cancel = Some(cancel.clone());
+            }
+            let access = Arc::clone(&self.access);
+            let tx = self.tx.clone();
+            let spawned = std::thread::Builder::new()
+                .name("nsh-audio-check".into())
+                .spawn(move || {
+                    let result = resolve_restricted_audio_url(&access, &src, &cancel);
+                    if !cancel.load(Ordering::Acquire) {
+                        let _ = tx.send(WorkerEvent::PlayerSourceLoaded {
+                            id,
+                            generation: g,
+                            result,
+                        });
+                    }
+                });
+            if let Err(err) = spawned {
+                self.fail_player(id, err.to_string());
+            }
+            return;
+        }
         match self.open_player_source(id, &src, Target::Player(id, g)) {
             Ok((av, temp)) => {
                 if let Some(p) = self.players.get_mut(&id) {
                     p.temp_file = temp;
+                    p.av = Some(av);
+                } else {
+                    av.close();
+                }
+            }
+            Err(msg) => self.fail_player(id, msg),
+        }
+    }
+
+    fn on_player_source_loaded(
+        &mut self,
+        id: u32,
+        generation: u64,
+        result: Result<CString, String>,
+    ) {
+        let Some(p) = self
+            .players
+            .get_mut(&id)
+            .filter(|p| p.generation == generation && !p.failed)
+        else {
+            return;
+        };
+        p.loading_cancel = None;
+        let opened = match result {
+            Ok(url) => OwnedAvPlayer::new(self.tx.clone(), Target::Player(id, generation))
+                .and_then(|mut av| {
+                    if let Err(err) = av.player.set_url(&url) {
+                        av.close();
+                        return Err(err.to_string());
+                    }
+                    Ok(av)
+                }),
+            Err(msg) => Err(msg),
+        };
+        match opened {
+            Ok(av) => {
+                if let Some(p) = self.players.get_mut(&id)
+                    && p.generation == generation
+                    && !p.failed
+                {
+                    p.temp_file = None;
                     p.av = Some(av);
                 } else {
                     av.close();
@@ -779,6 +863,12 @@ impl AudioWorker {
             }
             let mut reader = self.assets.reader(src)?;
             return stage(&mut reader);
+        }
+        if let Some(path) = nsh_core::access::file_url_path(src) {
+            return Ok((
+                OwnedAvPlayer::open_file(self.tx.clone(), target, &path)?,
+                None,
+            ));
         }
         if let Some(rest) = src.strip_prefix("file://") {
             let decoded = percent_encoding::percent_decode_str(rest).decode_utf8_lossy();
@@ -1070,6 +1160,62 @@ impl AudioWorker {
     }
 }
 
+/// Verifies every HTTP redirect hop against `access.media_redirect` (#8991)
+/// using response headers only, dropping the body stream as soon as final `2xx`
+/// headers arrive so live audio streams start immediately without buffering.
+fn resolve_restricted_audio_url(
+    access: &nsh_engine::Access,
+    source: &str,
+    cancelled: &AtomicBool,
+) -> Result<CString, String> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err("audio load was cancelled".into());
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        .build()
+        .into();
+    let proxy = crate::services::net::SystemProxy::read().map_err(|e| e.to_string())?;
+    let mut current_url = source.to_owned();
+    for hop in 0..=20 {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("audio load was cancelled".into());
+        }
+        let response = agent
+            .get(&current_url)
+            .config()
+            .proxy(proxy.for_url(&current_url))
+            .build()
+            .call()
+            .map_err(|e| e.to_string())?;
+        let status = response.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hop == 20 {
+                return Err("too many audio redirects".into());
+            }
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| "audio redirect without a Location".to_owned())?;
+            current_url = access
+                .media_redirect(&current_url, location)
+                .map_err(|_| "audio redirect is not granted by capabilities".to_owned())?;
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("audio HTTP status {status}"));
+        }
+        drop(response);
+        return CString::new(current_url).map_err(|_| "invalid audio URL".to_owned());
+    }
+    Err("no audio response".into())
+}
+
 fn decode_audio_data_uri(uri: &str) -> Result<Vec<u8>, String> {
     use base64::Engine as _;
     let (header, payload) = uri.split_once(',').ok_or("invalid audio data URI")?;
@@ -1092,6 +1238,7 @@ pub(crate) struct Audio {
     host: Arc<Services>,
     route: Weak<Dispatcher>,
     assets: Arc<dyn StreamAssets>,
+    access: Arc<nsh_engine::Access>,
     tx: RefCell<Option<mpsc::Sender<WorkerEvent>>>,
 }
 
@@ -1100,11 +1247,13 @@ impl Audio {
         host: Arc<Services>,
         route: Weak<Dispatcher>,
         assets: Arc<dyn StreamAssets>,
+        access: Arc<nsh_engine::Access>,
     ) -> Self {
         Self {
             host,
             route,
             assets,
+            access,
             tx: RefCell::new(None),
         }
     }
@@ -1127,6 +1276,7 @@ impl Audio {
                 host: self.host.clone(),
                 route: self.route.clone(),
                 assets: self.assets.clone(),
+                access: self.access.clone(),
                 tx: tx.clone(),
                 rx,
                 next_gen: 0,

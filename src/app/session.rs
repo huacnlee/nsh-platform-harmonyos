@@ -110,7 +110,7 @@ pub(crate) struct HostInit {
 }
 
 #[napi(object)]
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub(crate) struct HostCommand {
     pub system: Option<crate::services::system::SystemCommand>,
     pub kind: String,
@@ -1382,6 +1382,12 @@ impl Services {
             }
             return false;
         }
+        // HarmonyOS has no built-in horizontal I-beam PointerStyle enum; let
+        // NshHost.ets apply its cached 90°-rotated custom cursor (with
+        // TEXT_CURSOR fallback).
+        if cursor == nsh_core::Cursor::VerticalText {
+            return false;
+        }
         if self.native_pointer_hidden.swap(false, Ordering::AcqRel)
             && set_pointer_visible(true).is_err()
         {
@@ -1873,6 +1879,23 @@ impl Services {
         self.resource_with_limit(name, MAX_RESOURCE)
     }
 
+    #[cfg(feature = "js")]
+    pub(crate) fn list_raw_dir(&self, path: &str) -> Vec<String> {
+        if self.check().is_err() {
+            return Vec::new();
+        }
+        let _lock = self.resource_lock.lock().unwrap();
+        if self.check().is_err() {
+            return Vec::new();
+        }
+        let Ok(dir) = self.resource_manager.open_dir(path, false) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = dir.files.into_keys().collect();
+        names.sort();
+        names
+    }
+
     pub(crate) fn resource_with_limit(&self, name: &str, limit: usize) -> Result<Vec<u8>> {
         resource_name(name)?;
         self.check()?;
@@ -2176,7 +2199,7 @@ fn pointer_style_for_cursor(
     match cursor {
         nsh_core::Cursor::Auto | nsh_core::Cursor::Default => PointerStyle::Default,
         nsh_core::Cursor::Pointer => PointerStyle::HandPointing,
-        nsh_core::Cursor::Text => PointerStyle::TextCursor,
+        nsh_core::Cursor::Text | nsh_core::Cursor::VerticalText => PointerStyle::TextCursor,
         nsh_core::Cursor::Wait => PointerStyle::Loading,
         nsh_core::Cursor::Progress => PointerStyle::Running,
         nsh_core::Cursor::Help => PointerStyle::Help,

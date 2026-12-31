@@ -31,7 +31,7 @@ use ohos_arkui_binding::{
         event::NodeEventType as E,
     },
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     app::runtime::Dispatcher,
@@ -69,6 +69,9 @@ pub(crate) enum Target {
     VideoPoster {
         id: u32,
         generation: u64,
+    },
+    NotificationIcon {
+        load_id: u64,
     },
 }
 pub(crate) struct Ready {
@@ -177,6 +180,8 @@ pub(crate) struct Loader {
     context: Mutex<Context>,
     dispatcher: Weak<Dispatcher>,
     cache: MemoryCache<CacheKey, Arc<Decoded>>,
+    extension_keys: Mutex<FxHashSet<CacheKey>>,
+    extension_epoch: AtomicU64,
     pending: Mutex<FxHashMap<(String, bool), Arc<Loading>>>,
     pending_files: Mutex<FxHashMap<(String, FileStamp, bool), Arc<FileLoading>>>,
     stamps: Mutex<StampTable>,
@@ -295,6 +300,8 @@ impl Loader {
             }),
             dispatcher,
             cache: MemoryCache::new(budget()),
+            extension_keys: Mutex::default(),
+            extension_epoch: AtomicU64::new(0),
             pending: Mutex::default(),
             pending_files: Mutex::default(),
             stamps: Mutex::default(),
@@ -303,6 +310,23 @@ impl Loader {
     }
     pub(crate) fn set_disk_cache(&self, cache: Option<DiskCache>) {
         self.context.lock().expect("image context").disk = cache;
+    }
+    pub(crate) fn forget_extension_images(&self) {
+        let keys = {
+            let mut guard = self
+                .extension_keys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.extension_epoch.fetch_add(1, Ordering::AcqRel);
+            std::mem::take(&mut *guard)
+        };
+        for key in keys {
+            self.cache.remove(&key);
+        }
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(uri, _), _| !uri.starts_with("asset:/ext/"));
     }
     fn next_file_seq(&self) -> u64 {
         self.file_seq.fetch_add(1, Ordering::Relaxed) + 1
@@ -498,6 +522,7 @@ impl Loader {
         });
         let decode_loader = self.clone();
         let decode_request = request.clone();
+        let ext_epoch = self.extension_epoch.load(Ordering::Acquire);
 
         let ticket = loader::loader().read(
             location,
@@ -508,7 +533,12 @@ impl Loader {
                 loader::loader()
                     .decode(Priority::Normal, move || {
                         let result = bytes.and_then(|bytes| {
-                            decode_loader.decode(&decode_cache_key, bytes, &decode_request)
+                            decode_loader.decode(
+                                &decode_cache_key,
+                                bytes,
+                                &decode_request,
+                                ext_epoch,
+                            )
                         });
                         decode_loader.finish(&decode_key, &decode_request, result);
                     })
@@ -1032,9 +1062,24 @@ impl Loader {
         key: &CacheKey,
         bytes: ImageData,
         request: &Loading,
+        ext_epoch: u64,
     ) -> std::result::Result<Arc<Data>, String> {
         let (decoded, cost) = self.decode_bytes(bytes, key.2, || request.cancelled())?;
-        let lease = self.cache.insert(key.clone(), decoded.clone(), cost);
+        let lease = if key.0.starts_with("asset:/ext/") {
+            let mut keys = self
+                .extension_keys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.extension_epoch.load(Ordering::Acquire) != ext_epoch {
+                Lease::none()
+            } else {
+                let lease = self.cache.insert(key.clone(), decoded.clone(), cost);
+                keys.insert(key.clone());
+                lease
+            }
+        } else {
+            self.cache.insert(key.clone(), decoded.clone(), cost)
+        };
         Ok(Arc::new(Data {
             decoded,
             file_stamp: None,
@@ -1244,6 +1289,7 @@ pub(crate) struct ImageView {
     primary: Cell<bool>,
     loaded: Cell<bool>,
     data: RefCell<Option<Arc<Data>>>,
+    placeholder_data: RefCell<Option<Arc<Data>>>,
     color_filter: Cell<Option<[f32; 20]>>,
     radii: Cell<[f32; 4]>,
     applied_radii: Cell<[f32; 4]>,
@@ -1283,6 +1329,7 @@ impl ImageView {
             primary: Cell::new(false),
             loaded: Cell::new(false),
             data: RefCell::default(),
+            placeholder_data: RefCell::default(),
             color_filter: Cell::new(None),
             radii: Cell::new([0.0; 4]),
             applied_radii: Cell::new([0.0; 4]),
@@ -1403,33 +1450,15 @@ impl ImageView {
         Ok(())
     }
     fn natural_size(&self) -> Option<nsh_core::Size<nsh_core::Points>> {
-        if !self.primary.get() {
-            return None;
+        if self.primary.get() {
+            let data = self.data.borrow();
+            let source = self.source.borrow();
+            natural_size_for(source.as_ref(), data.as_deref()?)
+        } else {
+            let data = self.placeholder_data.borrow();
+            let source = self.placeholder.borrow();
+            natural_size_for(source.as_ref(), data.as_deref()?)
         }
-        let data = self.data.borrow();
-        let data = data.as_ref()?;
-        if let Some(svg) = &data.svg {
-            return Some(svg.size);
-        }
-        if let Some(size) = self.source.borrow().as_ref().and_then(|s| s.size)
-            && size.width.0 > 0.0
-            && size.height.0 > 0.0
-        {
-            return Some(size);
-        }
-        if data.width == 0 || data.height == 0 {
-            return None;
-        }
-        let density = self
-            .source
-            .borrow()
-            .as_ref()
-            .map_or(1.0, |s| nsh_core::image::density(&s.uri))
-            .max(f32::EPSILON);
-        Some(nsh_core::Size::new(
-            nsh_core::Points(data.width as f32 / density),
-            nsh_core::Points(data.height as f32 / density),
-        ))
     }
     fn sync_radii(&self) -> Result<()> {
         let container = self.container_size.get();
@@ -1630,6 +1659,7 @@ impl ImageView {
         self.primary.set(false);
         self.loaded.set(false);
         self.data.borrow_mut().take();
+        self.placeholder_data.borrow_mut().take();
         self.sync_layout()?;
         // A pixel buffer swaps in synchronously: keep the previous frame on
         // screen until the new one is set, so a per-frame source does not
@@ -1757,6 +1787,8 @@ impl ImageView {
                 let Ok(decoded) = NativeImage::new(&data) else {
                     return Ok(());
                 };
+                *self.placeholder_data.borrow_mut() = Some(data);
+                self.sync_layout()?;
                 self.native
                     .borrow()
                     .set_attribute(A::ImageAlt, (&decoded.descriptor).into())?;
@@ -1798,6 +1830,10 @@ impl ImageView {
                     }
                 };
                 if placeholder {
+                    *self.placeholder_data.borrow_mut() = Some(data);
+                    if !self.primary.get() {
+                        self.sync_layout()?;
+                    }
                     self.native
                         .borrow()
                         .set_attribute(A::ImageAlt, (&decoded.descriptor).into())?;
@@ -1848,6 +1884,28 @@ impl ImageView {
             job.store(true, Ordering::Relaxed);
         }
     }
+}
+
+fn natural_size_for(
+    source: Option<&ImageSource>,
+    data: &Data,
+) -> Option<nsh_core::Size<nsh_core::Points>> {
+    if let Some(size) = source.and_then(|s| s.size)
+        && size.width.0.is_finite()
+        && size.height.0.is_finite()
+        && size.width.0 > 0.0
+        && size.height.0 > 0.0
+    {
+        return Some(size);
+    }
+    if let Some(svg) = &data.svg {
+        return Some(svg.size);
+    }
+    if data.width == 0 || data.height == 0 {
+        return None;
+    }
+    let density = source.map_or(1.0, |s| nsh_core::image::density(&s.uri));
+    Some(nsh_core::image::Natural::Pixels(data.width, data.height).points(density))
 }
 impl Drop for ImageView {
     fn drop(&mut self) {

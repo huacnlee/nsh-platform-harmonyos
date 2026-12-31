@@ -1,3 +1,4 @@
+import { common } from "@kit.AbilityKit";
 import { fileIo as fs } from "@kit.CoreFileKit";
 import pasteboard from "@ohos.pasteboard";
 import image from "@ohos.multimedia.image";
@@ -7,6 +8,204 @@ import { UIContext } from "@ohos.arkui.UIContext";
 import { ClipboardDriver, ClipboardReply, ExtractedPasteData } from "../core/NshRuntimeTypes";
 
 export { ClipboardReply, ExtractedPasteData };
+
+const STAGED_CLIPBOARD_SUBDIR = "nsh-clipboard-files";
+const STAGED_COPY_CHUNK_BYTES = 64 * 1024;
+const STAGED_BATCH_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const STAGED_CACHE_MAX_BYTES = 1024 * 1024 * 1024;
+let clipboardStageSeq = 0;
+const activeClipboardStageBatches: Set<string> = new Set();
+
+interface StagedClipboardItem {
+  index: number;
+  directUrl?: string;
+  file?: fs.File;
+  name: string;
+}
+
+interface BatchMeta {
+  path: string;
+  mtime: number;
+  bytes: number;
+}
+
+function sanitizeStagedFilename(uri: string, fallback: string): string {
+  const withoutQuery = uri.split(/[?#]/)[0];
+  let tail = withoutQuery.split("/").pop() ?? "";
+  try {
+    tail = decodeURIComponent(tail);
+  } catch {}
+  tail = tail.replace(/[\x00/\\]/g, "_").trim();
+  if (tail.length === 0 || tail === "." || tail === "..") {
+    return fallback;
+  }
+  // Truncate by Unicode code points within a 200-byte UTF-8 budget so astral
+  // characters (e.g. emoji) are never split into lone surrogates (#13).
+  let truncated = "";
+  let bytes = 0;
+  for (const ch of tail) {
+    const cp = ch.codePointAt(0) ?? 0;
+    const width = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    if (bytes + width > 200) {
+      break;
+    }
+    truncated += ch;
+    bytes += width;
+  }
+  truncated = truncated.trim();
+  if (truncated.length === 0 || truncated === "." || truncated === "..") {
+    return fallback;
+  }
+  return truncated;
+}
+
+function pathToFileUrl(path: string): string {
+  const normalized = path.startsWith("/") ? path : `/${path}`;
+  const encoded = normalized
+    .split("/")
+    .map((segment: string): string => encodeURIComponent(segment))
+    .join("/");
+  return `file://${encoded}`;
+}
+
+function localSandboxFileUrl(
+  uri: string,
+  cacheDir: string | undefined,
+  filesDir: string | undefined,
+): string | undefined {
+  let rest: string | undefined = undefined;
+  if (uri.startsWith("file:///")) {
+    rest = uri.slice("file://".length);
+  } else if (uri.startsWith("file://localhost/")) {
+    rest = uri.slice("file://localhost".length);
+  }
+  if (rest === undefined) {
+    return undefined;
+  }
+  let decoded = rest.split(/[?#]/)[0];
+  try {
+    decoded = decodeURIComponent(decoded);
+  } catch {
+    return undefined;
+  }
+  const inCache = cacheDir !== undefined && cacheDir.length > 0 && decoded.startsWith(`${cacheDir}/`);
+  const inFiles = filesDir !== undefined && filesDir.length > 0 && decoded.startsWith(`${filesDir}/`);
+  if (!inCache && !inFiles) {
+    return undefined;
+  }
+  try {
+    const stat = fs.statSync(decoded);
+    if (stat.isFile() || stat.isDirectory()) {
+      return pathToFileUrl(decoded);
+    }
+  } catch {}
+  return undefined;
+}
+
+function measureDirBytes(dirPath: string): number {
+  let total = 0;
+  try {
+    const names = fs.listFileSync(dirPath);
+    for (let i = 0; i < names.length; i++) {
+      const child = `${dirPath}/${names[i]}`;
+      try {
+        const stat = fs.statSync(child);
+        if (stat.isDirectory()) {
+          total += measureDirBytes(child);
+        } else {
+          total += Math.max(0, stat.size);
+        }
+      } catch {}
+    }
+  } catch {}
+  return total;
+}
+
+function removeRecursive(targetPath: string): void {
+  try {
+    const stat = fs.statSync(targetPath);
+    if (stat.isDirectory()) {
+      const names = fs.listFileSync(targetPath);
+      for (let i = 0; i < names.length; i++) {
+        removeRecursive(`${targetPath}/${names[i]}`);
+      }
+      fs.rmdirSync(targetPath);
+    } else {
+      fs.unlinkSync(targetPath);
+    }
+  } catch {}
+}
+
+function pruneClipboardStageCache(cacheRoot: string): void {
+  try {
+    const names = fs.listFileSync(cacheRoot);
+    const now = Date.now();
+    const kept: BatchMeta[] = [];
+    let totalBytes = 0;
+    for (let i = 0; i < names.length; i++) {
+      const entry = `${cacheRoot}/${names[i]}`;
+      if (activeClipboardStageBatches.has(entry)) {
+        continue;
+      }
+      try {
+        const stat = fs.statSync(entry);
+        const mtimeMs = stat.mtime * 1000;
+        if (now - mtimeMs > STAGED_BATCH_TTL_MS) {
+          removeRecursive(entry);
+          continue;
+        }
+        const bytes = stat.isDirectory() ? measureDirBytes(entry) : Math.max(0, stat.size);
+        totalBytes += bytes;
+        kept.push({ path: entry, mtime: mtimeMs, bytes });
+      } catch {}
+    }
+    if (totalBytes > STAGED_CACHE_MAX_BYTES) {
+      kept.sort((a: BatchMeta, b: BatchMeta): number => a.mtime - b.mtime);
+      for (let i = 0; i < kept.length && totalBytes > STAGED_CACHE_MAX_BYTES; i++) {
+        removeRecursive(kept[i].path);
+        totalBytes -= kept[i].bytes;
+      }
+    }
+  } catch {}
+}
+
+async function copyFdChunked(
+  srcFd: number,
+  destPath: string,
+  live: () => boolean,
+): Promise<boolean> {
+  const dst = fs.openSync(
+    destPath,
+    fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC,
+  );
+  try {
+    const buf = new ArrayBuffer(STAGED_COPY_CHUNK_BYTES);
+    let offset = 0;
+    while (true) {
+      if (!live()) {
+        return false;
+      }
+      const n = await fs.read(srcFd, buf, { offset, length: STAGED_COPY_CHUNK_BYTES });
+      if (n <= 0) {
+        return true;
+      }
+      let written = 0;
+      while (written < n) {
+        const chunk = written === 0 ? buf : buf.slice(written, n);
+        const w = await fs.write(dst.fd, chunk, { length: n - written });
+        if (w <= 0) {
+          throw new Error("short write staging clipboard file");
+        }
+        written += w;
+      }
+      offset += n;
+    }
+  } finally {
+    try {
+      fs.closeSync(dst);
+    } catch {}
+  }
+}
 
 interface PastedFileDescriptor {
   name: string;
@@ -350,14 +549,14 @@ export class NativeClipboard implements ClipboardDriver {
         } else if (op === "clipboard-read") {
           reply = { has: data.hasType(type), text: data.getPrimaryText() ?? "" };
         } else if (op === "clipboard-files") {
-          const files: string[] = [];
+          const rawUris: string[] = [];
           for (let i = 0; i < data.getRecordCount(); i++) {
             const uri = data.getRecord(i).uri;
             if (uri?.startsWith("file:")) {
-              files.push(uri);
+              rawUris.push(uri);
             }
           }
-          reply = { has: files.length > 0, files: files.join("\n") };
+          reply = await this.stageUris(rawUris, live);
         } else {
           const pixels = data.getPrimaryPixelMap();
           if (!pixels) {
@@ -469,6 +668,121 @@ export class NativeClipboard implements ClipboardDriver {
       uri: imgUri,
       tooLarge,
     };
+  }
+  async stageUris(uris: string[], live: () => boolean): Promise<ClipboardReply> {
+    if (this.closed || !live()) {
+      throw new Error("clipboard request cancelled");
+    }
+    if (uris.length === 0) {
+      return { has: false };
+    }
+    const hostContext = this.ui.getHostContext() as common.UIAbilityContext | undefined;
+    const cacheDir = hostContext?.cacheDir;
+    const filesDir = hostContext?.filesDir;
+    const items: StagedClipboardItem[] = [];
+    let needsStaging = false;
+    let batchDir: string | undefined = undefined;
+    let committed = false;
+
+    try {
+      // Open external UDMF URIs synchronously while temporary pasteboard / PasteButton
+      // read grants are still valid (#8918).
+      for (let i = 0; i < uris.length; i++) {
+        const uri = uris[i];
+        if (!uri.startsWith("file:")) {
+          continue;
+        }
+        const direct = localSandboxFileUrl(uri, cacheDir, filesDir);
+        if (direct !== undefined) {
+          items.push({ index: i, directUrl: direct, name: "" });
+          continue;
+        }
+        try {
+          const file = fs.openSync(uri, fs.OpenMode.READ_ONLY);
+          const name = sanitizeStagedFilename(uri, `file_${i}`);
+          items.push({ index: i, file, name });
+          needsStaging = true;
+        } catch (error) {
+          console.warn(`[NSH] clipboard file open failed: ${String(error)}`);
+        }
+      }
+
+      if (needsStaging) {
+        if (!cacheDir || cacheDir.length === 0) {
+          throw new Error("clipboard staging cache directory unavailable");
+        }
+        const cacheRoot = `${cacheDir}/${STAGED_CLIPBOARD_SUBDIR}`;
+        batchDir = `${cacheRoot}/batch-${Date.now()}-${++clipboardStageSeq}`;
+        activeClipboardStageBatches.add(batchDir);
+        pruneClipboardStageCache(cacheRoot);
+        fs.mkdirSync(batchDir, true);
+      }
+
+      const fileUrls: string[] = [];
+      for (let i = 0; i < items.length; i++) {
+        if (this.closed || !live()) {
+          throw new Error("clipboard request cancelled");
+        }
+        const item = items[i];
+        if (item.directUrl !== undefined) {
+          fileUrls.push(item.directUrl);
+          continue;
+        }
+        const srcFile = item.file;
+        if (srcFile === undefined || batchDir === undefined) {
+          continue;
+        }
+        let isRegular = false;
+        try {
+          isRegular = (await fs.stat(srcFile.fd)).isFile();
+        } catch {}
+        if (!isRegular) {
+          item.file = undefined;
+          try {
+            fs.closeSync(srcFile);
+          } catch {}
+          continue;
+        }
+        const itemDir = `${batchDir}/${item.index}`;
+        const destPath = `${itemDir}/${item.name}`;
+        fs.mkdirSync(itemDir, true);
+        const ok = await copyFdChunked(
+          srcFile.fd,
+          destPath,
+          (): boolean => !this.closed && live(),
+        );
+        item.file = undefined;
+        try {
+          fs.closeSync(srcFile);
+        } catch {}
+        if (!ok) {
+          throw new Error("clipboard request cancelled");
+        }
+        fileUrls.push(pathToFileUrl(destPath));
+      }
+
+      committed = true;
+      return {
+        has: fileUrls.length > 0,
+        files: fileUrls.length > 0 ? fileUrls.join("\n") : undefined,
+      };
+    } finally {
+      for (let i = 0; i < items.length; i++) {
+        const f = items[i].file;
+        if (f !== undefined) {
+          items[i].file = undefined;
+          try {
+            fs.closeSync(f);
+          } catch {}
+        }
+      }
+      if (!committed && batchDir !== undefined) {
+        removeRecursive(batchDir);
+      }
+      if (batchDir !== undefined) {
+        activeClipboardStageBatches.delete(batchDir);
+      }
+    }
   }
   closePastedFiles(pastedFiles?: string): void {
     closePastedFilesFds(pastedFiles);

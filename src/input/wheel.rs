@@ -2,8 +2,11 @@
 //! `wheel_listener`, and `wheel_along`.
 
 use nsh_core::{
-    NodeId, PanActivation, PinchPhase, WheelDelta,
-    input::{TOUCHPAD_IDLE, WHEEL_LATCH, WheelLatch, WheelStep, wheel_along, wheel_listener},
+    NodeId, PanActivation, PinchPhase, Point, Points, WheelDelta,
+    input::{
+        CrossScroll, CrossStep, ScrollShare, TOUCHPAD_IDLE, WHEEL_LATCH, WheelLatch, WheelStep,
+        scroll_target, touchpad_target, wheel_along, wheel_listener,
+    },
     keymap::Modifiers,
 };
 
@@ -47,6 +50,7 @@ pub(crate) struct AxisNode {
 pub(crate) struct AxisInput {
     pub(crate) key: AxisEventKey,
     pub(crate) time_ms: f64,
+    pub(crate) at: Point<Points>,
     pub(crate) action: AxisAction,
     pub(crate) is_mouse: bool,
     pub(crate) vx: f64,
@@ -93,9 +97,22 @@ pub(crate) struct AxisRouter {
     last_event: Option<(AxisEventKey, bool)>,
     wheel_latch: WheelLatch<NodeId>,
     pinch_latch: WheelLatch<NodeId>,
+    active_pinch: Option<NodeId>,
     pinch_scale: f32,
     last_touchpad_wheel_ms: Option<f64>,
     native_scroll: Option<NativeScrollLatch>,
+    wheel_scroll_latch: Option<(NodeId, bool, f64)>,
+    touchpad_cross: Option<(NodeId, CrossScroll<NodeId>)>,
+    last_cross_ms: Option<f64>,
+}
+
+/// Phase transitions and movement deltas produced by a touchpad `CrossScroll` step.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CrossRoute {
+    pub(crate) started: Option<NodeId>,
+    pub(crate) ended: Option<NodeId>,
+    pub(crate) primary: NodeId,
+    pub(crate) step: CrossStep<NodeId>,
 }
 
 impl Default for AxisRouter {
@@ -104,9 +121,13 @@ impl Default for AxisRouter {
             last_event: None,
             wheel_latch: WheelLatch::default(),
             pinch_latch: WheelLatch::default(),
+            active_pinch: None,
             pinch_scale: 1.0,
             last_touchpad_wheel_ms: None,
             native_scroll: None,
+            wheel_scroll_latch: None,
+            touchpad_cross: None,
+            last_cross_ms: None,
         }
     }
 }
@@ -116,10 +137,189 @@ impl AxisRouter {
     pub(crate) fn clear(&mut self) {
         self.wheel_latch.clear();
         self.pinch_latch.clear();
+        self.active_pinch = None;
         self.pinch_scale = 1.0;
         self.last_touchpad_wheel_ms = None;
         self.native_scroll = None;
+        self.wheel_scroll_latch = None;
+        self.touchpad_cross = None;
+        self.last_cross_ms = None;
         self.last_event = None;
+    }
+
+    /// Cancels any active wheel/touchpad/pinch state (e.g. when a modal alert opens),
+    /// returning the active touchpad pinch target (if a `PinchPhase::End` should be
+    /// emitted) and any active touchpad cross-scroll participants that must receive
+    /// `wheel_drag_end()`.
+    pub(crate) fn cancel_active(&mut self) -> (Option<NodeId>, Vec<NodeId>) {
+        let pinch = self.active_pinch.take();
+        let cross = self.finish_touchpad_cross();
+        self.clear();
+        (pinch, cross)
+    }
+
+    /// Ends any active `touchpad_cross` session and returns its participating
+    /// scroller IDs (primary + optional joined cross-axis scroller) so callers
+    /// can publish `ScrollDragEnd` / `ScrollEnd`.
+    pub(crate) fn finish_touchpad_cross(&mut self) -> Vec<NodeId> {
+        self.last_cross_ms = None;
+        let Some((primary, cross)) = self.touchpad_cross.take() else {
+            return Vec::new();
+        };
+        let mut ended = vec![primary];
+        if let Some(&joined) = cross.joined()
+            && joined != primary
+        {
+            ended.push(joined);
+        }
+        ended
+    }
+
+    /// Resets `touchpad_cross` on gesture boundaries (`Begin`, `End`, `Cancel`)
+    /// or after `TOUCHPAD_IDLE` ms of inactivity — called *before* filtering zero
+    /// `(vx, vy)` deltas so a new gesture never scrolls the previous view.
+    pub(crate) fn reset_touchpad_cross_if_needed(
+        &mut self,
+        action: AxisAction,
+        time_ms: f64,
+    ) -> Vec<NodeId> {
+        let reset = matches!(
+            action,
+            AxisAction::Begin | AxisAction::End | AxisAction::Cancel
+        ) || self
+            .last_cross_ms
+            .is_some_and(|last| time_ms - last > TOUCHPAD_IDLE);
+        if reset {
+            self.finish_touchpad_cross()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Cleans up latches referencing a deleted node (`MountItem::Delete`, #8497),
+    /// returning any surviving touchpad cross-scroll participants whose drag phase
+    /// must now end.
+    pub(crate) fn removed(&mut self, id: NodeId) -> Vec<NodeId> {
+        self.wheel_latch.removed(|&v| v == id);
+        self.pinch_latch.removed(|&v| v == id);
+        if self.active_pinch == Some(id) {
+            self.active_pinch = None;
+        }
+        if self.wheel_scroll_latch.is_some_and(|(lid, ..)| lid == id) {
+            self.wheel_scroll_latch = None;
+        }
+        let mut ended = Vec::new();
+        if let Some((tid, cross)) = self.touchpad_cross.as_mut() {
+            if *tid == id {
+                ended = self.finish_touchpad_cross();
+                ended.retain(|&v| v != id);
+            } else {
+                cross.leave(|&v| v == id);
+            }
+        }
+        ended
+    }
+
+    /// Resolves and latches the `Scroller` target for a discrete mouse wheel notch
+    /// after JS `onWheel` listeners did not consume the event.
+    pub(crate) fn resolve_mouse_scroll(
+        &mut self,
+        time_ms: f64,
+        delta: Point<Points>,
+        scrollers: Vec<NodeId>,
+        axis: impl Fn(&NodeId) -> Option<bool>,
+        takes: impl Fn(&NodeId) -> bool,
+        is_alive: impl Fn(NodeId) -> bool,
+    ) -> Option<NodeId> {
+        let horizontal = delta.x.0.abs() > delta.y.0.abs();
+        let latched = self
+            .wheel_scroll_latch
+            .filter(|&(id, h, last)| {
+                h == horizontal && (0.0..=WHEEL_LATCH).contains(&(time_ms - last)) && is_alive(id)
+            })
+            .map(|(id, ..)| id);
+        let target = latched.or_else(|| scroll_target(scrollers, delta.x, delta.y, axis, takes));
+        if let Some(id) = target {
+            self.wheel_scroll_latch = Some((id, horizontal, time_ms));
+        } else {
+            self.wheel_scroll_latch = None;
+        }
+        target
+    }
+
+    /// Routes a 2-finger touchpad scroll delta across perpendicular nested `Scroller`s
+    /// using `nsh_core::input::touchpad_target` + `CrossScroll` (#7881).
+    /// Returns `Some(CrossRoute)` when a cross-axis split is active; returns `None`
+    /// when a single scroller alone should keep native ArkUI touchpad handling.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn route_touchpad_cross(
+        &mut self,
+        action: AxisAction,
+        time_ms: f64,
+        delta: Point<Points>,
+        scrollers: Vec<NodeId>,
+        axis: impl Fn(&NodeId) -> Option<bool> + Copy,
+        takes: impl Fn(&NodeId, Point<Points>) -> bool + Copy,
+        share: impl Fn(&NodeId) -> ScrollShare + Copy,
+        is_alive: impl Fn(NodeId) -> bool,
+    ) -> Option<CrossRoute> {
+        if matches!(action, AxisAction::End | AxisAction::Cancel) {
+            self.touchpad_cross = None;
+            self.last_cross_ms = None;
+            return None;
+        }
+        if matches!(action, AxisAction::Begin)
+            || self
+                .last_cross_ms
+                .is_some_and(|last| time_ms - last > TOUCHPAD_IDLE)
+            || self
+                .touchpad_cross
+                .as_ref()
+                .is_some_and(|(id, _)| !is_alive(*id))
+        {
+            self.touchpad_cross = None;
+            self.last_cross_ms = None;
+        }
+        let mut started = None;
+        if self.touchpad_cross.is_none() {
+            // Only engage software CrossScroll splitting when perpendicular scrollers
+            // exist under the pointer; a single-axis scroller keeps native ArkUI inertia.
+            let has_horizontal = scrollers.iter().any(|id| axis(id) == Some(true));
+            let has_vertical = scrollers.iter().any(|id| axis(id) == Some(false));
+            if !(has_horizontal && has_vertical) {
+                return None;
+            }
+            let primary_pick = scroll_target(scrollers.clone(), delta.x, delta.y, axis, |id| {
+                takes(id, delta)
+            });
+            let (target, cross) =
+                touchpad_target(scrollers, primary_pick, delta, axis, takes, share)?;
+            started = Some(target);
+            self.touchpad_cross = Some((target, cross));
+        }
+        self.last_cross_ms = Some(time_ms);
+        let (target, cross) = self.touchpad_cross.as_mut()?;
+        let step = cross.step(delta, takes);
+        let prev = *target;
+        let ended = if let Some(turned) = step.turned {
+            *target = turned;
+            if started == Some(prev) {
+                started = Some(turned);
+                None
+            } else {
+                started = Some(turned);
+                Some(prev)
+            }
+        } else {
+            None
+        };
+        let primary = *target;
+        Some(CrossRoute {
+            started,
+            ended,
+            primary,
+            step,
+        })
     }
 
     /// Arbitrates a single ArkUI axis event against the innermost-first `chain`
@@ -192,18 +392,30 @@ impl AxisRouter {
                 .map(|(n, takes)| (n.id, takes))
             });
             return match picked {
-                Some((target, takes)) => AxisOutcome {
-                    dispatch: Some(AxisDispatch::Pinch {
-                        target,
-                        delta,
-                        phase,
-                    }),
-                    propagate: !takes,
-                },
-                None => AxisOutcome {
-                    dispatch: None,
-                    propagate: true,
-                },
+                Some((target, takes)) => {
+                    self.active_pinch = if phase == PinchPhase::End {
+                        None
+                    } else {
+                        Some(target)
+                    };
+                    AxisOutcome {
+                        dispatch: Some(AxisDispatch::Pinch {
+                            target,
+                            delta,
+                            phase,
+                        }),
+                        propagate: !takes,
+                    }
+                }
+                None => {
+                    if phase == PinchPhase::End {
+                        self.active_pinch = None;
+                    }
+                    AxisOutcome {
+                        dispatch: None,
+                        propagate: true,
+                    }
+                }
             };
         }
 
@@ -260,6 +472,15 @@ impl AxisRouter {
                 }
             }
         };
+
+        // Discrete mouse wheel notches retarget once the cursor moves >= 10vp
+        // from where the current wheel run latched (#8497).
+        if !matches!(step, WheelStep::Discrete { precise: true, .. })
+            && self.wheel_latch.retarget(step, input.at)
+        {
+            self.native_scroll = None;
+            self.wheel_scroll_latch = None;
+        }
 
         // Check whether a native scroll view already owns this scroll sequence.
         let native_scrolling = self.is_native_scrolling(&input, chain, horizontal);
@@ -437,6 +658,7 @@ mod tests {
             AxisInput {
                 key: key(1, 0.0, 30.0),
                 time_ms: 10.0,
+                at: Point::default(),
                 action: AxisAction::Update,
                 is_mouse: true,
                 vx: 0.0,
@@ -456,6 +678,7 @@ mod tests {
             AxisInput {
                 key: key(2, 30.0, 0.0),
                 time_ms: 300.0,
+                at: Point::default(),
                 action: AxisAction::Update,
                 is_mouse: true,
                 vx: 30.0,
@@ -490,6 +713,7 @@ mod tests {
             AxisInput {
                 key: key(1, 0.0, -15.0),
                 time_ms: 10.0,
+                at: Point::default(),
                 action: AxisAction::Update,
                 is_mouse: true,
                 vx: 0.0,
@@ -514,6 +738,7 @@ mod tests {
             AxisInput {
                 key: key(2, 0.0, -15.0),
                 time_ms: 400.0,
+                at: Point::default(),
                 action: AxisAction::Update,
                 is_mouse: true,
                 vx: 0.0,
@@ -549,6 +774,7 @@ mod tests {
             AxisInput {
                 key: key(1, 10.0, 0.0),
                 time_ms: 10.0,
+                at: Point::default(),
                 action: AxisAction::Begin,
                 is_mouse: false,
                 vx: 10.0,
@@ -571,6 +797,7 @@ mod tests {
             AxisInput {
                 key: key(2, 12.0, 0.0),
                 time_ms: 26.0,
+                at: Point::default(),
                 action: AxisAction::Update,
                 is_mouse: false,
                 vx: 12.0,
@@ -593,6 +820,7 @@ mod tests {
             AxisInput {
                 key: key(2, 12.0, 0.0),
                 time_ms: 26.0,
+                at: Point::default(),
                 action: AxisAction::Update,
                 is_mouse: false,
                 vx: 12.0,
@@ -608,11 +836,13 @@ mod tests {
         assert!(!dup.propagate);
 
         // A is destroyed: gesture releases cleanly, never emits to dead A, and
-        // any listener now under the pointer only observes (`propagate == true`).
+        // the next listener under the pointer observes the rest of the gesture
+        // (`propagate == true`, latched across non-listeners per nsh-core #8484).
         let after_destroy = router.route(
             AxisInput {
                 key: key(3, 12.0, 0.0),
                 time_ms: 42.0,
+                at: Point::default(),
                 action: AxisAction::Update,
                 is_mouse: false,
                 vx: 12.0,
@@ -630,12 +860,13 @@ mod tests {
         ));
         assert!(after_destroy.propagate);
 
-        // Over a non-listener after A is gone, nothing is dispatched and propagation stays true.
+        // Moving onto a non-listener keeps observing on B while B is alive.
         let non_listener = node(30);
-        let after_empty = router.route(
+        let kept_observer = router.route(
             AxisInput {
                 key: key(4, 12.0, 0.0),
                 time_ms: 58.0,
+                at: Point::default(),
                 action: AxisAction::Update,
                 is_mouse: false,
                 vx: 12.0,
@@ -646,6 +877,29 @@ mod tests {
             },
             &[non_listener],
             |&id| id != 10,
+        );
+        assert!(matches!(
+            kept_observer.dispatch,
+            Some(AxisDispatch::Wheel { target: 20, .. })
+        ));
+        assert!(kept_observer.propagate);
+
+        // Once B is also gone, over a non-listener nothing is dispatched and propagation stays true.
+        let after_empty = router.route(
+            AxisInput {
+                key: key(5, 12.0, 0.0),
+                time_ms: 74.0,
+                at: Point::default(),
+                action: AxisAction::Update,
+                is_mouse: false,
+                vx: 12.0,
+                vy: 0.0,
+                pinch_scale: None,
+                modifiers: Modifiers::default(),
+                scale: 2.0,
+            },
+            &[non_listener],
+            |&id| id != 10 && id != 20,
         );
         assert_eq!(after_empty.dispatch, None);
         assert!(after_empty.propagate);
@@ -664,6 +918,7 @@ mod tests {
             AxisInput {
                 key: key(1, 0.0, 30.0),
                 time_ms: 10.0,
+                at: Point::default(),
                 action: AxisAction::Update,
                 is_mouse: true,
                 vx: 0.0,
@@ -681,5 +936,147 @@ mod tests {
             Some(AxisDispatch::Wheel { target: 9, .. })
         ));
         assert!(res.propagate);
+    }
+
+    #[test]
+    fn discrete_wheel_retargets_after_pointer_moves_past_slop() {
+        let mut router = AxisRouter::default();
+        let mut a = node(10);
+        a.listens_wheel = true;
+        let mut b = node(20);
+        b.listens_wheel = true;
+
+        // First notch latches onto A at (10, 10).
+        let first = router.route(
+            AxisInput {
+                key: key(1, 0.0, 15.0),
+                time_ms: 10.0,
+                at: Point::new(Points(10.0), Points(10.0)),
+                action: AxisAction::Update,
+                is_mouse: true,
+                vx: 0.0,
+                vy: 15.0,
+                pinch_scale: None,
+                modifiers: Modifiers::default(),
+                scale: 2.0,
+            },
+            &[a],
+            |_| true,
+        );
+        assert!(matches!(
+            first.dispatch,
+            Some(AxisDispatch::Wheel { target: 10, .. })
+        ));
+
+        // Moving 5vp stays latched to A even if B is under the pointer.
+        let small_move = router.route(
+            AxisInput {
+                key: key(2, 0.0, 15.0),
+                time_ms: 30.0,
+                at: Point::new(Points(15.0), Points(10.0)),
+                action: AxisAction::Update,
+                is_mouse: true,
+                vx: 0.0,
+                vy: 15.0,
+                pinch_scale: None,
+                modifiers: Modifiers::default(),
+                scale: 2.0,
+            },
+            &[b],
+            |_| true,
+        );
+        assert!(matches!(
+            small_move.dispatch,
+            Some(AxisDispatch::Wheel { target: 10, .. })
+        ));
+
+        // Moving >= 10vp breaks latch and retargets B (#8497).
+        let far_move = router.route(
+            AxisInput {
+                key: key(3, 0.0, 15.0),
+                time_ms: 50.0,
+                at: Point::new(Points(25.0), Points(10.0)),
+                action: AxisAction::Update,
+                is_mouse: true,
+                vx: 0.0,
+                vy: 15.0,
+                pinch_scale: None,
+                modifiers: Modifiers::default(),
+                scale: 2.0,
+            },
+            &[b],
+            |_| true,
+        );
+        assert!(matches!(
+            far_move.dispatch,
+            Some(AxisDispatch::Wheel { target: 20, .. })
+        ));
+    }
+
+    #[test]
+    fn cancel_active_and_removed_drain_touchpad_cross_participants() {
+        let axis = |id: &NodeId| match *id {
+            10 => Some(false), // vertical primary
+            20 => Some(true),  // horizontal perpendicular ancestor
+            _ => None,
+        };
+        let takes = |_: &NodeId, _: Point<Points>| true;
+        let share = |_: &NodeId| ScrollShare::Axis;
+
+        let mut router = AxisRouter::default();
+        // Start vertical primary (10) and join horizontal cross scroller (20).
+        let first = router.route_touchpad_cross(
+            AxisAction::Begin,
+            10.0,
+            Point::new(Points(0.0), Points(20.0)),
+            vec![10, 20],
+            axis,
+            takes,
+            share,
+            |_| true,
+        );
+        assert!(first.is_some());
+        let joined = router.route_touchpad_cross(
+            AxisAction::Update,
+            20.0,
+            Point::new(Points(24.0), Points(2.0)),
+            vec![10, 20],
+            axis,
+            takes,
+            share,
+            |_| true,
+        );
+        assert!(joined.is_some());
+
+        // Cancelling the router (e.g. alert opens) drains both participants.
+        let (pinch, ended) = router.cancel_active();
+        assert_eq!(pinch, None);
+        assert_eq!(ended, vec![10, 20]);
+        assert!(router.finish_touchpad_cross().is_empty());
+
+        // Re-engage diagonal cross-scroll, then remove the primary scroller (10):
+        // the surviving joined scroller (20) must be returned so its drag phase ends.
+        let _ = router.route_touchpad_cross(
+            AxisAction::Begin,
+            100.0,
+            Point::new(Points(0.0), Points(20.0)),
+            vec![10, 20],
+            axis,
+            takes,
+            share,
+            |_| true,
+        );
+        let _ = router.route_touchpad_cross(
+            AxisAction::Update,
+            110.0,
+            Point::new(Points(24.0), Points(2.0)),
+            vec![10, 20],
+            axis,
+            takes,
+            share,
+            |_| true,
+        );
+        assert_eq!(router.removed(10), vec![20]);
+        assert!(router.finish_touchpad_cross().is_empty());
     }
 }

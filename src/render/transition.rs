@@ -242,6 +242,14 @@ impl Live {
         self.inner.frame_target().map(Rect::from)
     }
 
+    pub(crate) fn inner(&self) -> &transition::Live {
+        &self.inner
+    }
+
+    pub(crate) fn resume_frame(&mut self, carried: transition::CarriedFrame, start: Rect) {
+        self.inner.resume_frame(carried, Bounds::from(start));
+    }
+
     pub(crate) fn follow_content(
         &mut self,
         resize: nsh_core::SharedResize,

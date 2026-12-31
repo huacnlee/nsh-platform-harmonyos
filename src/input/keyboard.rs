@@ -527,7 +527,7 @@ impl KeyboardWindow {
             .then(|| {
                 focus.as_ref().filter(|node| {
                     !native_owns(node)
-                        && !node.accessibility_state.spec.borrow().state.disabled
+                        && !node.is_disabled()
                         && node
                             .interaction
                             .mask()
@@ -537,11 +537,45 @@ impl KeyboardWindow {
             .flatten()
             .cloned();
         let text_editing = text_input_target.is_some();
+        let focused_link = (!native_owned && !covered)
+            .then(|| {
+                let (text_id, link_id) = owner.focused_text_link.get()?;
+                let text_node = owner.node_by_id(text_id)?;
+                if !text_node.visible_in_tree()
+                    || text_node.key_window_id() != window
+                    || text_node.is_disabled()
+                    || scope_modal
+                        .as_ref()
+                        .is_some_and(|modal| !text_node.is_descendant_of(modal.id))
+                {
+                    return None;
+                }
+                let link_events = text_node
+                    .raster
+                    .borrow()
+                    .as_ref()
+                    .and_then(|layout| {
+                        layout
+                            .0
+                            .downcast_ref::<crate::text::typography::NativeText>()
+                    })
+                    .and_then(|raster| {
+                        raster
+                            .links
+                            .iter()
+                            .find(|(link, boxes)| {
+                                link.node == link_id && link.focus_stop && !boxes.is_empty()
+                            })
+                            .map(|(link, _)| link.events)
+                    })?;
+                Some((text_node, link_id, link_events))
+            })
+            .flatten();
         let focused_control = (!native_owned && !covered)
             .then(|| {
                 focus.as_ref().filter(|node| {
                     !native_owns(node)
-                        && !node.accessibility_state.spec.borrow().state.disabled
+                        && !node.is_disabled()
                         && node.interaction.mask().contains(nsh_core::EventKind::Press)
                 })
             })
@@ -549,15 +583,20 @@ impl KeyboardWindow {
             .cloned();
         let mut key_focus = nsh_core::keymap::KeyFocus::default();
         key_focus.editing = editing || text_editing;
-        key_focus.control = focused_control.is_some();
+        key_focus.control = focused_control.is_some() || focused_link.is_some();
         key_focus.covered = covered;
 
         let raw_target = if native_owned {
             None
         } else if covered {
-            Some(key_start(scope_modal.as_ref().unwrap_or(owner), window))
+            Some((
+                key_start(scope_modal.as_ref().unwrap_or(owner), window),
+                None,
+            ))
+        } else if let Some((text_node, link_id, link_events)) = &focused_link {
+            Some((text_node.clone(), Some((*link_id, *link_events))))
         } else {
-            Some(key_start(focus.as_ref().unwrap_or(owner), window))
+            Some((key_start(focus.as_ref().unwrap_or(owner), window), None))
         };
 
         let build_key_event = |default_prevented: bool, held: &Held| {
@@ -614,13 +653,18 @@ impl KeyboardWindow {
 
         if action == 2 {
             let (mut observes, mut captures) = (false, false);
-            if !composing && let Some(target) = &raw_target {
+            if !composing && let Some((target, link_meta)) = &raw_target {
+                if let Some((_, link_events)) = link_meta
+                    && link_events.contains(kind)
+                {
+                    observes = true;
+                }
                 walk_keyboard_ancestors(
                     target.clone(),
                     |node| keyboard_parent(node, window),
                     |node| {
                         let (listens, prevents) =
-                            node.interaction.key_interest(kind, stroke.as_ref());
+                            node.interaction.key_interest(node, kind, stroke.as_ref());
                         observes |= listens;
                         captures |= prevents;
                         false
@@ -628,8 +672,9 @@ impl KeyboardWindow {
                 );
                 if observes || captures {
                     let details = build_key_event(captures, &held);
+                    let dispatch_id = link_meta.map_or(target.id, |(link_id, _)| link_id);
                     target.control.dispatch_event(
-                        target.id,
+                        dispatch_id,
                         kind,
                         nsh_core::EventPayload::Key(details),
                     );
@@ -844,13 +889,18 @@ impl KeyboardWindow {
             }
 
             // 2. Raw key listeners & `captureKeys` on non-native views (following `key_parent`).
-            if !consumed && let Some(target) = &raw_target {
+            if !consumed && let Some((target, link_meta)) = &raw_target {
+                if let Some((_, link_events)) = link_meta
+                    && link_events.contains(kind)
+                {
+                    observes = true;
+                }
                 walk_keyboard_ancestors(
                     target.clone(),
                     |node| keyboard_parent(node, window),
                     |node| {
                         let (listens, prevents) =
-                            node.interaction.key_interest(kind, stroke.as_ref());
+                            node.interaction.key_interest(node, kind, stroke.as_ref());
                         observes |= listens;
                         captures |= prevents;
                         false
@@ -858,8 +908,9 @@ impl KeyboardWindow {
                 );
                 if observes || captures {
                     let details = build_key_event(captures, &held);
+                    let dispatch_id = link_meta.map_or(target.id, |(link_id, _)| link_id);
                     target.control.dispatch_event(
-                        target.id,
+                        dispatch_id,
                         kind,
                         nsh_core::EventPayload::Key(details),
                     );
@@ -892,8 +943,40 @@ impl KeyboardWindow {
                 consumed = true;
             }
 
-            // 3. Return/Space press on a focused control, or Shift+F10 / Menu key
-            // for its context menu (once keymap & captureKeys passed).
+            // 3. Return/Space press on a focused control or inline TextLink (#7969),
+            // or Shift+F10 / Menu key for its context menu (once keymap & captureKeys passed).
+            if !consumed
+                && let Some((text_node, link_id, link_events)) = &focused_link
+                && let Some(stroke) = stroke
+                && nsh_core::input::presses_focused_control(stroke.key, stroke.modifiers)
+            {
+                if !repeat {
+                    if link_events.contains(nsh_core::EventKind::PressDown) {
+                        text_node.control.dispatch_event(
+                            *link_id,
+                            nsh_core::EventKind::PressDown,
+                            nsh_core::EventPayload::None,
+                        );
+                    }
+                    if link_events.contains(nsh_core::EventKind::PressUp) {
+                        text_node.control.dispatch_event(
+                            *link_id,
+                            nsh_core::EventKind::PressUp,
+                            nsh_core::EventPayload::None,
+                        );
+                    }
+                    if link_events.contains(nsh_core::EventKind::Press) {
+                        text_node.control.dispatch_event(
+                            *link_id,
+                            nsh_core::EventKind::Press,
+                            nsh_core::EventPayload::None,
+                        );
+                    }
+                }
+                // Consume both initial and repeat Return/Space so holding Space
+                // on a focused inline TextLink never falls through to page scroll.
+                consumed = true;
+            }
             if !consumed
                 && !repeat
                 && let Some(control) = &focused_control
@@ -1095,7 +1178,7 @@ impl KeyboardWindow {
             // 5. `captureKeys="text"` typing redirect into the first enabled Input.
             if !consumed
                 && !is_modifier_or_lock
-                && let Some(target) = &raw_target
+                && let Some((target, _)) = &raw_target
                 && let Some(container) = text_capture_container(target, window)
                 && let Some(text) = crate::input::intercept::typing_text(
                     stroke.as_ref().map(|s| s.key),
@@ -1118,6 +1201,14 @@ impl KeyboardWindow {
     }
 }
 
+enum TabStop {
+    View(std::rc::Rc<crate::render::node::Node>),
+    TextLink {
+        text: std::rc::Rc<crate::render::node::Node>,
+        link_id: nsh_core::NodeId,
+    },
+}
+
 fn advance_tab_focus(
     root: &std::rc::Rc<crate::render::node::Node>,
     current: Option<&std::rc::Rc<crate::render::node::Node>>,
@@ -1126,13 +1217,11 @@ fn advance_tab_focus(
     let ordered = nsh_core::input::tab_order(
         root.clone(),
         |node| {
-            node.children
-                .borrow()
-                .iter()
-                .filter_map(std::rc::Weak::upgrade)
+            node.children_in_reading_order()
+                .into_iter()
                 .filter(|child| {
                     child.visible_in_tree()
-                        && !child.accessibility_state.spec.borrow().state.disabled
+                        && !child.is_disabled()
                         && (child.kind != nsh_core::ViewKind::Modal
                             || child.is_main_surface_modal())
                 })
@@ -1141,31 +1230,77 @@ fn advance_tab_focus(
         |node| node.id,
         |node| node.interaction.tab_after(),
     );
-    let stops: Vec<_> = ordered
-        .into_iter()
-        .filter(|node| {
-            if node.id == nsh_core::ROOT_ID
-                || node.kind == nsh_core::ViewKind::Modal
-                || node.accessibility_state.spec.borrow().state.disabled
-            {
-                return false;
+    let mut stops: Vec<TabStop> = Vec::new();
+    for node in ordered {
+        if node.id == nsh_core::ROOT_ID
+            || node.kind == nsh_core::ViewKind::Modal
+            || node.is_disabled()
+        {
+            continue;
+        }
+        let view_stop = match node.kind {
+            nsh_core::ViewKind::Input => {
+                node.input.borrow().is_some() && node.interaction.focusable_prop() != Some(false)
             }
-            match node.kind {
-                nsh_core::ViewKind::Input => {
-                    node.input.borrow().is_some()
-                        && node.interaction.focusable_prop() != Some(false)
-                }
-                nsh_core::ViewKind::WebView => {
-                    node.web.borrow().is_some() && node.interaction.focusable_prop() != Some(false)
-                }
-                _ => node.interaction.is_focus_stop(),
+            nsh_core::ViewKind::WebView => {
+                node.web.borrow().is_some() && node.interaction.focusable_prop() != Some(false)
             }
-        })
-        .collect();
+            _ => node.interaction.is_focus_stop(),
+        };
+        if view_stop {
+            stops.push(TabStop::View(node.clone()));
+        }
+        // Inline focusable `TextLink`s participate in keyboard Tab order (#7969).
+        if node.kind == nsh_core::ViewKind::Text {
+            let mut link_stops: Vec<(u32, nsh_core::NodeId)> = node
+                .raster
+                .borrow()
+                .as_ref()
+                .and_then(|layout| {
+                    layout
+                        .0
+                        .downcast_ref::<crate::text::typography::NativeText>()
+                })
+                .map(|raster| {
+                    raster
+                        .links
+                        .iter()
+                        .filter(|(link, boxes)| link.focus_stop && !boxes.is_empty())
+                        .map(|(link, _)| (link.start, link.node))
+                        .collect()
+                })
+                .unwrap_or_default();
+            link_stops.sort_by_key(|(start, _)| *start);
+            let mut seen = Vec::new();
+            for (_, link_id) in link_stops {
+                if !seen.contains(&link_id) {
+                    seen.push(link_id);
+                    stops.push(TabStop::TextLink {
+                        text: node.clone(),
+                        link_id,
+                    });
+                }
+            }
+        }
+    }
     if stops.is_empty() {
         return false;
     }
-    let next_idx = match current.and_then(|cur| stops.iter().position(|stop| stop.id == cur.id)) {
+    let current_link = root.focused_text_link.get();
+    let cur_idx = current_link
+        .and_then(|(tid, lid)| {
+            stops.iter().position(|stop| {
+                matches!(stop, TabStop::TextLink { text, link_id } if text.id == tid && *link_id == lid)
+            })
+        })
+        .or_else(|| {
+            current.and_then(|cur| {
+                stops
+                    .iter()
+                    .position(|stop| matches!(stop, TabStop::View(node) if node.id == cur.id))
+            })
+        });
+    let next_idx = match cur_idx {
         Some(idx) => {
             if backwards {
                 if idx == 0 { stops.len() - 1 } else { idx - 1 }
@@ -1181,34 +1316,93 @@ fn advance_tab_focus(
             }
         }
     };
-    let target = &stops[next_idx];
-    if let Some(prev) = current
-        && prev.id != target.id
-        && target.kind != nsh_core::ViewKind::Input
-        && let Some(prev_input) = prev.input.borrow().as_ref()
-    {
-        let _ = prev_input.focus(false);
-        let _ = prev.flush_arkui();
-    }
-    match target.kind {
-        nsh_core::ViewKind::Input => {
-            if let Some(input) = target.input.borrow().as_ref() {
-                let _ = input.focus(true);
-                let _ = target.flush_arkui();
-                return true;
+    match &stops[next_idx] {
+        TabStop::TextLink { text, link_id } => {
+            if let Some(prev) = current {
+                if let Some(prev_input) = prev.input.borrow().as_ref() {
+                    let _ = prev_input.focus(false);
+                    let _ = prev.flush_arkui();
+                } else if prev
+                    .key_focus
+                    .borrow()
+                    .upgrade()
+                    .is_some_and(|f| f.id == prev.id)
+                {
+                    let _ = prev.interaction.command_focus(prev, false);
+                    let _ = prev.flush_arkui();
+                }
             }
-            false
-        }
-        nsh_core::ViewKind::WebView => {
-            if let Some(web) = target.web.borrow().as_ref() {
-                return request_node_focus(&web.native().borrow()).is_ok();
+            let _ = root.set_focused_text_link(Some((text.id, *link_id)));
+            if let Some(link_rect) = text
+                .raster
+                .borrow()
+                .as_ref()
+                .and_then(|layout| {
+                    layout
+                        .0
+                        .downcast_ref::<crate::text::typography::NativeText>()
+                })
+                .and_then(|raster| {
+                    raster
+                        .links
+                        .iter()
+                        .find(|(link, boxes)| link.node == *link_id && !boxes.is_empty())
+                        .and_then(|(_, boxes)| {
+                            boxes.iter().fold(None::<[f32; 4]>, |acc, r| {
+                                Some(match acc {
+                                    Some([l, t, ri, b]) => {
+                                        [l.min(r[0]), t.min(r[1]), ri.max(r[2]), b.max(r[3])]
+                                    }
+                                    None => *r,
+                                })
+                            })
+                        })
+                })
+            {
+                let content = text.content.get();
+                let _ = text.scroll_rect_into_view(crate::render::geometry::Rect {
+                    x: content.x + link_rect[0],
+                    y: content.y + link_rect[1],
+                    width: (link_rect[2] - link_rect[0]).max(0.0),
+                    height: (link_rect[3] - link_rect[1]).max(0.0),
+                });
             }
-            false
-        }
-        _ => {
-            let _ = target.interaction.command_focus(target, true);
-            let _ = target.flush_arkui();
+            if let Some(sink) = root.focus_sink.borrow().as_ref() {
+                let _ = request_node_focus(&sink.borrow());
+            }
             true
+        }
+        TabStop::View(target) => {
+            let _ = root.set_focused_text_link(None);
+            if let Some(prev) = current
+                && prev.id != target.id
+                && target.kind != nsh_core::ViewKind::Input
+                && let Some(prev_input) = prev.input.borrow().as_ref()
+            {
+                let _ = prev_input.focus(false);
+                let _ = prev.flush_arkui();
+            }
+            match target.kind {
+                nsh_core::ViewKind::Input => {
+                    if let Some(input) = target.input.borrow().as_ref() {
+                        let _ = input.focus(true);
+                        let _ = target.flush_arkui();
+                        return true;
+                    }
+                    false
+                }
+                nsh_core::ViewKind::WebView => {
+                    if let Some(web) = target.web.borrow().as_ref() {
+                        return request_node_focus(&web.native().borrow()).is_ok();
+                    }
+                    false
+                }
+                _ => {
+                    let _ = target.interaction.command_focus(target, true);
+                    let _ = target.flush_arkui();
+                    true
+                }
+            }
         }
     }
 }
@@ -1230,7 +1424,7 @@ fn is_custom_text_input_target(
 ) -> bool {
     if !node.visible_in_tree()
         || native_owns(node)
-        || node.accessibility_state.spec.borrow().state.disabled
+        || node.is_disabled()
         || !node
             .interaction
             .mask()
@@ -1776,7 +1970,7 @@ fn text_capture_container(
     walk_keyboard_ancestors(
         target.clone(),
         |node| keyboard_parent(node, window),
-        |node| node.interaction.types_into_input(),
+        |node| node.interaction.types_into_input(node),
     )
 }
 
@@ -1787,7 +1981,7 @@ fn first_enabled_input(
         node: &std::rc::Rc<crate::render::node::Node>,
         is_root: bool,
     ) -> Option<std::rc::Rc<crate::input::editor::Input>> {
-        if !node.visible_in_tree() || node.accessibility_state.spec.borrow().state.disabled {
+        if !node.visible_in_tree() || node.is_disabled() {
             return None;
         }
         if !is_root && node.kind == nsh_core::ViewKind::Modal && !node.is_main_surface_modal() {

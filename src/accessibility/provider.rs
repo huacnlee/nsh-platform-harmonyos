@@ -24,6 +24,15 @@ use super::action_descriptions::ActionDescriptions;
 use crate::render::node::{Error, Node, Result};
 
 static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
+#[derive(Clone)]
+struct VirtualLink {
+    node_id: nsh_core::NodeId,
+    text: String,
+    local_rect: [f32; 4],
+    bounds: AccessibleRect,
+    focused: bool,
+}
+
 #[derive(Default)]
 struct Snapshot {
     spec: Accessibility,
@@ -31,6 +40,7 @@ struct Snapshot {
     locale: String,
     bounds: AccessibleRect,
     lines: Vec<AccessibleRect>,
+    links: Vec<VirtualLink>,
     visible: bool,
     focused: bool,
     editor: Option<Editor>,
@@ -41,6 +51,7 @@ struct Editor {
     selection: (i32, i32),
     focused: bool,
     editable: bool,
+    secure: bool,
 }
 #[derive(Default)]
 pub(crate) struct State {
@@ -67,18 +78,24 @@ impl State {
                 selection,
                 focused: input.is_focused(),
                 editable: input.is_editable(),
+                secure: input.is_secure(),
             })
         });
+        let multi_link_text = owner.kind == ViewKind::Text
+            && !owner.interaction.mask().contains(EventKind::Press)
+            && owner.pressable_text_links().len() > 1;
         let needs_provider = if owner.kind == ViewKind::Input {
             editor.is_some()
         } else {
-            super::value::range_value(&spec).is_some()
+            multi_link_text
+                || super::value::range_value(&spec).is_some()
                 || spec
                     .actions
                     .iter()
                     .any(|action| matches!(action.name.as_ref(), "increment" | "decrement"))
         };
-        let semantic_leaf = owner.children.borrow().is_empty() || spec.accessible == Some(true);
+        let semantic_leaf =
+            owner.children.borrow().is_empty() || spec.accessible == Some(true) || multi_link_text;
         let eligible = !owner.wrapper_owns_semantics()
             && semantic_leaf
             && !spec.hidden
@@ -141,6 +158,7 @@ impl State {
                     control: owner.control.clone(),
                     node: owner.id,
                     dispatcher: owner.dispatcher.clone(),
+                    last_a11y_step: owner.last_a11y_step.clone(),
                 },
             )?;
             *self.registration.borrow_mut() = Some(registration);
@@ -187,18 +205,31 @@ impl State {
         self.send_event(EventType::FocusNodeUpdate)
     }
     pub(crate) fn send_event(&self, event_type: EventType) -> Result<()> {
+        self.send_event_for(1, event_type)
+    }
+    pub(crate) fn send_event_for(&self, element_id: i32, event_type: EventType) -> Result<()> {
         let registration = self.registration.borrow();
         let Some(registration) = registration.as_ref() else {
             return Ok(());
         };
         let mut element = ElementInfo::new()?;
-        self.snapshot.lock().unwrap().fill(&mut element)?;
+        {
+            let snapshot = self.snapshot.lock().unwrap();
+            if element_id >= 2 {
+                if ((element_id - 2) as usize) >= snapshot.links.len() {
+                    return Ok(());
+                }
+                snapshot.link(element_id, &mut element)?;
+            } else {
+                snapshot.fill(&mut element)?;
+            }
+        }
         let mut event = EventInfo::new()?;
         event
             .set_event_type(event_type)?
             .set_element_info(&element)?;
         if event_type == EventType::RequestAccessibilityFocus {
-            event.set_request_focus_id(1)?;
+            event.set_request_focus_id(element_id)?;
         }
         registration.send_event(&event);
         Ok(())
@@ -227,13 +258,27 @@ impl State {
         if editor.is_some() && !actions.iter().any(|(kind, _)| *kind == A::Click) {
             actions.push((A::Click, c"focus editor"));
         }
+        let links = build_virtual_links(owner, &geometry);
         let mut snapshot = self.snapshot.lock().unwrap();
+        let prev_focused_links: rustc_hash::FxHashSet<nsh_core::NodeId> = snapshot
+            .links
+            .iter()
+            .filter(|l| l.focused)
+            .map(|l| l.node_id)
+            .collect();
         snapshot.spec = spec.clone();
         snapshot.label = label;
         snapshot.locale = locale;
         snapshot.visible = visible;
         snapshot.editor = editor;
         snapshot.actions = actions;
+        snapshot.links = links
+            .into_iter()
+            .map(|mut l| {
+                l.focused = prev_focused_links.contains(&l.node_id);
+                l
+            })
+            .collect();
         snapshot.set_geometry(geometry);
         Ok(())
     }
@@ -281,11 +326,78 @@ impl Geometry {
     }
 }
 
+fn build_virtual_links(owner: &Node, geometry: &Geometry) -> Vec<VirtualLink> {
+    if owner.kind != ViewKind::Text || owner.interaction.mask().contains(EventKind::Press) {
+        return Vec::new();
+    }
+    let raster = owner.raster.borrow();
+    let Some(native) = raster.as_ref().and_then(|layout| {
+        layout
+            .0
+            .downcast_ref::<crate::text::typography::NativeText>()
+    }) else {
+        return Vec::new();
+    };
+    let pressable: Vec<_> = native
+        .links
+        .iter()
+        .filter(|(link, rects)| link.events.contains(EventKind::Press) && !rects.is_empty())
+        .collect();
+    if pressable.len() <= 1 {
+        return Vec::new();
+    }
+    let utf16: Vec<u16> = native.text.encode_utf16().collect();
+    let content = owner.content.get();
+    let scale = geometry.scale;
+    let mut out = Vec::with_capacity(pressable.len());
+    for (link, rects) in pressable {
+        let Some([l, t, r, b]) = rects.iter().fold(None::<[f32; 4]>, |acc, r| {
+            Some(match acc {
+                Some([l, t, ri, b]) => [l.min(r[0]), t.min(r[1]), ri.max(r[2]), b.max(r[3])],
+                None => *r,
+            })
+        }) else {
+            continue;
+        };
+        let start = (link.start as usize).min(utf16.len());
+        let end = (link.end as usize).min(utf16.len()).max(start);
+        let text = String::from_utf16_lossy(&utf16[start..end]);
+        let local_rect = [content.x + l, content.y + t, content.x + r, content.y + b];
+        let bounds = project_link_rect(local_rect, geometry.bounds, scale);
+        out.push(VirtualLink {
+            node_id: link.node,
+            text,
+            local_rect,
+            bounds,
+            focused: false,
+        });
+    }
+    out
+}
+
+fn project_link_rect(local_rect: [f32; 4], origin: AccessibleRect, scale: f32) -> AccessibleRect {
+    AccessibleRect {
+        left: origin
+            .left
+            .saturating_add((local_rect[0] * scale).round() as i32),
+        top: origin
+            .top
+            .saturating_add((local_rect[1] * scale).round() as i32),
+        right: origin
+            .left
+            .saturating_add((local_rect[2] * scale).round() as i32),
+        bottom: origin
+            .top
+            .saturating_add((local_rect[3] * scale).round() as i32),
+    }
+}
+
 struct Callbacks {
     snapshot: Arc<Mutex<Snapshot>>,
     control: nsh_engine::EngineControl,
     node: nsh_core::NodeId,
     dispatcher: std::sync::Weak<crate::app::runtime::Dispatcher>,
+    last_a11y_step: Arc<Mutex<Option<(nsh_core::NodeId, std::time::Instant)>>>,
 }
 impl Snapshot {
     fn set_geometry(
@@ -297,6 +409,9 @@ impl Snapshot {
         }: Geometry,
     ) {
         self.bounds = bounds;
+        for link in &mut self.links {
+            link.bounds = project_link_rect(link.local_rect, bounds, scale);
+        }
         self.lines.clear();
         let (Some(sink), Some(editor), Some(value)) = (sink, self.editor, &self.spec.value) else {
             return;
@@ -367,9 +482,44 @@ impl Snapshot {
         }
         Ok(actions)
     }
+    fn child_count(&self) -> usize {
+        if !self.links.is_empty() {
+            self.links.len()
+        } else {
+            self.lines.len()
+        }
+    }
     fn document(&self) -> Option<&str> {
-        self.editor?;
+        let editor = self.editor?;
+        if editor.secure {
+            return None;
+        }
         self.spec.value.as_ref()?.text.as_deref()
+    }
+    fn link(
+        &self,
+        id: i32,
+        element: &mut ElementInfo<'_>,
+    ) -> ohos_accessibility_binding::Result<()> {
+        let link = self.links.get((id - 2) as usize).ok_or(E::BadParameter)?;
+        element
+            .set_element_id(id)?
+            .set_parent_id(1)?
+            .set_component_type("link")?
+            .set_accessibility_text(&link.text.replace('\0', "\u{fffd}"))?
+            .set_screen_rect(link.bounds)?
+            .set_visible(self.visible)?
+            .set_enabled(!self.spec.state.disabled)?
+            .set_focusable(true)?
+            .set_clickable(true)?
+            .set_accessibility_level("yes")?
+            .set_accessibility_focused(link.focused)?
+            .set_operation_actions(&[
+                (A::GainAccessibilityFocus, c"accessibility focus"),
+                (A::ClearAccessibilityFocus, c"clear accessibility focus"),
+                (A::Click, c"activate"),
+            ])?;
+        Ok(())
     }
     // Geometry only. The editor retains the document, UTF-16 offsets,
     // focus and actions. A caret is unselected and has no text of its own.
@@ -399,16 +549,26 @@ impl Snapshot {
             role => role,
         };
         // Keep the editable contents identical to the document whose UTF-16
-        // offsets we report. Localized state words do not belong in it.
+        // offsets we report, masking secure password fields as bullets (#8802).
         let contents = if let Some(editor) = self.editor {
             element
                 .set_editable(editor.editable)?
                 .set_focused(editor.focused)?
                 .set_selected_text_start(editor.selection.0)?
                 .set_selected_text_end(editor.selection.1)?;
-            self.document()
-                .unwrap_or_default()
-                .replace('\0', "\u{fffd}")
+            if editor.secure {
+                let len = self
+                    .spec
+                    .value
+                    .as_ref()
+                    .and_then(|v| v.text.as_deref())
+                    .map_or(0, |s| s.chars().count());
+                "•".repeat(len)
+            } else {
+                self.document()
+                    .unwrap_or_default()
+                    .replace('\0', "\u{fffd}")
+            }
         } else {
             super::value::spoken_value_for_locale(&self.spec, &self.locale)
                 .unwrap_or_default()
@@ -448,8 +608,9 @@ impl Snapshot {
             .set_accessibility_level("yes")?
             .set_accessibility_focused(self.focused)?
             .set_operation_actions(&self.actions)?;
-        if !self.lines.is_empty() {
-            let children: Vec<_> = (2..self.lines.len() as i64 + 2).collect();
+        let count = self.child_count();
+        if count > 0 {
+            let children: Vec<_> = (2..count as i64 + 2).collect();
             element.set_child_node_ids(&children)?;
         }
         if let Some(value) = &self.spec.value
@@ -483,11 +644,15 @@ impl ProviderCallbacks for Callbacks {
             children: mode.contains(SearchMode::CHILDREN),
             recursive: mode.contains(SearchMode::RECURSIVE_CHILDREN),
         };
-        for node in query.nodes(id, state.lines.len()).ok_or(E::BadParameter)? {
+        for node in query
+            .nodes(id, state.child_count())
+            .ok_or(E::BadParameter)?
+        {
             let mut element = elements.add()?;
             match node {
                 0 => state.root(&mut element)?,
                 1 => state.fill(&mut element)?,
+                child if !state.links.is_empty() => state.link(child, &mut element)?,
                 line => state.line(line, &mut element)?,
             }
         }
@@ -501,13 +666,21 @@ impl ProviderCallbacks for Callbacks {
         elements: &mut ElementInfoList<'_>,
     ) -> ohos_accessibility_binding::Result<()> {
         let state = self.snapshot.lock().map_err(|_| E::LockPoisoned)?;
-        // A search rooted at a geometry-only span cannot match its parent.
-        if !matches!(id, -1..=1) {
-            return Ok(());
-        }
         let query = text.to_str().map_err(|_| E::BadParameter)?;
-        if state.label.contains(query) || state.document().is_some_and(|doc| doc.contains(query)) {
+        if matches!(id, -1..=1)
+            && (state.label.contains(query)
+                || state.document().is_some_and(|doc| doc.contains(query)))
+        {
             state.fill(&mut elements.add()?)?;
+        }
+        if !state.links.is_empty() {
+            for (idx, link) in state.links.iter().enumerate() {
+                let child_id = (idx + 2) as i32;
+                if (matches!(id, -1..=1) || id == i64::from(child_id)) && link.text.contains(query)
+                {
+                    state.link(child_id, &mut elements.add()?)?;
+                }
+            }
         }
         Ok(())
     }
@@ -518,10 +691,19 @@ impl ProviderCallbacks for Callbacks {
         _request: i32,
         element: &mut ElementInfo<'_>,
     ) -> ohos_accessibility_binding::Result<()> {
+        let state = self.snapshot.lock().map_err(|_| E::LockPoisoned)?;
+        if kind == FocusType::Accessibility
+            && !state.links.is_empty()
+            && let Some((idx, _)) = state.links.iter().enumerate().find(|(_, l)| l.focused)
+        {
+            let child_id = (idx + 2) as i32;
+            if matches!(id, -1..=1) || id == i64::from(child_id) {
+                return state.link(child_id, element);
+            }
+        }
         if !matches!(id, -1..=1) {
             return Err(E::BadParameter);
         }
-        let state = self.snapshot.lock().map_err(|_| E::LockPoisoned)?;
         let focused = match kind {
             FocusType::Accessibility => state.focused,
             FocusType::Input => state.editor.is_some_and(|editor| editor.focused),
@@ -539,15 +721,35 @@ impl ProviderCallbacks for Callbacks {
         _request: i32,
         element: &mut ElementInfo<'_>,
     ) -> ohos_accessibility_binding::Result<()> {
-        // This provider has one focusable element. A query from it must
-        // leave the provider rather than cycle back to itself.
-        if !matches!(id, -1 | 0) || direction == FocusMoveDirection::Invalid {
+        if direction == FocusMoveDirection::Invalid {
             return Err(E::Failed);
         }
-        self.snapshot
-            .lock()
-            .map_err(|_| E::LockPoisoned)?
-            .fill(element)
+        let state = self.snapshot.lock().map_err(|_| E::LockPoisoned)?;
+        if !state.links.is_empty() {
+            let backwards = matches!(
+                direction,
+                FocusMoveDirection::Backward | FocusMoveDirection::Up | FocusMoveDirection::Left
+            );
+            let max_id = 1 + state.links.len() as i64;
+            let next = match (id, backwards) {
+                (-1 | 0, false) => Some(1),
+                (-1 | 0, true) => Some(max_id),
+                (cur, false) if (1..max_id).contains(&cur) => Some(cur + 1),
+                (cur, true) if (2..=max_id).contains(&cur) => Some(cur - 1),
+                _ => None,
+            };
+            return match next {
+                Some(1) => state.fill(element),
+                Some(child) => state.link(child as i32, element),
+                None => Err(E::Failed),
+            };
+        }
+        // This provider has one focusable element. A query from it must
+        // leave the provider rather than cycle back to itself.
+        if !matches!(id, -1 | 0) {
+            return Err(E::Failed);
+        }
+        state.fill(element)
     }
     fn execute_action(
         &self,
@@ -556,24 +758,58 @@ impl ProviderCallbacks for Callbacks {
         _args: &ActionArguments<'_>,
         _request: i32,
     ) -> ohos_accessibility_binding::Result<()> {
-        if id != 1 {
-            return Err(E::BadParameter);
-        }
         let mut state = self.snapshot.lock().map_err(|_| E::LockPoisoned)?;
         if state.spec.state.disabled || !state.visible {
             return Err(E::Failed);
         }
+        if id >= 2 && !state.links.is_empty() {
+            let idx = (id - 2) as usize;
+            if idx >= state.links.len() {
+                return Err(E::BadParameter);
+            }
+            match action {
+                A::GainAccessibilityFocus => {
+                    state.focused = false;
+                    for (i, link) in state.links.iter_mut().enumerate() {
+                        link.focused = i == idx;
+                    }
+                    drop(state);
+                    self.event(id as i32, EventType::AccessibilityFocused);
+                    return Ok(());
+                }
+                A::ClearAccessibilityFocus => {
+                    state.links[idx].focused = false;
+                    drop(state);
+                    self.event(id as i32, EventType::AccessibilityFocusCleared);
+                    return Ok(());
+                }
+                A::Click => {
+                    let link_node = state.links[idx].node_id;
+                    drop(state);
+                    self.control
+                        .dispatch_event(link_node, EventKind::Press, EventPayload::None);
+                    return Ok(());
+                }
+                _ => return Err(E::Unsupported),
+            }
+        }
+        if id != 1 {
+            return Err(E::BadParameter);
+        }
         match action {
             A::GainAccessibilityFocus => {
                 state.focused = true;
+                for link in &mut state.links {
+                    link.focused = false;
+                }
                 drop(state);
-                self.event(EventType::AccessibilityFocused);
+                self.event(1, EventType::AccessibilityFocused);
                 return Ok(());
             }
             A::ClearAccessibilityFocus => {
                 state.focused = false;
                 drop(state);
-                self.event(EventType::AccessibilityFocusCleared);
+                self.event(1, EventType::AccessibilityFocusCleared);
                 return Ok(());
             }
             _ => {}
@@ -599,6 +835,11 @@ impl ProviderCallbacks for Callbacks {
             }
             return Err(E::Unsupported);
         }
+        if matches!(name, "increment" | "decrement")
+            && let Ok(mut guard) = self.last_a11y_step.lock()
+        {
+            *guard = Some((self.node, std::time::Instant::now()));
+        }
         drop(state);
         self.control.dispatch_event(
             self.node,
@@ -608,7 +849,11 @@ impl ProviderCallbacks for Callbacks {
         Ok(())
     }
     fn clear_focused_node(&self) -> ohos_accessibility_binding::Result<()> {
-        self.snapshot.lock().map_err(|_| E::LockPoisoned)?.focused = false;
+        let mut state = self.snapshot.lock().map_err(|_| E::LockPoisoned)?;
+        state.focused = false;
+        for link in &mut state.links {
+            link.focused = false;
+        }
         Ok(())
     }
     fn cursor_position(&self, id: i64, _request: i32) -> ohos_accessibility_binding::Result<i32> {
@@ -620,10 +865,10 @@ impl ProviderCallbacks for Callbacks {
     }
 }
 impl Callbacks {
-    fn event(&self, event: EventType) {
+    fn event(&self, element_id: i32, event: EventType) {
         if let Some(route) = self.dispatcher.upgrade() {
             route.send(crate::app::runtime::Message::AccessibilityEvent(
-                self.node, event,
+                self.node, element_id, event,
             ));
         }
     }

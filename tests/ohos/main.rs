@@ -3,6 +3,7 @@
 extern crate self as ohos_arkui_binding;
 use native_ownership::{common, component, event, render, types};
 mod native_ownership;
+mod upgrade_012_core;
 
 #[path = "../../src/accessibility/selection.rs"]
 mod accessibility_selection;
@@ -185,6 +186,8 @@ mod wheel;
 
 #[path = "../../src/render/canvas_cache.rs"]
 mod canvas_cache;
+
+mod upgrade_012_services;
 
 #[test]
 fn target_env_ohos_only_in_lib_rs() {

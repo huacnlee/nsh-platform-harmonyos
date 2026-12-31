@@ -47,10 +47,48 @@ impl Node {
         raw: Rect,
         animation: Option<&nsh_core::LayoutAnimation>,
         content: Option<(nsh_core::SharedResize, nsh_core::Size<nsh_core::Points>)>,
+        carried: Option<nsh_core::transition::CarriedFrame>,
     ) -> Result<()> {
         self.raw_frame.set(raw);
         let frame = self.adjusted_frame(raw);
+        if let Some(carried) = carried {
+            let start = nsh_core::Bounds::from(frame);
+            let shown = Rect::from(carried.shown(start));
+            let shown_raw = Rect {
+                x: raw.x + (shown.x - frame.x),
+                y: raw.y + (shown.y - frame.y),
+                width: shown.width,
+                height: shown.height,
+            };
+            self.set_frame(shown_raw)?;
+            let reduce = self.navigated() || self.platform.get().reduce_motion;
+            if !reduce {
+                {
+                    let mut live = self.live.borrow_mut();
+                    let live = live.get_or_insert_with(Default::default);
+                    live.resume_frame(carried, frame);
+                    if let Some((resize, size)) = content {
+                        live.follow_content(resize, size);
+                    }
+                }
+                self.sync_frame_content()?;
+                self.animator.track(self);
+                return Ok(());
+            }
+            return self.set_frame(raw);
+        }
         if self.laid_out_frame() == frame {
+            if let Some((resize, size)) = content {
+                let updated = if let Some(live) = self.live.borrow_mut().as_mut() {
+                    live.follow_content(resize, size);
+                    true
+                } else {
+                    false
+                };
+                if updated {
+                    self.sync_frame_content()?;
+                }
+            }
             return Ok(());
         }
         let animate = animation.filter(|_| !self.navigated() && !self.platform.get().reduce_motion);

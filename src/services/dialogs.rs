@@ -100,6 +100,8 @@ impl Dialogs {
             appeared: Rc::new(Cell::new(false)),
         });
         if self.alerts.len() == 1 {
+            self.context.dialogs_visible.set(true);
+            self.context.cancel_active_input_for_dialog();
             self.show_next();
         }
         Ok(())
@@ -107,7 +109,10 @@ impl Dialogs {
     fn show_next(&mut self) {
         while let Some(alert) = self.alerts.front() {
             match self.present(alert) {
-                Ok(()) => return,
+                Ok(()) => {
+                    self.context.dialogs_visible.set(true);
+                    return;
+                }
                 Err(error) => {
                     log::error!("OHOS system dialog: {error}");
                     let alert = self.alerts.pop_front().expect("checked front");
@@ -119,6 +124,7 @@ impl Dialogs {
                 }
             }
         }
+        self.context.dialogs_visible.set(false);
         self.overlay = None;
     }
     fn present(&self, alert: &Alert) -> Result<()> {
@@ -368,6 +374,7 @@ impl Dialogs {
             let _ = self.close(id);
         }
         self.alerts.clear();
+        self.context.dialogs_visible.set(false);
         self.overlay = None;
     }
 }

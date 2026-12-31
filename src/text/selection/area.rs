@@ -48,6 +48,10 @@ impl SelectionTexts for Texts {
     fn frame(&self, i: usize) -> Bounds<Points> {
         self.0[i].frame
     }
+    fn hit_frame(&self, i: usize) -> Bounds<Points> {
+        let item = &self.0[i];
+        nsh_core::selection::expand_hit_frame(item.frame, item.node.interaction.selection_margins())
+    }
     fn key(&self, i: usize) -> u64 {
         u64::from(self.0[i].node.id)
     }
@@ -192,6 +196,23 @@ impl Area {
         }
         area
     }
+    /// Whether `point` (in `area_root`'s local coordinates) falls inside any
+    /// selectable text item's expanded `hit_frame` (`selection_margins`).
+    pub(crate) fn hits_expanded_text(area_root: &Rc<Node>, point: (f32, f32)) -> Result<bool> {
+        let texts = Texts::collect(area_root)?;
+        let (px, py) = point;
+        for i in 0..texts.len() {
+            let b = texts.hit_frame(i);
+            if px >= b.origin.x.0
+                && px <= b.origin.x.0 + b.size.width.0
+                && py >= b.origin.y.0
+                && py <= b.origin.y.0 + b.size.height.0
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     pub(crate) fn new(root: &Rc<Node>) -> Self {
         Self {
             root: Rc::downgrade(root),
@@ -329,18 +350,23 @@ impl Area {
         }
         Ok(())
     }
+    pub(crate) fn is_all_selected(&self) -> bool {
+        !self.model.is_empty() && self.model.reach() == Some(nsh_core::selection::Reach::All)
+    }
     pub(crate) fn selected(&self) -> Result<(String, Option<String>)> {
         let Some(root) = self.root.upgrade() else {
             return Ok((String::new(), None));
         };
         let texts = Texts::collect(&root)?;
-        let text = self.model.text(&texts);
-        let html = if text.is_empty() {
-            None
-        } else {
-            self.model.html(&texts)
-        };
-        Ok((text, html))
+        Ok(root.control.selection_copy(root.id, &self.model, || {
+            let text = self.model.text(&texts);
+            let html = if text.is_empty() {
+                None
+            } else {
+                self.model.html(&texts)
+            };
+            (text, html)
+        }))
     }
     pub(crate) fn focus_node(&self) -> Result<Option<Rc<Node>>> {
         let Some(root) = self.root.upgrade() else {

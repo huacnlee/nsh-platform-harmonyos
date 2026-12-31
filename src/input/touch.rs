@@ -132,6 +132,7 @@ pub(crate) struct Touches {
     modifiers: nsh_core::keymap::Modifiers,
     keyboard_tap: Option<KeyboardTap>,
     suppressed_presses: Vec<nsh_core::NodeId>,
+    ended_presses: Vec<nsh_core::NodeId>,
     suppressed_keyboard_presses: Vec<nsh_core::NodeId>,
     back: Option<BackSwipe>,
     primary: Option<u32>,
@@ -272,6 +273,7 @@ impl Touches {
         }
         self.keyboard_tap = None;
         self.suppressed_presses.clear();
+        self.ended_presses.clear();
         self.suppressed_keyboard_presses.clear();
         self.cancel_active_fingers(root)?;
         Ok(())
@@ -351,6 +353,7 @@ impl Touches {
             self.keyboard_tap = None;
             if count == 1 {
                 self.suppressed_presses.clear();
+                self.ended_presses.clear();
                 self.suppressed_keyboard_presses.clear();
             }
         }
@@ -644,7 +647,12 @@ impl Touches {
         }
         Ok(())
     }
-    pub(crate) fn press_allowed(&self, id: nsh_core::NodeId) -> bool {
+    pub(crate) fn end_press_for(&mut self, id: nsh_core::NodeId) {
+        if !self.ended_presses.contains(&id) {
+            self.ended_presses.push(id);
+        }
+    }
+    pub(crate) fn press_feedback_not_suppressed(&self, id: nsh_core::NodeId) -> bool {
         !self.suppressed_presses.contains(&id)
             && !self.suppressed_keyboard_presses.contains(&id)
             && !self
@@ -652,8 +660,11 @@ impl Touches {
                 .as_ref()
                 .is_some_and(|tap| tap.consumes && tap.suppressed.contains(&id))
     }
+    pub(crate) fn press_allowed(&self, id: nsh_core::NodeId) -> bool {
+        self.press_feedback_not_suppressed(id) && !self.ended_presses.contains(&id)
+    }
     pub(crate) fn long_press_allowed(&self, id: nsh_core::NodeId) -> bool {
-        !self.suppressed_presses.contains(&id)
+        !self.suppressed_presses.contains(&id) && !self.ended_presses.contains(&id)
     }
     pub(crate) fn cancel_keyboard_tap(&mut self) {
         self.keyboard_tap = None;
@@ -959,7 +970,10 @@ impl Touches {
         }
         let target = hit(root, local, &nsh_core::Matrix::IDENTITY)?;
         if let Some(target) = target.as_ref()
-            && target.selectable()
+            && (target.selectable()
+                || crate::text::selection::area::Area::root(target)
+                    .interaction
+                    .selectable_view())
             && let Some(point) = target
                 .input_in_root(root)?
                 .and_then(|m| crate::render::geometry::local_point(&m.0, local))
@@ -972,6 +986,10 @@ impl Touches {
                     .as_ref()
                     .and_then(Weak::upgrade);
                 let owner = owner.unwrap_or_else(|| target.clone());
+                let owner_start = owner
+                    .input_in_root(root)?
+                    .and_then(|m| crate::render::geometry::local_point(&m.0, local))
+                    .unwrap_or(point);
                 let immediate = clicks >= 2 || extend;
                 let blocked = if immediate {
                     self.claim_selection(&owner)?
@@ -982,7 +1000,7 @@ impl Touches {
                     owner: Rc::downgrade(&owner),
                     root_id: root.id,
                     finger,
-                    start: point,
+                    start: owner_start,
                     moved: immediate,
                     desktop: true,
                     mouse_driven,
@@ -1306,6 +1324,22 @@ impl Touches {
             self.suppressed_presses.clear();
             let local = (input.pointer_x_by_index(0), input.pointer_y_by_index(0));
             let target = hit(root, local, &nsh_core::Matrix::IDENTITY)?;
+            // A horizontal slider or a vertical splitter bar (dragged sideways)
+            // claims horizontal edge drags and must not be stolen by back-swipe (#9013).
+            let mut splitter_check = target.clone();
+            while let Some(node) = splitter_check {
+                if !node.is_disabled() {
+                    let spec = node.accessibility_state.spec.borrow();
+                    if (spec.role == nsh_core::AccessibilityRole::Splitter
+                        && spec.orientation != Some(nsh_core::geometry::Axis::Horizontal))
+                        || (spec.role == nsh_core::AccessibilityRole::Adjustable
+                            && spec.orientation == Some(nsh_core::geometry::Axis::Horizontal))
+                    {
+                        return Ok(false);
+                    }
+                }
+                splitter_check = node.parent_node.borrow().upgrade();
+            }
             let mut parent = target.clone();
             while let Some(node) = parent {
                 if let Some(screen) = node.screen.borrow().as_ref()

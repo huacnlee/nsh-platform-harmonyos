@@ -48,6 +48,7 @@ pub(crate) enum PhotosErrorKind {
     Denied(String),
     NotFound(String),
     Unavailable(String),
+    NoSpace(String),
     Failed(String),
 }
 
@@ -57,6 +58,7 @@ impl PhotosErrorKind {
     ///
     /// - `201` (Permission denied) and `13900012` (MediaLibrary / FS EACCES) -> `Denied`
     /// - `13900002` (FS ENOENT) or `"not-found"` -> `NotFound`
+    /// - `13900025` (FS ENOSPC) or `"enospc"` -> `NoSpace`
     /// - `801` (Capability not supported) or `"unavailable"` -> `Unavailable`
     pub(crate) fn from_wire(
         code: Option<i32>,
@@ -73,6 +75,7 @@ impl PhotosErrorKind {
             match code {
                 201 | 13_900_012 => return Self::Denied(msg),
                 13_900_002 => return Self::NotFound(msg),
+                13_900_025 => return Self::NoSpace(msg),
                 801 => return Self::Unavailable(msg),
                 _ => {}
             }
@@ -80,6 +83,7 @@ impl PhotosErrorKind {
         match kind.map(str::trim) {
             Some("denied" | "not-allowed") => Self::Denied(msg),
             Some("not-found") => Self::NotFound(msg),
+            Some("enospc") => Self::NoSpace(msg),
             Some("unavailable") => Self::Unavailable(msg),
             _ => Self::Failed(msg),
         }
@@ -140,6 +144,139 @@ pub(crate) fn thumbnail_within_bounds(
     let h = height.filter(|&v| v > 0)?;
     let max = max_dimension.max(1);
     (w <= max && h <= max).then_some((w, h))
+}
+
+/// Read-only memory-mapped file backing an `nsh_core::ImageData` without heap copies
+/// (`#8722`). Dropping the mapping unmaps the region and lets the OS reclaim the
+/// unlinked temp inode.
+#[cfg(unix)]
+pub(crate) struct MappedFile {
+    ptr: std::ptr::NonNull<std::ffi::c_void>,
+    len: usize,
+}
+
+// SAFETY: `MappedFile` maps an unlinked, immutable file with `PROT_READ | MAP_PRIVATE`.
+#[cfg(unix)]
+unsafe impl Send for MappedFile {}
+// SAFETY: `MappedFile` exposes only shared immutable slices `&[u8]`.
+#[cfg(unix)]
+unsafe impl Sync for MappedFile {}
+
+#[cfg(unix)]
+impl MappedFile {
+    pub(crate) fn from_file(file: &std::fs::File, len: usize) -> std::io::Result<Self> {
+        use std::os::fd::AsRawFd as _;
+        if len == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot mmap empty file",
+            ));
+        }
+        // SAFETY: `file` is a valid open descriptor of at least `len` bytes;
+        // `PROT_READ` + `MAP_PRIVATE` never mutates the underlying inode.
+        let addr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if addr == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        let ptr = std::ptr::NonNull::new(addr).ok_or_else(std::io::Error::last_os_error)?;
+        Ok(Self { ptr, len })
+    }
+}
+
+#[cfg(unix)]
+impl AsRef<[u8]> for MappedFile {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: `ptr` points to a valid read-only mapping of `len` bytes for `self`'s lifetime.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().cast::<u8>(), self.len) }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MappedFile {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` and `len` came directly from a successful `libc::mmap` call.
+        unsafe {
+            let _ = libc::munmap(self.ptr.as_ptr(), self.len);
+        }
+    }
+}
+
+/// Streams a picked video descriptor into an immediately-unlinked temp file in
+/// `dir` (in 64 KiB chunks) and wraps it in a read-only `mmap`-backed `ImageData`
+/// (or empty `Vec<u8>` for 0-byte files). Maps `ENOSPC` to `PhotosErrorKind::NoSpace`.
+/// Returns `Ok(None)` when `cancelled` becomes `true`.
+#[cfg(unix)]
+pub(crate) fn copy_and_map_picked_video(
+    reader: &mut impl std::io::Read,
+    dir: &std::path::Path,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<Option<nsh_core::ImageData>, PhotosErrorKind> {
+    use std::{
+        fs::OpenOptions, io::Write as _, os::unix::fs::OpenOptionsExt as _, sync::atomic::Ordering,
+    };
+
+    const CHUNK: usize = 64 * 1024;
+
+    let map_io = |err: std::io::Error| -> PhotosErrorKind {
+        if err.raw_os_error() == Some(libc::ENOSPC) {
+            PhotosErrorKind::NoSpace(format!("no space left on device: {err}"))
+        } else {
+            PhotosErrorKind::Failed(format!("the video cannot be read: {err}"))
+        }
+    };
+
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(dir).map_err(map_io)?;
+    let mut rand_bytes = [0u8; 8];
+    let _ = getrandom::fill(&mut rand_bytes);
+    let path = dir.join(format!("video-{:016x}.tmp", u64::from_le_bytes(rand_bytes)));
+    let mut temp = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(map_io)?;
+    // Unlink immediately so the temp inode is automatically reclaimed when `temp`
+    // and its `MappedFile` drop, even if the process terminates unexpectedly.
+    let _ = std::fs::remove_file(&path);
+
+    let mut buf = [0u8; CHUNK];
+    let mut total: usize = 0;
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(map_io(err)),
+        };
+        temp.write_all(&buf[..n]).map_err(map_io)?;
+        total = total
+            .checked_add(n)
+            .ok_or_else(|| PhotosErrorKind::Failed("the video is too large to map".into()))?;
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    if total == 0 {
+        return Ok(Some(nsh_core::ImageData::new(Vec::<u8>::new())));
+    }
+    let mapped = MappedFile::from_file(&temp, total).map_err(map_io)?;
+    Ok(Some(nsh_core::ImageData::new(mapped)))
 }
 
 struct OnceState<T> {

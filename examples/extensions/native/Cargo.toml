@@ -10,7 +10,7 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
-nsh-core = "0.11"
+nsh-core = "0.12"
 
 # HarmonyOS-only runtime extension points (unified with the runner's backend).
 [target.'cfg(target_env = "ohos")'.dependencies]

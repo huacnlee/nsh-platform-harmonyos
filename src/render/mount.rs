@@ -106,6 +106,14 @@ pub(crate) struct UiContext {
         std::cell::RefCell<Option<Rc<crate::render::composition::worker::Worker>>>,
     pub(crate) composite_nodes: std::cell::RefCell<Vec<std::rc::Weak<Node>>>,
     pub(crate) key_focus: std::cell::RefCell<std::rc::Weak<Node>>,
+    /// Currently Tab-focused inline `TextLink`: `(text_node_id, link_node_id)` (#7969).
+    pub(crate) focused_text_link: std::cell::Cell<Option<(NodeId, NodeId)>>,
+    pub(crate) dialogs_visible: std::cell::Cell<bool>,
+    pub(crate) active_file_drag_target: std::cell::RefCell<Option<std::rc::Weak<Node>>>,
+    pub(crate) pointer_at_rest: std::cell::Cell<bool>,
+    pub(crate) last_pointer_root_pos: std::cell::Cell<Option<(f32, f32)>>,
+    pub(crate) at_rest_entered: std::cell::RefCell<Vec<std::rc::Weak<Node>>>,
+    pub(crate) last_a11y_step: Arc<std::sync::Mutex<Option<(NodeId, std::time::Instant)>>>,
     pub(crate) nodes_index: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, std::rc::Weak<Node>>>,
     pub(crate) modals_index:
         std::cell::RefCell<Vec<std::rc::Weak<crate::navigation::modal::Modal>>>,
@@ -134,7 +142,6 @@ pub(crate) struct UiContext {
     pub(crate) animator: Rc<crate::render::animation::Animator>,
     pub(crate) images: Arc<crate::media::image::Loader>,
     pub(crate) access: Arc<nsh_engine::Access>,
-    pub(crate) media_files: Arc<nsh_core::access::MediaFiles>,
     pub(crate) assets: Arc<dyn crate::services::assets::StreamAssets>,
     pub(crate) components: crate::interop::component::Components,
     pub(crate) touches: crate::input::touch::State,
@@ -145,6 +152,8 @@ pub(crate) struct UiContext {
     pub(crate) text_locale: std::cell::Cell<Option<nsh_core::platform::Locale>>,
     pub(crate) main_window: std::cell::RefCell<crate::services::desktop::MainWindowState>,
     pub(crate) appearance: std::cell::Cell<nsh_core::platform::Appearance>,
+    #[cfg(feature = "dev")]
+    pub(crate) test_clipboard: Option<Arc<dyn nsh_core::clipboard::ClipboardBackend>>,
 }
 
 impl UiContext {
@@ -165,10 +174,188 @@ impl UiContext {
         }
     }
 
-    pub(crate) fn clear_axis_router(&self, surface_id: NodeId) {
-        if let Some(router) = self.axis_routers.borrow_mut().get_mut(&surface_id) {
-            router.clear();
+    fn end_touchpad_cross_scrollers(&self, ids: &[NodeId]) {
+        for &target_id in ids {
+            if let Some(node) = self.node_by_id(target_id)
+                && let Some(scroll) = node.scroll.borrow().as_ref()
+            {
+                let _ = scroll.wheel_drag_end();
+            }
         }
+    }
+
+    pub(crate) fn clear_axis_router(&self, surface_id: NodeId) {
+        let cross = self
+            .axis_routers
+            .borrow_mut()
+            .get_mut(&surface_id)
+            .map(|router| {
+                let ended = router.finish_touchpad_cross();
+                router.clear();
+                ended
+            })
+            .unwrap_or_default();
+        self.end_touchpad_cross_scrollers(&cross);
+    }
+
+    pub(crate) fn dialogs_visible(&self) -> bool {
+        self.dialogs_visible.get()
+    }
+
+    pub(crate) fn mark_pointer_at_rest(&self) {
+        self.pointer_at_rest.set(true);
+    }
+
+    pub(crate) fn note_pointer_moved(&self, pos: (f32, f32), surface: &Rc<Node>) {
+        if self.last_pointer_root_pos.get() == Some(pos) {
+            return;
+        }
+        self.last_pointer_root_pos.set(Some(pos));
+        let was_at_rest = self.pointer_at_rest.replace(false);
+        let pending = std::mem::take(&mut *self.at_rest_entered.borrow_mut());
+        if !was_at_rest && pending.is_empty() {
+            return;
+        }
+        let scale = surface.effective_scale();
+        let origin = surface
+            .native
+            .borrow()
+            .layout_position_in_window()
+            .map(|p| (p.x as f32 / scale, p.y as f32 / scale))
+            .unwrap_or((0.0, 0.0));
+        let (sx, sy) = (pos.0 - origin.0, pos.1 - origin.1);
+        for weak in pending {
+            let Some(node) = weak.upgrade() else {
+                continue;
+            };
+            if !node.visible_in_tree() || !node.interaction.is_hovered() {
+                continue;
+            }
+            let mask = node.interaction.mask();
+            if mask.first_move() && !mask.contains(nsh_core::EventKind::MouseMove) {
+                let (lx, ly) = node
+                    .input_in_root(surface)
+                    .ok()
+                    .flatten()
+                    .and_then(|m| crate::render::geometry::local_point(&m.0, (sx, sy)))
+                    .unwrap_or((sx, sy));
+                node.emit(
+                    nsh_core::EventKind::MouseMove,
+                    node.mouse_payload(lx, ly, None),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn cancel_active_input_for_dialog(&self) {
+        let mut pinch_ends = Vec::new();
+        let mut cross_ends = Vec::new();
+        for router in self.axis_routers.borrow_mut().values_mut() {
+            let (pinch, cross) = router.cancel_active();
+            if let Some(target) = pinch {
+                pinch_ends.push(target);
+            }
+            cross_ends.extend(cross);
+        }
+        for target_id in pinch_ends {
+            if let Some(node) = self.node_by_id(target_id) {
+                node.emit(
+                    nsh_core::EventKind::Pinch,
+                    node.pinch_payload(
+                        0.0,
+                        0.0,
+                        0.0,
+                        nsh_core::PinchPhase::End,
+                        nsh_core::keymap::Modifiers::default(),
+                    ),
+                );
+            }
+        }
+        self.end_touchpad_cross_scrollers(&cross_ends);
+        let nodes: Vec<Rc<Node>> = self
+            .nodes_index
+            .borrow()
+            .values()
+            .filter_map(std::rc::Weak::upgrade)
+            .collect();
+        for node in nodes {
+            if let Some(scroll) = node.scroll.borrow().as_ref() {
+                scroll.cancel_wheel_glide();
+            }
+        }
+        if let Some(target) = self
+            .active_file_drag_target
+            .borrow_mut()
+            .take()
+            .and_then(|w| w.upgrade())
+        {
+            target.interaction.clear_file_drag_over();
+            if target
+                .interaction
+                .mask()
+                .contains(nsh_core::EventKind::FileDragLeave)
+            {
+                target.emit(
+                    nsh_core::EventKind::FileDragLeave,
+                    nsh_core::EventPayload::None,
+                );
+            }
+        }
+    }
+
+    pub(crate) fn record_a11y_step(&self, id: NodeId) {
+        if let Ok(mut guard) = self.last_a11y_step.lock() {
+            *guard = Some((id, std::time::Instant::now()));
+        }
+    }
+
+    pub(crate) fn take_a11y_step_if_matches(&self, node: &Node) -> bool {
+        let Ok(mut guard) = self.last_a11y_step.lock() else {
+            return false;
+        };
+        let Some((step_id, when)) = *guard else {
+            return false;
+        };
+        if when.elapsed() > std::time::Duration::from_millis(500) {
+            *guard = None;
+            return false;
+        }
+        let matches = node.id == step_id || node.is_descendant_of(step_id);
+        if matches {
+            *guard = None;
+        }
+        matches
+    }
+
+    pub(crate) fn set_focused_text_link(&self, next: Option<(NodeId, NodeId)>) -> Result<()> {
+        let old = self.focused_text_link.replace(next);
+        if old == next {
+            return Ok(());
+        }
+        if let Some((old_text_id, old_link_id)) = old {
+            self.control.set_states(old_link_id, 0);
+            self.control.dispatch_event(
+                old_link_id,
+                nsh_core::EventKind::Blur,
+                nsh_core::EventPayload::None,
+            );
+            if let Some(old_text) = self.node_by_id(old_text_id) {
+                old_text.invalidate_paint()?;
+            }
+        }
+        if let Some((new_text_id, new_link_id)) = next {
+            self.control
+                .set_states(new_link_id, nsh_core::tailwind::state::FOCUSED);
+            self.control.dispatch_event(
+                new_link_id,
+                nsh_core::EventKind::Focus,
+                nsh_core::EventPayload::None,
+            );
+            if let Some(new_text) = self.node_by_id(new_text_id) {
+                new_text.invalidate_paint()?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn node_by_id(&self, id: NodeId) -> Option<Rc<Node>> {
@@ -239,6 +426,7 @@ pub(crate) struct Mounter {
     modals: Vec<std::rc::Weak<crate::navigation::modal::Modal>>,
     pending_delete: Vec<NodeId>,
     deferred: Vec<MountItem>,
+    carried_frames: nsh_core::transition::CarriedFrames,
     uncreated_scroll_content: rustc_hash::FxHashMap<NodeId, Size>,
     dialogs: crate::services::dialogs::Dialogs,
     audio: crate::services::audio::Audio,
@@ -356,7 +544,7 @@ impl Mounter {
         if let Some(node) = self.nodes.get(&id)
             && node.accessibility_provider.hides_native_children()
             && node.visible_in_tree()
-            && !node.accessibility_state.spec.borrow().state.disabled
+            && !node.is_disabled()
             && let Some(input) = node.input.borrow().as_ref()
         {
             input.focus(true)?;
@@ -367,11 +555,13 @@ impl Mounter {
     pub(crate) fn accessibility_event(
         &self,
         id: NodeId,
+        element_id: i32,
         event: ohos_accessibility_binding::EventType,
     ) -> Result<()> {
         // A callback queued before removal cannot reach a retired node.
         if let Some(node) = self.nodes.get(&id) {
-            node.accessibility_provider.send_event(event)?;
+            node.accessibility_provider
+                .send_event_for(element_id, event)?;
         }
         Ok(())
     }
@@ -381,6 +571,7 @@ impl Mounter {
             self.scale.replace(environment.pixel_ratio) != environment.pixel_ratio;
         let reduce_motion_changed = self.platform.get().reduce_motion != environment.reduce_motion;
         let was_background = self.platform.get().lifecycle == nsh_engine::Lifecycle::Background;
+        let background = environment.lifecycle == nsh_engine::Lifecycle::Background;
         self.platform.set(environment);
         if environment
             .window_state
@@ -392,6 +583,11 @@ impl Mounter {
         for node in self.nodes.values() {
             if density_changed {
                 result = result.and(node.density_changed());
+            }
+            if background != was_background
+                && let Some(video) = node.video.borrow().as_ref()
+            {
+                video.set_background(background);
             }
             if let Some(screen) = node.screen.borrow().as_ref() {
                 result = result.and(screen.update_environment());
@@ -409,7 +605,6 @@ impl Mounter {
                 );
             }
         }
-        let background = environment.lifecycle == nsh_engine::Lifecycle::Background;
         if background {
             result = result.and(self.shaders.cancel_navigation("background"));
             for weak in std::mem::take(&mut *self.active_canvases.borrow_mut()) {
@@ -2252,13 +2447,13 @@ impl Mounter {
                                             | ViewKind::WebView
                                             | ViewKind::Native
                                             | ViewKind::Video
-                                    ) || (!node.accessibility_state.spec.borrow().state.disabled
+                                    ) || (!node.is_disabled()
                                         && node.interaction.mask().contains(EventKind::TextInput))
                                 }));
                         let control = !editing
                             && !covered
                             && focus_node.as_ref().is_some_and(|node| {
-                                !node.accessibility_state.spec.borrow().state.disabled
+                                !node.is_disabled()
                                     && node.interaction.mask().contains(EventKind::Press)
                             });
                         let mut key_focus = nsh_core::keymap::KeyFocus::default();
@@ -2495,90 +2690,159 @@ impl Mounter {
         x: f32,
         y: f32,
     ) -> Result<()> {
-        use crate::services::desktop::{WireCommand, WireMenuItem};
-        use nsh_core::desktop::MenuRole;
+        use crate::services::desktop::{WireCommand, WireMenuItem, build_tray_icon};
+        use nsh_core::desktop::{MenuItem, MenuRole};
         let Ok(target) = self.node(target_id).cloned() else {
             return Ok(());
         };
         if !(target.selectable() || target.interaction.selectable_view()) {
             return Ok(());
         }
-        self.desktop.selection_menu_target = Some(target_id);
-        self.desktop.edit_menu_target = None;
         let target_window = target.key_window_id();
-        let has_selection = self
+        let area_root = crate::text::selection::area::Area::root(&target);
+        let selected_node = self
             .selected_text
             .borrow()
             .as_ref()
             .and_then(std::rc::Weak::upgrade)
-            .is_some_and(|node| {
+            .filter(|node| {
                 crate::text::selection::state::selection_matches_window(
                     node.visible_in_tree(),
                     node.has_selection(),
                     node.key_window_id(),
                     target_window,
                     self.desktop.hosted_main_window,
-                )
+                ) && crate::text::selection::area::Area::root(node).id == area_root.id
             });
-        let mut items = Vec::new();
-        if has_selection {
-            items.push(WireMenuItem {
-                kind: "action".into(),
-                id: 0,
-                label: self.desktop.labels.label(MenuRole::Copy).to_owned(),
-                enabled: true,
-                checked: None,
-                shortcut: Some("Ctrl+C".into()),
-                role: Some("copy".into()),
-                destructive: false,
-                icon: None,
-                items: Vec::new(),
-            });
-        }
-        items.push(WireMenuItem {
-            kind: "action".into(),
-            id: 0,
-            label: self.desktop.labels.label(MenuRole::SelectAll).to_owned(),
-            enabled: true,
-            checked: None,
-            shortcut: Some("Ctrl+A".into()),
-            role: Some("selectAll".into()),
-            destructive: false,
-            icon: None,
-            items: Vec::new(),
-        });
-        let mut custom = target.interaction.selection_menu();
-        if custom.is_empty() {
-            let mut ancestor = target.parent_node.borrow().upgrade();
-            while let Some(node) = ancestor {
-                if node.interaction.selectable_view() {
-                    let menu = node.interaction.selection_menu();
-                    if !menu.is_empty() {
-                        custom = menu;
-                        break;
+        let has_selection = selected_node.is_some();
+        let all_selected = selected_node
+            .as_ref()
+            .is_some_and(|node| node.is_all_selected());
+        let custom = area_root.interaction.context_menu();
+        let copy_label = self.desktop.labels.label(MenuRole::Copy).to_owned();
+        let select_all_label = self.desktop.labels.label(MenuRole::SelectAll).to_owned();
+        let assets = self.assets.as_ref();
+        let items = match custom {
+            Some(custom) => {
+                let mut out: Vec<WireMenuItem> = Vec::new();
+                for item in custom.iter() {
+                    match item {
+                        MenuItem::Separator => {
+                            if out.last().is_some_and(|last| last.kind != "separator") {
+                                out.push(WireMenuItem {
+                                    kind: "separator".into(),
+                                    id: 0,
+                                    label: String::new(),
+                                    enabled: false,
+                                    checked: None,
+                                    shortcut: None,
+                                    role: None,
+                                    destructive: false,
+                                    icon: None,
+                                    items: Vec::new(),
+                                });
+                            }
+                        }
+                        MenuItem::Action(action) => {
+                            let icon = build_tray_icon(action.icon.as_ref(), assets);
+                            match action.role {
+                                Some(MenuRole::Copy) => out.push(WireMenuItem {
+                                    kind: "action".into(),
+                                    id: 0,
+                                    label: if action.label.is_empty() {
+                                        copy_label.clone()
+                                    } else {
+                                        action.label.clone()
+                                    },
+                                    enabled: action.enabled && has_selection,
+                                    checked: None,
+                                    shortcut: None,
+                                    role: Some("copy".into()),
+                                    destructive: action.destructive,
+                                    icon,
+                                    items: Vec::new(),
+                                }),
+                                Some(MenuRole::SelectAll) => out.push(WireMenuItem {
+                                    kind: "action".into(),
+                                    id: 0,
+                                    label: if action.label.is_empty() {
+                                        select_all_label.clone()
+                                    } else {
+                                        action.label.clone()
+                                    },
+                                    enabled: action.enabled && !all_selected,
+                                    checked: None,
+                                    shortcut: None,
+                                    role: Some("selectAll".into()),
+                                    destructive: action.destructive,
+                                    icon,
+                                    items: Vec::new(),
+                                }),
+                                None if !action.label.is_empty() || icon.is_some() => {
+                                    out.push(WireMenuItem {
+                                        kind: "action".into(),
+                                        id: action.id,
+                                        label: action.label.clone(),
+                                        enabled: action.enabled && action.id != 0,
+                                        checked: action.checked,
+                                        shortcut: None,
+                                        role: None,
+                                        destructive: action.destructive,
+                                        icon,
+                                        items: Vec::new(),
+                                    })
+                                }
+                                _ => {}
+                            }
+                        }
+                        MenuItem::Submenu { .. } => {}
                     }
                 }
-                ancestor = node.parent_node.borrow().upgrade();
+                while out.last().is_some_and(|last| last.kind == "separator") {
+                    out.pop();
+                }
+                if out.is_empty() {
+                    if self.desktop.selection_menu_target.take().is_some()
+                        || self.desktop.system_popup_open
+                    {
+                        self.desktop.system_popup_open = false;
+                        #[cfg(feature = "dev")]
+                        self.desktop.popup_items.clear();
+                        self.host.desktop_command(&WireCommand::ClosePopupMenu)?;
+                    }
+                    return Ok(());
+                }
+                out
             }
-        }
-        if !custom.is_empty() {
-            let extra = self.serialize_desktop_menu(&custom);
-            if !extra.is_empty() {
-                items.push(WireMenuItem {
-                    kind: "separator".into(),
+            None => vec![
+                WireMenuItem {
+                    kind: "action".into(),
                     id: 0,
-                    label: String::new(),
-                    enabled: false,
+                    label: copy_label,
+                    enabled: has_selection,
                     checked: None,
-                    shortcut: None,
-                    role: None,
+                    shortcut: Some("Ctrl+C".into()),
+                    role: Some("copy".into()),
                     destructive: false,
                     icon: None,
                     items: Vec::new(),
-                });
-                items.extend(extra);
-            }
-        }
+                },
+                WireMenuItem {
+                    kind: "action".into(),
+                    id: 0,
+                    label: select_all_label,
+                    enabled: !all_selected,
+                    checked: None,
+                    shortcut: Some("Ctrl+A".into()),
+                    role: Some("selectAll".into()),
+                    destructive: false,
+                    icon: None,
+                    items: Vec::new(),
+                },
+            ],
+        };
+        self.desktop.selection_menu_target = Some(target_id);
+        self.desktop.edit_menu_target = None;
         let window_id = target.key_window_id();
         let is_main =
             window_id == nsh_core::ROOT_ID || self.desktop.hosted_main_window == Some(window_id);
@@ -2762,6 +3026,7 @@ impl Mounter {
                 context.host.clone(),
                 context.dispatcher.clone(),
                 context.assets.clone(),
+                context.access.clone(),
             ),
             desktop: Default::default(),
             offscreen_renders: Default::default(),
@@ -2782,6 +3047,7 @@ impl Mounter {
             modals: Vec::new(),
             pending_delete: Vec::new(),
             deferred: Vec::new(),
+            carried_frames: nsh_core::transition::CarriedFrames::default(),
             uncreated_scroll_content: rustc_hash::FxHashMap::default(),
         })
     }
@@ -3403,6 +3669,7 @@ impl Mounter {
                         if let Some(scroll) = parent.scroll.borrow().as_ref() {
                             Self::attribute(scroll.sync_inferred_size());
                         }
+                        let was_disabled = node.is_disabled();
                         parent.accessibility_state.changed(parent);
                         node.parent.set(Some(parent.id));
                         *node.parent_node.borrow_mut() = Rc::downgrade(parent);
@@ -3426,6 +3693,11 @@ impl Mounter {
                             node.interaction
                                 .pointer(node, parent.interaction.blocks_children()),
                         );
+                        if node.kind != ViewKind::Modal
+                            && (was_disabled || parent.is_disabled() || !node.batch_created.get())
+                        {
+                            Self::attribute(node.refresh_disabled_subtree());
+                        }
                         if !node.children.borrow().is_empty() && parent.has_selectable_ancestor() {
                             Self::attribute(node.selection_configure());
                         }
@@ -3488,6 +3760,18 @@ impl Mounter {
                         if deferred_custom_focus == Some(id) {
                             deferred_custom_focus = None;
                         }
+                        let mut cross_ends = Vec::new();
+                        for router in self.axis_routers.borrow_mut().values_mut() {
+                            cross_ends.extend(router.removed(id));
+                        }
+                        self.end_touchpad_cross_scrollers(&cross_ends);
+                        if self
+                            .focused_text_link
+                            .get()
+                            .is_some_and(|(tid, lid)| tid == id || lid == id)
+                        {
+                            let _ = self.set_focused_text_link(None);
+                        }
                         self.uncreated_scroll_content.remove(&id);
                         if motion.note_deleted(id) {
                             if let Some(modal) = self.node(id)?.modal.borrow().as_ref() {
@@ -3512,6 +3796,7 @@ impl Mounter {
                         let content = frame_content
                             .take_if(|(owner, _)| *owner == id)
                             .map(|(_, content)| content);
+                        let carried = self.carried_frames.take(id);
                         if motion.is_created_in_batch(id) || !self.frozen(id) {
                             let mut rect: Rect = frame.into();
                             if id == nsh_core::ROOT_ID {
@@ -3521,6 +3806,7 @@ impl Mounter {
                                 rect,
                                 motion.frame_animation(id),
                                 content,
+                                carried,
                             )?;
                         }
                     }
@@ -3542,10 +3828,26 @@ impl Mounter {
                                 .0
                                 .downcast_ref::<NativeText>()
                                 .ok_or(Error::Unsupported("foreign text layout"))?;
-                            let shown: Arc<str> = Arc::from(raster.source.visible_text());
+                            let links_changed =
+                                node.text(raster, content.into(), layout.clone())?;
+                            let shown: Arc<str> = Arc::from(
+                                node.spoken_text()
+                                    .unwrap_or_else(|| raster.source.visible_text().into_owned()),
+                            );
                             node.accessibility_state.text(node, &shown);
-                            node.text(raster, content.into(), layout.clone())?;
                             node.interaction.text(node, &shown)?;
+                            if self.focused_text_link.get().is_some_and(|(tid, lid)| {
+                                tid == id
+                                    && !raster.links.iter().any(|(link, boxes)| {
+                                        link.node == lid && link.focus_stop && !boxes.is_empty()
+                                    })
+                            }) {
+                                self.set_focused_text_link(None)?;
+                            }
+                            if links_changed {
+                                crate::accessibility::node::sync_text_links(node)?;
+                                node.accessibility_state.changed(node);
+                            }
                             if node.scene_active() {
                                 node.invalidate_scene();
                             }
@@ -3617,10 +3919,20 @@ impl Mounter {
                         }
                     }
                     MountItem::InputValue { id, text, count } => {
-                        if let Some(input) = self.node(id)?.input.borrow().as_ref()
-                            && !input.value(text, count)?
-                        {
-                            stale_values.push(id);
+                        let node = self.node(id)?;
+                        if let Some(input) = node.input.borrow().as_ref() {
+                            if !input.value(text.clone(), count)? {
+                                stale_values.push(id);
+                            } else if !text.is_empty()
+                                && !input.is_secure()
+                                && self.take_a11y_step_if_matches(node)
+                            {
+                                let _ = self.host.accessibility_live(
+                                    self.dispatcher.clone(),
+                                    text,
+                                    true,
+                                );
+                            }
                         }
                     }
                     MountItem::InputContent { id, content } => {
@@ -3892,7 +4204,10 @@ impl Mounter {
                             self.host.system.command(
                                 &self.host,
                                 self.dispatcher.clone(),
+                                &self.images,
                                 command,
+                                #[cfg(feature = "dev")]
+                                self.test_clipboard.as_ref(),
                             )?;
                         }
                         Command::PickImages { id, request } => {
@@ -3934,11 +4249,51 @@ impl Mounter {
                         }
                         Command::Focus | Command::FocusInPlace | Command::Blur => {
                             let want_focus = !matches!(command, Command::Blur);
-                            if let Some(web) = self.node(id)?.web.borrow().as_ref() {
+                            if self.node(id)?.web.borrow().is_some() {
+                                let node = self.node(id)?.clone();
                                 if want_focus {
+                                    let disabled = node.is_disabled()
+                                        || node.accessibility_state.spec.borrow().state.disabled;
+                                    let modal_blocked = self
+                                        .focus_scope_modal(node.key_window_id())
+                                        .is_some_and(|modal| !node.is_descendant_of(modal.id));
+                                    if node.interaction.focusable_prop() == Some(false)
+                                        || disabled
+                                        || !node.active.get()
+                                        || node.pending_delete.get()
+                                        || !node.visible_in_tree()
+                                        || modal_blocked
+                                    {
+                                        return Ok(());
+                                    }
                                     deferred_custom_focus = None;
+                                    if let Some(input_id) = self
+                                        .dispatcher
+                                        .upgrade()
+                                        .and_then(|route| route.keyboard.lock().unwrap().input)
+                                        && let Ok(focused_input) = self.node(input_id)
+                                        && let Some(input) = focused_input.input.borrow().as_ref()
+                                    {
+                                        input.focus(false)?;
+                                    }
+                                    if let Some(focused) = self.key_focus.borrow().upgrade() {
+                                        let _ =
+                                            focused.interaction.command_focus(&focused, false)?;
+                                    }
+                                    self.cancel_custom_ime();
+                                    if matches!(command, Command::Focus) {
+                                        let frame = node.frame.get();
+                                        node.scroll_rect_into_view(Rect {
+                                            x: 0.0,
+                                            y: 0.0,
+                                            width: frame.width.max(0.0),
+                                            height: frame.height.max(0.0),
+                                        })?;
+                                    }
                                 }
-                                web.command(command)?;
+                                if let Some(web) = node.web.borrow().as_ref() {
+                                    web.command(command)?;
+                                }
                             } else if let Some(input) = self.node(id)?.input.borrow().as_ref() {
                                 if want_focus {
                                     deferred_custom_focus = None;
@@ -4093,6 +4448,9 @@ impl Mounter {
                                 }
                             }
                         }
+                        Command::EndPresses => {
+                            self.node(id)?.end_presses()?;
+                        }
                         Command::LayoutAnimation(_)
                         | Command::SetAppUrl(_)
                         | Command::PushAppUrl(_)
@@ -4201,6 +4559,15 @@ impl Mounter {
                             node.invalidate_scene();
                         }
                     }
+                    MountItem::FrameFrom { id, from, by } => {
+                        if let Some(source) = self.nodes.get(&from) {
+                            let shown = nsh_core::Bounds::from(source.frame.get());
+                            let live_guard = source.live.borrow();
+                            let live_inner = live_guard.as_ref().map(|live| live.inner());
+                            self.carried_frames.carry(id, by, shown, live_inner);
+                        }
+                    }
+                    MountItem::Directions(_) => {}
                     MountItem::GpuView { id, source } => {
                         let node = self.node(id)?;
                         let had_gpu = self.gpus.contains(id);
@@ -4231,6 +4598,8 @@ impl Mounter {
                 );
             }
         }
+        self.carried_frames = Default::default();
+        self.mark_pointer_at_rest();
         for &id in &batch_created_ids {
             if let Ok(node) = self.node(id) {
                 node.batch_created.set(false);
@@ -4249,6 +4618,8 @@ impl Mounter {
             self.shaders.log_idle_configured();
         }
         Self::attribute(self.animator.flush());
+        self.carried_frames = Default::default();
+        self.mark_pointer_at_rest();
         for &id in &batch_created_ids {
             if let Ok(node) = self.node(id)
                 && !node.pending_delete.get()
@@ -4404,6 +4775,11 @@ impl Mounter {
                 {
                     video.poster_ready(generation, ready.data, ready.refresh)?;
                 }
+            }
+            crate::media::image::Target::NotificationIcon { load_id } => {
+                self.host
+                    .system
+                    .notification_icon_ready(&self.host, load_id, ready.data)?;
             }
         }
         Ok(())
@@ -4626,6 +5002,12 @@ impl Mounter {
         self.desktop.edit_menu_target = None;
         self.desktop.saved_key_focus = std::rc::Weak::new();
         self.desktop.saved_input = None;
+        self.carried_frames = Default::default();
+        let _ = self.set_focused_text_link(None);
+        self.active_file_drag_target.borrow_mut().take();
+        self.at_rest_entered.borrow_mut().clear();
+        self.pointer_at_rest.set(false);
+        self.last_pointer_root_pos.set(None);
         #[cfg(feature = "dev")]
         self.host.test_clear_modifiers();
         self.main_window.borrow_mut().close_on_escape = false;

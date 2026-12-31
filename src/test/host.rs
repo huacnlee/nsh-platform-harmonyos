@@ -420,6 +420,9 @@ impl Scene for HarmonyScene {
     ) -> Result<Vec<(nsh_core::NodeId, bool)>, String> {
         self.inner.scroll_ancestors(id)
     }
+    fn scroll_snaps(&self, id: nsh_core::NodeId) -> Result<bool, String> {
+        self.inner.scroll_snaps(id)
+    }
     fn drag_takers(&self, id: nsh_core::NodeId) -> Result<Vec<nsh_core::NodeId>, String> {
         self.inner.drag_takers(id)
     }
@@ -596,7 +599,10 @@ impl Host for DeviceHost {
             self.closed.store(result.is_ok(), Ordering::Release);
             return result;
         }
-        let is_wait_for = matches!(step, TestStep::WaitFor { .. });
+        let is_wait_for = matches!(
+            step,
+            TestStep::WaitFor { .. } | TestStep::NextChange { .. } | TestStep::NextFrame { .. }
+        );
         let is_press = matches!(step, TestStep::Press { .. });
         if is_press {
             self.native.begin_press_step();

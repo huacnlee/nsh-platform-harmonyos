@@ -83,12 +83,13 @@ pub(super) struct Worker {
     token: u64,
     assets: Arc<dyn StreamAssets>,
     access: Arc<nsh_engine::Access>,
-    media_files: Arc<nsh_core::access::MediaFiles>,
     agent: ureq::Agent,
     mailbox: SharedMailbox,
     epoch: u64,
     props: Option<VideoProps>,
     paused: bool,
+    background: bool,
+    waiting: bool,
     ended: bool,
     replaying: bool,
     pending_seek: Option<i32>,
@@ -120,7 +121,6 @@ impl Worker {
             token,
             assets: owner.assets.clone(),
             access: owner.access.clone(),
-            media_files: owner.media_files.clone(),
             agent: ureq::Agent::config_builder()
                 .http_status_as_error(false)
                 .max_redirects(0)
@@ -133,6 +133,8 @@ impl Worker {
             epoch: 0,
             props: None,
             paused: true,
+            background: owner.platform.get().lifecycle == nsh_engine::Lifecycle::Background,
+            waiting: false,
             ended: false,
             replaying: false,
             pending_seek: None,
@@ -168,7 +170,7 @@ impl Worker {
             if !self.live() || self.failed {
                 break;
             }
-            let batch = self.mailbox.wait_and_take(self.next_progress_wait());
+            let batch = self.mailbox.wait_and_take_opt(self.next_progress_wait());
             if batch.closed || !self.live() {
                 break;
             }
@@ -247,6 +249,9 @@ impl Worker {
         {
             self.set_context(ready)?;
         }
+        if let Some(background) = batch.background {
+            self.set_background(background)?;
+        }
         if let Some((props, epoch)) = batch.config {
             self.configure(props, epoch)?;
         }
@@ -290,6 +295,22 @@ impl Worker {
         if changed || (self.playback.is_none() && self.loading_cancel.is_none()) {
             self.load()?;
         } else {
+            self.apply()?;
+        }
+        Ok(())
+    }
+    fn waits(&self) -> bool {
+        let audio_session = self
+            .playback
+            .as_ref()
+            .map(|p| p.audio_session)
+            .or_else(|| self.props.as_ref().map(|p| p.audio_session))
+            .unwrap_or_default();
+        self.background && audio_session == nsh_core::AudioSession::Default && self.ui.width > 0
+    }
+    fn set_background(&mut self, background: bool) -> std::result::Result<(), String> {
+        if self.background != background {
+            self.background = background;
             self.apply()?;
         }
         Ok(())
@@ -403,6 +424,9 @@ impl Worker {
             playback
                 ._retired_windows
                 .push(std::mem::replace(&mut playback._window, window));
+            if playback.prepared && self.paused && !playback.seeking {
+                let _ = playback.player.seek(self.ui.time, av::SeekMode::Closest);
+            }
         } else {
             playback._window = window;
         }
@@ -448,7 +472,6 @@ impl Worker {
         let host = self.host.clone();
         let assets = self.assets.clone();
         let access = self.access.clone();
-        let media_files = self.media_files.clone();
         let agent = self.agent.clone();
         let mailbox = self.mailbox.clone();
         let route = self.route.clone();
@@ -462,15 +485,8 @@ impl Worker {
                     && route.live.load(Ordering::Acquire)
                     && mailbox.current_epoch() == epoch
             };
-            let result = read_source_task(
-                &host,
-                assets.as_ref(),
-                &access,
-                &media_files,
-                &agent,
-                &source,
-                is_live,
-            );
+            let result =
+                read_source_task(&host, assets.as_ref(), &access, &agent, &source, is_live);
             if !cancel.load(Ordering::Acquire) {
                 let _ = sender.send(Notice {
                     epoch,
@@ -625,7 +641,12 @@ impl Worker {
                 }
             }
         }
-        let paused = self.paused || self.ended || props.rate == 0.0 || !self.ui_ready;
+        let waiting = !self.paused
+            && self.background
+            && playback.audio_session == nsh_core::AudioSession::Default
+            && self.ui.width > 0;
+        self.waiting = waiting;
+        let paused = self.paused || waiting || self.ended || props.rate == 0.0 || !self.ui_ready;
         let state = playback.player.state().map_err(|e| e.to_string())?;
         if paused {
             if state == av::STATE_PLAYING {
@@ -701,7 +722,11 @@ impl Worker {
                 self.ui.duration = if seekable { raw_duration } else { 0 };
                 (self.ui.width, self.ui.height) =
                     playback.player.video_size().map_err(|e| e.to_string())?;
+                let waits = self.background
+                    && playback.audio_session == nsh_core::AudioSession::Default
+                    && self.ui.width > 0;
                 let will_pause = self.paused
+                    || waits
                     || self.ended
                     || self.props.as_ref().is_some_and(|p| p.rate == 0.0)
                     || !self.ui_ready;
@@ -740,6 +765,9 @@ impl Worker {
             NoticeKind::State(state) => {
                 self.ui.playing = state == av::STATE_PLAYING as i32;
                 self.publish_ui();
+                if self.ui.playing && (self.paused || self.waits()) {
+                    self.apply()?;
+                }
             }
             NoticeKind::Position => {
                 self.progress(false)?;
@@ -765,6 +793,12 @@ impl Worker {
                 if repeat && !native_looping {
                     self.control
                         .dispatch_event(self.node, EventKind::End, EventPayload::None);
+                    if !self.paused && self.waits() {
+                        self.waiting = true;
+                        self.ui.playing = false;
+                        self.publish_ui();
+                        return Ok(());
+                    }
                     self.replaying = true;
                     if let Err(error) = self.load() {
                         self.replaying = false;
@@ -777,6 +811,10 @@ impl Worker {
                 if !repeat {
                     self.ended = true;
                     self.ui.playing = false;
+                } else if !self.paused && self.waits() {
+                    self.control
+                        .dispatch_event(self.node, EventKind::End, EventPayload::None);
+                    return self.apply();
                 }
                 self.control
                     .dispatch_event(self.node, EventKind::End, EventPayload::None);
@@ -807,7 +845,7 @@ impl Worker {
         Ok(())
     }
     fn progress(&mut self, force: bool) -> std::result::Result<(), String> {
-        if self.progress_failed && !force {
+        if self.waiting || (self.progress_failed && !force) {
             return Ok(());
         }
         let Some(playback) = self.playback.as_mut().filter(|p| p.prepared) else {
@@ -874,6 +912,10 @@ impl Worker {
             self.progress_failed = true;
             return Err(error);
         }
+        if !self.paused && self.waits() {
+            self.apply()?;
+            return Ok(());
+        }
         self.control.dispatch_event(
             self.node,
             EventKind::Progress,
@@ -891,25 +933,35 @@ impl Worker {
         self.publish_ui();
         Ok(())
     }
-    fn next_progress_wait(&self) -> Duration {
-        progress_wait(
-            self.load_live(),
-            self.playback
+    fn next_progress_wait(&self) -> Option<Duration> {
+        if self.waiting
+            || !self.load_live()
+            || !self.ui.playing
+            || self.progress_failed
+            || !self
+                .playback
                 .as_ref()
-                .is_some_and(|p| p.prepared && !p.seeking),
-            self.ui.playing,
-            self.progress_failed,
+                .is_some_and(|p| p.prepared && !p.seeking)
+        {
+            return None;
+        }
+        Some(progress_wait(
+            true,
+            true,
+            true,
+            false,
             self.props
                 .as_ref()
                 .map_or(250.0, |p| p.progress_interval_ms),
             self.last_progress.elapsed(),
-        )
+        ))
     }
     fn publish_ui(&self) {
         self.route.send(Message::VideoUi(self.token, self.ui));
     }
     fn retire_player(&mut self) -> bool {
         self.ui.playing = false;
+        self.waiting = false;
         if let Some(mut playback) = self.playback.take()
             && let Err(error) = playback.player.close_sync()
         {
@@ -931,11 +983,30 @@ impl Worker {
     }
 }
 
+fn is_hls_response(url: &str, content_type: Option<&str>) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    if path.to_ascii_lowercase().ends_with(".m3u8") {
+        return true;
+    }
+    let Some(ct) = content_type else {
+        return false;
+    };
+    let mime = ct
+        .split(';')
+        .next()
+        .unwrap_or(ct)
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        mime.as_str(),
+        "application/vnd.apple.mpegurl" | "application/x-mpegurl" | "audio/mpegurl"
+    )
+}
+
 fn read_source_task(
     host: &Services,
     assets: &dyn StreamAssets,
     access: &nsh_engine::Access,
-    media_files: &nsh_core::access::MediaFiles,
     agent: &ureq::Agent,
     source: &str,
     is_live: impl Fn() -> bool,
@@ -943,10 +1014,10 @@ fn read_source_task(
     if !is_live() {
         return Err("video load was cancelled".into());
     }
-    let resolved = access
-        .media_url(source, None, Some(media_files))
-        .ok_or_else(|| "video source is not granted by capabilities".to_owned())?;
-    let source = resolved.as_ref();
+    // `Core::check_prop` already validated `VideoProps.source` (including
+    // `blob:` / `data:` videos staged into `<cache_dir>/media/...`). Do not
+    // re-check `access.media_url` here, while still checking every HTTP
+    // redirect hop below via `access.media_redirect`.
     if let Some(path) = nsh_core::access::file_url_path(source)
         .or_else(|| (source.starts_with('/') && !source.starts_with("//")).then(|| source.into()))
     {
@@ -1005,6 +1076,15 @@ fn read_source_task(
         }
         if !(200..300).contains(&status) {
             return Err(format!("video HTTP status {status}"));
+        }
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok());
+        if is_hls_response(&url, content_type) {
+            return CString::new(url)
+                .map(|final_url| (None, Some(final_url)))
+                .map_err(|e| e.to_string());
         }
         let directory = host.video_cache_directory().map_err(|e| e.to_string())?;
         const MAX_RESTRICTED_VIDEO_BYTES: u64 = 256 << 20;

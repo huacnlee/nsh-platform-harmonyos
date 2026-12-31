@@ -536,6 +536,13 @@ fn run(
             .proxy(proxy)
             .build()
             .run()?,
+        (HttpBody::Shared(bytes), _) => builder
+            .body(bytes.bytes())?
+            .with_agent(agent)
+            .configure()
+            .proxy(proxy)
+            .build()
+            .run()?,
         (HttpBody::Stream, Some(chunks)) => {
             let reader = BodyReader {
                 chunks,
@@ -552,7 +559,7 @@ fn run(
                 .build()
                 .run()?
         }
-        _ => builder
+        (HttpBody::Empty, _) | (HttpBody::Stream, None) => builder
             .body(())?
             .with_agent(agent)
             .configure()

@@ -91,6 +91,12 @@ impl Node {
             .as_ref()
             .is_some_and(|a| !a.model.is_empty())
     }
+    pub(crate) fn is_all_selected(&self) -> bool {
+        self.selection_area
+            .borrow()
+            .as_ref()
+            .is_some_and(Area::is_all_selected)
+    }
     pub(crate) fn has_selection_anchor(&self) -> bool {
         self.selection_area
             .borrow()
@@ -285,27 +291,45 @@ impl Node {
         Ok(())
     }
     pub(crate) fn selection_begin(self: &Rc<Self>, x: f32, y: f32) -> Result<bool> {
-        if !self.selectable()
-            || !self.visible_in_tree()
-            || self.accessibility_state.spec.borrow().state.disabled
-        {
+        if !self.visible_in_tree() || self.is_disabled() {
             return Ok(false);
         }
+        let target_root = Area::root(self);
+        if !self.selectable() {
+            if !target_root.interaction.selectable_view() || target_root.is_disabled() {
+                return Ok(false);
+            }
+            let Some(matrix) = self.input_in_root(&target_root)? else {
+                return Ok(false);
+            };
+            let area_point = project(matrix, (x, y));
+            if !Area::hits_expanded_text(&target_root, (area_point.x.0, area_point.y.0))? {
+                return Ok(false);
+            }
+        }
+        let anchor = if self.selectable() {
+            self
+        } else {
+            &target_root
+        };
         self.clear_text_selection()?;
-        let mut area = Area::new(&Area::root(self));
+        let mut area = Area::new(&target_root);
         area.update(self, |model, texts, matrix| {
             model.select_word_at(texts, project(matrix, (x, y)));
         })?;
         if area.model.is_empty() {
             return Ok(false);
         }
-        *self.selection_area.borrow_mut() = Some(area);
-        *self.selected_text.borrow_mut() = Some(Rc::downgrade(self));
-        self.selection.desktop.set(false);
-        self.sync_keyboard_selection();
-        self.ensure_wrapper()?;
-        self.selection_menu_show(true)?;
-        self.touches.borrow_mut().selection_started(self, (x, y))?;
+        *anchor.selection_area.borrow_mut() = Some(area);
+        *anchor.selected_text.borrow_mut() = Some(Rc::downgrade(anchor));
+        anchor.selection.desktop.set(false);
+        anchor.sync_keyboard_selection();
+        anchor.ensure_wrapper()?;
+        anchor.selection_menu_show(true)?;
+        anchor
+            .touches
+            .borrow_mut()
+            .selection_started(anchor, (x, y))?;
         Ok(true)
     }
     pub(crate) fn selection_press(
@@ -315,13 +339,22 @@ impl Node {
         clicks: u32,
         extend: bool,
     ) -> Result<bool> {
-        if !self.selectable()
-            || !self.visible_in_tree()
-            || self.accessibility_state.spec.borrow().state.disabled
-        {
+        if !self.visible_in_tree() || self.is_disabled() {
             return Ok(false);
         }
         let target_root = Area::root(self);
+        if !self.selectable() {
+            if !target_root.interaction.selectable_view() || target_root.is_disabled() {
+                return Ok(false);
+            }
+            let Some(matrix) = self.input_in_root(&target_root)? else {
+                return Ok(false);
+            };
+            let area_point = project(matrix, (x, y));
+            if !Area::hits_expanded_text(&target_root, (area_point.x.0, area_point.y.0))? {
+                return Ok(false);
+            }
+        }
         if extend {
             let existing = self
                 .selected_text
@@ -350,44 +383,51 @@ impl Node {
                 }
             }
         }
+        let anchor = if self.selectable() {
+            self
+        } else {
+            &target_root
+        };
         self.clear_text_selection()?;
         let mut area = Area::new(&target_root);
         area.update(self, |model, texts, matrix| {
             model.press(texts, project(matrix, (x, y)), clicks, false);
         })?;
-        *self.selection_area.borrow_mut() = Some(area);
-        *self.selected_text.borrow_mut() = Some(Rc::downgrade(self));
-        self.selection.desktop.set(true);
-        self.selection.menu.set(false);
-        self.sync_keyboard_selection();
-        self.update_wrapper()?;
+        *anchor.selection_area.borrow_mut() = Some(area);
+        *anchor.selected_text.borrow_mut() = Some(Rc::downgrade(anchor));
+        anchor.selection.desktop.set(true);
+        anchor.selection.menu.set(false);
+        anchor.sync_keyboard_selection();
+        anchor.update_wrapper()?;
         Ok(true)
     }
     pub(crate) fn selection_select_all_target(self: &Rc<Self>, desktop: bool) -> Result<bool> {
         if !(self.selectable() || self.interaction.selectable_view())
             || !self.visible_in_tree()
-            || self.accessibility_state.spec.borrow().state.disabled
+            || self.is_disabled()
         {
             return Ok(false);
         }
         let target_root = Area::root(self);
         self.clear_text_selection()?;
         let mut area = Area::new(&target_root);
-        area.update(self, |model, texts, _| {
+        area.update(&target_root, |model, texts, _| {
             model.select_all(texts);
         })?;
         if area.model.is_empty() {
             return Ok(false);
         }
-        *self.selection_area.borrow_mut() = Some(area);
-        *self.selected_text.borrow_mut() = Some(Rc::downgrade(self));
-        self.selection.desktop.set(desktop);
-        self.selection.menu.set(false);
-        self.sync_keyboard_selection();
+        // Anchor Select All on `target_root` so virtualized list scrolling cannot
+        // unmount the owner while the selection spans off-viewport rows (#8260).
+        *target_root.selection_area.borrow_mut() = Some(area);
+        *target_root.selected_text.borrow_mut() = Some(Rc::downgrade(&target_root));
+        target_root.selection.desktop.set(desktop);
+        target_root.selection.menu.set(false);
+        target_root.sync_keyboard_selection();
         if !desktop {
-            self.ensure_wrapper()?;
+            target_root.ensure_wrapper()?;
         }
-        self.update_wrapper()?;
+        target_root.update_wrapper()?;
         Ok(true)
     }
     pub(crate) fn selection_set(&self, range: Range<usize>) -> Result<()> {
@@ -464,7 +504,17 @@ impl Node {
         }
         self.update_wrapper()
     }
+    fn resolved_context_menu(&self) -> Option<std::sync::Arc<[nsh_core::desktop::MenuItem]>> {
+        let area_root = self
+            .selection_area
+            .borrow()
+            .as_ref()
+            .and_then(Area::area_root)
+            .or_else(|| self.self_ref().map(|node| Area::root(&node)));
+        area_root.and_then(|root| root.interaction.context_menu())
+    }
     pub(crate) fn selection_menu(&self) -> Option<ViewMenu> {
+        use nsh_core::desktop::{MenuItem, MenuRole};
         // A selectable block keeps its hidden menu; disabling selection removes its actions.
         if !self.selectable() && !self.has_selection() {
             return None;
@@ -476,35 +526,118 @@ impl Node {
             .and_then(|a| a.handles(self).ok())
             .and_then(|h| h.first().map(|(_, p)| (p.0, p.1)))
             .unwrap_or((0.0, 0.0));
+        let has_selection = self.has_selection();
+        let all_selected = self.is_all_selected();
+        let (copy_label, select_all_label) =
+            localized_selection_labels(self.spoken_locale().as_str());
+        let custom = self.resolved_context_menu();
+        let items = match custom {
+            Some(custom) => {
+                let mut out: Vec<ViewAction> = Vec::new();
+                let mut sep_index = 0usize;
+                for item in custom.iter() {
+                    match item {
+                        MenuItem::Separator => {
+                            if out.last().is_some_and(|last| last.kind != "separator") {
+                                out.push(ViewAction {
+                                    kind: "separator".into(),
+                                    name: format!("sep:{sep_index}"),
+                                    label: String::new(),
+                                    enabled: Some(false),
+                                    destructive: None,
+                                    icon: None,
+                                });
+                                sep_index += 1;
+                            }
+                        }
+                        MenuItem::Action(action) => {
+                            let icon = crate::services::desktop::build_tray_icon(
+                                action.icon.as_ref(),
+                                self.assets.as_ref(),
+                            )
+                            .and_then(|wire| serde_json::to_string(&wire).ok());
+                            let destructive = action.destructive.then_some(true);
+                            match action.role {
+                                Some(MenuRole::Copy) => out.push(ViewAction {
+                                    kind: "action".into(),
+                                    name: "copy".into(),
+                                    label: if action.label.is_empty() {
+                                        copy_label.into()
+                                    } else {
+                                        action.label.clone()
+                                    },
+                                    enabled: Some(action.enabled && has_selection),
+                                    destructive,
+                                    icon,
+                                }),
+                                Some(MenuRole::SelectAll) => out.push(ViewAction {
+                                    kind: "action".into(),
+                                    name: "select-all".into(),
+                                    label: if action.label.is_empty() {
+                                        select_all_label.into()
+                                    } else {
+                                        action.label.clone()
+                                    },
+                                    enabled: Some(action.enabled && !all_selected),
+                                    destructive,
+                                    icon,
+                                }),
+                                None if !action.label.is_empty() || icon.is_some() => {
+                                    out.push(ViewAction {
+                                        kind: "action".into(),
+                                        name: format!("item:{}", action.id),
+                                        label: action.label.clone(),
+                                        enabled: Some(action.enabled && action.id != 0),
+                                        destructive,
+                                        icon,
+                                    })
+                                }
+                                _ => {}
+                            }
+                        }
+                        MenuItem::Submenu { .. } => {}
+                    }
+                }
+                while out.last().is_some_and(|last| last.kind == "separator") {
+                    out.pop();
+                }
+                out
+            }
+            None => vec![
+                ViewAction {
+                    kind: "action".into(),
+                    name: "copy".into(),
+                    label: copy_label.into(),
+                    enabled: Some(has_selection),
+                    destructive: None,
+                    icon: None,
+                },
+                ViewAction {
+                    kind: "action".into(),
+                    name: "select-all".into(),
+                    label: select_all_label.into(),
+                    enabled: Some(!all_selected),
+                    destructive: None,
+                    icon: None,
+                },
+            ],
+        };
+        let has_actions = items.iter().any(|item| item.kind != "separator");
         Some(ViewMenu {
             generation: self.selection.generation.get().max(1),
-            visible: self.selection.menu.get()
-                && self.has_selection()
-                && !self.accessibility_state.spec.borrow().state.disabled
+            visible: has_actions
+                && self.selection.menu.get()
+                && has_selection
+                && !self.is_disabled()
                 && self.visible_in_tree(),
             x: anchor.0.clamp(-16384.0, 16384.0) as f64,
             y: anchor.1.clamp(-16384.0, 16384.0) as f64,
-            items: {
-                let (copy_label, select_all_label) =
-                    localized_selection_labels(self.spoken_locale().as_str());
-                vec![
-                    ViewAction {
-                        kind: "action".into(),
-                        name: "copy".into(),
-                        label: copy_label.into(),
-                    },
-                    ViewAction {
-                        kind: "action".into(),
-                        name: "select-all".into(),
-                        label: select_all_label.into(),
-                    },
-                ]
-            },
+            items,
         })
     }
     pub(crate) fn selection_action(&self, event: &NativeViewAction) -> Result<bool> {
         if !self.visible_in_tree()
-            || self.accessibility_state.spec.borrow().state.disabled
+            || self.is_disabled()
             || event.generation != Some(self.selection.generation.get())
         {
             return Ok(false);
@@ -523,6 +656,16 @@ impl Node {
             Some("menu") if event.action == "select-all" => {
                 self.selection_command(Command::SelectAll)?;
             }
+            Some("menu") if event.action.starts_with("item:") => {
+                if let Ok(id) = event.action["item:".len()..].parse::<u32>()
+                    && id != 0
+                {
+                    let (kind, payload) = crate::services::desktop::menu_select_payload(id);
+                    self.control
+                        .dispatch_event(nsh_core::ROOT_ID, kind, payload);
+                    self.selection_clear()?;
+                }
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -535,7 +678,7 @@ impl Node {
         area.focus_node()
     }
     pub(crate) fn selection_command(&self, command: Command) -> Result<()> {
-        if !self.visible_in_tree() || self.accessibility_state.spec.borrow().state.disabled {
+        if !self.visible_in_tree() || self.is_disabled() {
             return Ok(());
         }
         if !self.has_selection_anchor() {
@@ -554,7 +697,12 @@ impl Node {
                     .transpose()?
                     .unwrap_or_default();
                 if !text.is_empty() {
-                    self.host.system.copy_clipboard(text, html)?;
+                    self.host.system.copy_clipboard(
+                        text,
+                        html,
+                        #[cfg(feature = "dev")]
+                        self.test_clipboard.as_ref(),
+                    )?;
                 }
                 if !self.selection.desktop.get() {
                     self.selection_clear()?;

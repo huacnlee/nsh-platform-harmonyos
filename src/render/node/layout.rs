@@ -296,6 +296,7 @@ impl Node {
                 }
             }
         } else if px_size_changed {
+            self.apply_borders(&self.style.borrow())?;
             if let Some(image) = self.image.borrow().as_ref() {
                 image.frame(Size::new(frame.width, frame.height))?;
             }

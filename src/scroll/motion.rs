@@ -78,6 +78,9 @@ impl ZoomMotion {
 
 /// The fade mask is a sibling of the native scroller, so it does not
 /// inherit the horizontal mirror transform applied to that scroller.
+/// `fade.start` is always the left screen edge and `fade.end` the right
+/// screen edge; swap before computing fades when mirrored so edge lengths
+/// and near-end strength ramps match each screen edge (#7647).
 pub(crate) fn visible_fades(
     fade: nsh_core::FadingEdge,
     viewport: f32,
@@ -86,6 +89,14 @@ pub(crate) fn visible_fades(
     mirrored: bool,
 ) -> Option<[nsh_core::scroll::EdgeFade; 2]> {
     use nsh_core::Points;
+    let fade = if mirrored {
+        nsh_core::FadingEdge {
+            start: fade.end,
+            end: fade.start,
+        }
+    } else {
+        fade
+    };
     let (start, end) =
         nsh_core::scroll::fading_edges(fade, Points(viewport), Points(total), Points(offset));
     if !start.is_visible() && !end.is_visible() {
@@ -325,10 +336,24 @@ mod tests {
         let [left, right] = visible_fades(fade, 100., 300., 8., false).unwrap();
         assert_eq!((left.length, left.strength), (Points(16.), 0.5));
         assert_eq!((right.length, right.strength), (Points(50.), 1.));
+        // Mirrored RTL list: `fade.start` (16) stays on the left screen edge and
+        // `fade.end` (80, capped to half viewport = 50) stays on the right edge,
+        // with strength ramped by distance from that edge (`offset = 8` from right
+        // => right strength 8/50 = 0.16; 192 remaining on left => left strength 1.0).
+        let [m_left, m_right] = visible_fades(fade, 100., 300., 8., true).unwrap();
+        assert_eq!((m_left.length, m_left.strength), (Points(16.), 1.0));
         assert_eq!(
-            visible_fades(fade, 100., 300., 8., true),
-            Some([right, left])
+            (m_right.length, m_right.strength),
+            (Points(50.), 8.0 / 50.0)
         );
+        // At offset 0 (right edge), left edge fades with `start = 60`, right is 0.
+        let rtl_fade = FadingEdge {
+            start: Points(60.),
+            end: Points(10.),
+        };
+        let [r_left, r_right] = visible_fades(rtl_fade, 200., 500., 5., true).unwrap();
+        assert_eq!((r_left.length, r_left.strength), (Points(60.), 1.0));
+        assert_eq!((r_right.length, r_right.strength), (Points(10.), 0.5));
         assert_eq!(visible_fades(fade, 100., 100., 8., false), None);
         let one = FadingEdge {
             start: Points::ZERO,

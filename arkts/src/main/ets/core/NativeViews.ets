@@ -7,9 +7,11 @@ import {
   NodeContent,
 } from "@ohos.arkui.node";
 import { LengthMetrics } from "@kit.ArkUI";
+import { util } from "@kit.ArkTS";
 import { UIContext } from "@ohos.arkui.UIContext";
 import deviceInfo from "@ohos.deviceInfo";
-import { NshRuntimeContext } from "./NshRuntimeTypes";
+import image from "@ohos.multimedia.image";
+import { NshRuntimeContext, type WireTrayIcon } from "./NshRuntimeTypes";
 
 interface ViewAction {
   name: string;
@@ -183,45 +185,131 @@ class ViewModifier implements AttributeModifier<StackAttribute> {
     }
   }
 }
+function splitSelectionMenuGroups(items: NativeMenuItem[]): NativeMenuItem[][] {
+  const groups: NativeMenuItem[][] = [];
+  let current: NativeMenuItem[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item.kind === "separator") {
+      if (current.length > 0) {
+        groups.push(current);
+        current = [];
+      }
+    } else {
+      current.push(item);
+    }
+  }
+  if (current.length > 0) {
+    groups.push(current);
+  }
+  return groups;
+}
+
+function selectionMenuItemKey(item: NativeMenuItem, index: number): string {
+  return `${index}:${item.kind}:${item.name}:${item.label}:${item.enabled === false ? 0 : 1}:${item.destructive === true ? 1 : 0}:${item.icon ?? ""}`;
+}
+
 @Component
 struct ViewMenuContent {
   entry!: ViewEntry;
   @Prop menu!: ViewMenu;
   @Prop colorMode: ThemeColorMode = ThemeColorMode.SYSTEM;
 
+  private actionCount(): number {
+    let count = 0;
+    for (let i = 0; i < this.menu.items.length; i++) {
+      if (this.menu.items[i].kind !== "separator") {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  @Builder
+  private iconMenuItemRow(item: NativeMenuItem, iconMap: image.PixelMap) {
+    Row({ space: 8 }) {
+      Image(iconMap)
+        .width(16)
+        .height(16)
+        .objectFit(ImageFit.Contain);
+      Text(item.label)
+        .fontSize($r("sys.float.Body_L"))
+        .fontWeight(FontWeight.Medium)
+        .fontColor(
+          item.destructive === true
+            ? $r("sys.color.warning")
+            : $r("sys.color.font_primary"),
+        )
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis });
+    }
+    .padding({
+      left: $r("sys.float.padding_level6"),
+      right: $r("sys.float.padding_level6"),
+      top: $r("sys.float.padding_level4"),
+      bottom: $r("sys.float.padding_level4"),
+    })
+    .alignItems(VerticalAlign.Center)
+    .opacity(item.enabled === false ? $r("sys.float.interactive_disable") : 1.0);
+  }
+
   build() {
     WithTheme({ colorMode: this.colorMode }) {
-      if (this.menu.items.length <= 4) {
+      if (this.actionCount() <= 4) {
         Row() {
           ForEach(
             this.menu.items,
             (item: NativeMenuItem, index: number) => {
-              if (index > 0) {
+              if (item.kind === "separator") {
                 Divider()
                   .vertical(true)
-                  .height(16)
+                  .height(18)
                   .color($r("sys.color.comp_divider"))
-                  .strokeWidth("1px");
+                  .strokeWidth("1px")
+                  .margin({ left: 2, right: 2 });
+              } else {
+                if (index > 0 && this.menu.items[index - 1].kind !== "separator") {
+                  Divider()
+                    .vertical(true)
+                    .height(16)
+                    .color($r("sys.color.comp_divider"))
+                    .strokeWidth("1px");
+                }
+                Row() {
+                  if (this.entry.resolveMenuIcon(item.icon, this.colorMode) !== undefined) {
+                    Image(this.entry.resolveMenuIcon(item.icon, this.colorMode)!)
+                      .width(16)
+                      .height(16)
+                      .objectFit(ImageFit.Contain)
+                      .margin({ right: 6 });
+                  }
+                  Text(item.label)
+                    .fontSize($r("sys.float.Body_M"))
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(
+                      item.destructive === true
+                        ? $r("sys.color.warning")
+                        : $r("sys.color.font_primary"),
+                    )
+                    .maxLines(1);
+                }
+                .height(36)
+                .padding({
+                  left: $r("sys.float.padding_level6"),
+                  right: $r("sys.float.padding_level6"),
+                })
+                .alignItems(VerticalAlign.Center)
+                .enabled(item.enabled !== false)
+                .opacity(item.enabled === false ? 0.4 : 1.0)
+                .focusable(false)
+                .onClick((): void => {
+                  if (item.enabled !== false) {
+                    this.entry.action(item.name, "menu", this.menu.generation);
+                  }
+                });
               }
-              Row() {
-                Text(item.label)
-                  .fontSize($r("sys.float.Body_M"))
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor($r("sys.color.font_primary"))
-                  .maxLines(1);
-              }
-              .height(36)
-              .padding({
-                left: $r("sys.float.padding_level6"),
-                right: $r("sys.float.padding_level6"),
-              })
-              .alignItems(VerticalAlign.Center)
-              .focusable(false)
-              .onClick((): void => {
-                this.entry.action(item.name, "menu", this.menu.generation);
-              });
             },
-            (item: NativeMenuItem): string => item.name,
+            (item: NativeMenuItem, index: number): string => selectionMenuItemKey(item, index),
           );
         }
         .height(38)
@@ -230,13 +318,46 @@ struct ViewMenuContent {
       } else {
         Menu() {
           ForEach(
-            this.menu.items,
-            (item: NativeMenuItem) => {
-              MenuItem({ content: item.label }).onClick((): void => {
-                this.entry.action(item.name, "menu", this.menu.generation);
-              });
+            splitSelectionMenuGroups(this.menu.items),
+            (group: NativeMenuItem[]) => {
+              MenuItemGroup() {
+                ForEach(
+                  group,
+                  (item: NativeMenuItem) => {
+                    if (this.entry.resolveMenuIcon(item.icon, this.colorMode) !== undefined) {
+                      MenuItem(
+                        this.iconMenuItemRow(
+                          item,
+                          this.entry.resolveMenuIcon(item.icon, this.colorMode)!,
+                        ),
+                      )
+                        .enabled(item.enabled !== false)
+                        .onClick((): void => {
+                          if (item.enabled !== false) {
+                            this.entry.action(item.name, "menu", this.menu.generation);
+                          }
+                        });
+                    } else {
+                      MenuItem({ content: item.label })
+                        .enabled(item.enabled !== false)
+                        .contentFontColor(
+                          item.destructive === true
+                            ? $r("sys.color.warning")
+                            : $r("sys.color.font_primary"),
+                        )
+                        .onClick((): void => {
+                          if (item.enabled !== false) {
+                            this.entry.action(item.name, "menu", this.menu.generation);
+                          }
+                        });
+                    }
+                  },
+                  (item: NativeMenuItem, index: number): string =>
+                    selectionMenuItemKey(item, index),
+                );
+              };
             },
-            (item: NativeMenuItem): string => item.name,
+            (_group: NativeMenuItem[], groupIndex: number): string => `sg:${groupIndex}`,
           );
         }.padding(4);
       }
@@ -374,6 +495,7 @@ class ViewEntry {
   private disposePending: boolean = false;
   private retirementFailure?: Error;
   private menuLease?: MenuLease;
+  private menuIconCache: Map<string, image.PixelMap | null> = new Map();
   private appearedReady: boolean = false;
   private focusLeafReady: boolean = false;
   private currentlyFocused: boolean = false;
@@ -439,6 +561,7 @@ class ViewEntry {
         this.retireMenu(this.menuLease);
         this.menuLease = undefined;
       }
+      this.releaseMenuIcons();
     } catch (_) {}
     try {
       this.disposeBuilders();
@@ -651,6 +774,97 @@ class ViewEntry {
       } catch (_) {}
     }
   }
+  resolveMenuIcon(
+    iconJson: string | undefined,
+    colorMode: ThemeColorMode,
+  ): image.PixelMap | undefined {
+    if (this.closed || iconJson === undefined || iconJson.length === 0) {
+      return undefined;
+    }
+    const dark = colorMode === ThemeColorMode.DARK;
+    const cacheKey = `${dark ? 1 : 0}:${iconJson}`;
+    if (this.menuIconCache.has(cacheKey)) {
+      const cached = this.menuIconCache.get(cacheKey);
+      return cached !== null && cached !== undefined ? cached : undefined;
+    }
+    let decoded: image.PixelMap | null = null;
+    try {
+      const icon = JSON.parse(iconJson) as WireTrayIcon;
+      const rawBase64 =
+        icon.format === "rgba"
+          ? dark
+            ? icon.whiteBase64
+            : icon.blackBase64
+          : icon.dataBase64;
+      if (rawBase64 !== undefined && rawBase64.length > 0) {
+        const bytes = new util.Base64Helper().decodeSync(rawBase64);
+        const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+        if (icon.format === "rgba" && icon.width && icon.height) {
+          decoded = image.createPixelMapSync(buf, {
+            size: { width: icon.width, height: icon.height },
+            srcPixelFormat: image.PixelMapFormat.RGBA_8888,
+            pixelFormat: image.PixelMapFormat.RGBA_8888,
+            alphaType: image.AlphaType.PREMUL,
+          });
+        } else if (icon.format === "encoded") {
+          let targetPx = 32;
+          try {
+            const px = Math.round(this.viewUIContext().vp2px(16));
+            if (Number.isFinite(px)) {
+              targetPx = Math.min(128, Math.max(16, px));
+            }
+          } catch {}
+          const source = image.createImageSource(buf);
+          try {
+            decoded = source.createPixelMapSync({
+              desiredSize: { width: targetPx, height: targetPx },
+              desiredPixelFormat: image.PixelMapFormat.RGBA_8888,
+            });
+          } finally {
+            source.release().catch((): void => {});
+          }
+        }
+      }
+    } catch {
+      decoded = null;
+    }
+    this.menuIconCache.set(cacheKey, decoded);
+    return decoded !== null ? decoded : undefined;
+  }
+
+  private pruneMenuIcons(menu: ViewMenu | undefined, colorMode: ThemeColorMode): void {
+    const keep = new Set<string>();
+    if (menu?.visible === true) {
+      const dark = colorMode === ThemeColorMode.DARK ? 1 : 0;
+      for (const item of menu.items) {
+        if (item.icon !== undefined && item.icon.length > 0) {
+          keep.add(`${dark}:${item.icon}`);
+        }
+      }
+    }
+    const stale: string[] = [];
+    this.menuIconCache.forEach((pixelMap: image.PixelMap | null, key: string): void => {
+      if (!keep.has(key)) {
+        if (pixelMap !== null) {
+          pixelMap.release().catch((): void => {});
+        }
+        stale.push(key);
+      }
+    });
+    for (const key of stale) {
+      this.menuIconCache.delete(key);
+    }
+  }
+
+  private releaseMenuIcons(): void {
+    this.menuIconCache.forEach((pixelMap: image.PixelMap | null): void => {
+      if (pixelMap !== null) {
+        pixelMap.release().catch((): void => {});
+      }
+    });
+    this.menuIconCache.clear();
+  }
+
   private syncMenu(): void {
     try {
       this.applyMenu();
@@ -672,9 +886,11 @@ class ViewEntry {
       if (previous) {
         this.retireMenu(previous);
       }
+      this.releaseMenuIcons();
       return;
     }
     const colorMode = this.context.colorMode ? this.context.colorMode() : ThemeColorMode.SYSTEM;
+    this.pruneMenuIcons(menu, colorMode);
     if (previous?.generation === menu.generation) {
       previous.content.update({ entry: this, menu: menu, colorMode });
       return;
@@ -781,6 +997,7 @@ class ViewEntry {
         this.retireMenu(this.menuLease);
         this.menuLease = undefined;
       }
+      this.releaseMenuIcons();
       if (this.attached && !this.retiredNative) {
         if (!cleanup.retireNativeNode(this.settings.targetId)) {
           throw new Error("Native wrapper retirement was rejected");

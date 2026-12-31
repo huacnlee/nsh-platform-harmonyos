@@ -511,6 +511,20 @@ impl Native for HdcNative {
         self.record_rpc_overhead(started.elapsed());
         out
     }
+    fn layout_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+        let started = Instant::now();
+        let target = *self.target_window.lock().unwrap_or_else(|e| e.into_inner());
+        let b: Option<[f32; 4]> =
+            self.track(self.ext_query(&format!("layout_bounds_in:{target}:{id}")));
+        let out = b.map(|[x, y, w, h]| {
+            Bounds::new(
+                Point::new(Points(x), Points(y)),
+                Size::new(Points(w), Points(h)),
+            )
+        });
+        self.record_rpc_overhead(started.elapsed());
+        out
+    }
     fn scroll_room(&self, id: NodeId, horizontal: bool) -> Option<(Points, Points)> {
         let flag = if horizontal { 1 } else { 0 };
         let room: Option<[f32; 2]> =

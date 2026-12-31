@@ -25,6 +25,7 @@ interface MobileMenuItemWire {
   checked?: boolean;
   disabled?: boolean;
   destructive?: boolean;
+  closeOnSelect?: boolean;
   items?: MobileMenuItemWire[];
   inline?: boolean;
   singleSelection?: boolean;
@@ -37,6 +38,7 @@ interface MobileMenuItem {
   checked?: boolean;
   disabled: boolean;
   destructive: boolean;
+  closeOnSelect: boolean;
   items: MobileMenuItem[];
   inline: boolean;
   singleSelection: boolean;
@@ -59,7 +61,7 @@ interface MobileMenuContentParams {
   items: MobileMenuItem[];
   singleSelection: boolean;
   colorMode: ThemeColorMode;
-  onSelect: (id: string) => void;
+  onSelect: (id: string, closeOnSelect: boolean) => void;
 }
 
 interface MobileMenuLease {
@@ -134,7 +136,7 @@ function visibleLevelEntries(items: MobileMenuItem[]): MobileMenuItem[] {
 }
 
 function menuItemKey(item: MobileMenuItem, singleSelection: boolean, index: number): string {
-  return `${index}:${item.id}:${item.label}:${singleSelection ? 1 : 0}:${item.checked === true ? 1 : item.checked === false ? 0 : -1}:${item.disabled ? 1 : 0}:${item.destructive ? 1 : 0}:${item.items.length}`;
+  return `${index}:${item.id}:${item.label}:${singleSelection ? 1 : 0}:${item.checked === true ? 1 : item.checked === false ? 0 : -1}:${item.disabled ? 1 : 0}:${item.destructive ? 1 : 0}:${item.closeOnSelect ? 1 : 0}:${item.items.length}`;
 }
 
 function resolveMenuIconFilter(
@@ -159,7 +161,7 @@ struct MobileMenuSubView {
   @Require @Param items: MobileMenuItem[];
   @Param singleSelection: boolean = false;
   @Require @Param colorMode: ThemeColorMode;
-  @Require @Param onSelect: (id: string) => void;
+  @Require @Param onSelect: (id: string, closeOnSelect: boolean) => void;
 
   @Builder
   private subMenuBuilder(children: MobileMenuItem[], singleSelection: boolean) {
@@ -260,7 +262,7 @@ struct MobileMenuSubView {
                     .enabled(!item.disabled)
                     .onClick((): void => {
                       if (!item.disabled) {
-                        this.onSelect(item.id);
+                        this.onSelect(item.id, item.closeOnSelect);
                       }
                     });
                 } else if (item.destructive) {
@@ -271,7 +273,7 @@ struct MobileMenuSubView {
                     .contentFontColor($r("sys.color.warning"))
                     .onClick((): void => {
                       if (!item.disabled) {
-                        this.onSelect(item.id);
+                        this.onSelect(item.id, item.closeOnSelect);
                       }
                     });
                 } else {
@@ -281,7 +283,7 @@ struct MobileMenuSubView {
                     .enabled(!item.disabled)
                     .onClick((): void => {
                       if (!item.disabled) {
-                        this.onSelect(item.id);
+                        this.onSelect(item.id, item.closeOnSelect);
                       }
                     });
                 }
@@ -404,7 +406,7 @@ abstract class BaseMobileMenu implements MobileMenuHost {
 
   protected abstract anchorFrameNode(): FrameNode | null;
   protected abstract onMenuOpened(): void;
-  protected abstract onMenuSelected(id: string): void;
+  protected abstract onMenuSelected(id: string, closeOnSelect: boolean): void;
   protected abstract onMenuDismissed(selected: boolean): void;
 
   private iconPixelSize(): number {
@@ -447,6 +449,7 @@ abstract class BaseMobileMenu implements MobileMenuHost {
         checked: typeof wire.checked === "boolean" ? wire.checked : undefined,
         disabled: wire.disabled === true,
         destructive: wire.destructive === true,
+        closeOnSelect: wire.closeOnSelect !== false,
         items: children,
         inline: wire.inline === true,
         singleSelection: wire.singleSelection === true,
@@ -493,22 +496,7 @@ abstract class BaseMobileMenu implements MobileMenuHost {
     const content = new ComponentContent<MobileMenuContentParams>(
       this.ui,
       wrapBuilder(mobileMenuBuilder),
-      {
-        ui: this.ui,
-        title: this.title,
-        items: this.items,
-        singleSelection: false,
-        colorMode: this.colorMode,
-        onSelect: (id: string): void => {
-          const active = this.lease;
-          if (this.closed || active === undefined || active.generation !== gen) {
-            return;
-          }
-          active.selected = true;
-          this.onMenuSelected(id);
-          this.closeLease(active);
-        },
-      },
+      this.buildContentParams(gen),
       { nestingBuilderSupported: true },
     );
     const lease: MobileMenuLease = {
@@ -586,6 +574,43 @@ abstract class BaseMobileMenu implements MobileMenuHost {
       this.disposeLeaseContent(lease);
       return false;
     }
+  }
+
+  private buildContentParams(gen: number): MobileMenuContentParams {
+    return {
+      ui: this.ui,
+      title: this.title,
+      items: this.items,
+      singleSelection: false,
+      colorMode: this.colorMode,
+      onSelect: (id: string, closeOnSelect: boolean): void => {
+        const active = this.lease;
+        if (this.closed || active === undefined || active.generation !== gen) {
+          return;
+        }
+        if (closeOnSelect) {
+          active.selected = true;
+          this.onMenuSelected(id, true);
+          this.closeLease(active);
+        } else {
+          this.onMenuSelected(id, false);
+        }
+      },
+    };
+  }
+
+  protected refreshOpenPopup(): void {
+    const active = this.lease;
+    if (this.closed || active === undefined || active.closed || active.disappeared) {
+      return;
+    }
+    if (this.disabled || this.items.length === 0) {
+      this.closePopup();
+      return;
+    }
+    try {
+      active.content.update(this.buildContentParams(active.generation));
+    } catch {}
   }
 
   protected closePopup(): void {
@@ -697,9 +722,13 @@ abstract class BaseMobileMenu implements MobileMenuHost {
         if (found.items.length > 0) {
           return `menu item ${JSON.stringify(target)} is a submenu`;
         }
-        active.selected = true;
-        this.onMenuSelected(found.id);
-        this.closeLease(active);
+        if (found.closeOnSelect) {
+          active.selected = true;
+          this.onMenuSelected(found.id, true);
+          this.closeLease(active);
+        } else {
+          this.onMenuSelected(found.id, false);
+        }
         return null;
       }
     }
@@ -720,6 +749,7 @@ abstract class BaseMobileMenu implements MobileMenuHost {
       return;
     }
     this.colorMode = colorMode;
+    this.refreshOpenPopup();
   }
 
   refresh(): void {}
@@ -776,8 +806,8 @@ export class NativeMenuButton extends BaseMobileMenu {
 
   protected onMenuOpened(): void {}
 
-  protected onMenuSelected(id: string): void {
-    this.context.emit?.("select", id);
+  protected onMenuSelected(id: string, closeOnSelect: boolean): void {
+    this.context.emit?.(closeOnSelect ? "select" : "selectOpen", id);
   }
 
   protected onMenuDismissed(_selected: boolean): void {}
@@ -820,6 +850,7 @@ export class NativeMenuButton extends BaseMobileMenu {
       }
     }
     this.releaseEvicted(evicted);
+    this.refreshOpenPopup();
   }
 
   dispose(): void {
@@ -864,9 +895,13 @@ export class NativeContextMenu extends BaseMobileMenu {
     this.context.emit?.("open", this.touchAt !== undefined ? "touch" : "longPress");
   }
 
-  protected onMenuSelected(id: string): void {
-    this.isOpenRequested = false;
-    this.context.emit?.("select", id);
+  protected onMenuSelected(id: string, closeOnSelect: boolean): void {
+    if (closeOnSelect) {
+      this.isOpenRequested = false;
+      this.context.emit?.("select", id);
+    } else {
+      this.context.emit?.("selectOpen", id);
+    }
   }
 
   protected onMenuDismissed(selected: boolean): void {
@@ -959,6 +994,8 @@ export class NativeContextMenu extends BaseMobileMenu {
       }
     } else if (!this.isOpenRequested && prevOpen) {
       this.closePopup();
+    } else {
+      this.refreshOpenPopup();
     }
   }
 

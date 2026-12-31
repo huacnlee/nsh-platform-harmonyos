@@ -294,6 +294,9 @@ impl Wrapper {
                     kind: "action".into(),
                     name: action.name.to_string(),
                     label: action.label.as_deref().unwrap_or(&action.name).to_owned(),
+                    enabled: None,
+                    destructive: None,
+                    icon: None,
                 })
                 .collect()
         } else {
@@ -313,11 +316,12 @@ impl Wrapper {
                 || spec
                     .actions
                     .iter()
-                    .any(|action| action.name.as_ref() == "activate"),
+                    .any(|action| action.name.as_ref() == "activate")
+                || owner.single_pressable_text_link().is_some(),
             key_focusable: owner.interaction.wrapper_key_focusable(owner),
             focus_command_gen,
             focus_command_focus,
-            disabled: spec.state.disabled,
+            disabled: owner.is_disabled(),
             accessible: spec.accessible,
             hidden: spec.hidden,
             // Display-only wrappers have accessibilityLevel "no". The native
