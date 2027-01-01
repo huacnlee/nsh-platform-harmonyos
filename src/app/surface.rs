@@ -326,7 +326,7 @@ impl State {
         // a new token, so queued replies from the old client cannot replace it.
         if let Some(overlay) = &self.overlay {
             overlay.hide();
-            overlay.connection(false);
+            overlay.banner("", None);
         }
     }
     #[cfg(feature = "dev")]
@@ -363,20 +363,22 @@ impl State {
         if token != self.dev_generation || self.dev.is_none() {
             return Ok(());
         }
+        if matches!(
+            event,
+            DevEvent::Connected | DevEvent::Root | DevEvent::Bundle { .. } | DevEvent::Patch { .. }
+        ) && let Some(overlay) = &self.overlay
+        {
+            overlay.banner("", None);
+        }
         match event {
-            DevEvent::Connected => {
-                log::info!("OHOS dev server connected");
-                if let Some(overlay) = &self.overlay {
-                    overlay.connection(false);
-                }
-            }
+            DevEvent::Connected => log::info!("OHOS dev server connected"),
             DevEvent::Disconnected => {
                 log::info!("OHOS dev server disconnected");
                 if let Some(dev) = &self.dev {
                     *dev.fast_model.lock().unwrap() = None;
                 }
                 if let Some(overlay) = &self.overlay {
-                    overlay.connection(true);
+                    overlay.banner("Development server disconnected · reconnecting…", None);
                 }
             }
             DevEvent::Testing => {
@@ -578,6 +580,14 @@ impl State {
                     self.errors.report(
                         "The app is of Rust only, and this host was not built with its root."
                             .into(),
+                    );
+                }
+            }
+            DevEvent::UpdateReady => {
+                if let Some(overlay) = &self.overlay {
+                    overlay.banner(
+                        "Update ready · Reload",
+                        Some(&self.dev.as_ref().unwrap().client),
                     );
                 }
             }

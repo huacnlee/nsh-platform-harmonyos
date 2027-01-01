@@ -83,6 +83,7 @@ impl Session {
             .filter_map(|set| set.specifier().map(str::to_owned))
             .collect();
         info.tests = true;
+        info.reload_prompt = is_desktop;
         let fast_model: Arc<Mutex<Option<Arc<nsh_testing::agent::Model>>>> = Arc::default();
         let fast_model_cb = fast_model.clone();
         let weak_client: Arc<Mutex<Weak<DevClient>>> = Arc::default();
@@ -298,13 +299,6 @@ impl Overlay {
             connection.borrow().id("nsh-dev-connection")?;
             connection
                 .borrow()
-                .set_i32_attribute(A::HitTestBehavior, HitTestMode::None.into())?;
-            connection.borrow().set_string_attribute(
-                A::TextContent,
-                "Development server disconnected · reconnecting…",
-            )?;
-            connection
-                .borrow()
                 .set_u32_attribute(A::FontColor, 0xffffffff)?;
             connection.borrow().set_f32_attribute(A::FontSize, 12.0)?;
             connection.borrow().set_i32_attribute(A::TextMaxLines, 1)?;
@@ -467,17 +461,29 @@ impl Overlay {
         self.text.borrow().width(width)?;
         Ok(())
     }
-    pub(crate) fn connection(&self, disconnected: bool) {
+    pub(crate) fn banner(&self, text: &str, reload: Option<&Arc<DevClient>>) {
         use ohos_arkui_binding::{
-            component::attribute::ArkUICommonAttribute,
-            types::attribute::ArkUINodeAttributeType as A,
+            component::attribute::{ArkUICommonAttribute, ArkUIEvent},
+            types::{attribute::ArkUINodeAttributeType as A, view::HitTestMode},
         };
         crate::render::node::callback(|| {
-            if self.connection.borrow().is_owned() {
-                self.connection
-                    .borrow()
-                    .set_i32_attribute(A::Visibility, i32::from(!disconnected))?;
+            let mut banner = self.connection.borrow_mut();
+            if let Some(client) = reload {
+                let client = Arc::downgrade(client);
+                banner.on_click(move || {
+                    if let Some(client) = client.upgrade() {
+                        client.reload();
+                    }
+                });
             }
+            let hit = if reload.is_some() {
+                HitTestMode::Default
+            } else {
+                HitTestMode::None
+            };
+            banner.set_i32_attribute(A::HitTestBehavior, hit.into())?;
+            banner.set_string_attribute(A::TextContent, text)?;
+            banner.set_i32_attribute(A::Visibility, i32::from(text.is_empty()))?;
             Ok(())
         });
     }

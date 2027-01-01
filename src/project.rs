@@ -171,8 +171,6 @@ struct UpdaterInput {
     #[serde(default)]
     channels: BTreeMap<String, String>,
     public_key: Option<String>,
-    #[serde(default)]
-    replaces: Vec<String>,
     packages: Option<UpdaterPackagesInput>,
 }
 
@@ -255,7 +253,6 @@ fn build_updater_runtime_config(
     runtime.build = Some(build);
     runtime.extensions = extensions;
     if let Some(parsed) = parsed_updater {
-        let _ = &parsed.replaces;
         runtime.github = parsed.github;
         runtime.url = parsed.url;
         runtime.source = parsed.source;

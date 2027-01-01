@@ -112,7 +112,7 @@ struct Options {
     port: Option<u16>,
     host: Option<Ipv4Addr>,
     limits: Option<String>,
-    auto_reload: Option<bool>,
+    auto_reload: bool,
     without_token: bool,
     release: Option<bool>,
     hap: bool,
@@ -235,12 +235,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> anyhow::Result<Options> {
                 options.limits = Some(spec);
             }
             Some("--auto-reload") => {
-                if let Some(val) = inline.take() {
-                    let text = text_arg(val, "--auto-reload")?;
-                    options.auto_reload = Some(parse_bool_flag("--auto-reload", &text)?);
-                } else {
-                    options.auto_reload = Some(true);
-                }
+                no_value("--auto-reload", &inline)?;
+                options.auto_reload = true;
             }
             Some("--without-token") => {
                 no_value("--without-token", &inline)?;
@@ -309,14 +305,6 @@ fn text_arg(arg: OsString, name: &str) -> anyhow::Result<String> {
         .map_err(|_| anyhow::anyhow!("{name} must be UTF-8"))
 }
 
-fn parse_bool_flag(name: &str, value: &str) -> anyhow::Result<bool> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(true),
-        "0" | "false" | "no" | "off" => Ok(false),
-        _ => bail!("{name} must be a boolean value, not {value:?}"),
-    }
-}
-
 fn main() -> ExitCode {
     match run(parse(env::args_os().skip(1))) {
         Ok(()) => ExitCode::SUCCESS,
@@ -340,7 +328,7 @@ fn run(options: anyhow::Result<Options>) -> anyhow::Result<()> {
     if !matches!(options.command.as_str(), "dev" | "help")
         && (options.host.is_some()
             || options.limits.is_some()
-            || options.auto_reload.is_some()
+            || options.auto_reload
             || options.without_token)
     {
         bail!("--host, --limits, --auto-reload and --without-token are options of dev");
@@ -1055,7 +1043,7 @@ fn dev_server_args(app: &Path, port: u16, release: bool, options: &Options) -> V
             args.push(format!("--limits={limits}").into());
         }
     }
-    if options.auto_reload == Some(true) {
+    if options.auto_reload {
         args.push("--auto-reload".into());
     }
     if options.without_token {
@@ -1431,7 +1419,7 @@ mod tests {
         .unwrap();
         assert_eq!(dev_opts.host, Some(Ipv4Addr::LOCALHOST));
         assert_eq!(dev_opts.limits.as_deref(), Some("memory=128MB,call=500ms"));
-        assert_eq!(dev_opts.auto_reload, Some(true));
+        assert!(dev_opts.auto_reload);
         assert!(dev_opts.without_token);
         let forwarded = dev_server_args(Path::new("/app"), 8792, true, &dev_opts);
         assert_eq!(
@@ -1451,9 +1439,10 @@ mod tests {
             ]
         );
 
-        let bare_limits = parse(args("dev examples/counter --limits --auto-reload=false")).unwrap();
+        let bare_limits = parse(args("dev examples/counter --limits")).unwrap();
         assert_eq!(bare_limits.limits.as_deref(), Some(""));
-        assert_eq!(bare_limits.auto_reload, Some(false));
+        assert!(!bare_limits.auto_reload);
+        assert!(parse(args("dev --auto-reload=false")).is_err());
         assert!(
             dev_server_args(Path::new("/app"), 8790, false, &bare_limits)
                 .contains(&OsString::from("--limits"))
