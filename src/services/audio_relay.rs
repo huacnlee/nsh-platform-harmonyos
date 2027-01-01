@@ -48,7 +48,7 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Returns whether `url` has an explicit HLS playlist file extension (`.m3u8`
 /// or `.m3u`). Non-`.m3u8` URLs serving HLS playlists are handled via
-/// `is_hls_content_type` on the response.
+/// `is_hls_response` on the response.
 pub(crate) fn is_hls_playlist_url(url: &str) -> bool {
     let without_fragment = url.split('#').next().unwrap_or(url);
     let path = without_fragment
@@ -59,8 +59,10 @@ pub(crate) fn is_hls_playlist_url(url: &str) -> bool {
     lower_path.ends_with(".m3u8") || lower_path.ends_with(".m3u")
 }
 
-/// Returns whether an HTTP `Content-Type` header identifies an HLS playlist.
-pub(crate) fn is_hls_content_type(content_type: Option<&str>) -> bool {
+pub(crate) fn is_hls_response(url: &str, content_type: Option<&str>) -> bool {
+    if is_hls_playlist_url(url) {
+        return true;
+    }
     let Some(ct) = content_type else {
         return false;
     };
@@ -517,35 +519,24 @@ fn build_agent(
     ureq::Agent::with_parts(config, connector, DefaultResolver::default())
 }
 
-/// Resolves initial redirect hops of an HLS playlist URL on a cancellable
-/// background thread so `AVPlayer` can open the final granted playlist URL and
-/// resolve relative segment paths against it.
-///
-/// Cookies collected during redirect probes are carried across the probe hops
-/// only (`OH_AVPlayer` opens the final playlist URL directly without relay
-/// cookies).
-pub(crate) fn resolve_hls_playlist_url(
+/// Fetch a restricted video or audio source. Only known audio playlists
+/// use a range probe, since AVPlayer opens their final URL itself.
+pub(crate) fn fetch_media(
+    agent: &ureq::Agent,
     access: &nsh_engine::Access,
     source: &str,
     proxy: &SystemProxy,
-    cancelled: &Arc<AtomicBool>,
-) -> Result<String, String> {
-    if cancelled.load(Ordering::Acquire) {
-        return Err("audio load was cancelled".into());
-    }
-    let agent = build_agent(
-        None,
-        Arc::clone(cancelled),
-        Arc::new(AtomicBool::new(false)),
-        DEFAULT_CONNECT_TIMEOUT,
-    );
+    kind: &str,
+    probe: bool,
+    is_live: impl Fn() -> bool,
+) -> Result<(String, ureq::http::Response<ureq::Body>), String> {
     let mut current_url = source.to_owned();
     let mut cookies = Vec::new();
-    let mut use_range = true;
-    let mut hop = 0usize;
-    while hop <= MAX_REDIRECTS {
-        if cancelled.load(Ordering::Acquire) {
-            return Err("audio load was cancelled".into());
+    let mut use_range = probe;
+    let mut hop = 0;
+    loop {
+        if !is_live() {
+            return Err(format!("{kind} load was cancelled"));
         }
         let mut req = agent.get(&current_url);
         if use_range {
@@ -563,115 +554,73 @@ pub(crate) fn resolve_hls_playlist_url(
         let status = response.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             if hop == MAX_REDIRECTS {
-                return Err("too many audio redirects".into());
+                return Err(format!("too many {kind} redirects"));
             }
             let location = response
                 .headers()
                 .get("location")
                 .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| "audio redirect without a Location".to_owned())?;
+                .ok_or_else(|| format!("{kind} redirect without a Location"))?;
             let next_url = access.media_redirect(&current_url, location)?;
             collect_response_cookies(&current_url, response.headers(), &mut cookies);
             current_url = next_url;
-            use_range = true;
+            use_range = probe;
             hop += 1;
             continue;
         }
-        if use_range && !(200..300).contains(&status) {
-            use_range = false;
-            continue;
+        if response.status().is_success() {
+            return Ok((current_url, response));
         }
-        if !(200..300).contains(&status) {
-            return Err(format!("audio HTTP status {status}"));
+        if !use_range {
+            return Err(format!("{kind} HTTP status {status}"));
         }
-        return Ok(current_url);
+        // Some playlist servers reject Range. Retry this URL without it.
+        use_range = false;
     }
-    Err("no audio response".into())
 }
 
-/// Outcome of fetching restricted remote audio when the system HTTP proxy does
-/// not exclude loopback hosts and `AVPlayer` cannot reach the localhost relay
-/// directly without sending the relay URL and token to the external proxy.
-pub(crate) enum ProxiedAudioOutcome<T> {
+#[derive(Debug)]
+pub(crate) enum AudioSource<T> {
     HlsUrl(String),
     Staged(T),
 }
 
 const MAX_STAGED_PROXIED_AUDIO_BYTES: u64 = 64 << 20;
 
-/// Downloads a single restricted remote audio request through `proxy`, checking
-/// every redirect hop against `access.media_redirect`, and hands the capped
-/// body reader (`<= 64 MiB`) to `stage` (or returns `HlsUrl` for HLS playlists).
-pub(crate) fn fetch_proxied_audio<T>(
+/// Hand playlists to AVPlayer by URL. Stage other audio here only when
+/// a system proxy would receive the loopback relay's private URL.
+pub(crate) fn fetch_audio<T>(
     access: &nsh_engine::Access,
     source: &str,
     proxy: &SystemProxy,
     cancelled: &Arc<AtomicBool>,
     stage: impl FnOnce(&str, &mut dyn Read) -> Result<T, String>,
-) -> Result<ProxiedAudioOutcome<T>, String> {
-    if cancelled.load(Ordering::Acquire) {
-        return Err("audio load was cancelled".into());
-    }
+) -> Result<AudioSource<T>, String> {
     let agent = build_agent(
         None,
         Arc::clone(cancelled),
         Arc::new(AtomicBool::new(false)),
         DEFAULT_CONNECT_TIMEOUT,
     );
-    let mut current_url = source.to_owned();
-    let mut cookies = Vec::new();
-    let mut hop = 0usize;
-    while hop <= MAX_REDIRECTS {
-        if cancelled.load(Ordering::Acquire) {
-            return Err("audio load was cancelled".into());
-        }
-        let mut req = agent.get(&current_url);
-        if let Some(header) = format_cookie_header(&current_url, &cookies) {
-            req = req.header("Cookie", header);
-        }
-        let response = req
-            .config()
-            .proxy(proxy.for_url(&current_url))
-            .build()
-            .call()
-            .map_err(|e| e.to_string())?;
-        let status = response.status().as_u16();
-        if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            if hop == MAX_REDIRECTS {
-                return Err("too many audio redirects".into());
-            }
-            let location = response
-                .headers()
-                .get("location")
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| "audio redirect without a Location".to_owned())?;
-            let next_url = access.media_redirect(&current_url, location)?;
-            collect_response_cookies(&current_url, response.headers(), &mut cookies);
-            current_url = next_url;
-            hop += 1;
-            continue;
-        }
-        if !(200..300).contains(&status) {
-            return Err(format!("audio HTTP status {status}"));
-        }
-        let content_type = response
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        if is_hls_content_type(content_type.as_deref()) {
-            return Ok(ProxiedAudioOutcome::HlsUrl(current_url));
-        }
-        let hint = content_type.as_deref().unwrap_or(&current_url);
-        let mut reader = response
-            .into_body()
-            .into_with_config()
-            .limit(MAX_STAGED_PROXIED_AUDIO_BYTES)
-            .reader();
-        let staged = stage(hint, &mut reader)?;
-        return Ok(ProxiedAudioOutcome::Staged(staged));
+    let playlist = is_hls_playlist_url(source);
+    let (url, mut response) =
+        fetch_media(&agent, access, source, proxy, "audio", playlist, || {
+            !cancelled.load(Ordering::Acquire)
+        })?;
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok());
+    if playlist || is_hls_response(&url, content_type) {
+        return Ok(AudioSource::HlsUrl(url));
     }
-    Err("no audio response".into())
+    let hint = content_type.unwrap_or(&url).to_owned();
+    let mut reader = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_STAGED_PROXIED_AUDIO_BYTES)
+        .reader();
+    stage(&hint, &mut reader).map(AudioSource::Staged)
 }
 
 #[cfg(unix)]
@@ -831,16 +780,6 @@ struct Sessions {
     entries: Vec<ActiveSession>,
 }
 
-struct ThreadGuard {
-    live_threads: Arc<AtomicUsize>,
-}
-
-impl Drop for ThreadGuard {
-    fn drop(&mut self) {
-        self.live_threads.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 struct SessionGuard {
     id: u64,
     sessions: Arc<Mutex<Sessions>>,
@@ -883,7 +822,6 @@ pub(crate) struct RestrictedAudioRelay {
     addr: std::net::SocketAddr,
     cancelled: Arc<AtomicBool>,
     sessions: Arc<Mutex<Sessions>>,
-    live_threads: Arc<AtomicUsize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -904,7 +842,7 @@ struct ResolvedTarget {
 type RedirectErrorCallback = Arc<dyn Fn(String) + Send + Sync>;
 
 impl RestrictedAudioRelay {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn start(
         source: String,
         access: Arc<nsh_engine::Access>,
@@ -931,7 +869,7 @@ impl RestrictedAudioRelay {
         )
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn start_with_connect_timeout(
         source: String,
         access: Arc<nsh_engine::Access>,
@@ -981,7 +919,6 @@ impl RestrictedAudioRelay {
         let expected_prefix = Arc::<str>::from(format!("/{token}/"));
         let cancelled = Arc::new(AtomicBool::new(false));
         let sessions = Arc::new(Mutex::new(Sessions::default()));
-        let live_threads = Arc::new(AtomicUsize::new(1));
         let resolved_target = Arc::new(Mutex::new(None::<ResolvedTarget>));
         let reported_error = Arc::new(AtomicBool::new(false));
         let pending_handshakes = Arc::new(AtomicUsize::new(0));
@@ -990,14 +927,10 @@ impl RestrictedAudioRelay {
 
         let loop_cancel = Arc::clone(&cancelled);
         let loop_sessions = Arc::clone(&sessions);
-        let loop_threads = Arc::clone(&live_threads);
         let port = addr.port();
         let spawned = std::thread::Builder::new()
             .name(format!("nsh-ar-{port}"))
             .spawn(move || {
-                let _relay_guard = ThreadGuard {
-                    live_threads: Arc::clone(&loop_threads),
-                };
                 #[cfg(unix)]
                 let wake_rx = wake_rx;
                 while let Some(stream) = accept_next(
@@ -1036,31 +969,26 @@ impl RestrictedAudioRelay {
                         id
                     };
 
-                    loop_threads.fetch_add(1, Ordering::AcqRel);
                     let conn_source = source.clone();
                     let conn_access = Arc::clone(&access);
                     let conn_proxy = proxy.clone();
                     let conn_prefix = Arc::clone(&expected_prefix);
                     let conn_cancel = Arc::clone(&loop_cancel);
-                    let conn_sessions = Arc::clone(&loop_sessions);
-                    let conn_threads = Arc::clone(&loop_threads);
+                    let session = SessionGuard {
+                        id: session_id,
+                        sessions: Arc::clone(&loop_sessions),
+                    };
                     let conn_resolved = Arc::clone(&resolved_target);
                     let conn_reported = Arc::clone(&reported_error);
                     let conn_callback = Arc::clone(&callback);
                     let conn_active = Arc::clone(&active_conns);
-                    let spawned = std::thread::Builder::new()
+                    // Dropping the closure also retires the session if spawn fails.
+                    let _ = std::thread::Builder::new()
                         .name(format!("nsh-ac-{port}"))
                         .spawn(move || {
-                            let _thread_guard = ThreadGuard {
-                                live_threads: Arc::clone(&conn_threads),
-                            };
-                            let _session_guard = SessionGuard {
-                                id: session_id,
-                                sessions: Arc::clone(&conn_sessions),
-                            };
                             handle_connection(
                                 stream,
-                                session_id,
+                                session,
                                 handshake_permit,
                                 &conn_active,
                                 &conn_source,
@@ -1068,27 +996,15 @@ impl RestrictedAudioRelay {
                                 &conn_proxy,
                                 &conn_prefix,
                                 &conn_cancel,
-                                &conn_sessions,
                                 &conn_resolved,
                                 &conn_reported,
                                 &conn_callback,
                                 connect_timeout,
                             );
                         });
-                    if spawned.is_err() {
-                        {
-                            let mut guard = loop_sessions.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(pos) = guard.entries.iter().position(|e| e.id == session_id)
-                            {
-                                guard.entries.swap_remove(pos);
-                            }
-                        }
-                        loop_threads.fetch_sub(1, Ordering::AcqRel);
-                    }
                 }
             });
         if let Err(e) = spawned {
-            live_threads.store(0, Ordering::Release);
             return Err(format!("failed to spawn audio relay thread: {e}"));
         }
 
@@ -1100,7 +1016,6 @@ impl RestrictedAudioRelay {
             addr,
             cancelled,
             sessions,
-            live_threads,
         })
     }
 
@@ -1108,9 +1023,10 @@ impl RestrictedAudioRelay {
         &self.url
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn live_thread_count(&self) -> usize {
-        self.live_threads.load(Ordering::Acquire)
+        // The listener and each connection own one session reference each.
+        Arc::strong_count(&self.sessions) - 1
     }
 
     pub(crate) fn cancel(&self) {
@@ -1356,7 +1272,7 @@ fn parse_set_cookie_action(current_url: &str, raw: &str) -> Option<ParsedSetCook
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn parse_set_cookie(current_url: &str, raw: &str) -> Option<RelayCookie> {
     match parse_set_cookie_action(current_url, raw)? {
         ParsedSetCookie::Set(cookie) => Some(cookie),
@@ -1482,7 +1398,7 @@ fn has_compressed_content_encoding(headers: &ureq::http::HeaderMap) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn handle_connection(
     mut stream: TcpStream,
-    session_id: u64,
+    session: SessionGuard,
     handshake_permit: SlotGuard,
     active_conns: &Arc<AtomicUsize>,
     source: &str,
@@ -1490,7 +1406,6 @@ fn handle_connection(
     proxy: &SystemProxy,
     expected_prefix: &str,
     cancelled: &Arc<AtomicBool>,
-    sessions: &Arc<Mutex<Sessions>>,
     resolved_target: &Mutex<Option<ResolvedTarget>>,
     reported_error: &AtomicBool,
     on_redirect_error: &RedirectErrorCallback,
@@ -1536,13 +1451,13 @@ fn handle_connection(
         connect_timeout,
     );
     {
-        let mut guard = sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = session.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if guard.cancelled {
             drop(guard);
             agent.shutdown();
             return;
         }
-        if let Some(entry) = guard.entries.iter_mut().find(|e| e.id == session_id) {
+        if let Some(entry) = guard.entries.iter_mut().find(|e| e.id == session.id) {
             entry.agent = Some(agent.clone());
         }
     }
@@ -1560,38 +1475,27 @@ fn handle_connection(
     };
 
     let mut hop = 0usize;
-    while hop <= MAX_REDIRECTS {
+    loop {
         if cancelled.load(Ordering::Acquire) || client_disconnected(&stream) {
             return;
         }
         raw_compressed.store(false, Ordering::Release);
-        let cookie_header = format_cookie_header(&current_url, &cookies);
-        let response = if request.is_head {
-            let mut req = agent.head(&current_url);
-            for (name, value) in &request.forwarded_headers {
-                req = req.header(name.as_str(), value.as_str());
-            }
-            if let Some(header) = cookie_header.as_deref() {
-                req = req.header("Cookie", header);
-            }
-            req.config()
-                .proxy(proxy.for_url(&current_url))
-                .build()
-                .call()
+        let mut req = if request.is_head {
+            agent.head(&current_url)
         } else {
-            let mut req = agent.get(&current_url);
-            for (name, value) in &request.forwarded_headers {
-                req = req.header(name.as_str(), value.as_str());
-            }
-            if let Some(header) = cookie_header.as_deref() {
-                req = req.header("Cookie", header);
-            }
-            req.config()
-                .proxy(proxy.for_url(&current_url))
-                .build()
-                .call()
+            agent.get(&current_url)
         };
-
+        for (name, value) in &request.forwarded_headers {
+            req = req.header(name.as_str(), value.as_str());
+        }
+        if let Some(header) = format_cookie_header(&current_url, &cookies) {
+            req = req.header("Cookie", header);
+        }
+        let response = req
+            .config()
+            .proxy(proxy.for_url(&current_url))
+            .build()
+            .call();
         let response = match response {
             Ok(resp) => resp,
             Err(_) => {
@@ -1678,7 +1582,7 @@ fn handle_connection(
             .get("content-type")
             .and_then(|v| v.to_str().ok());
         if (200..300).contains(&status)
-            && is_hls_content_type(content_type)
+            && is_hls_response(&current_url, content_type)
             && !current_url.contains('\r')
             && !current_url.contains('\n')
         {

@@ -30,7 +30,7 @@ use crate::{
         runtime::{Dispatcher, Message},
         session::Services,
     },
-    services::assets::StreamAssets,
+    services::{assets::StreamAssets, audio_relay::AudioSource, net::LoopbackBypass},
 };
 
 const MAX_VOICES: usize = 32;
@@ -149,18 +149,13 @@ enum AvNotice {
     Error(String),
 }
 
-enum LoadedPlayerSource {
-    Url(CString),
-    Staged(TempAudioFile),
-}
-
 enum WorkerEvent {
     Command(AudioCommand),
     Notice(Target, AvNotice),
     PlayerSourceLoaded {
         id: u32,
         generation: u64,
-        result: Result<LoadedPlayerSource, String>,
+        result: Result<AudioSource<TempAudioFile>, String>,
     },
     PlayerRedirectFailed {
         id: u32,
@@ -782,41 +777,6 @@ impl AudioWorker {
         if (src.starts_with("http://") || src.starts_with("https://"))
             && crate::services::net::restricts_hosts(&self.access)
         {
-            if crate::services::audio_relay::is_hls_playlist_url(&src) {
-                let cancel = Arc::new(AtomicBool::new(false));
-                if let Some(p) = self.players.get_mut(&id) {
-                    p.loading_cancel = Some(cancel.clone());
-                }
-                let access = Arc::clone(&self.access);
-                let tx = self.tx.clone();
-                let spawned = std::thread::Builder::new()
-                    .name("nsh-audio-check".into())
-                    .spawn(move || {
-                        let result = crate::services::net::SystemProxy::read()
-                            .map_err(|e| e.to_string())
-                            .and_then(|proxy| {
-                                crate::services::audio_relay::resolve_hls_playlist_url(
-                                    &access, &src, &proxy, &cancel,
-                                )
-                            })
-                            .and_then(|url| {
-                                CString::new(url)
-                                    .map(LoadedPlayerSource::Url)
-                                    .map_err(|_| "invalid audio URL".to_owned())
-                            });
-                        if !cancel.load(Ordering::Acquire) {
-                            let _ = tx.send(WorkerEvent::PlayerSourceLoaded {
-                                id,
-                                generation: g,
-                                result,
-                            });
-                        }
-                    });
-                if let Err(err) = spawned {
-                    self.fail_player(id, err.to_string());
-                }
-                return;
-            }
             let proxy = match crate::services::net::SystemProxy::read() {
                 Ok(proxy) => proxy,
                 Err(err) => {
@@ -824,13 +784,11 @@ impl AudioWorker {
                     return;
                 }
             };
+            let playlist = crate::services::audio_relay::is_hls_playlist_url(&src);
             let loopback_host = match proxy.loopback_bypass() {
-                crate::services::net::LoopbackBypass::Ipv4 => "127.0.0.1",
-                crate::services::net::LoopbackBypass::Localhost => "localhost",
-                crate::services::net::LoopbackBypass::Proxied => {
-                    // System HTTP proxy does not exclude loopback, so OpenHarmony's
-                    // `AVPlayer` would send a localhost relay URL and token to the
-                    // external proxy. Fetch and stage the single request via Rust instead.
+                LoopbackBypass::Ipv4 if !playlist => "127.0.0.1",
+                LoopbackBypass::Localhost if !playlist => "localhost",
+                _ => {
                     let cancel = Arc::new(AtomicBool::new(false));
                     if let Some(p) = self.players.get_mut(&id) {
                         p.loading_cancel = Some(cancel.clone());
@@ -841,7 +799,7 @@ impl AudioWorker {
                     let spawned = std::thread::Builder::new()
                         .name("nsh-audio-check".into())
                         .spawn(move || {
-                            let result = crate::services::audio_relay::fetch_proxied_audio(
+                            let result = crate::services::audio_relay::fetch_audio(
                                 &access,
                                 &src,
                                 &proxy,
@@ -850,17 +808,7 @@ impl AudioWorker {
                                     TempAudioFile::create(&cache_dir, "player", id, hint, reader)
                                         .map_err(|e| e.to_string())
                                 },
-                            )
-                            .and_then(|outcome| match outcome {
-                                crate::services::audio_relay::ProxiedAudioOutcome::HlsUrl(url) => {
-                                    CString::new(url)
-                                        .map(LoadedPlayerSource::Url)
-                                        .map_err(|_| "invalid audio URL".to_owned())
-                                }
-                                crate::services::audio_relay::ProxiedAudioOutcome::Staged(temp) => {
-                                    Ok(LoadedPlayerSource::Staged(temp))
-                                }
-                            });
+                            );
                             if !cancel.load(Ordering::Acquire) {
                                 let _ = tx.send(WorkerEvent::PlayerSourceLoaded {
                                     id,
@@ -931,7 +879,7 @@ impl AudioWorker {
         &mut self,
         id: u32,
         generation: u64,
-        result: Result<LoadedPlayerSource, String>,
+        result: Result<AudioSource<TempAudioFile>, String>,
     ) {
         let Some(p) = self
             .players
@@ -942,18 +890,10 @@ impl AudioWorker {
         };
         p.loading_cancel = None;
         let opened = match result {
-            Ok(LoadedPlayerSource::Url(url)) => {
-                OwnedAvPlayer::new(self.tx.clone(), Target::Player(id, generation)).and_then(
-                    |mut av| {
-                        if let Err(err) = av.player.set_url(&url) {
-                            av.close();
-                            return Err(err.to_string());
-                        }
-                        Ok((av, None))
-                    },
-                )
+            Ok(AudioSource::HlsUrl(url)) => {
+                self.open_player_source(id, &url, Target::Player(id, generation))
             }
-            Ok(LoadedPlayerSource::Staged(temp)) => {
+            Ok(AudioSource::Staged(temp)) => {
                 OwnedAvPlayer::open_file(self.tx.clone(), Target::Player(id, generation), &temp.0)
                     .map(|av| (av, Some(temp)))
             }

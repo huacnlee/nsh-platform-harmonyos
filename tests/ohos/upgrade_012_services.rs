@@ -334,22 +334,11 @@ fn video_and_audio_enforce_012_media_contracts() {
         !player.contains("access.media_url("),
         "Video read_source_task must not redundantly re-check props.source via access.media_url"
     );
-    assert!(player.contains("access.media_redirect("));
-    assert!(player.contains("is_hls_response("));
-    assert!(player.contains("is_hls_playlist_url("));
-    assert!(player.contains("format_cookie_header("));
-    assert!(player.contains("collect_response_cookies("));
     assert!(player.contains("AudioSession::Default"));
     assert!(player.contains("playback.prepared && self.paused && !playback.seeking"));
 
     let audio = read_repo_file("src/services/audio.rs");
-    let audio_relay = read_repo_file("src/services/audio_relay.rs");
     let system_mod = read_repo_file("src/services/system/mod.rs");
-    assert!(audio_relay.contains("access.media_redirect("));
-    assert!(audio.contains("nsh-audio-check"));
-    assert!(audio.contains("resolve_hls_playlist_url("));
-    assert!(audio.contains("RestrictedAudioRelay::start_with_host("));
-    assert!(audio.contains("fetch_proxied_audio("));
     assert!(
         !player.contains("nsh_core::access::file_url_path(")
             && !audio.contains("nsh_core::access::file_url_path(")
@@ -1207,7 +1196,7 @@ const MockNotifHost = new Function(
     );
 
     // 4. Rust source contracts for OTA grant ceiling, Relaunch generation guard,
-    //    dev updater_config isolation, header-only restricted audio, and Photos guard lifetime.
+    //    dev updater_config isolation and Photos guard lifetime.
     let surface_rs =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/app/surface.rs"))
             .unwrap();
@@ -1217,24 +1206,6 @@ const MockNotifHost = new Function(
     let dev_rs =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/app/dev.rs")).unwrap();
     assert!(dev_rs.contains("bundle.updater_config = Some(Default::default());"));
-
-    let audio_rs = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/src/services/audio.rs"
-    ))
-    .unwrap();
-    assert!(audio_rs.contains("nsh-audio-check"));
-    assert!(audio_rs.contains("resolve_hls_playlist_url"));
-    assert!(audio_rs.contains("RestrictedAudioRelay::start"));
-    assert!(audio_rs.contains("restricts_hosts"));
-    assert!(!audio_rs.contains("Executor::fetch"));
-
-    let video_rs = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/src/media/video/player.rs"
-    ))
-    .unwrap();
-    assert!(video_rs.contains("restricts_hosts"));
 
     let photos_rs = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -1323,6 +1294,48 @@ fn restricted_audio_relay_single_fetch_redirects_and_host_policy() {
         let body = resp.body_mut().read_to_vec().expect("read relay body");
         (status, body)
     };
+
+    // The URL after the redirect is the only indication of HLS. Both paths
+    // must retain that base URL for the relative segment.
+    let playlist = "#EXTM3U\nsegment.ts\n";
+    let body = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{playlist}",
+        playlist.len()
+    );
+    let (port, hits) = spawn_server(vec![body.clone(), body]);
+    let final_url = format!("http://127.0.0.1:{port}/radio/list.m3u8?lang=en");
+    let jump = format!(
+        "HTTP/1.1 302 Found\r\nLocation: {final_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    let (start, _) = spawn_server(vec![jump.clone(), jump]);
+    let source = format!("http://127.0.0.1:{start}/station");
+    let proxy = crate::net::SystemProxy::none();
+    let outcome = crate::audio_relay::fetch_audio(
+        &restricted,
+        &source,
+        &proxy,
+        &Arc::default(),
+        |_, _| -> Result<(), String> { panic!("relative HLS segments would be lost") },
+    )
+    .unwrap();
+    assert!(matches!(outcome, crate::audio_relay::AudioSource::HlsUrl(url) if url == final_url));
+    let relay = crate::audio_relay::RestrictedAudioRelay::start(
+        source,
+        Arc::new(restricted),
+        proxy,
+        Box::new(|e| panic!("{e}")),
+    )
+    .unwrap();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .build()
+        .into();
+    let response = agent.get(relay.url()).call().unwrap();
+    assert_eq!(response.status(), 302);
+    assert_eq!(response.headers()["location"], final_url);
+    assert_eq!(hits.load(Ordering::Acquire), 2);
+    relay.cancel();
 
     // 1. Non-redirecting sound in a host-restricted app hits the upstream server strictly ONCE.
     let (single_port, single_hits) = spawn_server(vec![
@@ -2406,7 +2419,7 @@ fn restricted_audio_relay_stalled_cleanup_auth_slots_expiry_retry_and_icy() {
     let _ = host_a_thread.join();
     let _ = host_b_thread.join();
 
-    // 9. `resolve_hls_playlist_url` retries without `Range` on non-2xx (e.g. `403`/`406`),
+    // 9. `fetch_audio` retries without `Range` on non-2xx (e.g. `403`/`406`),
     //    carries same-host redirect cookies, and preserves canonical `media_redirect` errors.
     let hls_listener = TcpListener::bind("127.0.0.1:0").expect("bind hls server");
     let hls_port = hls_listener.local_addr().unwrap().port();
@@ -2447,13 +2460,17 @@ fn restricted_audio_relay_stalled_cleanup_auth_slots_expiry_retry_and_icy() {
         }
     });
     let hls_cancel = Arc::new(AtomicBool::new(false));
-    let resolved_hls = crate::audio_relay::resolve_hls_playlist_url(
+    let resolved_hls = crate::audio_relay::fetch_audio(
         &make_access(&["127.0.0.1"]),
         &format!("http://127.0.0.1:{hls_port}/start.m3u8"),
         &crate::net::SystemProxy::none(),
         &hls_cancel,
+        |_, _| -> Result<(), String> { panic!("must not stage a playlist") },
     )
     .expect("resolve HLS playlist after Range 403 fallback with cookie");
+    let crate::audio_relay::AudioSource::HlsUrl(resolved_hls) = resolved_hls else {
+        panic!("expected playlist URL")
+    };
     assert_eq!(
         resolved_hls,
         format!("http://127.0.0.1:{hls_port}/live.m3u8")
@@ -2474,11 +2491,12 @@ fn restricted_audio_relay_stalled_cleanup_auth_slots_expiry_retry_and_icy() {
             let _ = stream.flush();
         }
     });
-    let denied_hls_err = crate::audio_relay::resolve_hls_playlist_url(
+    let denied_hls_err = crate::audio_relay::fetch_audio(
         &make_access(&["127.0.0.1"]),
         &format!("http://127.0.0.1:{hls_denied_port}/start.m3u8"),
         &crate::net::SystemProxy::none(),
         &hls_cancel,
+        |_, _| -> Result<(), String> { panic!("must not stage a playlist") },
     )
     .expect_err("ungranted HLS redirect must fail");
     assert!(
@@ -2488,7 +2506,7 @@ fn restricted_audio_relay_stalled_cleanup_auth_slots_expiry_retry_and_icy() {
     let _ = hls_denied_thread.join();
 
     // 10. Cookie `Path` scoping + `Max-Age <= 0` deletion, `403` with HLS `Content-Type`
-    //     not rewritten to `302`, `fetch_proxied_audio` staged fallback, and `4xx` fallback
+    //     not rewritten to `302`, `fetch_audio` staged fallback, and `4xx` fallback
     //     retaining `source` host cookies while dropping expired CDN host cookies.
     let mut jar = Vec::new();
     let mut set_headers = ureq::http::HeaderMap::new();
@@ -2571,7 +2589,7 @@ fn restricted_audio_relay_stalled_cleanup_auth_slots_expiry_retry_and_icy() {
     assert_relay_stopped(&err_hls_relay, err_hls_relay_addr.port());
     let _ = err_hls_thread.join();
 
-    // `fetch_proxied_audio` stages a single redirected request and returns `HlsUrl` for HLS.
+    // `fetch_audio` stages a single redirected request and returns `HlsUrl` for HLS.
     let staged_listener = TcpListener::bind("127.0.0.1:0").expect("bind proxied stage");
     let staged_port = staged_listener.local_addr().unwrap().port();
     let staged_thread = std::thread::spawn(move || {
@@ -2605,7 +2623,7 @@ fn restricted_audio_relay_stalled_cleanup_auth_slots_expiry_retry_and_icy() {
         }
     });
     let stage_cancel = Arc::new(AtomicBool::new(false));
-    let staged_res = crate::audio_relay::fetch_proxied_audio(
+    let staged_res = crate::audio_relay::fetch_audio(
         &make_access(&["127.0.0.1"]),
         &format!("http://127.0.0.1:{staged_port}/start"),
         &crate::net::SystemProxy::none(),
@@ -2616,25 +2634,25 @@ fn restricted_audio_relay_stalled_cleanup_auth_slots_expiry_retry_and_icy() {
             Ok((hint.to_owned(), out))
         },
     )
-    .expect("fetch_proxied_audio staged");
+    .expect("fetch_audio staged");
     match staged_res {
-        crate::audio_relay::ProxiedAudioOutcome::Staged((hint, bytes)) => {
+        crate::audio_relay::AudioSource::Staged((hint, bytes)) => {
             assert_eq!(hint, "audio/mpeg");
             assert_eq!(bytes, b"STAGED");
         }
-        crate::audio_relay::ProxiedAudioOutcome::HlsUrl(_) => panic!("expected staged bytes"),
+        crate::audio_relay::AudioSource::HlsUrl(_) => panic!("expected staged bytes"),
     }
-    let hls_outcome = crate::audio_relay::fetch_proxied_audio(
+    let hls_outcome = crate::audio_relay::fetch_audio(
         &make_access(&["127.0.0.1"]),
         &format!("http://127.0.0.1:{staged_port}/hls"),
         &crate::net::SystemProxy::none(),
         &stage_cancel,
         |_, _| Ok(()),
     )
-    .expect("fetch_proxied_audio hls");
+    .expect("fetch_audio hls");
     assert!(matches!(
         hls_outcome,
-        crate::audio_relay::ProxiedAudioOutcome::HlsUrl(ref url)
+        crate::audio_relay::AudioSource::HlsUrl(ref url)
             if url == &format!("http://127.0.0.1:{staged_port}/hls")
     ));
     let _ = staged_thread.join();

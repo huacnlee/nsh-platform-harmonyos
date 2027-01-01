@@ -983,11 +983,6 @@ impl Worker {
     }
 }
 
-fn is_hls_response(url: &str, content_type: Option<&str>) -> bool {
-    crate::services::audio_relay::is_hls_playlist_url(url)
-        || crate::services::audio_relay::is_hls_content_type(content_type)
-}
-
 fn read_source_task(
     host: &Services,
     assets: &dyn StreamAssets,
@@ -1037,63 +1032,28 @@ fn read_source_task(
             .map_err(|e| e.to_string());
     }
     let proxy = crate::services::net::SystemProxy::read().map_err(|e| e.to_string())?;
-    let mut url = source.to_owned();
-    let mut cookies = Vec::new();
-    for hop in 0..=20 {
-        if !is_live() {
-            return Err("video load was cancelled".into());
-        }
-        let mut req = agent.get(&url);
-        if let Some(header) = crate::services::audio_relay::format_cookie_header(&url, &cookies) {
-            req = req.header("Cookie", header);
-        }
-        let mut response = req
-            .config()
-            .proxy(proxy.for_url(&url))
-            .build()
-            .call()
-            .map_err(|e| e.to_string())?;
-        let status = response.status().as_u16();
-        if matches!(status, 301 | 302 | 303 | 307 | 308)
-            && let Some(location) = response.headers().get("location")
-        {
-            if hop == 20 {
-                return Err("too many video redirects".into());
-            }
-            let next_url =
-                access.media_redirect(&url, location.to_str().map_err(|e| e.to_string())?)?;
-            crate::services::audio_relay::collect_response_cookies(
-                &url,
-                response.headers(),
-                &mut cookies,
-            );
-            url = next_url;
-            continue;
-        }
-        if !(200..300).contains(&status) {
-            return Err(format!("video HTTP status {status}"));
-        }
-        let content_type = response
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok());
-        if is_hls_response(&url, content_type) {
-            return CString::new(url)
-                .map(|final_url| (None, Some(final_url)))
-                .map_err(|e| e.to_string());
-        }
-        let directory = host.video_cache_directory().map_err(|e| e.to_string())?;
-        const MAX_RESTRICTED_VIDEO_BYTES: u64 = 256 << 20;
-        let reader = response
-            .body_mut()
-            .with_config()
-            .limit(MAX_RESTRICTED_VIDEO_BYTES)
-            .reader();
-        return SourceFile::copy(&directory, reader, &is_live)
-            .map(|file| (Some(file), None))
+    let (url, mut response) = crate::services::audio_relay::fetch_media(
+        agent, access, source, &proxy, "video", false, &is_live,
+    )?;
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok());
+    if crate::services::audio_relay::is_hls_response(&url, content_type) {
+        return CString::new(url)
+            .map(|final_url| (None, Some(final_url)))
             .map_err(|e| e.to_string());
     }
-    Err("no video response".into())
+    let directory = host.video_cache_directory().map_err(|e| e.to_string())?;
+    const MAX_RESTRICTED_VIDEO_BYTES: u64 = 256 << 20;
+    let reader = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_RESTRICTED_VIDEO_BYTES)
+        .reader();
+    SourceFile::copy(&directory, reader, &is_live)
+        .map(|file| (Some(file), None))
+        .map_err(|e| e.to_string())
 }
 fn apply_audio_session(player: &mut AvPlayer, session: nsh_core::AudioSession) {
     let interrupt = match session {
