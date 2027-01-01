@@ -343,7 +343,7 @@ nsh build ./nsh-app/App.tsx --release --out ./entry/src/main/resources/rawfile
 ### 2.4 在 `EntryAbility` 与页面中挂载 `NshSurface`
 
 1. **在 `EntryAbility.ets` 中转发通知点击事件（可选）**：
-   `@nsh/harmonyos` 直接适配标准的 `UIAbility`，无需继承特定基类。若应用使用了本地通知，可在 `onCreate` 与 `onNewWant` 中调用 `onNotificationWant(want)`：
+   `@nsh/harmonyos` 直接适配标准的 `UIAbility`，无需继承特定基类。若应用使用了本地通知，可在 `onCreate` 与 `onNewWant` 中调用 `onNotificationWant(want, this.context)`：
    ```ts
    import { UIAbility, Want } from '@kit.AbilityKit';
    import { onNotificationWant } from '@nsh/harmonyos';

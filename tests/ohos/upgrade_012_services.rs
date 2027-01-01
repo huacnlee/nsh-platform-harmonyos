@@ -259,8 +259,6 @@ fn entry_ability_checks_notification_want_before_consuming_it() {
     assert!(notif.contains("params[PARAM_ACTION] = \"\""));
     assert!(notif.contains("params[PARAM_MARK] = \"\""));
     assert!(notif.contains("utf8ByteLength(direct) <= MAX_PREF_KEY_BYTES"));
-    assert!(notif.contains("wantRequestCode(`${numId}:b`)"));
-    assert!(notif.contains("wantRequestCode(`${numId}:a:${i}`)"));
     assert!(notif.contains("await largeIcon.release()"));
     assert!(notif.contains("await notification.cancelAll()"));
     assert!(notif.contains("\\u200B"));
@@ -932,11 +930,9 @@ assert.doesNotThrow(() => encodeURIComponent(outEdge));
 //    and bounded slot-indexed requestCode keys (< 64 bytes, collision-free).
 const notifSrc = fs.readFileSync('arkts/src/main/ets/features/NativeNotifications.ets', 'utf8');
 assert.ok(notifSrc.includes('private enqueue<T>('), 'NativeNotifications must serialize show/cancel/cancelAll');
-assert.ok(notifSrc.includes('this.wantRequestCode(`${numId}:b`)'), 'body requestCode must key by compact numeric id');
-assert.ok(notifSrc.includes('this.wantRequestCode(`${numId}:a:${i}`)'), 'action requestCode must key by bounded slot index');
 const keyStart = notifSrc.indexOf('const MAX_PREF_KEY_BYTES = 1024;');
 const fnvStart = notifSrc.indexOf('function fnv1a64Hex(');
-const keyEnd = notifSrc.indexOf('function lookupNotificationId(');
+const keyEnd = notifSrc.indexOf('function acceptPress(');
 assert.ok(keyStart >= 0 && fnvStart > keyStart && keyEnd > fnvStart);
 const prefNotificationIdKey = new Function(
   stripTypeScriptTypes(
@@ -2677,7 +2673,7 @@ const strippedNotif = stripTypeScriptTypes(
     .replaceAll('export class ', 'class ')
 );
 
-const storeMap = new Map([['id:legacy', 7], ['id:legacy-suppressed', 8], ['id:legacy-action', 9], ['id:legacy-cancel', 10], ['id:legacy-after-clear', 11]]);
+const storeMap = new Map([['next', 11], ['mark', 'stored-mark'], ['id:legacy', 7], ['id:legacy-suppressed', 8], ['id:legacy-action', 9], ['id:legacy-cancel', 10], ['id:legacy-after-clear', 11]]);
 const delivered = [];
 let publishShouldFail = null;
 const canceledCalls = [];
@@ -2696,8 +2692,9 @@ const mockNotification = {
   SlotType: { OTHER_TYPES: 0, SERVICE_INFORMATION: 1 },
   ContentType: { NOTIFICATION_CONTENT_BASIC_TEXT: 0 },
 };
+const requestCodes = [];
 const mockWantAgent = {
-  getWantAgent: async () => ({}),
+  getWantAgent: async ({ requestCode }) => { requestCodes.push(requestCode); return {}; },
   OperationType: { START_ABILITY: 1 },
   WantAgentFlags: { UPDATE_PRESENT_FLAG: 1 },
 };
@@ -2722,10 +2719,21 @@ const ctx = {
   eventHub: { emit: () => {} },
 };
 
-// Initialize NativeNotifications (creates & persists "mark" = 'uuid-012-mark').
+const ordinary = { parameters: { other: 42 } };
+assert.equal(notifMod.onNotificationWant(ordinary), false);
+assert.deepEqual(ordinary.parameters, { other: 42 });
+const cold = { abilityName: 'EntryAbility', parameters: {
+  'nsh.notification': 'cold', 'nsh.notificationAction': 'reply', 'nsh.notificationMark': 'stored-mark'
+} };
+notifMod.onNotificationWant({ abilityName: 'EntryAbility', parameters: {
+  'nsh.notification': 'forged', 'nsh.notificationMark': 'wrong'
+} });
+assert.equal(notifMod.onNotificationWant(cold), true);
+assert.equal(notifMod.onNotificationWant(cold), false);
 const driver = new notifMod.NativeNotifications(ctx);
 driver.listen((reply) => delivered.push(reply));
-assert.equal(storeMap.get('mark'), 'uuid-012-mark');
+assert.deepEqual(delivered.splice(0), [{ pressed: 'cold', action: 'reply' }]);
+assert.equal(storeMap.get('mark'), 'stored-mark');
 
 // 1) Pre-upgrade notification 'legacy' (in prefs as id:legacy=7, not yet marked) with no mark:
 const legacyWant = { parameters: { 'nsh.notification': 'legacy' } };
@@ -2802,6 +2810,15 @@ const clipHelpers = new Function(
 )(mockFs, { warn: (m) => warns.push(String(m)) });
 
 (async () => {
+  const actions = [{ id: 'read', label: 'Read' }, { id: 'reply', label: 'Reply' }];
+  await driver.show('with-actions', 'Hi', 'Body', false, actions);
+  await driver.show('with-actions', 'Hi again', 'Body', false, actions);
+  await driver.show('second', 'Next', 'Body');
+  assert.deepEqual(requestCodes.slice(0, 3), requestCodes.slice(3, 6));
+  assert.equal(new Set(requestCodes).size, 4);
+  assert.ok(requestCodes.every(code => code > 11));
+  assert.equal(requestCodes[0], storeMap.get('id:with-actions'));
+
   // cancel('never-posted') does NOT allocate an unmarked ID or call notification.cancel:
   await driver.cancel('never-posted');
   assert.equal(storeMap.has('id:never-posted'), false);
@@ -2856,12 +2873,26 @@ const clipHelpers = new Function(
   );
   assert.equal(
     notifMod.onNotificationWant(
-      { parameters: { 'nsh.notification': 'fresh', 'nsh.notificationMark': 'uuid-012-mark' } },
+      { parameters: { 'nsh.notification': 'fresh', 'nsh.notificationMark': 'stored-mark' } },
       ctx
     ),
     true
   );
   assert.deepEqual(delivered[2], { pressed: 'fresh' });
+  driver.close();
+
+  // A fresh install creates its own mark and rejects cached taps from the old install.
+  storeMap.clear();
+  const fresh = new notifMod.NativeNotifications(ctx);
+  fresh.listen((reply) => delivered.push(reply));
+  assert.equal(storeMap.get('mark'), 'uuid-012-mark');
+  const tap = (mark) => ({ abilityName: 'EntryAbility', parameters: {
+    'nsh.notification': 'current', 'nsh.notificationMark': mark,
+  } });
+  assert.equal(notifMod.onNotificationWant(tap('stored-mark')), false);
+  assert.equal(notifMod.onNotificationWant(tap('uuid-012-mark')), true);
+  assert.deepEqual(delivered.slice(3), [{ pressed: 'current' }]);
+  fresh.close();
 
   // Local sandbox directory remains readable (matching Rust fast path in clipboard.rs):
   const dirRes = clipHelpers.localSandboxFileUrl('file:///cache/folder', '/cache', '/files');

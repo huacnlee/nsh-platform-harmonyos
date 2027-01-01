@@ -54,6 +54,7 @@ function isNotificationSuppressedError(error: Object | undefined | null): boolea
 
 interface PendingNotificationPress {
   id: string;
+  mark?: string;
   action?: string;
 }
 
@@ -61,45 +62,6 @@ const pendingByContext: Map<common.UIAbilityContext, PendingNotificationPress[]>
 const pendingByAbility: Map<string, PendingNotificationPress[]> = new Map();
 const instancesByContext: Map<common.UIAbilityContext, NativeNotifications[]> = new Map();
 const instancesByAbility: Map<string, NativeNotifications[]> = new Map();
-let cachedMark: string | undefined = undefined;
-
-function readStoredMark(context?: common.UIAbilityContext): string | undefined {
-  if (cachedMark !== undefined && cachedMark.length > 0) {
-    return cachedMark;
-  }
-  if (context === undefined) {
-    return undefined;
-  }
-  try {
-    const store = preferences.getPreferencesSync(context, { name: PREFS_NAME });
-    const existing = store.getSync("mark", "") as string;
-    if (typeof existing === "string" && existing.length > 0) {
-      cachedMark = existing;
-      return existing;
-    }
-  } catch {}
-  return undefined;
-}
-
-function getOrInitMark(context?: common.UIAbilityContext): string | undefined {
-  const existing = readStoredMark(context);
-  if (existing !== undefined) {
-    return existing;
-  }
-  if (context === undefined) {
-    return undefined;
-  }
-  try {
-    const store = preferences.getPreferencesSync(context, { name: PREFS_NAME });
-    const mark = util.generateRandomUUID(true);
-    store.putSync("mark", mark);
-    store.flush().catch((): void => {});
-    cachedMark = mark;
-    return mark;
-  } catch {
-    return undefined;
-  }
-}
 
 function fnv1a64Hex(input: string): string {
   let hi = 0xcbf29ce4;
@@ -147,40 +109,37 @@ function prefNotificationMarkedKey(name: string): string {
   return utf8ByteLength(direct) <= MAX_PREF_KEY_BYTES ? direct : `mkh:${fnv1a64Hex(name)}`;
 }
 
-function lookupNotificationId(context: common.UIAbilityContext, name: string): number {
+function acceptPress(context: common.UIAbilityContext, press: PendingNotificationPress): boolean {
   try {
     const store = preferences.getPreferencesSync(context, { name: PREFS_NAME });
-    const id = store.getSync(prefNotificationIdKey(name), 0) as number;
-    return typeof id === "number" && id > 0 ? id : 0;
-  } catch {
-    return 0;
-  }
-}
-
-function isNotificationMarked(context: common.UIAbilityContext, name: string): boolean {
-  try {
-    const store = preferences.getPreferencesSync(context, { name: PREFS_NAME });
-    return store.getSync(prefNotificationMarkedKey(name), false) === true;
+    if (press.mark !== undefined) {
+      if (press.mark !== store.getSync("mark", "")) {
+        return false;
+      }
+      if (press.action !== undefined) {
+        const id = store.getSync(prefNotificationIdKey(press.id), 0) as number;
+        if (id > 0) {
+          notification.cancel(id, press.id).catch((): void => {});
+        }
+      }
+    } else {
+      // Pre-0.12 notifications had no actions or mark. Accept a persisted ID once.
+      const key = prefNotificationMarkedKey(press.id);
+      if (
+        press.action !== undefined ||
+        store.getSync("legacyCleared", false) ||
+        store.getSync(key, false) ||
+        (store.getSync(prefNotificationIdKey(press.id), 0) as number) <= 0
+      ) {
+        return false;
+      }
+      store.putSync(key, true);
+      store.flush().catch((): void => {});
+    }
+    return true;
   } catch {
     return false;
   }
-}
-
-function isLegacyCleared(context: common.UIAbilityContext): boolean {
-  try {
-    const store = preferences.getPreferencesSync(context, { name: PREFS_NAME });
-    return store.getSync("legacyCleared", false) === true;
-  } catch {
-    return false;
-  }
-}
-
-function setNotificationMarked(context: common.UIAbilityContext, name: string): void {
-  try {
-    const store = preferences.getPreferencesSync(context, { name: PREFS_NAME });
-    store.putSync(prefNotificationMarkedKey(name), true);
-    store.flush().catch((): void => {});
-  } catch {}
 }
 
 function pickReceiver(list: NativeNotifications[] | undefined): NativeNotifications | undefined {
@@ -226,69 +185,47 @@ export function onNotificationWant(want: Want, context?: common.UIAbilityContext
     return false;
   }
   const name = params[PARAM_ID];
-  const rawAction = params[PARAM_ACTION];
-  const rawMark = params[PARAM_MARK];
-  // Consume notification parameters on first read so Ability recreation never replays them (#7811).
-  params[PARAM_ID] = "";
-  params[PARAM_ACTION] = "";
-  params[PARAM_MARK] = "";
   if (typeof name !== "string" || name.length === 0) {
     return false;
   }
-  const expectedMark = readStoredMark(context);
-  if (typeof rawMark === "string" && rawMark.length > 0) {
-    if (expectedMark === undefined || rawMark !== expectedMark) {
-      return false;
-    }
-  } else if (rawMark === undefined) {
-    // Allow a one-shot tap for notifications published prior to 0.12.0 (before
-    // `nsh.notificationMark` and action buttons existed) whose ID is already
-    // persisted and unmarked.
-    if (
-      context === undefined ||
-      (typeof rawAction === "string" && rawAction.length > 0) ||
-      isLegacyCleared(context) ||
-      lookupNotificationId(context, name) <= 0 ||
-      isNotificationMarked(context, name)
-    ) {
-      return false;
-    }
-    setNotificationMarked(context, name);
-  } else {
+  const rawAction = params[PARAM_ACTION];
+  const rawMark = params[PARAM_MARK];
+  // Consume only notification parameters, once, even before the driver exists.
+  params[PARAM_ID] = "";
+  params[PARAM_ACTION] = "";
+  params[PARAM_MARK] = "";
+  if (rawMark !== undefined && (typeof rawMark !== "string" || rawMark.length === 0)) {
     return false;
   }
-  const action = typeof rawAction === "string" && rawAction.length > 0 ? rawAction : undefined;
-  const press: PendingNotificationPress = action !== undefined ? { id: name, action } : { id: name };
-  if (action !== undefined && context !== undefined) {
-    const id = lookupNotificationId(context, name);
-    if (id > 0) {
-      notification.cancel(id, name).catch((): void => {});
-    }
-  }
-  if (context !== undefined) {
-    const target = pickReceiver(instancesByContext.get(context));
-    if (target) {
-      target.deliver(press);
-    } else {
-      enqueuePending(pendingByContext, context, press);
-    }
-    try {
-      context.eventHub.emit("nsh.notificationPress");
-    } catch {}
+  const press: PendingNotificationPress = {
+    id: name,
+    action: typeof rawAction === "string" && rawAction.length > 0 ? rawAction : undefined,
+    mark: rawMark as string | undefined,
+  };
+  const ability = want.abilityName ?? "";
+  const target = pickReceiver(
+    context ? instancesByContext.get(context) : instancesByAbility.get(ability),
+  );
+  const receiver = context ?? target?.context;
+  if (!receiver) {
+    // The one-argument cold-start hook has no preferences until listen().
+    enqueuePending(pendingByAbility, ability, press);
     return true;
   }
-  const ability = want.abilityName ?? "";
-  const target = pickReceiver(instancesByAbility.get(ability));
+  if (!acceptPress(receiver, press)) {
+    return false;
+  }
   if (target) {
     target.deliver(press);
   } else {
-    enqueuePending(pendingByAbility, ability, press);
+    enqueuePending(pendingByContext, receiver, press);
   }
+  receiver.eventHub.emit("nsh.notificationPress");
   return true;
 }
 
 export class NativeNotifications implements NotificationsDriver {
-  private readonly context: common.UIAbilityContext;
+  readonly context: common.UIAbilityContext;
   private readonly abilityName: string;
   private readonly settings: preferences.Preferences;
   private readonly mark: string;
@@ -328,7 +265,12 @@ export class NativeNotifications implements NotificationsDriver {
     this.context = context;
     this.abilityName = context.abilityInfo?.name ?? "";
     this.settings = preferences.getPreferencesSync(context, { name: PREFS_NAME });
-    this.mark = getOrInitMark(context) ?? util.generateRandomUUID(true);
+    const stored = this.settings.getSync("mark", "") as string;
+    this.mark = stored || util.generateRandomUUID(true);
+    if (!stored) {
+      this.settings.putSync("mark", this.mark);
+      this.settings.flush().catch((): void => {});
+    }
     const ctxList = instancesByContext.get(context) ?? [];
     ctxList.push(this);
     instancesByContext.set(context, ctxList);
@@ -392,7 +334,7 @@ export class NativeNotifications implements NotificationsDriver {
           },
         ],
         operationType: wantAgent.OperationType.START_ABILITY,
-        requestCode: this.wantRequestCode(`${numId}:b`),
+        requestCode: numId,
         wantAgentFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG],
       });
 
@@ -417,7 +359,7 @@ export class NativeNotifications implements NotificationsDriver {
               },
             ],
             operationType: wantAgent.OperationType.START_ABILITY,
-            requestCode: this.wantRequestCode(`${numId}:a:${i}`),
+            requestCode: this.allocatePositive31(`rc:${numId}:a:${i}`),
             wantAgentFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG],
           });
           actionButtons.push({
@@ -498,15 +440,17 @@ export class NativeNotifications implements NotificationsDriver {
     });
   }
 
-  private allocatePositive31(key: string, counterKey: string): number {
+  // Pre-0.12 body WantAgents use the notification ID. Allocate buttons from
+  // the same sequence so UPDATE_PRESENT_FLAG cannot replace an older body.
+  private allocatePositive31(key: string): number {
     const old = this.settings.getSync(key, 0) as number;
     if (typeof old === "number" && old > 0 && old <= MAX_POSITIVE_INT32) {
       return old;
     }
-    const prev = this.settings.getSync(counterKey, 0) as number;
+    const prev = this.settings.getSync("next", 0) as number;
     const next = prev >= MAX_POSITIVE_INT32 || prev < 0 ? 1 : prev + 1;
     this.settings.putSync(key, next);
-    this.settings.putSync(counterKey, next);
+    this.settings.putSync("next", next);
     this.settings.flush().catch((): void => {});
     return next;
   }
@@ -516,7 +460,7 @@ export class NativeNotifications implements NotificationsDriver {
     // including distinct application IDs whose hashes would collide.
     const idKey = prefNotificationIdKey(name);
     const existing = this.settings.getSync(idKey, 0) as number;
-    const numId = this.allocatePositive31(idKey, "next");
+    const numId = this.allocatePositive31(idKey);
     if (!(typeof existing === "number" && existing > 0 && existing <= MAX_POSITIVE_INT32)) {
       // Newly allocated 0.12+ IDs are never pre-upgrade notifications, even if
       // the subsequent publish call is suppressed (e.g. 1600005).
@@ -524,13 +468,6 @@ export class NativeNotifications implements NotificationsDriver {
       this.settings.flush().catch((): void => {});
     }
     return numId;
-  }
-
-  private wantRequestCode(slot: string): number {
-    // Distinct collision-free positive 31-bit WantAgent request codes keyed by
-    // bounded numeric notification ID and slot (`rc:${numId}:b` / `rc:${numId}:a:${i}`)
-    // so preferences keys stay well under HarmonyOS's 1,024-byte limit (#8976).
-    return this.allocatePositive31(`rc:${slot}`, "nextReqCode");
   }
 
   async cancel(name: string): Promise<void> {
@@ -577,7 +514,9 @@ export class NativeNotifications implements NotificationsDriver {
       const nameQueued = pendingByAbility.get(this.abilityName) ?? [];
       pendingByAbility.delete(this.abilityName);
       for (let i = 0; i < nameQueued.length; i++) {
-        listener(pressReply(nameQueued[i]));
+        if (acceptPress(this.context, nameQueued[i])) {
+          listener(pressReply(nameQueued[i]));
+        }
       }
     }
   }
