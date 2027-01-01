@@ -490,11 +490,9 @@ menu.items = [];
 menu.refreshOpenPopup();
 assert.equal(menu.lease, undefined);
 
-// 2. NativeEditors.ets: ascii-capable keyboard, decoupled disabled, lineHeight, endPress,
+// 2. NativeEditors.ets: decoupled disabled, lineHeight, endPress,
 //    same-batch enable+focus (#7963), and testClipboard isolation (#14).
 const edSrc = readEts('features/NativeEditors');
-assert.ok(edSrc.includes('["ascii-capable", InputType.Normal]'), 'inputTypes must map ascii-capable');
-assert.ok(edSrc.includes('["ascii-capable", TextAreaType.NORMAL]'), 'areaTypes must map ascii-capable');
 assert.ok(edSrc.includes('.enabled(s.disabled !== true)'), 'EditorModifier must bind enabled to s.disabled');
 assert.ok(edSrc.includes('.focusable(s.disabled !== true)'), 'EditorModifier must bind focusable to s.disabled');
 assert.ok(edSrc.includes('area.lineHeight(s.lineHeight && s.lineHeight > 0 ? s.lineHeight : undefined)'), 'TextArea must apply lineHeight');

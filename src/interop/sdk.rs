@@ -35,7 +35,6 @@ pub(crate) struct EditorSettings {
     pub editable: bool,
     pub disabled: bool,
     pub auto_correct: bool,
-    pub spell_check: bool,
     pub line_height: f64,
     pub report_paste: bool,
     pub listens_paste: bool,

@@ -851,7 +851,6 @@ impl Input {
             }
         } else {
             match config.keyboard {
-                KeyboardType::AsciiCapable => "ascii-capable",
                 KeyboardType::Number => "number",
                 KeyboardType::Decimal
                 | KeyboardType::Numeric
@@ -894,8 +893,6 @@ impl Input {
             0.0
         };
         let disabled = owner.is_disabled();
-        let spell_check =
-            !config.visible_password() && config.checks_spelling(owner.platform.get().os);
         #[cfg(feature = "dev")]
         let test_clipboard = owner.test_clipboard.is_some();
         #[cfg(not(feature = "dev"))]
@@ -944,7 +941,6 @@ impl Input {
             editable: config.editable,
             disabled,
             auto_correct,
-            spell_check,
             line_height,
             report_paste: config.paste_behavior == nsh_core::PasteBehavior::Report,
             listens_paste: owner.interaction.mask().contains(EventKind::Paste),

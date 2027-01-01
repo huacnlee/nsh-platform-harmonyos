@@ -4266,13 +4266,11 @@ impl Mounter {
                             if self.node(id)?.web.borrow().is_some() {
                                 let node = self.node(id)?.clone();
                                 if want_focus {
-                                    let disabled = node.is_disabled()
-                                        || node.accessibility_state.spec.borrow().state.disabled;
                                     let modal_blocked = self
                                         .focus_scope_modal(node.key_window_id())
                                         .is_some_and(|modal| !node.is_descendant_of(modal.id));
                                     if node.interaction.focusable_prop() == Some(false)
-                                        || disabled
+                                        || node.is_disabled()
                                         || !node.active.get()
                                         || node.pending_delete.get()
                                         || !node.visible_in_tree()

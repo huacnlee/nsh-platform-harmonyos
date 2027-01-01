@@ -118,7 +118,6 @@ export interface EditorSettings {
   editable: boolean
   disabled: boolean
   autoCorrect: boolean
-  spellCheck: boolean
   lineHeight: number
   reportPaste: boolean
   listensPaste: boolean

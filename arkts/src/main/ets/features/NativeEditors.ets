@@ -116,7 +116,6 @@ interface KeyEventLockState {
 }
 const inputTypes: Map<string, InputType> = new Map([
   ["normal", InputType.Normal],
-  ["ascii-capable", InputType.Normal],
   ["number", InputType.Number],
   ["decimal", InputType.NUMBER_DECIMAL],
   ["phone", InputType.PhoneNumber],
@@ -127,7 +126,6 @@ const inputTypes: Map<string, InputType> = new Map([
 ]);
 const areaTypes: Map<string, TextAreaType> = new Map([
   ["normal", TextAreaType.NORMAL],
-  ["ascii-capable", TextAreaType.NORMAL],
   ["number", TextAreaType.NUMBER],
   ["decimal", TextAreaType.NUMBER_DECIMAL],
   ["phone", TextAreaType.PHONE_NUMBER],
