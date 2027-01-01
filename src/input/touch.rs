@@ -132,7 +132,6 @@ pub(crate) struct Touches {
     modifiers: nsh_core::keymap::Modifiers,
     keyboard_tap: Option<KeyboardTap>,
     suppressed_presses: Vec<nsh_core::NodeId>,
-    ended_presses: Vec<nsh_core::NodeId>,
     suppressed_keyboard_presses: Vec<nsh_core::NodeId>,
     back: Option<BackSwipe>,
     primary: Option<u32>,
@@ -199,6 +198,14 @@ impl Touches {
             input.pointer_window_x_by_index(0),
             input.pointer_window_y_by_index(0),
         );
+        self.record_primary_down(window_id, event_time_ns, window);
+    }
+    pub(crate) fn record_primary_down(
+        &mut self,
+        window_id: nsh_core::NodeId,
+        event_time_ns: i64,
+        window: (f32, f32),
+    ) {
         self.record_pointer_for(window_id, window);
         // Deduplicate a single Down event bubbling across child -> root, while
         // still advancing if an earlier Up/Cancel was consumed by a native child.
@@ -207,6 +214,9 @@ impl Touches {
         {
             return;
         }
+        // A child can receive Down before it bubbles to the surface.
+        self.suppressed_presses.clear();
+        self.suppressed_keyboard_presses.clear();
         self.down_recorded = true;
         self.last_down_time_ns = Some(event_time_ns);
         let _ = advance_clicks(
@@ -216,6 +226,28 @@ impl Touches {
             TOUCH_MULTI_TAP_MS,
             TOUCH_MULTI_TAP_DISTANCE_VP,
         );
+    }
+    pub(crate) fn cancel_moved_press(
+        &mut self,
+        id: nsh_core::NodeId,
+        input: &ArkUIInputEvent,
+    ) -> bool {
+        use nsh_core::{Point, Points};
+        let Some(start) = &self.last_tap else {
+            return false;
+        };
+        let at = Point::new(
+            Points(input.pointer_window_x_by_index(0)),
+            Points(input.pointer_window_y_by_index(0)),
+        );
+        if nsh_core::input::within_press_slop(
+            Point::new(Points(start.window.0), Points(start.window.1)),
+            at,
+        ) {
+            return false;
+        }
+        self.suppressed_presses.push(id);
+        true
     }
     pub(crate) fn clicks(&self) -> u32 {
         match (self.last_tap.as_ref(), self.last_mouse_press.as_ref()) {
@@ -273,7 +305,6 @@ impl Touches {
         }
         self.keyboard_tap = None;
         self.suppressed_presses.clear();
-        self.ended_presses.clear();
         self.suppressed_keyboard_presses.clear();
         self.cancel_active_fingers(root)?;
         Ok(())
@@ -351,11 +382,6 @@ impl Touches {
             }
             self.modifiers = root.host.modifiers();
             self.keyboard_tap = None;
-            if count == 1 {
-                self.suppressed_presses.clear();
-                self.ended_presses.clear();
-                self.suppressed_keyboard_presses.clear();
-            }
         }
         let mut surface = root.clone();
         loop {
@@ -647,12 +673,49 @@ impl Touches {
         }
         Ok(())
     }
-    pub(crate) fn end_press_for(&mut self, id: nsh_core::NodeId) {
-        if !self.ended_presses.contains(&id) {
-            self.ended_presses.push(id);
+    /// A responder granted on Move ends the presses on active hit paths up
+    /// to the responder. Unrelated fingers and siblings keep their presses.
+    pub(crate) fn end_presses(&mut self, responder: nsh_core::NodeId) -> Result<()> {
+        for finger in &self.fingers {
+            let Some(mut node) = finger.node.upgrade() else {
+                continue;
+            };
+            if !node.is_descendant_of(responder) {
+                continue;
+            }
+            let point = &finger.point;
+            let mut local = (point.location.x.0, point.location.y.0);
+            loop {
+                self.suppressed_presses.push(node.id);
+                if let Some(input) = node.input.borrow().as_ref() {
+                    input.end_press();
+                }
+                node.interaction.release_press(&node, true, || {
+                    EventPayload::Press(nsh_core::PressEvent {
+                        position: nsh_core::Point::new(
+                            nsh_core::Points(local.0),
+                            nsh_core::Points(local.1),
+                        ),
+                        page_position: point.page,
+                        modifiers: self.modifiers,
+                        clicks: self.clicks(),
+                    })
+                })?;
+                if node.id == responder {
+                    break;
+                }
+                let Some(parent) = node.parent_node.borrow().upgrade() else {
+                    break;
+                };
+                local =
+                    crate::render::geometry::page_point(&node.input_to_parent(&parent)?.0, local)
+                        .unwrap_or(local);
+                node = parent;
+            }
         }
+        Ok(())
     }
-    pub(crate) fn press_feedback_not_suppressed(&self, id: nsh_core::NodeId) -> bool {
+    pub(crate) fn press_allowed(&self, id: nsh_core::NodeId) -> bool {
         !self.suppressed_presses.contains(&id)
             && !self.suppressed_keyboard_presses.contains(&id)
             && !self
@@ -660,11 +723,8 @@ impl Touches {
                 .as_ref()
                 .is_some_and(|tap| tap.consumes && tap.suppressed.contains(&id))
     }
-    pub(crate) fn press_allowed(&self, id: nsh_core::NodeId) -> bool {
-        self.press_feedback_not_suppressed(id) && !self.ended_presses.contains(&id)
-    }
     pub(crate) fn long_press_allowed(&self, id: nsh_core::NodeId) -> bool {
-        !self.suppressed_presses.contains(&id) && !self.ended_presses.contains(&id)
+        !self.suppressed_presses.contains(&id)
     }
     pub(crate) fn cancel_keyboard_tap(&mut self) {
         self.keyboard_tap = None;

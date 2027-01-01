@@ -326,29 +326,6 @@ impl Node {
         }
         kids
     }
-    /// Implements `Command::EndPresses` (#9006): suppresses pending `Press` and
-    /// `LongPress` across `self`'s subtree and clears `state::PRESSED` (and
-    /// native editor press tracking), while letting `PressUp` still fire on lift.
-    pub(crate) fn end_presses(self: &Rc<Self>) -> Result<()> {
-        let mut stack = vec![self.clone()];
-        while let Some(node) = stack.pop() {
-            node.touches.borrow_mut().end_press_for(node.id);
-            node.interaction
-                .state(&node, nsh_core::tailwind::state::PRESSED, false)?;
-            if let Some(input) = node.input.borrow().as_ref() {
-                input.end_press();
-            }
-            for child in node
-                .children
-                .borrow()
-                .iter()
-                .filter_map(std::rc::Weak::upgrade)
-            {
-                stack.push(child);
-            }
-        }
-        Ok(())
-    }
     /// Blurs any focused node, input, WebView, or inline TextLink within `self`'s
     /// subtree (not crossing a `Modal` boundary, #7844).
     pub(crate) fn clear_focus_within(self: &Rc<Self>) -> Result<()> {
@@ -576,7 +553,7 @@ impl Node {
         ))
     }
     pub(crate) fn press_feedback_allowed(&self) -> bool {
-        if !self.touches.borrow().press_feedback_not_suppressed(self.id) {
+        if !self.touches.borrow().press_allowed(self.id) {
             return false;
         }
         if self.kind == ViewKind::Input {

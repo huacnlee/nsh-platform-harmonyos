@@ -4461,7 +4461,7 @@ impl Mounter {
                             }
                         }
                         Command::EndPresses => {
-                            self.node(id)?.end_presses()?;
+                            self.node(id)?.touches.borrow_mut().end_presses(id)?;
                         }
                         Command::LayoutAnimation(_)
                         | Command::SetAppUrl(_)
@@ -4610,8 +4610,6 @@ impl Mounter {
                 );
             }
         }
-        self.carried_frames = Default::default();
-        self.mark_pointer_at_rest();
         for &id in &batch_created_ids {
             if let Ok(node) = self.node(id) {
                 node.batch_created.set(false);

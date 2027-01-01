@@ -61,6 +61,7 @@ pub(crate) struct Interaction {
     applied_label: RefCell<Option<Arc<str>>>,
     long_press: RefCell<Option<(u32, Gesture)>>,
     long_fired: Cell<bool>,
+    pressed_link: Cell<Option<nsh_core::NodeId>>,
     gestures: RefCell<Vec<Gesture>>,
     gesture_values: Cell<GestureValues>,
     applied_gesture_spec: Cell<Option<crate::input::pan::GestureSpec>>,
@@ -103,6 +104,7 @@ impl Default for Interaction {
             applied_label: RefCell::default(),
             long_press: RefCell::default(),
             long_fired: Cell::new(false),
+            pressed_link: Cell::new(None),
             gestures: RefCell::default(),
             gesture_values: Cell::default(),
             applied_gesture_spec: Cell::default(),
@@ -468,6 +470,8 @@ impl Interaction {
             && (owner.id == nsh_core::ROOT_ID
                 || owner.kind == nsh_core::ViewKind::Modal
                 || owner.selectable()
+                || owner.text_listens(EventKind::PressDown)
+                || owner.text_listens(EventKind::PressUp)
                 || click
                 || events.contains(EventKind::PressDown)
                 || events.contains(EventKind::PressUp)
@@ -508,12 +512,28 @@ impl Interaction {
                                     owner.interaction.long_fired.set(false);
                                     if owner.press_feedback_allowed() {
                                         owner.interaction.state(&owner, state::PRESSED, true)?;
-                                        if mask.contains(EventKind::PressDown) {
-                                            owner.emit(
-                                                EventKind::PressDown,
-                                                owner.press_payload(x, y),
-                                            );
+                                        owner.interaction.pressed_link.set(owner.text_link_at(
+                                            EventKind::PressUp,
+                                            x,
+                                            y,
+                                        ));
+                                        if mask.contains(EventKind::PressDown)
+                                            || owner.text_listens(EventKind::PressDown)
+                                        {
+                                            owner.press(EventKind::PressDown, x, y);
                                         }
+                                    }
+                                }
+                                UIInputAction::Move => {
+                                    if owner.interaction.states.get() & state::PRESSED != 0
+                                        && owner
+                                            .touches
+                                            .borrow_mut()
+                                            .cancel_moved_press(owner.id, &input)
+                                    {
+                                        owner.interaction.release_press(&owner, true, || {
+                                            owner.press_payload(x, y)
+                                        })?;
                                     }
                                 }
                                 UIInputAction::Up | UIInputAction::Cancel => {
@@ -523,15 +543,12 @@ impl Interaction {
                                             .borrow_mut()
                                             .record_down(owner.key_window_id(), &input);
                                     }
-                                    owner.interaction.state(&owner, state::PRESSED, false)?;
-                                    if in_clip
-                                        && owner.press_feedback_allowed()
-                                        && mask.contains(EventKind::PressUp)
-                                    {
-                                        owner.emit(EventKind::PressUp, owner.press_payload(x, y));
-                                    }
+                                    owner.interaction.release_press(
+                                        &owner,
+                                        in_clip && owner.press_feedback_allowed(),
+                                        || owner.press_payload(x, y),
+                                    )?;
                                 }
-                                _ => {}
                             }
                         }
                         Ok(())
@@ -1764,6 +1781,29 @@ impl Interaction {
     }
     pub(crate) fn hovered(&self) -> bool {
         self.states.get() & state::HOVERED != 0
+    }
+    /// A text span has no native view. Its PressUp belongs to the link
+    /// that received Down, even if the pointer has since left the link.
+    pub(crate) fn release_press(
+        &self,
+        owner: &Node,
+        notify_owner: bool,
+        payload: impl FnOnce() -> EventPayload,
+    ) -> Result<()> {
+        if self.states.get() & state::PRESSED == 0 {
+            return Ok(());
+        }
+        self.state(owner, state::PRESSED, false)?;
+        if let Some(link) = self.pressed_link.take() {
+            if owner.active.get() {
+                owner
+                    .control
+                    .dispatch_event(link, EventKind::PressUp, payload());
+            }
+        } else if notify_owner && self.mask().contains(EventKind::PressUp) {
+            owner.emit(EventKind::PressUp, payload());
+        }
+        Ok(())
     }
     pub(crate) fn state(&self, owner: &Node, bit: u16, enabled: bool) -> Result<()> {
         let old = self.states.get();
