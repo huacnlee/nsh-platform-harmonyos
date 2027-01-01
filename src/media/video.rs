@@ -3,6 +3,7 @@ mod controls;
 mod icon;
 mod mailbox;
 mod player;
+mod remote;
 mod seek;
 mod source;
 mod ui;

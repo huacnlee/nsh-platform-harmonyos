@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, AtomicI32, Ordering},
+        atomic::{AtomicI32, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -30,7 +30,7 @@ use crate::{
         runtime::{Dispatcher, Message},
         session::Services,
     },
-    services::{assets::StreamAssets, audio_relay::AudioSource, net::LoopbackBypass},
+    services::assets::StreamAssets,
 };
 
 const MAX_VOICES: usize = 32;
@@ -152,16 +152,6 @@ enum AvNotice {
 enum WorkerEvent {
     Command(AudioCommand),
     Notice(Target, AvNotice),
-    PlayerSourceLoaded {
-        id: u32,
-        generation: u64,
-        result: Result<AudioSource<TempAudioFile>, String>,
-    },
-    PlayerRedirectFailed {
-        id: u32,
-        generation: u64,
-        message: String,
-    },
     Shutdown,
 }
 
@@ -248,7 +238,6 @@ unsafe extern "C" fn on_av_error(
 struct OwnedAvPlayer {
     player: std::mem::ManuallyDrop<AvPlayer>,
     callbacks: std::mem::ManuallyDrop<Box<AvCallbacks>>,
-    closed: bool,
 }
 
 impl OwnedAvPlayer {
@@ -262,10 +251,9 @@ impl OwnedAvPlayer {
         let mut owned = Self {
             player: std::mem::ManuallyDrop::new(player),
             callbacks: std::mem::ManuallyDrop::new(callbacks),
-            closed: false,
         };
         // The boxed allocation has a stable heap address while owned by `Self`;
-        // `Drop` / `close_inner` tears down the native player via `close_sync`
+        // `Drop` tears down the native player via `close_sync`
         // before freeing `callbacks`, and leaks both if `close_sync` fails.
         let ptr = (&mut **owned.callbacks as *mut AvCallbacks).cast::<c_void>();
         // SAFETY: `ptr` points to `owned.callbacks` which outlives any native callbacks.
@@ -295,18 +283,13 @@ impl OwnedAvPlayer {
     ) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| e.to_string())?;
         let mut av = Self::new(tx, target)?;
-        if let Err(err) = set_opened_file(&mut av.player, &file) {
-            av.close();
-            return Err(err);
-        }
+        set_opened_file(&mut av.player, &file)?;
         Ok(av)
     }
+}
 
-    fn close_inner(&mut self) {
-        if self.closed {
-            return;
-        }
-        self.closed = true;
+impl Drop for OwnedAvPlayer {
+    fn drop(&mut self) {
         match self.player.close_sync() {
             Ok(()) => {
                 // SAFETY: `close_sync` synchronously stopped the native AVPlayer and drained
@@ -323,25 +306,16 @@ impl OwnedAvPlayer {
             }
         }
     }
-
-    fn close(mut self) {
-        self.close_inner();
-    }
 }
 
-impl Drop for OwnedAvPlayer {
-    fn drop(&mut self) {
-        self.close_inner();
-    }
-}
-
+// Fields drop in declaration order. Release each player before its backing file.
 struct SoundEntry {
+    probe: Option<OwnedAvPlayer>,
     generation: u64,
     file: Arc<TempAudioFile>,
     max_duration: Duration,
     loaded: bool,
     truncate_after: Option<Duration>,
-    probe: Option<OwnedAvPlayer>,
 }
 
 struct SoundVoice {
@@ -351,18 +325,16 @@ struct SoundVoice {
     rate: f32,
     deadline: Option<Instant>,
     max_duration: Option<Duration>,
-    _file: Arc<TempAudioFile>,
     av: OwnedAvPlayer,
+    _file: Arc<TempAudioFile>,
 }
 
 struct ManagedPlayer {
     generation: u64,
     src: String,
     settings: PlayerSettings,
-    loading_cancel: Option<Arc<AtomicBool>>,
-    relay: Option<crate::services::audio_relay::RestrictedAudioRelay>,
-    temp_file: Option<TempAudioFile>,
     av: Option<OwnedAvPlayer>,
+    temp_file: Option<TempAudioFile>,
     prepared: bool,
     live: bool,
     applied_looping: bool,
@@ -436,19 +408,11 @@ impl ManagedPlayer {
     }
 
     fn release(&mut self) {
-        if let Some(cancel) = self.loading_cancel.take() {
-            cancel.store(true, Ordering::Release);
-        }
-        if let Some(relay) = self.relay.take() {
-            relay.cancel();
-        }
         self.prepared = false;
         self.live = false;
         self.applied_looping = false;
         self.at_end = false;
-        if let Some(av) = self.av.take() {
-            av.close();
-        }
+        self.av = None;
         self.temp_file = None;
     }
 }
@@ -457,7 +421,6 @@ struct AudioWorker {
     host: Arc<Services>,
     route: Weak<Dispatcher>,
     assets: Arc<dyn StreamAssets>,
-    access: Arc<nsh_engine::Access>,
     tx: mpsc::Sender<WorkerEvent>,
     rx: mpsc::Receiver<WorkerEvent>,
     next_gen: u64,
@@ -490,38 +453,9 @@ impl AudioWorker {
                 Ok(WorkerEvent::Notice(Target::Probe(id, g), n)) => self.on_probe(id, g, n),
                 Ok(WorkerEvent::Notice(Target::Voice(id), n)) => self.on_voice(id, n),
                 Ok(WorkerEvent::Notice(Target::Player(id, g), n)) => self.on_player(id, g, n),
-                Ok(WorkerEvent::PlayerSourceLoaded {
-                    id,
-                    generation,
-                    result,
-                }) => self.on_player_source_loaded(id, generation, result),
-                Ok(WorkerEvent::PlayerRedirectFailed {
-                    id,
-                    generation,
-                    message,
-                }) => {
-                    if self
-                        .players
-                        .get(&id)
-                        .is_some_and(|p| p.generation == generation && !p.failed)
-                    {
-                        self.fail_player(id, message);
-                    }
-                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             self.tick();
-        }
-        for v in self.voices.drain(..) {
-            v.av.close();
-        }
-        for (_, mut s) in self.sounds.drain() {
-            if let Some(p) = s.probe.take() {
-                p.close();
-            }
-        }
-        for (_, mut p) in self.players.drain() {
-            p.release();
         }
     }
 
@@ -541,7 +475,7 @@ impl AudioWorker {
 
     fn tick(&mut self) {
         let now = Instant::now();
-        self.drop_voices(|v| v.deadline.is_some_and(|d| now >= d));
+        self.voices.retain(|v| v.deadline.is_none_or(|d| now < d));
         let due: Vec<u32> = self
             .players
             .iter()
@@ -562,17 +496,6 @@ impl AudioWorker {
         }
     }
 
-    fn drop_voices(&mut self, mut pred: impl FnMut(&SoundVoice) -> bool) {
-        let mut i = 0;
-        while i < self.voices.len() {
-            if pred(&self.voices[i]) {
-                self.voices.remove(i).av.close();
-            } else {
-                i += 1;
-            }
-        }
-    }
-
     fn handle_command(&mut self, command: AudioCommand) {
         match command {
             AudioCommand::Load {
@@ -587,10 +510,9 @@ impl AudioWorker {
                 }
             }
             AudioCommand::Play { id, volume, rate } => self.play_sound(id, volume, rate),
-            AudioCommand::Stop { id } => self.drop_voices(|v| v.sound_id == id),
+            AudioCommand::Stop { id } => self.voices.retain(|v| v.sound_id != id),
             AudioCommand::Unload { id } => self.unload_sound(id),
             AudioCommand::Open { id, src, settings } => {
-                self.close_player(id);
                 self.next_gen += 1;
                 self.players.insert(
                     id,
@@ -598,8 +520,6 @@ impl AudioWorker {
                         generation: self.next_gen,
                         src,
                         settings,
-                        loading_cancel: None,
-                        relay: None,
                         temp_file: None,
                         av: None,
                         prepared: false,
@@ -695,18 +615,16 @@ impl AudioWorker {
                     p.apply_settings();
                 }
             }
-            AudioCommand::Close { id } => self.close_player(id),
+            AudioCommand::Close { id } => {
+                self.players.remove(&id);
+            }
             _ => {}
         }
     }
 
     fn unload_sound(&mut self, id: u32) {
-        self.drop_voices(|v| v.sound_id == id);
-        if let Some(mut entry) = self.sounds.remove(&id)
-            && let Some(probe) = entry.probe.take()
-        {
-            probe.close();
-        }
+        self.voices.retain(|v| v.sound_id != id);
+        self.sounds.remove(&id);
     }
 
     fn load_sound(
@@ -745,7 +663,7 @@ impl AudioWorker {
         };
         let (file, max_duration) = (entry.file.clone(), entry.truncate_after);
         if self.voices.len() >= MAX_VOICES {
-            self.voices.remove(0).av.close();
+            self.voices.remove(0);
         }
         self.next_voice_id += 1;
         let voice_id = self.next_voice_id;
@@ -766,150 +684,19 @@ impl AudioWorker {
     }
 
     fn ensure_player(&mut self, id: u32) {
-        let Some((src, g)) = self
+        let Some(player) = self
             .players
             .get(&id)
-            .filter(|p| p.av.is_none() && p.loading_cancel.is_none() && !p.failed)
-            .map(|p| (p.src.clone(), p.generation))
+            .filter(|p| p.av.is_none() && !p.failed)
         else {
             return;
         };
-        if (src.starts_with("http://") || src.starts_with("https://"))
-            && crate::services::net::restricts_hosts(&self.access)
-        {
-            let proxy = match crate::services::net::SystemProxy::read() {
-                Ok(proxy) => proxy,
-                Err(err) => {
-                    self.fail_player(id, err.to_string());
-                    return;
-                }
-            };
-            let playlist = crate::services::audio_relay::is_hls_playlist_url(&src);
-            let loopback_host = match proxy.loopback_bypass() {
-                LoopbackBypass::Ipv4 if !playlist => "127.0.0.1",
-                LoopbackBypass::Localhost if !playlist => "localhost",
-                _ => {
-                    let cancel = Arc::new(AtomicBool::new(false));
-                    if let Some(p) = self.players.get_mut(&id) {
-                        p.loading_cancel = Some(cancel.clone());
-                    }
-                    let access = Arc::clone(&self.access);
-                    let cache_dir = self.host.cache_directory();
-                    let tx = self.tx.clone();
-                    let spawned = std::thread::Builder::new()
-                        .name("nsh-audio-check".into())
-                        .spawn(move || {
-                            let result = crate::services::audio_relay::fetch_audio(
-                                &access,
-                                &src,
-                                &proxy,
-                                &cancel,
-                                |hint, reader| {
-                                    TempAudioFile::create(&cache_dir, "player", id, hint, reader)
-                                        .map_err(|e| e.to_string())
-                                },
-                            );
-                            if !cancel.load(Ordering::Acquire) {
-                                let _ = tx.send(WorkerEvent::PlayerSourceLoaded {
-                                    id,
-                                    generation: g,
-                                    result,
-                                });
-                            }
-                        });
-                    if let Err(err) = spawned {
-                        self.fail_player(id, err.to_string());
-                    }
-                    return;
-                }
-            };
-            let tx = self.tx.clone();
-            let relay = match crate::services::audio_relay::RestrictedAudioRelay::start_with_host(
-                src.clone(),
-                Arc::clone(&self.access),
-                proxy,
-                loopback_host,
-                Box::new(move |message| {
-                    let _ = tx.send(WorkerEvent::PlayerRedirectFailed {
-                        id,
-                        generation: g,
-                        message,
-                    });
-                }),
-            ) {
-                Ok(relay) => relay,
-                Err(err) => {
-                    self.fail_player(id, err);
-                    return;
-                }
-            };
-            let relay_url = relay.url().to_owned();
-            match self.open_player_source(id, &relay_url, Target::Player(id, g)) {
-                Ok((av, temp)) => {
-                    if let Some(p) = self.players.get_mut(&id) {
-                        p.relay = Some(relay);
-                        p.temp_file = temp;
-                        p.av = Some(av);
-                    } else {
-                        relay.cancel();
-                        av.close();
-                    }
-                }
-                Err(msg) => {
-                    relay.cancel();
-                    self.fail_player(id, msg);
-                }
-            }
-            return;
-        }
-        match self.open_player_source(id, &src, Target::Player(id, g)) {
+        let target = Target::Player(id, player.generation);
+        match self.open_player_source(id, &player.src, target) {
             Ok((av, temp)) => {
-                if let Some(p) = self.players.get_mut(&id) {
-                    p.temp_file = temp;
-                    p.av = Some(av);
-                } else {
-                    av.close();
-                }
-            }
-            Err(msg) => self.fail_player(id, msg),
-        }
-    }
-
-    fn on_player_source_loaded(
-        &mut self,
-        id: u32,
-        generation: u64,
-        result: Result<AudioSource<TempAudioFile>, String>,
-    ) {
-        let Some(p) = self
-            .players
-            .get_mut(&id)
-            .filter(|p| p.generation == generation && !p.failed)
-        else {
-            return;
-        };
-        p.loading_cancel = None;
-        let opened = match result {
-            Ok(AudioSource::HlsUrl(url)) => {
-                self.open_player_source(id, &url, Target::Player(id, generation))
-            }
-            Ok(AudioSource::Staged(temp)) => {
-                OwnedAvPlayer::open_file(self.tx.clone(), Target::Player(id, generation), &temp.0)
-                    .map(|av| (av, Some(temp)))
-            }
-            Err(msg) => Err(msg),
-        };
-        match opened {
-            Ok((av, temp)) => {
-                if let Some(p) = self.players.get_mut(&id)
-                    && p.generation == generation
-                    && !p.failed
-                {
-                    p.temp_file = temp;
-                    p.av = Some(av);
-                } else {
-                    av.close();
-                }
+                let player = self.players.get_mut(&id).unwrap();
+                player.temp_file = temp;
+                player.av = Some(av);
             }
             Err(msg) => self.fail_player(id, msg),
         }
@@ -939,10 +726,7 @@ impl AudioWorker {
             if let Some(file_res) = self.assets.open_file(src) {
                 let file = file_res?;
                 let mut av = OwnedAvPlayer::new(self.tx.clone(), target)?;
-                if let Err(err) = set_opened_file(&mut av.player, &file) {
-                    av.close();
-                    return Err(err);
-                }
+                set_opened_file(&mut av.player, &file)?;
                 return Ok((av, None));
             }
             let mut reader = self.assets.reader(src)?;
@@ -954,26 +738,17 @@ impl AudioWorker {
                 None,
             ));
         }
-        if let Some(rest) = src.strip_prefix("file://") {
-            let decoded = percent_encoding::percent_decode_str(rest).decode_utf8_lossy();
-            return Ok((
-                OwnedAvPlayer::open_file(self.tx.clone(), target, Path::new(decoded.as_ref()))?,
-                None,
-            ));
-        }
         if src.starts_with('/') {
             return Ok((
                 OwnedAvPlayer::open_file(self.tx.clone(), target, Path::new(src))?,
                 None,
             ));
         }
+        // NSH Core grants the source URL. AVPlayer owns streaming and subsequent redirects.
         if src.starts_with("http://") || src.starts_with("https://") {
             let mut av = OwnedAvPlayer::new(self.tx.clone(), target)?;
             let url = CString::new(src).map_err(|_| "invalid audio URL".to_owned())?;
-            if let Err(err) = av.player.set_url(&url) {
-                av.close();
-                return Err(err.to_string());
-            }
+            av.player.set_url(&url).map_err(|err| err.to_string())?;
             return Ok((av, None));
         }
         Err(format!("unsupported audio source: {src}"))
@@ -993,14 +768,6 @@ impl AudioWorker {
         p.playing = false;
         p.release();
         self.fail(id, error, message);
-    }
-
-    fn close_player(&mut self, id: u32) {
-        if let Some(mut p) = self.players.remove(&id) {
-            p.wants_play = false;
-            p.playing = false;
-            p.release();
-        }
     }
 
     fn on_probe(&mut self, id: u32, generation: u64, kind: AvNotice) {
@@ -1027,9 +794,7 @@ impl AudioWorker {
                     .and_then(|p| p.player.duration().ok())
                     .unwrap_or(0)
                     .max(0) as u64;
-                if let Some(probe) = entry.probe.take() {
-                    probe.close();
-                }
+                entry.probe = None;
                 let raw = Duration::from_millis(ms);
                 let truncated = !entry.max_duration.is_zero() && raw > entry.max_duration;
                 let kept = if truncated { entry.max_duration } else { raw };
@@ -1091,7 +856,7 @@ impl AudioWorker {
             _ => false,
         };
         if close {
-            self.voices.remove(idx).av.close();
+            self.voices.remove(idx);
         }
     }
 
@@ -1266,7 +1031,6 @@ pub(crate) struct Audio {
     host: Arc<Services>,
     route: Weak<Dispatcher>,
     assets: Arc<dyn StreamAssets>,
-    access: Arc<nsh_engine::Access>,
     tx: RefCell<Option<mpsc::Sender<WorkerEvent>>>,
 }
 
@@ -1275,13 +1039,11 @@ impl Audio {
         host: Arc<Services>,
         route: Weak<Dispatcher>,
         assets: Arc<dyn StreamAssets>,
-        access: Arc<nsh_engine::Access>,
     ) -> Self {
         Self {
             host,
             route,
             assets,
-            access,
             tx: RefCell::new(None),
         }
     }
@@ -1304,7 +1066,6 @@ impl Audio {
                 host: self.host.clone(),
                 route: self.route.clone(),
                 assets: self.assets.clone(),
-                access: self.access.clone(),
                 tx: tx.clone(),
                 rx,
                 next_gen: 0,

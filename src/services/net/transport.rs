@@ -45,106 +45,19 @@ const MAX_REDIRECTS: u32 = 20;
 /// Maximum concurrent in-flight requests per surface.
 const MAX_CONCURRENT_REQUESTS: usize = 32;
 
-/// Which loopback hostname OpenHarmony's native `AVPlayer` can connect to
-/// directly without being sent through the system HTTP proxy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LoopbackBypass {
-    Ipv4,
-    Localhost,
-    Proxied,
-}
-
-impl LoopbackBypass {
-    pub(crate) fn from_system_proxy<S: AsRef<str>>(proxy_host: &str, exclusions: &[S]) -> Self {
-        if proxy_host.trim().is_empty() {
-            return Self::Ipv4;
-        }
-        let matches = |target: &str| {
-            exclusions.iter().any(|raw| {
-                raw.as_ref().split(',').any(|entry| {
-                    let pattern = entry.trim();
-                    !pattern.is_empty() && wildcard_host_match(pattern, target)
-                })
-            })
-        };
-        if matches("127.0.0.1") {
-            Self::Ipv4
-        } else if matches("localhost") {
-            Self::Localhost
-        } else {
-            Self::Proxied
-        }
-    }
-}
-
-fn wildcard_host_match(pattern: &str, host: &str) -> bool {
-    let p = pattern.as_bytes();
-    let h = host.as_bytes();
-    let (mut pi, mut hi) = (0, 0);
-    let (mut star, mut star_match) = (None, 0);
-    while hi < h.len() {
-        if pi < p.len() && p[pi] == b'*' {
-            star = Some(pi);
-            pi += 1;
-            star_match = hi;
-        } else if pi < p.len() && p[pi].eq_ignore_ascii_case(&h[hi]) {
-            pi += 1;
-            hi += 1;
-        } else if let Some(s) = star {
-            pi = s + 1;
-            star_match += 1;
-            hi = star_match;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
 /// Worker-side snapshot of the host's current native proxy policy.
-#[derive(Clone)]
 pub(crate) struct SystemProxy {
     proxy: Option<ureq::Proxy>,
-    loopback_bypass: LoopbackBypass,
 }
 
 impl SystemProxy {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn from_proxy(proxy: Option<ureq::Proxy>) -> Self {
-        let loopback_bypass = if proxy.is_none() {
-            LoopbackBypass::Ipv4
-        } else {
-            LoopbackBypass::Proxied
-        };
-        Self {
-            proxy,
-            loopback_bypass,
-        }
-    }
-
-    pub(crate) fn from_proxy_with_bypass(
-        proxy: Option<ureq::Proxy>,
-        loopback_bypass: LoopbackBypass,
-    ) -> Self {
-        Self {
-            proxy,
-            loopback_bypass,
-        }
+        Self { proxy }
     }
 
     #[cfg(test)]
     pub(crate) fn none() -> Self {
-        Self {
-            proxy: None,
-            loopback_bypass: LoopbackBypass::Ipv4,
-        }
-    }
-
-    pub(crate) fn loopback_bypass(&self) -> LoopbackBypass {
-        self.loopback_bypass
+        Self { proxy: None }
     }
 
     pub(crate) fn for_url(&self, url: &str) -> Option<ureq::Proxy> {

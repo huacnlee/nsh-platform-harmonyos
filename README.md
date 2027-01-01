@@ -233,9 +233,11 @@ existing HarmonyOS project; [docs/architecture.md](docs/architecture.md) describ
 - Hosts built with `--api 20` or `--api 23` do not support `--attach`. On these builds `dragAndHold` requires desktop mouse input.
 - ArkUI uses the normal keyboard for `keyboardType="ascii-capable"`. The input method controls spelling.
   There is no independent `spellCheck` switch in this backend.
-- With restricted network hosts, the backend checks redirects to the final HLS playlist. AVPlayer reopens that URL
-  and fetches variants and segments directly. If the system proxy also handles loopback traffic, other restricted
-  remote audio is staged locally (64 MiB maximum), which excludes live streams.
+- NSH checks the initial URL of each `AudioPlayer` source. AVPlayer streams remote audio directly and follows
+  redirects without further NSH host checks. Grant only audio hosts whose redirects you trust. For authenticated
+  playback, use a directly playable URL. AVPlayer may omit cookies set by a redirect.
+- With restricted network hosts, `Video` checks each redirect before fetching the target. For HLS, AVPlayer
+  reopens the final playlist URL and loads variants and segments directly. NSH cannot check those requests.
 - **Hardware surfaces inside texture exports**: Embedded separate hardware surfaces (`Video` / `ArkWeb` `XComponent`s) inside GPU texture exports or `Scene` captures depend on system surface composition support.
 
 ## Following NSH

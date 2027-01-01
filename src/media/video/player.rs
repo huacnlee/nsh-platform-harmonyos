@@ -121,14 +121,7 @@ impl Worker {
             token,
             assets: owner.assets.clone(),
             access: owner.access.clone(),
-            agent: ureq::Agent::config_builder()
-                .http_status_as_error(false)
-                .max_redirects(0)
-                .max_redirects_will_error(false)
-                .timeout_connect(Some(Duration::from_secs(30)))
-                .timeout_recv_response(Some(Duration::from_secs(60)))
-                .build()
-                .into(),
+            agent: super::remote::agent(),
             mailbox,
             epoch: 0,
             props: None,
@@ -1032,14 +1025,12 @@ fn read_source_task(
             .map_err(|e| e.to_string());
     }
     let proxy = crate::services::net::SystemProxy::read().map_err(|e| e.to_string())?;
-    let (url, mut response) = crate::services::audio_relay::fetch_media(
-        agent, access, source, &proxy, "video", false, &is_live,
-    )?;
+    let (url, mut response) = super::remote::fetch(agent, access, source, &proxy, &is_live)?;
     let content_type = response
         .headers()
         .get("content-type")
         .and_then(|v| v.to_str().ok());
-    if crate::services::audio_relay::is_hls_response(&url, content_type) {
+    if super::remote::is_playlist(&url, content_type) {
         return CString::new(url)
             .map(|final_url| (None, Some(final_url)))
             .map_err(|e| e.to_string());

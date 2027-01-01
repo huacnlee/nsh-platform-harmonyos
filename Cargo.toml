@@ -63,7 +63,7 @@ webview = ["dep:ohos-web-binding"]
 # JS apps (bundles, bytecode, signed packages); without it, a Rust app links
 # no QuickJS, `nsh-js`, or `nsh-package`.
 js = ["nsh-engine/js-core", "dep:nsh-package"]
-dev = ["backend", "dep:nsh-dev", "dep:nsh-testing", "dep:url"]
+dev = ["backend", "dep:nsh-dev", "dep:nsh-testing"]
 # Shaders (`Shader`, `ShaderEffect`, `ShaderTransition`, page/dialog shader
 # transitions), translated from WGSL to GLSL ES 3.00 via `naga`.
 shader = ["nsh-core/shader", "nsh-core/glsl"]
@@ -181,7 +181,8 @@ nsh-testing = { workspace = true, features = ["agent"], optional = true }
 nsh-extra = { workspace = true, optional = true }
 nsh-gpu = { workspace = true, optional = true }
 ash = { workspace = true, optional = true }
-url = { workspace = true, optional = true }
+url.workspace = true
+cookie_store.workspace = true
 nsh-engine.workspace = true
 nsh-base.workspace = true
 napi-ohos.workspace = true
@@ -227,6 +228,8 @@ rustc-hash.workspace = true
 napi-build-ohos.workspace = true
 
 [dev-dependencies]
+cookie_store.workspace = true
+url.workspace = true
 base64.workspace = true
 percent-encoding.workspace = true
 rustc-hash.workspace = true
@@ -285,6 +288,7 @@ tokio = { version = "1", default-features = false }
 unicode-segmentation = "1.13"
 ureq = "~3.5.2"
 url = "2.5"
+cookie_store = { version = "0.22", default-features = false }
 glow = "0.18"
 khronos-egl = { version = "6", default-features = false, features = ["static", "no-pkg-config", "1_5"] }
 

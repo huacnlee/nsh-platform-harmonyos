@@ -205,8 +205,10 @@ CLI 写出的是标准的 Stage 模型应用：`EntryAbility` 加载 `pages/Inde
   指定非回环地址用 `--host` 直连局域网时需显式传入 `--without-token`，默认 USB 隧道使用 `hdc rport`。
 - `--api 20` 和 `--api 23` 构建不支持 `--attach`。这两个档位的 `dragAndHold` 需要桌面鼠标输入。
 - ArkUI 对 `keyboardType="ascii-capable"` 使用普通键盘。拼写检查由输入法控制，当前后端无法单独切换 `spellCheck`。
-- 限制网络主机时，后端校验到最终 HLS 播放列表的各次重定向。AVPlayer 会重新请求播放列表，并直接获取变体与分片。
-  若系统代理也接管回环地址，其他受限远程音频需先缓存到本地，上限为 64 MiB，此路径不支持直播流。
+- NSH 校验 `AudioPlayer` 的初始 URL。AVPlayer 直接流式播放远程音频，后续重定向由系统处理，NSH 不再逐跳检查。
+  请只授权重定向目标可信的音频主机。AVPlayer 可能不会携带重定向响应设置的 Cookie，鉴权播放建议使用可直接播放的 URL。
+- 限制网络主机时，`Video` 在请求每个重定向目标前检查权限。对于 HLS，AVPlayer 会重新请求最终播放列表并直接获取变体和分片，
+  这些请求不经过 NSH 校验。
 - **纹理导出中的独立硬件 Surface**：GPU 纹理导出或 `Scene` 合成中嵌套独立硬件 Surface（`Video` / `ArkWeb` 的 `XComponent`）的表现取决于系统层 Surface 合成支持。
 
 ## 跟进 NSH

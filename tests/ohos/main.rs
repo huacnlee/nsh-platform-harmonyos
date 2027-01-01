@@ -41,9 +41,12 @@ mod scroll_motion;
 mod selection;
 #[path = "../../src/render/shader/navigation.rs"]
 mod shader_navigation;
+#[path = "../../src/media/video/remote.rs"]
+mod video_remote;
 #[path = "../../src/media/video/seek.rs"]
 #[allow(dead_code)]
 mod video_seek;
+
 #[cfg(unix)]
 #[path = "../../src/media/video/source.rs"]
 mod video_source;
@@ -147,10 +150,6 @@ mod network_monitor;
 #[path = "../../src/services/net/transport.rs"]
 #[allow(dead_code)]
 mod net;
-
-#[path = "../../src/services/audio_relay.rs"]
-#[allow(dead_code)]
-mod audio_relay;
 
 #[path = "../../src/services/speech/registry.rs"]
 #[allow(dead_code)]

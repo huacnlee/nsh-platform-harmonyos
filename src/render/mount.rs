@@ -3028,7 +3028,6 @@ impl Mounter {
                 context.host.clone(),
                 context.dispatcher.clone(),
                 context.assets.clone(),
-                context.access.clone(),
             ),
             desktop: Default::default(),
             offscreen_renders: Default::default(),
