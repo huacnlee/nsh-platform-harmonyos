@@ -24,7 +24,7 @@ Features:
 - `backend`: full API 20 runtime feature set (for embedders and fallback/development runners).
 - `dev`: includes `backend` plus the `nsh dev` hot-reload client and device test agent.
 - `api-23`: native accessibility providers, state descriptions and reduced-motion observation.
-- `api-26`: includes `api-23` plus named custom accessibility actions.
+- `api-26` includes `api-23`, named custom accessibility actions and, with `dev`, ArkUI pointer injection.
 
 ## On NSH's extension points
 
@@ -71,7 +71,13 @@ Features:
   observes mount batches and provides selectors, storage, network mocks and the manual clock. ArkUI answers native
   geometry queries on its UI thread; the CLI injects system input through hdc (`uitest` / `uinput`) and captures the
   marked surface. The test host uses the app's bundle ID and isolates each open in its own data directory.
-  Quit retires the engine before removing its files; the CLI stops the host and removes its reverse forward.
+  Quit retires the engine before removing its files. The CLI stops the host and removes its reverse forward.
+  With `api-26`, held touches use ArkUI pointer events in the main window. Both agents use NSH's `drag_path`
+  and the upstream `Agent` owns the pointer between steps.
+- **Attached tests** use the dev protocol's `Attachable` event. A device-side NSH `Worker` drives the live
+  `Model` through `Native` in `src/render/mount/testing/attached.rs`. Only native operations run on the ArkUI
+  thread. The app retains its storage, network, clipboard and clock. The worker survives a dev server reconnect
+  and the model observes subsequent builds.
 - **Shaders and composition** (`src/render/shader/`, `src/render/composition/`, `src/interop/`): a per-surface
   `nsh-compositor` worker thread owns an EGL / GLES 3 (`glow`) context and renders outside the ArkUI UI thread across
   three lanes:

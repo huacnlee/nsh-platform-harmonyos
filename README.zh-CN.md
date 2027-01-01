@@ -90,7 +90,24 @@ OpenHarmony 可使用前述 SDK 调试签名。允许安装未签名 HAP 的模�
 UITest 提供根视图屏幕位置和截图，输入坐标会换算密度及窗口偏移。输入命令失败或超时会使测试失败；
 中断时停止宿主并移除本次端口转发。在 `2in1`/PC 桌面设备上，测试代理还支持多窗口定位与截图、
 窗口尺寸调整（`setViewport`）、鼠标悬停/右键、拖放、硬件快捷键及修饰键按住；手机和平板测试占满设备屏幕，不支持 `setViewport`。
-不带 `--target` 的 `nsh test` 仍运行无界面测试；设备命令执行 TypeScript 用例，Rust 单测继续在电脑上运行 `cargo test`。
+不带 `--target` 或 `--attach` 时，`nsh test` 运行无界面测试。Rust 单测继续在电脑上运行 `cargo test`。
+
+用 `--api 26` 构建的宿主支持在主窗口跨步骤保持触点。`dragAndHold` 按指定的 `hold` 时长停留，
+移动后保持按下，直到 `drop()`。例如可以验证移动接管和静止按压的释放顺序。
+
+```sh
+nsh test examples/testing/Responder.tsx --target harmonyos --device <ID> --api 26 < examples/testing/Responder.steps
+```
+
+要测试正在运行的开发会话，在另一个终端运行第二条命令。
+
+```sh
+nsh dev examples/counter-tsx --target harmonyos --device <ID> --api 26 --port 8792
+echo 'await app.press("+1"); await app.screenshot("counter.png")' | nsh test examples/counter-tsx/App.tsx --attach=8792
+```
+
+`--attach` 使用当前应用的真实数据和剪贴板，测试结束后保留窗口与页面状态。它操作主窗口并截取 NSH 视图。
+系统对话框和独立子窗口仍使用 `--target harmonyos` 的独立宿主。
 
 ## 使用 nshm 与 HarmonyOS 打包元数据
 
@@ -180,10 +197,16 @@ CLI 写出的是标准的 Stage 模型应用：`EntryAbility` 加载 `pages/Inde
 - 后端支持视图和装饰、文字、图片、canvas、shader 视图、滚动视图和带下拉刷新的列表、文本输入、手势和 responder
   系统、原生动画图、带鸿蒙标题栏的导航栈、模态和 sheet、弹出层、视频、网页、无障碍、签名包，以及 `nsh dev`（特性 `dev`），并在 `2in1`/PC
   桌面设备上支持多窗口、应用菜单和状态栏托盘。
-- NSH `0.12.0` 已在 HarmonyOS API 26 上通过 `examples/testing` 的全部 22 项回归测试（`2in1` 真机及 Phone 模拟器验证）。
+- NSH `0.12.0` 已在 HarmonyOS API 26 上通过 `examples/testing` 的全部 24 项回归测试（手机模拟器、手机真机和 `2in1` 真机）。
 
 ### 平台限制
 
+- 桌面端 `nsh dev` 默认提示 **Update ready · Reload**，传入 `--auto-reload` 可自动应用更新。手机和平板默认自动更新。
+  指定非回环地址用 `--host` 直连局域网时需显式传入 `--without-token`，默认 USB 隧道使用 `hdc rport`。
+- `--api 20` 和 `--api 23` 构建不支持 `--attach`。这两个档位的 `dragAndHold` 需要桌面鼠标输入。
+- ArkUI 对 `keyboardType="ascii-capable"` 使用普通键盘。拼写检查由输入法控制，当前后端无法单独切换 `spellCheck`。
+- 限制网络主机时，后端校验到最终 HLS 播放列表的各次重定向。AVPlayer 会重新请求播放列表，并直接获取变体与分片。
+  若系统代理也接管回环地址，其他受限远程音频需先缓存到本地，上限为 64 MiB，此路径不支持直播流。
 - **纹理导出中的独立硬件 Surface**：GPU 纹理导出或 `Scene` 合成中嵌套独立硬件 Surface（`Video` / `ArkWeb` 的 `XComponent`）的表现取决于系统层 Surface 合成支持。
 
 ## 跟进 NSH
