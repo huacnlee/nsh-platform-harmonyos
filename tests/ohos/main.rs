@@ -88,6 +88,10 @@ mod chunks;
 #[allow(dead_code)]
 mod preboot;
 
+#[path = "../../src/app/logger/core.rs"]
+#[allow(dead_code)]
+mod logger;
+
 #[path = "../../src/render/transition.rs"]
 #[allow(dead_code)]
 mod transition;

@@ -7,7 +7,7 @@ import { bindLaunchSurface, NshSurface{{webViewImport}} } from "@nsh/harmonyos";
 @Entry
 @Component
 struct Index {
-  private surface: NshSurface = new NshSurface(this.getUIContext());
+  private surface: NshSurface = new NshSurface(this.getUIContext(), { logFile: true });
   private unbindLaunch?: () => void;
   private readonly onOpenUrl = (url: string): void => {
     this.surface.openUrl(url);

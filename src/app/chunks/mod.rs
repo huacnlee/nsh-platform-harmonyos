@@ -166,7 +166,7 @@ pub(crate) fn load_resource_bundle(
                 &mut bundle,
                 updater,
                 Some(&host.data_directory()),
-                &nsh_engine::host_profile(&crate::ui_sets()),
+                &nsh_engine::host_profile(&crate::peek_ui_sets()),
             )
         } else {
             bundle.updater_config = updater.map(Arc::from);

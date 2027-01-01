@@ -42,7 +42,7 @@ struct ErrorState {
 }
 impl Errors {
     pub(crate) fn report(&self, message: String) {
-        log::error!("OHOS surface: {message}");
+        crate::app::logger::early_error!("OHOS surface: {message}");
         let mut errors = self.0.borrow_mut();
         #[cfg(feature = "dev")]
         if let Some(model) = errors.testing.as_ref().and_then(std::sync::Weak::upgrade) {
@@ -1571,6 +1571,16 @@ impl BootedEngine {
         } else {
             None
         };
+        // Build UI sets before installing NSH's default logger so an app's
+        // `#[native_module]` calling `log::set_logger` wins.
+        let ui_sets = crate::ui_sets();
+        let log_dir = crate::app::logger::app_log_directory(
+            config.log_file,
+            cfg!(feature = "dev"),
+            config.host.raw_files_dir(),
+            app.app.app_id(),
+        );
+        crate::app::logger::install(log_dir);
         #[allow(unused_mut)]
         let mut engine_config = EngineConfig {
             app: app.app,
@@ -1594,7 +1604,7 @@ impl BootedEngine {
                     config.limits
                 }
             },
-            ui_sets: crate::ui_sets(),
+            ui_sets,
             runtime: None,
             support_dir: Some(host_data_dir.clone()),
             data_dir: None,

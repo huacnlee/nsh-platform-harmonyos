@@ -1160,8 +1160,10 @@ impl NshSurface {
         #[napi(ts_arg_type = "import('@ohos.arkui.UIContext').UIContext")] ui_context: Object<'_>,
         options: Option<NshOptions>,
     ) -> Result<Self> {
-        crate::init_logging();
-        let host = crate::app::entry::bind_session(&env, &ui_context)?;
+        crate::app::logger::install_panic_hook();
+        let host = crate::app::entry::bind_session(&env, &ui_context).inspect_err(|err| {
+            crate::app::logger::early_error!("OHOS session bind failed: {err}");
+        })?;
         let config = Config::new(host.clone(), options.unwrap_or_default())?;
         let pass_through_touches = config.pass_through_touches;
         host.scale()?;
@@ -1227,7 +1229,7 @@ impl NshSurface {
                         }))
                         .is_err()
                         {
-                            log::error!("panic in OHOS surface TSFN callback");
+                            crate::app::logger::early_error!("panic in OHOS surface TSFN callback");
                         }
                         Ok(())
                     })?,
@@ -2118,7 +2120,7 @@ impl NshSurface {
 impl Drop for NshSurface {
     fn drop(&mut self) {
         if let Err(error) = self.dispose() {
-            log::error!("OHOS surface finalization: {error}");
+            crate::app::logger::early_error!("OHOS surface finalization: {error}");
         }
     }
 }
@@ -2132,57 +2134,11 @@ fn cancelled() -> Error {
     Error::from_reason("surface load was cancelled")
 }
 
-/// Installs the optional HiLog logger for a development host.
+/// Installs the HiLog logger (and dev-client forwarding under `dev`) and the
+/// direct HiLog panic hook immediately for embedding hosts that want Rust logs
+/// before the first `NshSurface` starts an engine. Leaves `process.logFile`
+/// unset.
 #[napi]
 pub fn init_logging() {
-    #[cfg(feature = "dev")]
-    crate::app::dev::init_logging();
-    #[cfg(not(feature = "dev"))]
-    {
-        struct ReleaseLogger;
-        impl log::Log for ReleaseLogger {
-            fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-                metadata.level() <= log::Level::Info
-            }
-            fn log(&self, record: &log::Record<'_>) {
-                if !self.enabled(record.metadata()) {
-                    return;
-                }
-                let line = format!("{}: {}", record.target(), record.args());
-                match record.level() {
-                    log::Level::Error => ohos_hilog_binding::error(line),
-                    log::Level::Warn => ohos_hilog_binding::warn(line),
-                    log::Level::Info => ohos_hilog_binding::info(line),
-                    _ => ohos_hilog_binding::debug(line),
-                }
-            }
-            fn flush(&self) {}
-        }
-        static LOGGER: ReleaseLogger = ReleaseLogger;
-        ohos_hilog_binding::set_global_options(ohos_hilog_binding::LogOptions {
-            domain: 0,
-            tag: "nsh",
-        });
-        if log::set_logger(&LOGGER).is_ok() {
-            log::set_max_level(log::LevelFilter::Info);
-        }
-    }
-    static PANIC_HOOK: std::sync::Once = std::sync::Once::new();
-    PANIC_HOOK.call_once(|| {
-        let prev = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            let loc = info
-                .location()
-                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-                .unwrap_or_else(|| "<unknown>".to_owned());
-            let msg = info
-                .payload()
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("<non-string panic>");
-            log::error!("OHOS Rust panic at {loc}: {msg}");
-            prev(info);
-        }));
-    });
+    crate::app::logger::install(None);
 }

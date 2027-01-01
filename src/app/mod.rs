@@ -6,6 +6,7 @@ pub(crate) mod environment;
 pub(crate) mod features;
 pub(crate) mod frame_rate;
 pub(crate) mod frame_source;
+pub(crate) mod logger;
 pub(crate) mod options;
 pub(crate) mod perf;
 pub(crate) mod preboot;

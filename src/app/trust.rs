@@ -272,7 +272,7 @@ impl NshTrust {
             &mut store,
             bytes,
             assets,
-            &nsh_engine::host_profile(&crate::ui_sets()),
+            &nsh_engine::host_profile(&crate::peek_ui_sets()),
         )
         .map_err(error)?;
         std::fs::create_dir_all(&loaded.assets).map_err(error)?;

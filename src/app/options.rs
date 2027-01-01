@@ -21,6 +21,10 @@ pub struct NshOptions {
     /// Allow touches on regions without hit-testable NSH content (for example a `box-none` app
     /// root) to pass through to sibling views behind this surface. Default false.
     pub pass_through_touches: Option<bool>,
+    /// Write process logs to a rolling `app.log` inside this app's data directory
+    /// (`${dataDir}/logs/app.log`, populating `process.logFile`) in non-development
+    /// builds when no process logger is already installed. Default false.
+    pub log_file: Option<bool>,
     /// System observations available before the app starts.
     pub environment: Option<NshEnvironment>,
     /// Interpreter stack ceiling in bytes (64 KiB through 4 MiB).
@@ -108,6 +112,7 @@ pub(crate) struct Config {
     pub(crate) cache: nsh_engine::CacheOptions,
     pub(crate) manages_status_bar: bool,
     pub(crate) pass_through_touches: bool,
+    pub(crate) log_file: bool,
 }
 impl Config {
     pub(crate) fn new(
@@ -199,6 +204,7 @@ impl Config {
             cache,
             manages_status_bar: options.manages_status_bar.unwrap_or(true),
             pass_through_touches: options.pass_through_touches.unwrap_or(false),
+            log_file: options.log_file.unwrap_or(false),
             host,
             assets,
             has_custom_assets,

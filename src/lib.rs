@@ -48,6 +48,14 @@ pub use linked::LinkedApp;
 static UI_SETS: std::sync::RwLock<Vec<nsh_core::element::Registry>> =
     std::sync::RwLock::new(Vec::new());
 
+/// Cached result of the first `crate::linked::ui_sets()` call when invoked
+/// before the first engine starts (for example during `host_profile` checks or
+/// dev-server registration), consumed by the first engine so app
+/// `#[native_module]` registration does not run twice on startup.
+#[cfg(any(feature = "js", feature = "dev"))]
+static FIRST_LINKED_SETS: std::sync::Mutex<Option<Vec<nsh_core::element::Registry>>> =
+    std::sync::Mutex::new(None);
+
 /// Adds the app's Rust UI sets to `nsh/base` for subsequently created surfaces.
 /// Call this before loading a module that imports those sets.
 pub fn set_ui_sets(sets: Vec<nsh_core::element::Registry>) {
@@ -55,7 +63,50 @@ pub fn set_ui_sets(sets: Vec<nsh_core::element::Registry>) {
 }
 
 fn ui_sets() -> Vec<nsh_core::element::Registry> {
+    #[cfg(any(feature = "js", feature = "dev"))]
+    let mut sets = FIRST_LINKED_SETS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take()
+        .unwrap_or_else(crate::linked::ui_sets);
+    #[cfg(not(any(feature = "js", feature = "dev")))]
     let mut sets = crate::linked::ui_sets();
+    sets.extend(
+        UI_SETS
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .cloned(),
+    );
+    sets
+}
+
+/// Inspects the app's UI sets before an engine starts, caching the linked sets
+/// for the first [`ui_sets`] call so `#[native_module]` registration runs once.
+#[cfg(any(feature = "js", feature = "dev"))]
+fn peek_ui_sets() -> Vec<nsh_core::element::Registry> {
+    let mut sets = {
+        let cached = FIRST_LINKED_SETS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(existing) = cached.as_ref() {
+            existing.clone()
+        } else {
+            // Drop the lock while running user `#[native_module]` code to
+            // avoid deadlocks on re-entrant calls.
+            drop(cached);
+            let built = crate::linked::ui_sets();
+            let mut cached = FIRST_LINKED_SETS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(existing) = cached.as_ref() {
+                existing.clone()
+            } else {
+                *cached = Some(built.clone());
+                built
+            }
+        }
+    };
     sets.extend(
         UI_SETS
             .read()

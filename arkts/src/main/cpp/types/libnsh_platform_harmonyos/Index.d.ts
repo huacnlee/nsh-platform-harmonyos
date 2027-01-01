@@ -324,6 +324,12 @@ export interface NshOptions {
    * root) to pass through to sibling views behind this surface. Default false.
    */
   passThroughTouches?: boolean
+  /**
+   * Write process logs to a rolling `app.log` inside this app's data directory
+   * (`${dataDir}/logs/app.log`, populating `process.logFile`) in non-development
+   * builds when no process logger is already installed. Default false.
+   */
+  logFile?: boolean
   /** System observations available before the app starts. */
   environment?: NshEnvironment
   /** Interpreter stack ceiling in bytes (64 KiB through 4 MiB). */
@@ -580,7 +586,12 @@ export interface WebSettings {
 /** Returns compiled enhancements intersected with the running system API level. */
 export declare function getCapabilities(): NshCapabilities
 
-/** Installs the optional HiLog logger for a development host. */
+/**
+  * Installs the HiLog logger (and dev-client forwarding under `dev`) and the
+  * direct HiLog panic hook immediately for embedding hosts that want Rust logs
+  * before the first `NshSurface` starts an engine. Leaves `process.logFile`
+  * unset.
+  */
 export declare function initLogging(): void
 
 export declare function nshAbilityResult(sessionId: number, requestId: number, ok: boolean, payload?: string | undefined | null, code?: number | undefined | null, message?: string | undefined | null): void
