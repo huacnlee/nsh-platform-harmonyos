@@ -6,15 +6,17 @@ mod core;
 
 use std::collections::BTreeMap;
 use std::sync::{
-    Mutex, Weak,
-    atomic::{AtomicU32, Ordering},
+    Arc, Mutex, Weak,
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use nsh_core::{Command, EventKind, EventPayload, PayloadValue};
 
 #[allow(unused_imports)]
 pub(crate) use self::core::{
-    PickedHandle, format_ohos_open_filters, format_ohos_save_choices, parse_file_request_paths,
+    MAX_NOTIFICATION_ICON_DIM, OPEN_PATH_SNIFF_BYTES, PickedHandle, downscale_rgba_premul,
+    format_ohos_open_filters, format_ohos_save_choices, is_utf8_text, open_path_mime_candidates,
+    parse_file_request_paths, prepare_notification_actions, rewind_picked_file,
     validate_existing_file_request_path,
 };
 use self::core::{Request, insert_request};
@@ -26,10 +28,58 @@ use crate::app::{
 #[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
 pub(crate) use self::core::PasteTarget;
 
+struct PendingNotificationIcon {
+    route: Weak<Dispatcher>,
+    request_id: u32,
+    notification: nsh_core::notifications::Notification,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct NotificationIconState {
+    waiting: nsh_core::notifications::WaitingIcons,
+    pending: BTreeMap<u64, PendingNotificationIcon>,
+}
+
+fn cancel_notification_icon_locked(
+    icons: &mut NotificationIconState,
+    id: &str,
+) -> Vec<(Weak<Dispatcher>, u32)> {
+    icons.waiting.forget(id);
+    let keys: Vec<u64> = icons
+        .pending
+        .iter()
+        .filter_map(|(&k, entry)| (entry.notification.id == id).then_some(k))
+        .collect();
+    let mut cancelled = Vec::with_capacity(keys.len());
+    for k in keys {
+        if let Some(entry) = icons.pending.remove(&k) {
+            entry.cancelled.store(true, Ordering::Release);
+            cancelled.push((entry.route, entry.request_id));
+        }
+    }
+    cancelled
+}
+
+fn clear_notification_icons_locked(
+    icons: &mut NotificationIconState,
+) -> Vec<(Weak<Dispatcher>, u32)> {
+    icons.waiting.clear();
+    let pending = std::mem::take(&mut icons.pending);
+    pending
+        .into_values()
+        .map(|entry| {
+            entry.cancelled.store(true, Ordering::Release);
+            (entry.route, entry.request_id)
+        })
+        .collect()
+}
+
 #[derive(Default)]
 pub(crate) struct System {
     next: AtomicU32,
     requests: Mutex<BTreeMap<u32, Request<Dispatcher>>>,
+    notification_icons: Mutex<NotificationIconState>,
     clipboard: crate::services::clipboard::Clipboard,
 }
 
@@ -40,7 +90,18 @@ impl System {
         &self,
         text: String,
         html: Option<String>,
+        #[cfg(feature = "dev")] test_clipboard: Option<
+            &std::sync::Arc<dyn nsh_core::clipboard::ClipboardBackend>,
+        >,
     ) -> napi_ohos::Result<()> {
+        #[cfg(feature = "dev")]
+        if let Some(cb) = test_clipboard {
+            let mut item = nsh_core::element::ClipboardItem::default();
+            item.text = text;
+            item.html = html;
+            cb.set_item(Some(item));
+            return Ok(());
+        }
         self.clipboard.copy_text(text, html)
     }
 
@@ -48,9 +109,95 @@ impl System {
         &self,
         host: &std::sync::Arc<Services>,
         route: Weak<Dispatcher>,
+        images: &Arc<crate::media::image::Loader>,
         command: Command,
+        #[cfg(feature = "dev")] test_clipboard: Option<
+            &std::sync::Arc<dyn nsh_core::clipboard::ClipboardBackend>,
+        >,
     ) -> napi_ohos::Result<()> {
         use nsh_core::notifications::NotificationCommand as N;
+        #[cfg(feature = "dev")]
+        if let Some(cb) = test_clipboard {
+            match command {
+                Command::SetClipboardItem(item) => {
+                    cb.set_item(Some(item));
+                    send_test_clipboard_written(route, true);
+                    return Ok(());
+                }
+                Command::SetClipboard(text) => {
+                    cb.set_text(Some(text));
+                    send_test_clipboard_written(route, true);
+                    return Ok(());
+                }
+                Command::SetClipboardImage(uri) => {
+                    if let Some((_, bytes)) = nsh_core::platform::clipboard::decode_data_uri(&uri)
+                        && let Some(img) = nsh_core::platform::clipboard::Image::sniff(&bytes)
+                    {
+                        cb.set_image(nsh_core::element::ClipboardImage {
+                            url: uri,
+                            size: nsh_core::geometry::Size::new(
+                                nsh_core::geometry::DevicePixels(img.width as i32),
+                                nsh_core::geometry::DevicePixels(img.height as i32),
+                            ),
+                        });
+                    }
+                    return Ok(());
+                }
+                Command::ReadClipboard { id, has_only } => {
+                    let item = cb.item();
+                    let has = item.is_some();
+                    let mut fields = vec![
+                        ("id", PayloadValue::Number(f64::from(id))),
+                        ("has", PayloadValue::Bool(has)),
+                    ];
+                    if !has_only && let Some(item) = item {
+                        fields.push(("text", PayloadValue::Str(item.text)));
+                    }
+                    send_test_clipboard_event(route, EventPayload::Map(fields));
+                    return Ok(());
+                }
+                Command::ReadClipboardImage { id, has_only } => {
+                    let payload = match cb.image() {
+                        Some(_) if has_only => {
+                            nsh_core::platform::clipboard::image_answer(id, true, None)
+                        }
+                        Some(image) => {
+                            let bytes = nsh_core::platform::clipboard::decode_data_uri(&image.url)
+                                .map(|(_, b)| b);
+                            match bytes
+                                .as_deref()
+                                .and_then(nsh_core::platform::clipboard::Image::sniff)
+                            {
+                                Some(img) => {
+                                    nsh_core::platform::clipboard::image_answer(id, true, Some(img))
+                                }
+                                None => EventPayload::Map(vec![
+                                    ("id", PayloadValue::Number(f64::from(id))),
+                                    ("has", PayloadValue::Bool(true)),
+                                    ("uri", PayloadValue::Str(image.url)),
+                                    ("width", PayloadValue::Number(f64::from(image.size.width.0))),
+                                    (
+                                        "height",
+                                        PayloadValue::Number(f64::from(image.size.height.0)),
+                                    ),
+                                ]),
+                            }
+                        }
+                        None => nsh_core::platform::clipboard::image_answer(id, false, None),
+                    };
+                    send_test_clipboard_event(route, payload);
+                    return Ok(());
+                }
+                Command::ReadClipboardFiles { id } => {
+                    send_test_clipboard_event(
+                        route,
+                        nsh_core::platform::clipboard::files_answer(id, &[]),
+                    );
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         match command {
             Command::SetClipboardItem(item) => {
                 return self.clipboard.write_text(route, item.text, item.html);
@@ -84,27 +231,121 @@ impl System {
                             ..Default::default()
                         },
                     ),
-                    N::Show { id, notification } => (
-                        id,
-                        false,
-                        SystemCommand {
-                            op: "notification-show".into(),
-                            name: Some(notification.id),
-                            title: Some(notification.title),
-                            body: Some(notification.body),
-                            silent: Some(notification.silent),
-                            ..Default::default()
-                        },
-                    ),
-                    N::Close(name) => (
-                        0,
-                        false,
-                        SystemCommand {
-                            op: "notification-close".into(),
-                            name: Some(name),
-                            ..Default::default()
-                        },
-                    ),
+                    N::Show { id, notification } => {
+                        if let Some(source) = notification.icon.clone() {
+                            let (load_id, superseded) = {
+                                let mut icons = self.notification_icons.lock().unwrap();
+                                let load_id = icons.waiting.wait(&notification.id);
+                                let old_keys: Vec<u64> = icons
+                                    .pending
+                                    .iter()
+                                    .filter_map(|(&k, entry)| {
+                                        (entry.notification.id == notification.id).then_some(k)
+                                    })
+                                    .collect();
+                                let mut superseded = Vec::with_capacity(old_keys.len());
+                                for k in old_keys {
+                                    if let Some(old) = icons.pending.remove(&k) {
+                                        old.cancelled.store(true, Ordering::Release);
+                                        superseded.push((old.route, old.request_id));
+                                    }
+                                }
+                                icons.pending.insert(
+                                    load_id,
+                                    PendingNotificationIcon {
+                                        route: route.clone(),
+                                        request_id: id,
+                                        notification,
+                                        cancelled: Arc::new(AtomicBool::new(false)),
+                                    },
+                                );
+                                (load_id, superseded)
+                            };
+                            for (old_route, old_id) in superseded {
+                                send_notification_shown(&old_route, old_id, true);
+                            }
+                            let cancel = images.load(
+                                crate::media::image::Target::NotificationIcon { load_id },
+                                source.uri.to_string(),
+                                source.data,
+                            );
+                            if let Some(entry) = self
+                                .notification_icons
+                                .lock()
+                                .unwrap()
+                                .pending
+                                .get_mut(&load_id)
+                            {
+                                entry.cancelled = cancel;
+                            }
+                            return Ok(());
+                        }
+                        let (superseded, submit_result) = {
+                            let mut icons = self.notification_icons.lock().unwrap();
+                            let superseded =
+                                cancel_notification_icon_locked(&mut icons, &notification.id);
+                            let res =
+                                self.submit_notification_show(host, route, id, notification, None);
+                            (superseded, res)
+                        };
+                        for (old_route, old_id) in superseded {
+                            send_notification_shown(&old_route, old_id, true);
+                        }
+                        return submit_result;
+                    }
+                    N::Close(name) => {
+                        let (superseded, submit_result) = {
+                            let mut icons = self.notification_icons.lock().unwrap();
+                            let superseded = cancel_notification_icon_locked(&mut icons, &name);
+                            let res = self.submit(
+                                host,
+                                Request {
+                                    route,
+                                    kind: EventKind::Notification,
+                                    id: 0,
+                                    stream: false,
+                                    answer: false,
+                                    paste: None,
+                                },
+                                SystemCommand {
+                                    op: "notification-close".into(),
+                                    name: Some(name),
+                                    ..Default::default()
+                                },
+                            );
+                            (superseded, res)
+                        };
+                        for (old_route, old_id) in superseded {
+                            send_notification_shown(&old_route, old_id, true);
+                        }
+                        return submit_result;
+                    }
+                    N::CloseAll => {
+                        let (superseded, submit_result) = {
+                            let mut icons = self.notification_icons.lock().unwrap();
+                            let superseded = clear_notification_icons_locked(&mut icons);
+                            let res = self.submit(
+                                host,
+                                Request {
+                                    route,
+                                    kind: EventKind::Notification,
+                                    id: 0,
+                                    stream: false,
+                                    answer: false,
+                                    paste: None,
+                                },
+                                SystemCommand {
+                                    op: "notification-close-all".into(),
+                                    ..Default::default()
+                                },
+                            );
+                            (superseded, res)
+                        };
+                        for (old_route, old_id) in superseded {
+                            send_notification_shown(&old_route, old_id, true);
+                        }
+                        return submit_result;
+                    }
                     N::SetBadge(count) => (
                         0,
                         false,
@@ -127,7 +368,10 @@ impl System {
         };
         let answer = !matches!(
             data.op.as_str(),
-            "notification-close" | "notification-badge" | "notification-listen"
+            "notification-close"
+                | "notification-close-all"
+                | "notification-badge"
+                | "notification-listen"
         );
         self.submit(
             host,
@@ -140,6 +384,121 @@ impl System {
                 paste: None,
             },
             data,
+        )
+    }
+
+    pub(crate) fn notification_icon_ready(
+        &self,
+        host: &Arc<Services>,
+        load_id: u64,
+        result: std::result::Result<Arc<crate::media::image::Data>, String>,
+    ) -> napi_ohos::Result<()> {
+        let entry = {
+            let mut icons = self.notification_icons.lock().unwrap();
+            icons.pending.remove(&load_id)
+        };
+        let Some(entry) = entry else {
+            return Ok(());
+        };
+        let still_waiting = self
+            .notification_icons
+            .lock()
+            .unwrap()
+            .waiting
+            .is_waiting(&entry.notification.id, load_id);
+        if !still_waiting {
+            send_notification_shown(&entry.route, entry.request_id, true);
+            return Ok(());
+        }
+        match result {
+            Err(error) => {
+                log::warn!("OHOS notification icon load failed: {error}");
+                self.finish_notification_show(host, load_id, entry, None)
+            }
+            Ok(data) => {
+                if let Ok(pool) = crate::services::executor::Executor::io() {
+                    let slot = Arc::new(Mutex::new(Some(entry)));
+                    let worker_slot = Arc::clone(&slot);
+                    let worker_host = Arc::clone(host);
+                    let submitted = pool.submit(move || {
+                        let Some(entry) = worker_slot.lock().unwrap().take() else {
+                            return;
+                        };
+                        let icon = prepare_notification_icon_rgba(&data);
+                        if let Err(error) = worker_host.system.finish_notification_show(
+                            &worker_host,
+                            load_id,
+                            entry,
+                            icon,
+                        ) {
+                            log::warn!("OHOS notification publish failed: {error}");
+                        }
+                    });
+                    if let Err(error) = submitted {
+                        log::warn!("OHOS notification icon worker rejected job: {error}");
+                        if let Some(entry) = slot.lock().unwrap().take() {
+                            return self.finish_notification_show(host, load_id, entry, None);
+                        }
+                    }
+                    return Ok(());
+                }
+                let icon = prepare_notification_icon_rgba(&data);
+                self.finish_notification_show(host, load_id, entry, icon)
+            }
+        }
+    }
+
+    fn finish_notification_show(
+        &self,
+        host: &Services,
+        load_id: u64,
+        entry: PendingNotificationIcon,
+        icon: Option<(u32, u32, Vec<u8>)>,
+    ) -> napi_ohos::Result<()> {
+        // Hold `notification_icons` across `waiting.take` and queueing the show
+        // command so a concurrent `close`/`closeAll`/replacement cannot reorder
+        // ahead of this show (#4).
+        let mut icons = self.notification_icons.lock().unwrap();
+        let publish = icons.waiting.take(&entry.notification.id, load_id);
+        if !publish {
+            drop(icons);
+            send_notification_shown(&entry.route, entry.request_id, true);
+            return Ok(());
+        }
+        self.submit_notification_show(
+            host,
+            entry.route,
+            entry.request_id,
+            entry.notification,
+            icon,
+        )
+    }
+
+    fn submit_notification_show(
+        &self,
+        host: &Services,
+        route: Weak<Dispatcher>,
+        id: u32,
+        notification: nsh_core::notifications::Notification,
+        icon: Option<(u32, u32, Vec<u8>)>,
+    ) -> napi_ohos::Result<()> {
+        if route
+            .upgrade()
+            .is_none_or(|d| !d.live.load(Ordering::Acquire))
+        {
+            return Ok(());
+        }
+        self.submit(
+            host,
+            Request {
+                route,
+                kind: EventKind::Notification,
+                id,
+                stream: false,
+                answer: true,
+                paste: None,
+            },
+            build_notification_show_command(notification, icon),
         )
     }
 
@@ -209,7 +568,7 @@ impl System {
 
     pub(crate) fn file_request(
         &self,
-        host: &Services,
+        host: &Arc<Services>,
         route: Weak<Dispatcher>,
         id: u32,
         request: nsh_core::file_dialog::FileRequest,
@@ -229,9 +588,40 @@ impl System {
                 if let Err(err) = validate_existing_file_request_path(&path) {
                     return fail(err);
                 }
+                let host = Arc::clone(host);
+                let job_route = route.clone();
+                let job_path = path.clone();
+                let dispatched = crate::services::executor::Executor::io().and_then(|pool| {
+                    pool.submit(move || {
+                        let candidates = sniff_open_path_candidates(&job_path);
+                        let cmd = SystemCommand {
+                            op: "file-open-path".into(),
+                            uri: Some(job_path.to_string_lossy().into_owned()),
+                            paths: (!candidates.is_empty()).then_some(candidates),
+                            ..Default::default()
+                        };
+                        let _ = host.system.submit(
+                            &host,
+                            Request {
+                                route: job_route,
+                                kind: EventKind::FileRequest,
+                                id,
+                                stream: false,
+                                answer: true,
+                                paste: None,
+                            },
+                            cmd,
+                        );
+                    })
+                });
+                if dispatched.is_ok() {
+                    return Ok(());
+                }
+                let candidates = sniff_open_path_candidates(&path);
                 SystemCommand {
                     op: "file-open-path".into(),
                     uri: Some(path.to_string_lossy().into_owned()),
+                    paths: (!candidates.is_empty()).then_some(candidates),
                     ..Default::default()
                 }
             }
@@ -352,6 +742,32 @@ impl System {
                 op: "open-pasted-uris".into(),
                 text: Some(payload_json),
                 max_bytes,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[cfg(feature = "clipboard")]
+    pub(crate) fn submit_stage_clipboard_files(
+        &self,
+        host: &Services,
+        route: Weak<Dispatcher>,
+        id: u32,
+        uris: Vec<String>,
+    ) -> napi_ohos::Result<()> {
+        self.submit(
+            host,
+            Request {
+                route,
+                kind: EventKind::Clipboard,
+                id,
+                stream: false,
+                answer: true,
+                paste: None,
+            },
+            SystemCommand {
+                op: "stage-clipboard-uris".into(),
+                paths: Some(uris),
                 ..Default::default()
             },
         )
@@ -510,6 +926,20 @@ impl System {
     }
 
     pub(crate) fn retire(&self, host: &Services, route: &Weak<Dispatcher>) {
+        {
+            let mut icons = self.notification_icons.lock().unwrap();
+            let keys: Vec<u64> = icons
+                .pending
+                .iter()
+                .filter_map(|(&k, entry)| Weak::ptr_eq(&entry.route, route).then_some(k))
+                .collect();
+            for key in keys {
+                if let Some(entry) = icons.pending.remove(&key) {
+                    entry.cancelled.store(true, Ordering::Release);
+                    icons.waiting.forget(&entry.notification.id);
+                }
+            }
+        }
         let retired: Vec<u32> = {
             let mut requests = self.requests.lock().unwrap();
             let keys = requests
@@ -531,9 +961,16 @@ impl System {
     }
 }
 
-/// Typed SDK request; fields cross N-API directly without a JSON envelope.
 #[napi_derive_ohos::napi(object)]
 #[derive(Clone, Debug, Default)]
+pub(crate) struct NotificationActionWire {
+    pub id: String,
+    pub label: String,
+}
+
+/// Typed SDK request; fields cross N-API directly without a JSON envelope.
+#[napi_derive_ohos::napi(object)]
+#[derive(Default)]
 pub(crate) struct SystemCommand {
     pub op: String,
     pub paths: Option<Vec<String>>,
@@ -543,6 +980,10 @@ pub(crate) struct SystemCommand {
     pub title: Option<String>,
     pub body: Option<String>,
     pub silent: Option<bool>,
+    pub actions: Option<Vec<NotificationActionWire>>,
+    pub icon_rgba: Option<napi_ohos::bindgen_prelude::Uint8Array>,
+    pub icon_width: Option<u32>,
+    pub icon_height: Option<u32>,
     pub count: Option<u32>,
     pub max_bytes: Option<f64>,
     pub ask: Option<bool>,
@@ -572,6 +1013,7 @@ pub(crate) struct SystemEvent {
     pub shown: Option<bool>,
     pub opened: Option<bool>,
     pub pressed: Option<String>,
+    pub action: Option<String>,
     pub has: Option<bool>,
     pub denied: Option<bool>,
     pub text: Option<String>,
@@ -605,6 +1047,7 @@ impl SystemEvent {
             shown: self.shown,
             opened: self.opened,
             pressed: self.pressed,
+            action: self.action,
             has: self.has,
             denied: self.denied,
             text: self.text,
@@ -642,4 +1085,115 @@ pub(crate) fn read_picked(
 
 pub(crate) fn clipboard_payload(id: u32, value: SystemEvent) -> nsh_core::EventPayload {
     core::clipboard_payload(id, value.into_core())
+}
+
+fn send_notification_shown(route: &Weak<Dispatcher>, id: u32, shown: bool) {
+    if let Some(route) = route.upgrade().filter(|d| d.live.load(Ordering::Acquire)) {
+        route.send(Message::HostEvent(
+            EventKind::Notification,
+            EventPayload::Map(vec![
+                ("id", PayloadValue::Number(f64::from(id))),
+                ("shown", PayloadValue::Bool(shown)),
+            ]),
+        ));
+    }
+}
+
+fn build_notification_show_command(
+    notification: nsh_core::notifications::Notification,
+    icon: Option<(u32, u32, Vec<u8>)>,
+) -> SystemCommand {
+    let actions: Vec<NotificationActionWire> = prepare_notification_actions(&notification.actions)
+        .into_iter()
+        .map(|(id, label)| NotificationActionWire { id, label })
+        .collect();
+    let (icon_width, icon_height, icon_rgba) = match icon {
+        Some((w, h, bytes)) => (
+            Some(w),
+            Some(h),
+            Some(napi_ohos::bindgen_prelude::Uint8Array::new(bytes)),
+        ),
+        None => (None, None, None),
+    };
+    SystemCommand {
+        op: "notification-show".into(),
+        name: Some(notification.id),
+        title: Some(notification.title),
+        body: Some(notification.body),
+        silent: Some(notification.silent),
+        actions: (!actions.is_empty()).then_some(actions),
+        icon_rgba,
+        icon_width,
+        icon_height,
+        ..Default::default()
+    }
+}
+
+fn prepare_notification_icon_rgba(data: &crate::media::image::Data) -> Option<(u32, u32, Vec<u8>)> {
+    match data.bitmap() {
+        Ok(bitmap) => {
+            let scaled = downscale_rgba_premul(
+                bitmap.width(),
+                bitmap.height(),
+                bitmap.pixels(),
+                MAX_NOTIFICATION_ICON_DIM,
+            );
+            if scaled.is_none() {
+                log::warn!("OHOS notification icon had invalid bitmap dimensions");
+            }
+            scaled
+        }
+        Err(error) => {
+            log::warn!("OHOS notification icon decode failed: {error}");
+            None
+        }
+    }
+}
+
+fn sniff_open_path_candidates(path: &std::path::Path) -> Vec<String> {
+    use std::io::Read as _;
+    let raw = path.to_string_lossy();
+    let local_path = if raw.contains("://") {
+        crate::services::net::local_file_url_path(&raw)
+    } else {
+        Some(path.to_path_buf())
+    };
+    let is_text = local_path
+        .as_deref()
+        .and_then(|p| std::fs::File::open(p).ok())
+        .is_some_and(|mut file| {
+            let mut head = [0u8; OPEN_PATH_SNIFF_BYTES];
+            let mut read = 0;
+            while read < head.len() {
+                match file.read(&mut head[read..]) {
+                    Ok(0) => break,
+                    Ok(n) => read += n,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return false,
+                }
+            }
+            is_utf8_text(&head[..read])
+        });
+    open_path_mime_candidates(path, is_text)
+}
+
+#[cfg(feature = "dev")]
+fn send_test_clipboard_written(route: Weak<Dispatcher>, written: bool) {
+    if let Some(route) = route.upgrade()
+        && route.live.load(Ordering::Acquire)
+    {
+        route.send(Message::HostEvent(
+            EventKind::ClipboardWrite,
+            EventPayload::Map(vec![("written", PayloadValue::Bool(written))]),
+        ));
+    }
+}
+
+#[cfg(feature = "dev")]
+fn send_test_clipboard_event(route: Weak<Dispatcher>, payload: EventPayload) {
+    if let Some(route) = route.upgrade()
+        && route.live.load(Ordering::Acquire)
+    {
+        route.send(Message::HostEvent(EventKind::Clipboard, payload));
+    }
 }

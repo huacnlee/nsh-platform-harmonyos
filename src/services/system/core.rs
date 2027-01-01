@@ -75,6 +75,7 @@ pub(crate) struct SystemEvent {
     pub shown: Option<bool>,
     pub opened: Option<bool>,
     pub pressed: Option<String>,
+    pub action: Option<String>,
     pub has: Option<bool>,
     pub denied: Option<bool>,
     pub text: Option<String>,
@@ -94,6 +95,10 @@ impl SystemEvent {
         for (name, value) in [
             ("permission", self.permission),
             ("pressed", self.pressed),
+            (
+                nsh_core::notifications::NotificationEvent::ACTION,
+                self.action,
+            ),
             ("text", self.text),
             ("html", self.html),
             ("uri", self.uri),
@@ -150,6 +155,16 @@ impl PickedHandle {
     #[allow(dead_code)]
     pub(crate) fn into_parts(self) -> (std::os::fd::OwnedFd, String) {
         (self.descriptor, self.name)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn rewind_picked_file(file: &mut std::fs::File) -> std::io::Result<()> {
+    use std::io::{Seek as _, SeekFrom};
+    match file.seek(SeekFrom::Start(0)) {
+        Ok(_) => Ok(()),
+        Err(err) if err.raw_os_error() == Some(libc::ESPIPE) => Ok(()),
+        Err(err) => Err(err),
     }
 }
 
@@ -261,7 +276,11 @@ pub(crate) fn read_picked_images_with(
         .into_iter()
         .take(limit)
         .filter_map(|handle| {
-            let file = File::from(handle.descriptor);
+            let mut file = File::from(handle.descriptor);
+            if let Err(err) = rewind_picked_file(&mut file) {
+                log::warn!("OHOS picked image {} seek failed: {err}", handle.name);
+                return None;
+            }
             let metadata = file.metadata().ok();
             if metadata
                 .as_ref()
@@ -304,6 +323,10 @@ pub(crate) fn read_picked_files(
         .take(max_count)
         .filter_map(|handle| {
             let mut file = File::from(handle.descriptor);
+            if let Err(err) = rewind_picked_file(&mut file) {
+                log::warn!("OHOS picked file {} seek failed: {err}", handle.name);
+                return None;
+            }
             let metadata = file.metadata().ok();
             let modified = metadata.as_ref().and_then(|m| m.modified().ok());
             let initial_regular_len = metadata.as_ref().filter(|m| m.is_file()).map(|m| m.len());
@@ -475,6 +498,155 @@ pub(crate) fn clipboard_payload(id: u32, value: SystemEvent) -> nsh_core::EventP
     let mut fields = vec![("id", PayloadValue::Number(f64::from(id)))];
     value.append_fields(&mut fields);
     EventPayload::Map(fields)
+}
+
+/// HarmonyOS `NotificationRequest.actionButtons` limit on phone, tablet, and 2in1 PC.
+pub(crate) const MAX_NOTIFICATION_ACTIONS: usize = 2;
+
+/// HarmonyOS `NotificationActionButton.title` UTF-8 byte limit.
+pub(crate) const MAX_NOTIFICATION_ACTION_TITLE_BYTES: usize = 202;
+
+/// Recommended max dimension for `NotificationRequest.largeIcon`
+/// (`128 * 128 * 4 = 65_536 B <= 192 KiB` hard limit).
+pub(crate) const MAX_NOTIFICATION_ICON_DIM: u32 = 128;
+
+/// Prefix length read when sniffing whether a file opened with `openFile` is UTF-8 text.
+pub(crate) const OPEN_PATH_SNIFF_BYTES: usize = 8192;
+
+/// Truncates `s` to at most `max_bytes` UTF-8 bytes without splitting a scalar value.
+pub(crate) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+/// Filters and normalizes notification actions for HarmonyOS (`<= 2` buttons,
+/// `<= 202` UTF-8 bytes per button label).
+pub(crate) fn prepare_notification_actions(
+    actions: &[nsh_core::notifications::NotificationAction],
+) -> Vec<(String, String)> {
+    actions
+        .iter()
+        .filter(|a| !a.id.is_empty() && !a.label.is_empty())
+        .take(MAX_NOTIFICATION_ACTIONS)
+        .map(|a| {
+            (
+                a.id.clone(),
+                truncate_utf8_bytes(&a.label, MAX_NOTIFICATION_ACTION_TITLE_BYTES),
+            )
+        })
+        .collect()
+}
+
+/// Downscales premultiplied RGBA8888 pixels to fit within `max_dim × max_dim`
+/// while preserving aspect ratio. Returns `None` if dimensions or buffer length
+/// are invalid.
+pub(crate) fn downscale_rgba_premul(
+    src_w: u32,
+    src_h: u32,
+    src_rgba: &[u8],
+    max_dim: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if src_w == 0 || src_h == 0 || max_dim == 0 {
+        return None;
+    }
+    let expected = (src_w as usize)
+        .checked_mul(src_h as usize)?
+        .checked_mul(4)?;
+    if src_rgba.len() != expected {
+        return None;
+    }
+    if src_w <= max_dim && src_h <= max_dim {
+        return Some((src_w, src_h, src_rgba.to_vec()));
+    }
+    let (dst_w, dst_h) = if src_w >= src_h {
+        let w = max_dim;
+        let h = ((u64::from(src_h) * u64::from(max_dim) + u64::from(src_w) / 2) / u64::from(src_w))
+            .clamp(1, u64::from(max_dim)) as u32;
+        (w, h)
+    } else {
+        let h = max_dim;
+        let w = ((u64::from(src_w) * u64::from(max_dim) + u64::from(src_h) / 2) / u64::from(src_h))
+            .clamp(1, u64::from(max_dim)) as u32;
+        (w, h)
+    };
+    let mut dst = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    for y in 0..dh {
+        let y0 = (y * sh) / dh;
+        let y1 = (((y + 1) * sh) / dh).max(y0 + 1).min(sh);
+        for x in 0..dw {
+            let x0 = (x * sw) / dw;
+            let x1 = (((x + 1) * sw) / dw).max(x0 + 1).min(sw);
+            let mut sum = [0u64; 4];
+            let mut count = 0u64;
+            for sy in y0..y1 {
+                let row = sy * sw;
+                for sx in x0..x1 {
+                    let off = (row + sx) * 4;
+                    sum[0] += u64::from(src_rgba[off]);
+                    sum[1] += u64::from(src_rgba[off + 1]);
+                    sum[2] += u64::from(src_rgba[off + 2]);
+                    sum[3] += u64::from(src_rgba[off + 3]);
+                    count += 1;
+                }
+            }
+            let out = (y * dw + x) * 4;
+            let half = count / 2;
+            dst[out] = ((sum[0] + half) / count) as u8;
+            dst[out + 1] = ((sum[1] + half) / count) as u8;
+            dst[out + 2] = ((sum[2] + half) / count) as u8;
+            dst[out + 3] = ((sum[3] + half) / count) as u8;
+        }
+    }
+    Some((dst_w, dst_h, dst))
+}
+
+/// Returns whether the first bytes of a file are valid UTF-8 text with no NUL
+/// byte, allowing an incomplete multi-byte UTF-8 sequence truncated at the end
+/// of the prefix (`#9032`).
+pub(crate) fn is_utf8_text(head: &[u8]) -> bool {
+    if head.contains(&0) {
+        return false;
+    }
+    match std::str::from_utf8(head) {
+        Ok(_) => true,
+        Err(err) => err.error_len().is_none(),
+    }
+}
+
+/// Computes the ordered `Want.type` candidates (MIME and HarmonyOS UTD) to try
+/// when opening `path` via `ohos.want.action.viewData` (`#9032`).
+///
+/// - Known non-video types are tried first, followed by `text/plain` and
+///   `general.plain-text` when the file sniffs as UTF-8 text (e.g. `.rs`, `.toml`).
+/// - Files whose extension maps to `video/*` (such as `.ts` TypeScript source)
+///   drop the video MIME when the content sniffs as UTF-8 text.
+/// - Unknown extensions that sniff as UTF-8 text try `text/plain` and
+///   `general.plain-text` before falling back to untyped `viewData`.
+pub(crate) fn open_path_mime_candidates(path: &std::path::Path, is_text: bool) -> Vec<String> {
+    let raw = path.to_string_lossy();
+    let mime = nsh_core::platform::file_mime_type(&raw);
+    let unknown = mime.is_empty() || mime == "application/octet-stream";
+    let mut out = Vec::new();
+    if !unknown && !(is_text && mime.starts_with("video/")) {
+        out.push(mime.to_owned());
+    }
+    if is_text {
+        if !out.iter().any(|t| t == "text/plain") {
+            out.push("text/plain".to_owned());
+        }
+        out.push("general.plain-text".to_owned());
+    }
+    out
 }
 
 #[cfg(test)]

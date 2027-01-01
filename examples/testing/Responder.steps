@@ -1,0 +1,29 @@
+await app.dragAndHold("id:button", { x: 4, y: 0 }, { hold: 0 });
+try {
+  expect(app.texts("id:events")).toEqual(["down,up"]);
+} finally {
+  await app.drop();
+}
+expect(app.texts("id:events")).toEqual(["down,up,release"]);
+await app.dragAndHold("id:button", { x: 0, y: 0 }, { hold: 0 });
+try {
+  expect(app.texts("id:events")).toEqual(["down,up,release,down"]);
+} finally {
+  await app.drop();
+}
+expect(app.texts("id:events")).toEqual(["down,up,release,down,up,tap"]);
+
+await app.dragAndHold("id:plain", { x: 24, y: 0 });
+try {
+  expect(app.viewStyle("id:plain").backgroundColor).toBe("#112233ff");
+} finally {
+  await app.drop();
+}
+
+await app.dragAndHold("text:details", { x: 0, y: 0 });
+try {
+  expect(app.spanStyle("id:link").color).toBe("#aa2233ff");
+} finally {
+  await app.drop();
+}
+expect(app.spanStyle("id:link").color).toBe("#112233ff");

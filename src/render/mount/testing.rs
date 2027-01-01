@@ -1,5 +1,8 @@
-//! Native geometry and system-control bridges for the computer-side test agent.
+//! Native geometry and system controls for NSH tests.
 //! Selectors come from the model; positions come from the views that have actually been mounted.
+
+#[cfg(feature = "api-26")]
+pub(crate) mod attached;
 
 use super::Mounter;
 use nsh_dev::protocol::{SceneQuery, TestStep};
@@ -14,6 +17,7 @@ struct WindowSnapshotWire {
     logical: [f32; 2],
     display_id: Option<u64>,
     desktop: bool,
+    touch: bool,
     display_count: usize,
     primary_display_id: Option<u64>,
 }
@@ -32,7 +36,7 @@ impl Mounter {
             self.flush_arkui().map_err(|e| e.to_string())?;
         } else if let Some(focused) = self.key_focus.borrow().upgrade()
             && focused.visible_in_tree()
-            && !focused.accessibility_state.spec.borrow().state.disabled
+            && !focused.is_disabled()
             && focused
                 .interaction
                 .mask()
@@ -266,6 +270,12 @@ impl Mounter {
             self.touches.borrow_mut().test_adjust_click_time(ms);
             return Ok(Value::Null);
         }
+        #[cfg(feature = "api-26")]
+        if let Some(rest) = spec.strip_prefix("touch:") {
+            let (action, x, y) = serde_json::from_str(rest).map_err(|e| e.to_string())?;
+            self.test_touch(action, x, y)?;
+            return Ok(Value::Null);
+        }
         if let Some(rest) = spec.strip_prefix("press_bezel:") {
             let coords: Vec<f32> = rest
                 .split(',')
@@ -306,6 +316,18 @@ impl Mounter {
                 .and_then(|s| s.parse().ok())
                 .ok_or("invalid node id")?;
             return Ok(json!(self.test_bounds_in_window(window, id)));
+        }
+        if let Some(rest) = spec.strip_prefix("layout_bounds_in:") {
+            let mut parts = rest.splitn(2, ':');
+            let window: u32 = parts
+                .next()
+                .and_then(|s| s.parse().ok())
+                .ok_or("invalid window id")?;
+            let id: u32 = parts
+                .next()
+                .and_then(|s| s.parse().ok())
+                .ok_or("invalid node id")?;
+            return Ok(json!(self.test_layout_bounds_in_window(window, id)));
         }
         if let Some(rest) = spec.strip_prefix("text_bounds_in:") {
             let mut parts = rest.splitn(4, ':');
@@ -358,6 +380,60 @@ impl Mounter {
             return Ok(json!(self.test_system_control(None, Some(rest))));
         }
         Err(format!("unknown test extension query: {spec}"))
+    }
+
+    #[cfg(feature = "api-26")]
+    fn test_touch(&self, action: crate::test_input::Touch, x: f32, y: f32) -> Result<(), String> {
+        use ohos_arkui_binding::arkui_input_binding::{
+            ArkUIOwnedPointerEvent, UIEventCompetitionStrategy, UIInputAction, UIInputSourceType,
+            UIInputToolType, UIPointerEventAction, UIPointerEventType,
+        };
+        let root = self.node(nsh_core::ROOT_ID).map_err(|e| e.to_string())?;
+        let node = root.mounted();
+        // ArkUI posts from the destination node. Its offset inside a
+        // desktop window is already included during hit testing.
+        let x = x * self.scale.get();
+        let y = y * self.scale.get();
+        use crate::test_input::Touch;
+        let action = match action {
+            Touch::Down => UIInputAction::Down,
+            Touch::Up => UIInputAction::Up,
+            Touch::Move => UIInputAction::Move,
+        };
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: time is writable for the duration of clock_gettime.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) };
+        let timestamp = time.tv_sec * 1_000_000_000 + time.tv_nsec;
+        let handle = node.borrow().raw_handle();
+        let post = || {
+            let mut event = ArkUIOwnedPointerEvent::new(UIPointerEventType::Touch)?;
+            event.set_source_type(UIInputSourceType::TouchScreen)?;
+            event.set_tool_type(UIInputToolType::Finger)?;
+            event.set_action(UIPointerEventAction::Touch(action))?;
+            event.set_event_time(timestamp)?;
+            // ArkUI stores the changed contact separately from its indexed contacts.
+            event.set_changed_finger_id(1)?;
+            event.set_finger_id_by_index(1, 0)?;
+            event.set_changed_window_position(x, y)?;
+            event.set_window_position_by_index(x, y, 0)?;
+            // A new ArkUI event reports all ten contact slots. Record the
+            // one injected finger before dispatch, as for a primary Down.
+            if action == UIInputAction::Down {
+                let scale = self.scale.get();
+                self.touches.borrow_mut().record_primary_down(
+                    root.key_window_id(),
+                    timestamp,
+                    (x / scale, y / scale),
+                );
+            }
+            // SAFETY: the mounted root owns this node on its ArkUI thread.
+            // No node borrow spans dispatch into the input callbacks.
+            unsafe { event.post_to_node(handle, UIEventCompetitionStrategy::Default) }
+        };
+        post().map_err(|e| format!("ArkUI touch dispatch failed: {e:?}"))
     }
 
     fn test_mobile_menu_open(&self) -> bool {
@@ -630,6 +706,8 @@ impl Mounter {
             logical,
             display_id,
             desktop,
+            touch: cfg!(feature = "api-26")
+                && (window == nsh_core::ROOT_ID || self.desktop.hosted_main_window == Some(window)),
             display_count,
             primary_display_id,
         }))
@@ -846,33 +924,118 @@ impl Mounter {
         y: f32,
         uris: Vec<String>,
     ) -> Result<(), String> {
-        let root = self.test_window_hit_root(window)?;
-        let target = find_file_drop_target(&root, &root, x, y).or_else(|| {
-            self.test_deepest_node_at(window, x, y, |node| {
-                node.interaction
-                    .mask()
-                    .contains(nsh_core::EventKind::FileDrop)
+        if self.dialogs.visible() {
+            return Ok(());
+        }
+        let is_main =
+            window == nsh_core::ROOT_ID || self.desktop.hosted_main_window == Some(window);
+        let overlay_modals: Vec<std::rc::Rc<crate::render::node::Node>> = self
+            .modals_index
+            .borrow()
+            .iter()
+            .rev()
+            .filter_map(std::rc::Weak::upgrade)
+            .filter_map(|modal| {
+                if !modal.is_visible()
+                    || modal.closing()
+                    || modal.is_desktop_window()
+                    || modal.is_main_window_host()
+                {
+                    return None;
+                }
+                let belongs = if is_main {
+                    !modal.is_sub_window_modal()
+                } else {
+                    modal.host_sub_window_id() == Some(window)
+                };
+                belongs
+                    .then(|| modal.node_id().and_then(|id| self.node_by_id(id)))
+                    .flatten()
             })
-            .map(|(n, _)| n)
-        });
-        let Some(target) = target else {
-            return Err("no view there listens to `onFileDrop`".into());
+            .collect();
+        let (hit_root, target) = if !overlay_modals.is_empty() {
+            // An open modal overlay blocks drops from reaching background window content.
+            let found = overlay_modals.iter().find_map(|modal| {
+                self.hit_file_drop_target(modal, x, y)
+                    .map(|target| (modal.clone(), target))
+            });
+            match found {
+                Some(pair) => pair,
+                None => return Err("no view there listens to `onFileDrop`".into()),
+            }
+        } else {
+            let root = self.test_window_hit_root(window)?;
+            let Some(target) = self.hit_file_drop_target(&root, x, y) else {
+                return Err("no view there listens to `onFileDrop`".into());
+            };
+            (root, target)
         };
         let (file_uris, links) = nsh_core::platform::split_dropped_urls(uris)?;
         let page_position = nsh_core::Point::new(nsh_core::Points(x), nsh_core::Points(y));
-        let payload = if links.is_empty() {
+        let local_position = target
+            .input_in_root(&hit_root)
+            .ok()
+            .flatten()
+            .and_then(|m| crate::render::geometry::local_point(&m.0, (x, y)))
+            .map(|(lx, ly)| nsh_core::Point::new(nsh_core::Points(lx), nsh_core::Points(ly)))
+            .or_else(|| {
+                self.test_bounds_in_window(window, target.id)
+                    .map(|[bx, by, ..]| {
+                        nsh_core::Point::new(nsh_core::Points(x - bx), nsh_core::Points(y - by))
+                    })
+            })
+            .unwrap_or(page_position);
+        let (ctrl, alt, shift, cmd) = self
+            .host
+            .effective_test_modifiers(false, false, false, false);
+        let modifiers = nsh_core::keymap::Modifiers {
+            ctrl,
+            alt,
+            shift,
+            cmd,
+            alt_graph: false,
+        };
+        let mask = target.interaction.mask();
+        if mask.contains(nsh_core::EventKind::FileDragEnter) {
+            let enter_payload = if links.is_empty() {
+                nsh_core::EventPayload::FileDrop(file_uris.clone())
+            } else {
+                nsh_core::EventPayload::FileContents(Box::new(
+                    nsh_core::FileContents::new(Vec::new(), Vec::new(), None)
+                        .with_uris(file_uris.clone())
+                        .with_links(links.clone()),
+                ))
+            };
+            target.emit(nsh_core::EventKind::FileDragEnter, enter_payload);
+        }
+        if mask.contains(nsh_core::EventKind::FileDragOver) {
+            let over = nsh_core::MouseEvent::new(local_position, page_position, modifiers, None);
+            target.emit(
+                nsh_core::EventKind::FileDragOver,
+                nsh_core::EventPayload::Mouse(over),
+            );
+        }
+        let drop_payload = if links.is_empty() {
             nsh_core::EventPayload::FileDropAt {
                 uris: file_uris,
                 page_position,
+                modifiers,
             }
         } else {
             nsh_core::EventPayload::FileContents(Box::new(
                 nsh_core::FileContents::new(Vec::new(), Vec::new(), Some(page_position))
                     .with_uris(file_uris)
-                    .with_links(links),
+                    .with_links(links)
+                    .with_modifiers(modifiers),
             ))
         };
-        target.emit(nsh_core::EventKind::FileDrop, payload);
+        target.emit(nsh_core::EventKind::FileDrop, drop_payload);
+        if mask.contains(nsh_core::EventKind::FileDragLeave) {
+            target.emit(
+                nsh_core::EventKind::FileDragLeave,
+                nsh_core::EventPayload::None,
+            );
+        }
         Ok(())
     }
 
@@ -992,7 +1155,26 @@ impl Mounter {
         self.test_rect_in_window(window, id, [0.0, 0.0, frame.width, frame.height])
     }
 
+    fn test_layout_bounds_in_window(&self, window: u32, id: u32) -> Option<[f32; 4]> {
+        let node = self.node(id).ok()?;
+        if node.pending_delete.get() || !node.visible_in_tree() {
+            return None;
+        }
+        let frame = node.frame.get();
+        self.test_rect_in_window_mode(window, id, [0.0, 0.0, frame.width, frame.height], false)
+    }
+
     fn test_rect_in_window(&self, window: u32, id: u32, rect: [f32; 4]) -> Option<[f32; 4]> {
+        self.test_rect_in_window_mode(window, id, rect, true)
+    }
+
+    fn test_rect_in_window_mode(
+        &self,
+        window: u32,
+        id: u32,
+        rect: [f32; 4],
+        include_transforms: bool,
+    ) -> Option<[f32; 4]> {
         let node = self.node(id).ok()?;
         let target_root =
             if window == nsh_core::ROOT_ID || self.desktop.hosted_main_window == Some(window) {
@@ -1008,10 +1190,16 @@ impl Mounter {
             let parent = plane.parent_node.borrow().upgrade()?;
             plane = parent;
         }
-        let mut matrix = node.input_in_root(&plane).ok()??;
-        let plane_transform = plane.input_transform.get();
-        if plane_transform != nsh_core::Matrix::IDENTITY {
-            matrix = matrix.mul(&plane_transform);
+        let mut matrix = if include_transforms {
+            node.input_in_root(&plane).ok()??
+        } else {
+            node.layout_in_root(&plane).ok()??
+        };
+        if include_transforms {
+            let plane_transform = plane.input_transform.get();
+            if plane_transform != nsh_core::Matrix::IDENTITY {
+                matrix = matrix.mul(&plane_transform);
+            }
         }
         if plane.id != target_root.id && plane.kind == nsh_core::ViewKind::Modal {
             if plane
@@ -1045,51 +1233,32 @@ impl Mounter {
             .0;
         Some([x, y, right - x, bottom - y])
     }
-}
 
-fn find_file_drop_target(
-    node: &std::rc::Rc<crate::render::node::Node>,
-    plane: &std::rc::Rc<crate::render::node::Node>,
-    x: f32,
-    y: f32,
-) -> Option<std::rc::Rc<crate::render::node::Node>> {
-    if node.pending_delete.get() || !node.visible_in_tree() {
-        return None;
-    }
-    let children: Vec<_> = node
-        .children
-        .borrow()
-        .iter()
-        .filter_map(std::rc::Weak::upgrade)
-        .collect();
-    for child in children.into_iter().rev() {
-        if child.kind == nsh_core::ViewKind::Modal
-            && !child
-                .modal
-                .borrow()
-                .as_ref()
-                .is_some_and(|m| m.is_main_window_host())
-        {
-            continue;
+    fn hit_file_drop_target(
+        &self,
+        hit_root: &std::rc::Rc<crate::render::node::Node>,
+        x: f32,
+        y: f32,
+    ) -> Option<std::rc::Rc<crate::render::node::Node>> {
+        let mut cur = crate::input::touch::hit(hit_root, (x, y), &nsh_core::Matrix::IDENTITY)
+            .ok()
+            .flatten()?;
+        for _ in 0..1024 {
+            if cur
+                .interaction
+                .mask()
+                .contains(nsh_core::EventKind::FileDrop)
+            {
+                return Some(cur);
+            }
+            if cur.id == hit_root.id {
+                break;
+            }
+            let parent = cur.parent_node.borrow().upgrade()?;
+            cur = parent;
         }
-        if let Some(found) = find_file_drop_target(&child, plane, x, y) {
-            return Some(found);
-        }
+        None
     }
-    if !node
-        .interaction
-        .mask()
-        .contains(nsh_core::EventKind::FileDrop)
-    {
-        return None;
-    }
-    let matrix = node.input_in_root(plane).ok()??;
-    let frame = node.frame.get();
-    let [left, top, right, bottom] =
-        crate::render::composition::geometry::Bounds([0.0, 0.0, frame.width, frame.height])
-            .transformed(matrix)?
-            .0;
-    (x >= left && x <= right && y >= top && y <= bottom).then(|| node.clone())
 }
 
 fn encode_window_state_json(state: Option<&nsh_core::desktop::WindowState>) -> Value {

@@ -238,7 +238,6 @@ unsafe extern "C" fn on_av_error(
 struct OwnedAvPlayer {
     player: std::mem::ManuallyDrop<AvPlayer>,
     callbacks: std::mem::ManuallyDrop<Box<AvCallbacks>>,
-    closed: bool,
 }
 
 impl OwnedAvPlayer {
@@ -252,10 +251,9 @@ impl OwnedAvPlayer {
         let mut owned = Self {
             player: std::mem::ManuallyDrop::new(player),
             callbacks: std::mem::ManuallyDrop::new(callbacks),
-            closed: false,
         };
         // The boxed allocation has a stable heap address while owned by `Self`;
-        // `Drop` / `close_inner` tears down the native player via `close_sync`
+        // `Drop` tears down the native player via `close_sync`
         // before freeing `callbacks`, and leaks both if `close_sync` fails.
         let ptr = (&mut **owned.callbacks as *mut AvCallbacks).cast::<c_void>();
         // SAFETY: `ptr` points to `owned.callbacks` which outlives any native callbacks.
@@ -285,18 +283,13 @@ impl OwnedAvPlayer {
     ) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| e.to_string())?;
         let mut av = Self::new(tx, target)?;
-        if let Err(err) = set_opened_file(&mut av.player, &file) {
-            av.close();
-            return Err(err);
-        }
+        set_opened_file(&mut av.player, &file)?;
         Ok(av)
     }
+}
 
-    fn close_inner(&mut self) {
-        if self.closed {
-            return;
-        }
-        self.closed = true;
+impl Drop for OwnedAvPlayer {
+    fn drop(&mut self) {
         match self.player.close_sync() {
             Ok(()) => {
                 // SAFETY: `close_sync` synchronously stopped the native AVPlayer and drained
@@ -313,25 +306,16 @@ impl OwnedAvPlayer {
             }
         }
     }
-
-    fn close(mut self) {
-        self.close_inner();
-    }
 }
 
-impl Drop for OwnedAvPlayer {
-    fn drop(&mut self) {
-        self.close_inner();
-    }
-}
-
+// Fields drop in declaration order. Release each player before its backing file.
 struct SoundEntry {
+    probe: Option<OwnedAvPlayer>,
     generation: u64,
     file: Arc<TempAudioFile>,
     max_duration: Duration,
     loaded: bool,
     truncate_after: Option<Duration>,
-    probe: Option<OwnedAvPlayer>,
 }
 
 struct SoundVoice {
@@ -341,16 +325,16 @@ struct SoundVoice {
     rate: f32,
     deadline: Option<Instant>,
     max_duration: Option<Duration>,
-    _file: Arc<TempAudioFile>,
     av: OwnedAvPlayer,
+    _file: Arc<TempAudioFile>,
 }
 
 struct ManagedPlayer {
     generation: u64,
     src: String,
     settings: PlayerSettings,
-    temp_file: Option<TempAudioFile>,
     av: Option<OwnedAvPlayer>,
+    temp_file: Option<TempAudioFile>,
     prepared: bool,
     live: bool,
     applied_looping: bool,
@@ -428,9 +412,8 @@ impl ManagedPlayer {
         self.live = false;
         self.applied_looping = false;
         self.at_end = false;
-        if let Some(av) = self.av.take() {
-            av.close();
-        }
+        self.av = None;
+        self.temp_file = None;
     }
 }
 
@@ -474,17 +457,6 @@ impl AudioWorker {
             }
             self.tick();
         }
-        for v in self.voices.drain(..) {
-            v.av.close();
-        }
-        for (_, mut s) in self.sounds.drain() {
-            if let Some(p) = s.probe.take() {
-                p.close();
-            }
-        }
-        for (_, mut p) in self.players.drain() {
-            p.release();
-        }
     }
 
     fn next_timeout(&self) -> Duration {
@@ -503,7 +475,7 @@ impl AudioWorker {
 
     fn tick(&mut self) {
         let now = Instant::now();
-        self.drop_voices(|v| v.deadline.is_some_and(|d| now >= d));
+        self.voices.retain(|v| v.deadline.is_none_or(|d| now < d));
         let due: Vec<u32> = self
             .players
             .iter()
@@ -524,17 +496,6 @@ impl AudioWorker {
         }
     }
 
-    fn drop_voices(&mut self, mut pred: impl FnMut(&SoundVoice) -> bool) {
-        let mut i = 0;
-        while i < self.voices.len() {
-            if pred(&self.voices[i]) {
-                self.voices.remove(i).av.close();
-            } else {
-                i += 1;
-            }
-        }
-    }
-
     fn handle_command(&mut self, command: AudioCommand) {
         match command {
             AudioCommand::Load {
@@ -549,10 +510,9 @@ impl AudioWorker {
                 }
             }
             AudioCommand::Play { id, volume, rate } => self.play_sound(id, volume, rate),
-            AudioCommand::Stop { id } => self.drop_voices(|v| v.sound_id == id),
+            AudioCommand::Stop { id } => self.voices.retain(|v| v.sound_id != id),
             AudioCommand::Unload { id } => self.unload_sound(id),
             AudioCommand::Open { id, src, settings } => {
-                self.close_player(id);
                 self.next_gen += 1;
                 self.players.insert(
                     id,
@@ -655,18 +615,16 @@ impl AudioWorker {
                     p.apply_settings();
                 }
             }
-            AudioCommand::Close { id } => self.close_player(id),
+            AudioCommand::Close { id } => {
+                self.players.remove(&id);
+            }
             _ => {}
         }
     }
 
     fn unload_sound(&mut self, id: u32) {
-        self.drop_voices(|v| v.sound_id == id);
-        if let Some(mut entry) = self.sounds.remove(&id)
-            && let Some(probe) = entry.probe.take()
-        {
-            probe.close();
-        }
+        self.voices.retain(|v| v.sound_id != id);
+        self.sounds.remove(&id);
     }
 
     fn load_sound(
@@ -705,7 +663,7 @@ impl AudioWorker {
         };
         let (file, max_duration) = (entry.file.clone(), entry.truncate_after);
         if self.voices.len() >= MAX_VOICES {
-            self.voices.remove(0).av.close();
+            self.voices.remove(0);
         }
         self.next_voice_id += 1;
         let voice_id = self.next_voice_id;
@@ -726,22 +684,19 @@ impl AudioWorker {
     }
 
     fn ensure_player(&mut self, id: u32) {
-        let Some((src, g)) = self
+        let Some(player) = self
             .players
             .get(&id)
             .filter(|p| p.av.is_none() && !p.failed)
-            .map(|p| (p.src.clone(), p.generation))
         else {
             return;
         };
-        match self.open_player_source(id, &src, Target::Player(id, g)) {
+        let target = Target::Player(id, player.generation);
+        match self.open_player_source(id, &player.src, target) {
             Ok((av, temp)) => {
-                if let Some(p) = self.players.get_mut(&id) {
-                    p.temp_file = temp;
-                    p.av = Some(av);
-                } else {
-                    av.close();
-                }
+                let player = self.players.get_mut(&id).unwrap();
+                player.temp_file = temp;
+                player.av = Some(av);
             }
             Err(msg) => self.fail_player(id, msg),
         }
@@ -771,19 +726,15 @@ impl AudioWorker {
             if let Some(file_res) = self.assets.open_file(src) {
                 let file = file_res?;
                 let mut av = OwnedAvPlayer::new(self.tx.clone(), target)?;
-                if let Err(err) = set_opened_file(&mut av.player, &file) {
-                    av.close();
-                    return Err(err);
-                }
+                set_opened_file(&mut av.player, &file)?;
                 return Ok((av, None));
             }
             let mut reader = self.assets.reader(src)?;
             return stage(&mut reader);
         }
-        if let Some(rest) = src.strip_prefix("file://") {
-            let decoded = percent_encoding::percent_decode_str(rest).decode_utf8_lossy();
+        if let Some(path) = crate::services::net::local_file_url_path(src) {
             return Ok((
-                OwnedAvPlayer::open_file(self.tx.clone(), target, Path::new(decoded.as_ref()))?,
+                OwnedAvPlayer::open_file(self.tx.clone(), target, &path)?,
                 None,
             ));
         }
@@ -793,13 +744,11 @@ impl AudioWorker {
                 None,
             ));
         }
+        // NSH Core grants the source URL. AVPlayer owns streaming and subsequent redirects.
         if src.starts_with("http://") || src.starts_with("https://") {
             let mut av = OwnedAvPlayer::new(self.tx.clone(), target)?;
             let url = CString::new(src).map_err(|_| "invalid audio URL".to_owned())?;
-            if let Err(err) = av.player.set_url(&url) {
-                av.close();
-                return Err(err.to_string());
-            }
+            av.player.set_url(&url).map_err(|err| err.to_string())?;
             return Ok((av, None));
         }
         Err(format!("unsupported audio source: {src}"))
@@ -819,14 +768,6 @@ impl AudioWorker {
         p.playing = false;
         p.release();
         self.fail(id, error, message);
-    }
-
-    fn close_player(&mut self, id: u32) {
-        if let Some(mut p) = self.players.remove(&id) {
-            p.wants_play = false;
-            p.playing = false;
-            p.release();
-        }
     }
 
     fn on_probe(&mut self, id: u32, generation: u64, kind: AvNotice) {
@@ -853,9 +794,7 @@ impl AudioWorker {
                     .and_then(|p| p.player.duration().ok())
                     .unwrap_or(0)
                     .max(0) as u64;
-                if let Some(probe) = entry.probe.take() {
-                    probe.close();
-                }
+                entry.probe = None;
                 let raw = Duration::from_millis(ms);
                 let truncated = !entry.max_duration.is_zero() && raw > entry.max_duration;
                 let kept = if truncated { entry.max_duration } else { raw };
@@ -917,7 +856,7 @@ impl AudioWorker {
             _ => false,
         };
         if close {
-            self.voices.remove(idx).av.close();
+            self.voices.remove(idx);
         }
     }
 

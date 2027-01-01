@@ -1,7 +1,10 @@
 export interface NativeMenuItem {
   name: string;
   label: string;
-  kind: "action";
+  kind: "action" | "separator";
+  enabled?: boolean;
+  destructive?: boolean;
+  icon?: string;
 }
 
 interface FailedMenuRetirement {

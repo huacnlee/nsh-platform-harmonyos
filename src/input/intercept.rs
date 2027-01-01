@@ -351,6 +351,21 @@ pub(crate) fn desktop_surface_ready_for_input(
     window_state.is_some_and(|state| state.visible && state.focused)
 }
 
+/// Returns a node's effective disabled state in O(1) from its own `disabled`
+/// prop, whether it is a `Modal` boundary, and its immediate parent's
+/// maintained `applied_disabled` state.
+///
+/// A `Modal` itself is disabled if its own `disabled` prop is set, but a
+/// disabled background `<View>` never disables content inside a nested
+/// `<Dialog>` / `<Modal>`.
+pub(crate) fn effective_disabled(
+    own_disabled: bool,
+    is_modal: bool,
+    parent_applied_disabled: bool,
+) -> bool {
+    own_disabled || (!is_modal && parent_applied_disabled)
+}
+
 /// Returns whether a desktop pointer press on a descendant chain should keep the
 /// currently focused node focused instead of blurring it.
 ///

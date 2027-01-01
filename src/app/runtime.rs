@@ -175,12 +175,11 @@ pub(crate) enum Message {
     ShaderFirstFrame(nsh_core::NodeId, u64),
     /// The GLES driver refused a fill shader pipeline for a mounted `source_revision`.
     ShaderPipelineRefused(nsh_core::NodeId, u64),
-    /// The GPU view render thread left frames or events (`render::gpu`).
-    #[cfg(feature = "gpu")]
+    /// The GPU view render thread (or disabled stub) left frames or events (`render::gpu`).
     Gpu,
     ShadersUnavailable,
     #[cfg(feature = "api-23")]
-    AccessibilityEvent(nsh_core::NodeId, ohos_accessibility_binding::EventType),
+    AccessibilityEvent(nsh_core::NodeId, i32, ohos_accessibility_binding::EventType),
     #[cfg(feature = "api-23")]
     AccessibilityEditorFocus(nsh_core::NodeId),
     HostClosed,
@@ -204,6 +203,8 @@ pub(crate) enum Message {
         key: String,
         envelope: String,
     },
+    MainThread(nsh_engine::MainThreadTask),
+    InstalledExtensionAssets,
     UiTask(u64, Option<Box<dyn std::any::Any + Send>>),
 }
 
@@ -388,6 +389,7 @@ struct Sink {
     gate: Arc<MountGate<Arc<Dispatcher>>>,
     chunks: Option<Arc<crate::app::chunks::ResourceChunks>>,
     control: Arc<std::sync::Mutex<Option<nsh_engine::EngineControl>>>,
+    assets: Arc<dyn crate::services::assets::StreamAssets>,
 }
 impl MountSink for Sink {
     fn load_chunk(&self, id: &str) -> bool {
@@ -431,6 +433,17 @@ impl MountSink for Sink {
     fn request_frame(&self) {
         self.gate
             .on_request_frame(|dispatcher| dispatcher.send(Message::EngineFrameRequested));
+    }
+    fn run_on_main_thread(&self, task: nsh_engine::MainThreadTask) {
+        self.gate.on_main_thread(task, |dispatcher, task| {
+            dispatcher.send(Message::MainThread(task));
+        });
+    }
+    fn installed_extension_assets(&self, dirs: &[std::path::PathBuf]) {
+        self.assets.set_installed_extension_assets(dirs);
+        self.gate.on_installed_extension_assets(|dispatcher| {
+            dispatcher.send(Message::InstalledExtensionAssets);
+        });
     }
     #[cfg(feature = "dev")]
     fn hot_update_failed(&self) {
@@ -539,7 +552,6 @@ impl State {
                     engine.control().shader_pipeline_refused(id, revision);
                 }
             }
-            #[cfg(feature = "gpu")]
             Message::Gpu => self.mounter.as_ref().unwrap().collect_gpus()?,
             Message::Arkui => self.mounter.as_ref().unwrap().flush_arkui()?,
             Message::ScrollReports => self.mounter.as_ref().unwrap().flush_scroll_reports()?,
@@ -797,11 +809,11 @@ impl State {
                 .control()
                 .dispatch_event(nsh_core::ROOT_ID, kind, payload),
             #[cfg(feature = "api-23")]
-            Message::AccessibilityEvent(id, event) => {
+            Message::AccessibilityEvent(id, element_id, event) => {
                 self.mounter
                     .as_ref()
                     .unwrap()
-                    .accessibility_event(id, event)?;
+                    .accessibility_event(id, element_id, event)?;
             }
             #[cfg(feature = "api-23")]
             Message::AccessibilityEditorFocus(id) => {
@@ -813,6 +825,12 @@ impl State {
             Message::Image(ready) => self.mounter.as_mut().unwrap().image_ready(ready)?,
             Message::ImageProgress(progress) => {
                 self.mounter.as_ref().unwrap().image_progress(progress)
+            }
+            Message::MainThread(task) => drop(task),
+            Message::InstalledExtensionAssets => {
+                if let Some(mounter) = &self.mounter {
+                    mounter.images.forget_extension_images();
+                }
             }
             Message::UiTask(id, payload) => {
                 let entry = UI_TASKS.with(|tasks| tasks.borrow_mut().remove(&id));
@@ -1462,6 +1480,8 @@ pub(crate) struct BootedEngine {
     #[cfg(feature = "dev")]
     testing: Option<Arc<crate::app::testing::Session>>,
     #[cfg(feature = "dev")]
+    test_clipboard: Option<Arc<dyn nsh_core::clipboard::ClipboardBackend>>,
+    #[cfg(feature = "dev")]
     reload: Option<(u64, std::sync::Weak<crate::app::surface::Queue>)>,
 }
 
@@ -1613,13 +1633,18 @@ impl BootedEngine {
             login_item: None,
         };
         #[cfg(feature = "dev")]
-        if let Some(testing) = &app.testing {
-            engine_config.data_dir = Some(testing.directory.clone());
-            engine_config.cache = nsh_engine::CacheOptions::at(nsh_engine::CacheLocation::Dir(
-                testing.directory.join("cache"),
-            ));
+        let test_clipboard = if let Some(testing) = &app.testing {
             testing.model.set_up_engine(&mut engine_config);
-        }
+            testing.directory().and_then(|directory| {
+                engine_config.data_dir = Some(directory.to_owned());
+                engine_config.cache = nsh_engine::CacheOptions::at(nsh_engine::CacheLocation::Dir(
+                    directory.join("cache"),
+                ));
+                engine_config.clipboard.clone()
+            })
+        } else {
+            None
+        };
         let host_tokens = config.host_tokens.clone();
         let host_fonts = config.fonts.clone();
         let fonts = crate::text::fonts::Fonts::shared();
@@ -1640,6 +1665,7 @@ impl BootedEngine {
                 gate: gate.clone(),
                 chunks: app.chunks,
                 control: sink_control,
+                assets: assets.clone(),
             },
             move |control| {
                 *setup_control.lock().unwrap_or_else(|e| e.into_inner()) = Some(control.clone());
@@ -1691,6 +1717,8 @@ impl BootedEngine {
             owner: app.owner,
             #[cfg(feature = "dev")]
             testing: app.testing,
+            #[cfg(feature = "dev")]
+            test_clipboard,
             #[cfg(feature = "dev")]
             reload: app.reload,
         })
@@ -1916,21 +1944,36 @@ impl Runtime {
                         };
                         let deferred =
                             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                let Ok(mut state) = ui_state.try_borrow_mut() else {
-                                    // Re-enqueue on synchronous re-entry at front to preserve FIFO order.
-                                    let mut inbox =
-                                        drain_inbox.lock().unwrap_or_else(|e| e.into_inner());
-                                    for msg in messages.into_iter().rev() {
+                                let mut iter = messages.into_iter();
+                                while let Some(msg) = iter.next() {
+                                    if let Message::MainThread(task) = msg {
+                                        // Run outside `ui_state.borrow_mut()` so tasks (such as
+                                        // `restartToPackage` relaunch) can re-enter `NshSurface`
+                                        // and stop this runtime cleanly.
+                                        if drain_route.get().and_then(Weak::upgrade).is_some_and(
+                                            |r| r.live.load(std::sync::atomic::Ordering::Acquire),
+                                        ) {
+                                            task.run();
+                                        }
+                                        continue;
+                                    }
+                                    let Ok(mut state) = ui_state.try_borrow_mut() else {
+                                        // Re-enqueue on synchronous re-entry at front to preserve FIFO order.
+                                        let mut inbox =
+                                            drain_inbox.lock().unwrap_or_else(|e| e.into_inner());
+                                        for remaining in iter.rev() {
+                                            inbox.queue.push_front(remaining);
+                                        }
                                         inbox.queue.push_front(msg);
-                                    }
-                                    inbox.scheduled = true;
-                                    drop(inbox);
-                                    if let Some(route) = drain_route.get().and_then(Weak::upgrade) {
-                                        route.call_wake();
-                                    }
-                                    return true;
-                                };
-                                for msg in messages {
+                                        inbox.scheduled = true;
+                                        drop(inbox);
+                                        if let Some(route) =
+                                            drain_route.get().and_then(Weak::upgrade)
+                                        {
+                                            route.call_wake();
+                                        }
+                                        return true;
+                                    };
                                     if let Err(error) = state.receive(msg) {
                                         state.report(error.to_string());
                                         log::error!("OHOS surface: {error}");
@@ -2040,11 +2083,10 @@ impl Runtime {
         let size = booted.size;
         let scale = environment.pixel_ratio;
         let engine_assets: Arc<dyn nsh_engine::Assets> = booted.assets.clone();
-        let media_files = engine.media_files();
         let images = crate::media::image::Loader::new(
             engine_assets,
             (*booted.access).clone(),
-            media_files.clone(),
+            engine.media_files(),
             Arc::downgrade(&dispatcher),
         );
         images.set_disk_cache(engine.image_cache());
@@ -2068,6 +2110,13 @@ impl Runtime {
             compositor: std::cell::RefCell::default(),
             composite_nodes: std::cell::RefCell::default(),
             key_focus: RefCell::default(),
+            focused_text_link: std::cell::Cell::new(None),
+            dialogs_visible: std::cell::Cell::new(false),
+            active_file_drag_target: RefCell::default(),
+            pointer_at_rest: std::cell::Cell::new(false),
+            last_pointer_root_pos: std::cell::Cell::new(None),
+            at_rest_entered: RefCell::default(),
+            last_a11y_step: Arc::new(std::sync::Mutex::new(None)),
             nodes_index: RefCell::default(),
             modals_index: RefCell::default(),
             axis_routers: RefCell::default(),
@@ -2091,7 +2140,6 @@ impl Runtime {
             animator: crate::render::animation::Animator::new(control, Arc::downgrade(&dispatcher)),
             images,
             access: booted.access.clone(),
-            media_files,
             assets: booted.assets.clone(),
             components,
             touches: RefCell::default(),
@@ -2102,6 +2150,8 @@ impl Runtime {
             text_locale: Cell::new(None),
             main_window: RefCell::new(initial_main_window),
             appearance: Cell::new(nsh_core::platform::Appearance::System),
+            #[cfg(feature = "dev")]
+            test_clipboard: booted.test_clipboard.clone(),
         });
         let mut mounter = Mounter::new(parent, size, context).map_err(napi_error)?;
         if let Some(launch) = booted.main_window_launch.take() {
@@ -2130,7 +2180,9 @@ impl Runtime {
             Arc::downgrade(&runtime._dispatcher),
             initial_network,
         );
-        if drain_buffered && let Some(buffered) = booted.gate.attach(runtime._dispatcher.clone()) {
+        let main_thread_tasks = if drain_buffered
+            && let Some(buffered) = booted.gate.attach(runtime._dispatcher.clone())
+        {
             let chunks = booted.chunks.clone();
             let dispatcher_weak = Arc::downgrade(&runtime._dispatcher);
             let mut st = runtime.state.try_borrow_mut().map_err(reentry)?;
@@ -2155,6 +2207,14 @@ impl Runtime {
             }
             st.update_back();
             st.schedule_frame().map_err(napi_error)?;
+            buffered.main_thread_tasks
+        } else {
+            std::collections::VecDeque::new()
+        };
+        for task in main_thread_tasks {
+            if runtime.is_running() {
+                task.run();
+            }
         }
         Ok(runtime)
     }
@@ -2219,12 +2279,19 @@ impl Runtime {
         &self,
         step: nsh_dev::protocol::TestStep,
     ) -> std::result::Result<serde_json::Value, String> {
+        self.test_mount(|mount| mount.test_step(step))
+    }
+
+    #[cfg(feature = "dev")]
+    pub(crate) fn test_mount<T>(
+        &self,
+        run: impl FnOnce(&mut Mounter) -> std::result::Result<T, String>,
+    ) -> std::result::Result<T, String> {
         let mut state = self.state.try_borrow_mut().map_err(|e| e.to_string())?;
-        state
+        run(state
             .mounter
             .as_mut()
-            .ok_or("the test app has no mounted views")?
-            .test_step(step)
+            .ok_or("the test app has no mounted views")?)
     }
     pub(crate) fn resize(&self, size: Size) -> napi_ohos::Result<()> {
         let mut state = self.state.try_borrow_mut().map_err(reentry)?;
@@ -2448,7 +2515,7 @@ fn pending_engine_drops() -> &'static std::sync::Mutex<Vec<PendingEngineDrop>> {
     DROPS.get_or_init(Default::default)
 }
 
-fn await_engine_drop(storage: Option<&std::path::Path>) {
+pub(crate) fn await_engine_drop(storage: Option<&std::path::Path>) {
     let mut handles = Vec::new();
     {
         let mut drops = pending_engine_drops()

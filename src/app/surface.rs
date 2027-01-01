@@ -117,12 +117,22 @@ pub(crate) enum Message {
         token: u64,
         version: (u64, u64),
     },
+    #[cfg(all(feature = "dev", feature = "api-26"))]
+    TestInput {
+        token: u64,
+        run: Box<dyn FnOnce(&Runtime) + Send>,
+    },
     Size(i32, i32),
     Layout,
     Window(bool),
     Visible(bool),
     HostCall(nsh_engine::HostCall),
     OpenUrl(nsh_engine::OpenUrlRequest),
+    Relaunch {
+        name: String,
+        source_map: Option<String>,
+        generation: u64,
+    },
     Dispose,
 }
 
@@ -321,7 +331,7 @@ impl State {
         // a new token, so queued replies from the old client cannot replace it.
         if let Some(overlay) = &self.overlay {
             overlay.hide();
-            overlay.connection(false);
+            overlay.banner("", None);
         }
     }
     #[cfg(feature = "dev")]
@@ -358,20 +368,38 @@ impl State {
         if token != self.dev_generation || self.dev.is_none() {
             return Ok(());
         }
+        if matches!(
+            event,
+            DevEvent::Connected | DevEvent::Root | DevEvent::Bundle { .. } | DevEvent::Patch { .. }
+        ) && let Some(overlay) = &self.overlay
+        {
+            overlay.banner("", None);
+        }
         match event {
-            DevEvent::Connected => {
-                log::info!("OHOS dev server connected");
-                if let Some(overlay) = &self.overlay {
-                    overlay.connection(false);
-                }
-            }
+            DevEvent::Connected => log::info!("OHOS dev server connected"),
             DevEvent::Disconnected => {
                 log::info!("OHOS dev server disconnected");
                 if let Some(dev) = &self.dev {
                     *dev.fast_model.lock().unwrap() = None;
                 }
                 if let Some(overlay) = &self.overlay {
-                    overlay.connection(true);
+                    overlay.banner("Development server disconnected · reconnecting…", None);
+                }
+            }
+            #[cfg(feature = "api-26")]
+            DevEvent::Attachable => {
+                // Reconnecting to the same development session keeps its mounted tree.
+                let desktop = self.config()?.host.is_desktop();
+                let dev = self.dev.as_mut().unwrap();
+                if dev.testing.is_none() {
+                    let testing = crate::render::mount::testing::attached::start(
+                        self.queue.clone(),
+                        token,
+                        desktop,
+                        Arc::downgrade(&dev.client),
+                    )?;
+                    self.errors.testing(Some(&testing.model));
+                    dev.testing = Some(testing);
                 }
             }
             DevEvent::Testing => {
@@ -415,6 +443,21 @@ impl State {
             }
             DevEvent::Step { id, step } => {
                 use nsh_dev::protocol::{SceneQuery, StepOutcome, TestStep};
+                #[cfg(feature = "api-26")]
+                if let Some(dev) = &self.dev
+                    && let Some(testing) = &dev.testing
+                    && let crate::app::testing::Host::Attached(worker) = &testing.host
+                {
+                    if !worker.take(id, step) {
+                        dev.client.step_done(
+                            id,
+                            StepOutcome::Failed {
+                                message: "the attached test agent stopped".into(),
+                            },
+                        );
+                    }
+                    return Ok(());
+                }
                 if matches!(step, TestStep::Quit) {
                     let client = self.dev.as_ref().unwrap().client.clone();
                     let runtime = self.phase.take_runtime();
@@ -576,6 +619,14 @@ impl State {
                     );
                 }
             }
+            DevEvent::UpdateReady => {
+                if let Some(overlay) = &self.overlay {
+                    overlay.banner(
+                        "Update ready · Reload",
+                        Some(&self.dev.as_ref().unwrap().client),
+                    );
+                }
+            }
             DevEvent::Building => {}
             DevEvent::BuildFailed(message) | DevEvent::CannotRun { message, .. } => {
                 self.errors.report(message)
@@ -710,6 +761,8 @@ impl State {
         let mut bundle = Bundle::source(source);
         bundle.policy = config.policy.clone();
         bundle.source_map = source_map.map(Into::into);
+        // Ad-hoc `loadSource` bundles must not read `asset:/nsh-updater.json` (#8372).
+        bundle.updater_config = Some(Default::default());
         let mut app = App::new(bundle, config.assets.clone());
         app.chunks = chunks;
         self.accept_app(env, app)
@@ -734,6 +787,112 @@ impl State {
         }
         Ok(Some((window_px, Size::new(width, height))))
     }
+    fn finish_resource_load(
+        &mut self,
+        env: Env,
+        name: String,
+        source_map: Option<String>,
+        chunks: Arc<crate::app::chunks::ResourceChunks>,
+        loaded: crate::app::chunks::LoadedResourceBundle,
+        cold_deadline: Option<crate::app::preboot::ColdDeadline>,
+    ) -> Result<()> {
+        let crate::app::chunks::LoadedResourceBundle {
+            mut bundle,
+            assets: bundle_assets,
+            is_package,
+        } = loaded;
+        #[cfg(feature = "dev")]
+        self.disconnect_dev();
+        let config = self.config()?;
+        if !is_package {
+            bundle.policy.granted = config.policy.granted.clone();
+            if let Some(source_map) = &source_map {
+                bundle.source_map = Some(source_map.as_str().into());
+            }
+        }
+        if !config.has_custom_assets
+            && bundle
+                .updater_config
+                .as_deref()
+                .is_some_and(|cfg| !cfg.is_empty())
+        {
+            let queue = self.queue.clone();
+            let relaunch_name = name;
+            let relaunch_map = source_map;
+            let relaunch_generation = self.generation.load(Ordering::Acquire);
+            bundle = bundle.with_relaunch(move || {
+                if let Some(queue) = queue.upgrade() {
+                    let status = queue.call(
+                        Message::Relaunch {
+                            name: relaunch_name.clone(),
+                            source_map: relaunch_map.clone(),
+                            generation: relaunch_generation,
+                        },
+                        ThreadsafeFunctionCallMode::NonBlocking,
+                    );
+                    if status != Status::Ok {
+                        log::error!("OHOS updater relaunch dispatch failed: {status:?}");
+                    }
+                }
+            });
+        }
+        let mut app = App::new(
+            bundle,
+            bundle_assets.unwrap_or_else(|| config.assets.clone()),
+        );
+        // Downloaded packages run without the resource chunk loader,
+        // so their lazy import() chunks are not loaded yet.
+        if !is_package {
+            app.chunks = Some(chunks);
+        }
+        self.accept_app_with_deadline(env, app, cold_deadline)
+    }
+    fn relaunch_resource(
+        &mut self,
+        env: Env,
+        name: String,
+        source_map: Option<String>,
+    ) -> Result<()> {
+        self.check()?;
+        #[cfg(feature = "dev")]
+        self.disconnect_dev();
+        let token = self.next_load()?;
+        // Stop the running app synchronously and join Engine::drop BEFORE
+        // `package_to_run` runs, so active media/dialogs/subwindows close,
+        // any healthy `trying.nshpkg` promotes, FileStorage flushes, and the
+        // retiring `updates::Running` guard drops (#8357, #8560).
+        if let Some(runtime) = self.phase.runtime() {
+            runtime.close()?;
+        }
+        self.scroll_watchers.clear_nodes();
+        self.phase = SurfacePhase::Empty;
+        let (host, granted, has_custom_assets) = {
+            let config = self.config()?;
+            (
+                config.host.clone(),
+                config.policy.granted.clone(),
+                config.has_custom_assets,
+            )
+        };
+        crate::app::runtime::await_engine_drop(Some(&host.data_directory()));
+        let chunks = crate::app::chunks::ResourceChunks::new(host.clone(), &name);
+        let generation = self.generation.clone();
+        let loaded = crate::app::chunks::load_resource_bundle(
+            &host,
+            &chunks,
+            &name,
+            granted,
+            has_custom_assets,
+            || generation.load(Ordering::Acquire) == token,
+        );
+        let result = loaded.and_then(|loaded| {
+            self.finish_resource_load(env, name, source_map, chunks, loaded, None)
+        });
+        if let Err(error) = &result {
+            self.errors.report(error.to_string());
+        }
+        result
+    }
     fn accept_app(&mut self, env: Env, app: App) -> Result<()> {
         self.accept_app_with_deadline(env, app, None)
     }
@@ -755,7 +914,9 @@ impl State {
         {
             app.testing = self.dev.as_ref().and_then(|dev| dev.testing.clone());
         }
-        app.grant(granted);
+        if granted.is_some() {
+            app.grant(granted);
+        }
         self.errors.clear();
         if let Some((window_px, size)) = cold_viewport {
             let deadline = cold_deadline
@@ -960,6 +1121,15 @@ impl State {
             }
             #[cfg(feature = "dev")]
             Message::Dev { token, event } => self.development(env, token, event),
+            #[cfg(all(feature = "dev", feature = "api-26"))]
+            Message::TestInput { token, run } => {
+                if token == self.dev_generation
+                    && let Some(runtime) = self.phase.runtime()
+                {
+                    run(runtime);
+                }
+                Ok(())
+            }
             #[cfg(feature = "dev")]
             Message::DevReload { token, version } => {
                 if token != self.dev_generation {
@@ -1020,6 +1190,16 @@ impl State {
                 // A retained instance keeps its VM while removed from a layout,
                 // like an iOS UIView. Only stop/dispose/Ability destruction ends it.
                 self.start(env)
+            }
+            Message::Relaunch {
+                name,
+                source_map,
+                generation,
+            } => {
+                if self.check().is_err() || self.generation.load(Ordering::Acquire) != generation {
+                    return Ok(());
+                }
+                self.relaunch_resource(env, name, source_map)
             }
             Message::HostCall(_) | Message::OpenUrl(_) => unreachable!(),
             Message::Dispose => unreachable!(),
@@ -1521,32 +1701,16 @@ impl NshSurface {
                         {
                             state.phase = SurfacePhase::Empty;
                         }
-                        let result =
-                            state
-                                .check()
-                                .and(result)
-                                .and_then(|(mut bundle, package_assets)| {
-                                    #[cfg(feature = "dev")]
-                                    state.disconnect_dev();
-                                    let config = state.config()?;
-                                    let is_package = package_assets.is_some();
-                                    if !is_package {
-                                        bundle.policy.granted = config.policy.granted.clone();
-                                        if let Some(source_map) = source_map {
-                                            bundle.source_map = Some(source_map.into());
-                                        }
-                                    }
-                                    let mut app = App::new(
-                                        bundle,
-                                        package_assets.unwrap_or_else(|| config.assets.clone()),
-                                    );
-                                    // Downloaded packages run without the resource chunk loader,
-                                    // so their lazy import() chunks are not loaded yet.
-                                    if !is_package {
-                                        app.chunks = Some(chunks);
-                                    }
-                                    state.accept_app_with_deadline(*env, app, Some(deadline))
-                                });
+                        let result = state.check().and(result).and_then(|loaded| {
+                            state.finish_resource_load(
+                                *env,
+                                name,
+                                source_map,
+                                chunks,
+                                loaded,
+                                Some(deadline),
+                            )
+                        });
                         if let Err(error) = &result {
                             state.errors.report(error.to_string());
                         }
@@ -1568,29 +1732,16 @@ impl NshSurface {
                 {
                     state.phase = SurfacePhase::Empty;
                 }
-                let result = state
-                    .check()
-                    .and(result)
-                    .and_then(|(mut bundle, package_assets)| {
-                        #[cfg(feature = "dev")]
-                        state.disconnect_dev();
-                        let config = state.config()?;
-                        let is_package = package_assets.is_some();
-                        if !is_package {
-                            bundle.policy.granted = config.policy.granted.clone();
-                            if let Some(source_map) = source_map {
-                                bundle.source_map = Some(source_map.into());
-                            }
-                        }
-                        let mut app = App::new(
-                            bundle,
-                            package_assets.unwrap_or_else(|| config.assets.clone()),
-                        );
-                        if !is_package {
-                            app.chunks = Some(chunks);
-                        }
-                        state.accept_app_with_deadline(*env, app, Some(deadline))
-                    });
+                let result = state.check().and(result).and_then(|loaded| {
+                    state.finish_resource_load(
+                        *env,
+                        name,
+                        source_map,
+                        chunks,
+                        loaded,
+                        Some(deadline),
+                    )
+                });
                 if let Err(error) = &result {
                     state.errors.report(error.to_string());
                 }
@@ -1605,13 +1756,14 @@ impl NshSurface {
             return promise;
         }
         let weak = Rc::downgrade(&self.state);
+        let load_name = name.clone();
         let future = async move {
             let result = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 crate::app::chunks::load_resource_bundle(
                     &host,
                     &entry_chunks_loader,
-                    &name,
+                    &load_name,
                     granted,
                     has_custom_assets,
                     || generation.load(Ordering::Acquire) == token,
@@ -1631,31 +1783,9 @@ impl NshSurface {
             if matches!(state.phase, SurfacePhase::Loading { token: active } if active == token) {
                 state.phase = SurfacePhase::Empty;
             }
-            let result = state
-                .check()
-                .and(result)
-                .and_then(|(mut bundle, package_assets)| {
-                    #[cfg(feature = "dev")]
-                    state.disconnect_dev();
-                    let config = state.config()?;
-                    let is_package = package_assets.is_some();
-                    if !is_package {
-                        bundle.policy.granted = config.policy.granted.clone();
-                        if let Some(source_map) = source_map {
-                            bundle.source_map = Some(source_map.into());
-                        }
-                    }
-                    let mut app = App::new(
-                        bundle,
-                        package_assets.unwrap_or_else(|| config.assets.clone()),
-                    );
-                    // Downloaded packages run without the resource chunk loader,
-                    // so their lazy import() chunks are not loaded yet.
-                    if !is_package {
-                        app.chunks = Some(chunks);
-                    }
-                    state.accept_app_with_deadline(*env, app, cold_deadline)
-                });
+            let result = state.check().and(result).and_then(|loaded| {
+                state.finish_resource_load(*env, name, source_map, chunks, loaded, cold_deadline)
+            });
             if let Err(error) = &result {
                 state.errors.report(error.to_string());
             }

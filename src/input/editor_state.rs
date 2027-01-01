@@ -9,12 +9,34 @@ pub(crate) struct State {
     pub(crate) count: u32,
     pub(crate) focus_gen: u64,
     pub(crate) edit_gen: u64,
+    pub(crate) selection: (u32, u32),
     focused: bool,
     composing: bool,
     deferred: Option<(String, u32)>,
 }
 
 impl State {
+    pub(crate) fn set_selection(&mut self, start: u32, end: u32) {
+        let len = byte_to_utf16(&self.text, self.text.len());
+        let s = start.min(len);
+        let e = end.min(len);
+        self.selection = if s <= e { (s, e) } else { (e, s) };
+    }
+
+    #[cfg_attr(not(feature = "dev"), allow(dead_code))]
+    pub(crate) fn selected_text(&self) -> String {
+        let (start, end) = self.selection;
+        if end <= start {
+            return String::new();
+        }
+        let sb = utf16_to_byte(&self.text, start);
+        let eb = utf16_to_byte(&self.text, end);
+        if eb <= sb {
+            String::new()
+        } else {
+            self.text[sb..eb].to_owned()
+        }
+    }
     pub(crate) fn is_stale(&self, count: u32) -> bool {
         count != self.count
     }
@@ -38,6 +60,7 @@ impl State {
         }
         self.text = text;
         self.edit_gen = self.edit_gen.wrapping_add(1);
+        self.set_selection(self.selection.0, self.selection.1);
         true
     }
 
@@ -57,6 +80,7 @@ impl State {
         self.text = text;
         self.count = count;
         self.edit_gen = self.edit_gen.wrapping_add(1);
+        self.set_selection(self.selection.0, self.selection.1);
         Some(count)
     }
 
@@ -641,6 +665,15 @@ mod tests {
         assert_eq!(selection("a😀b", 1, 3), (1, 3));
         assert_eq!(selection("a😀b", 2, 4), (1, 4));
         assert_eq!(selection("a😀b", 99, 100), (4, 4));
+
+        let mut state = State::default();
+        state.changed("a😀b".into());
+        state.set_selection(1, 3);
+        assert_eq!(state.selected_text(), "😀");
+        state.set_selection(3, 1);
+        assert_eq!(state.selected_text(), "😀");
+        state.set_selection(0, 99);
+        assert_eq!(state.selected_text(), "a😀b");
     }
 
     #[test]

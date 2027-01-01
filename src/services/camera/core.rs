@@ -402,9 +402,16 @@ pub(crate) enum PhotoReadError {
 
 /// Reads up to `max_bytes` from `file`, capturing its `modified` timestamp.
 pub(crate) fn read_photo_file(
-    file: File,
+    mut file: File,
     max_bytes: usize,
 ) -> Result<(Vec<u8>, Option<SystemTime>), PhotoReadError> {
+    use std::io::{Seek as _, SeekFrom};
+    match file.seek(SeekFrom::Start(0)) {
+        Ok(_) => {}
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ESPIPE) => {}
+        Err(err) => return Err(PhotoReadError::Io(err)),
+    }
     let metadata = file.metadata().ok();
     if metadata
         .as_ref()

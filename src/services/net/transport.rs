@@ -69,6 +69,24 @@ impl SystemProxy {
     }
 }
 
+/// Parses a `file:` URI into a local path without misclassifying other schemes
+/// (`asset:/...`, `http://localhost:...`) that `url::Url::to_file_path` accepts.
+pub(crate) fn local_file_url_path(uri: &str) -> Option<std::path::PathBuf> {
+    uri.get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+        .then(|| nsh_core::access::file_url_path(uri))
+        .flatten()
+}
+
+/// Whether `access` restricts outbound network hosts (i.e. neither declared
+/// nor granted capabilities allow wildcard `"*"`). Matches upstream Android
+/// `host.rs`.
+pub(crate) fn restricts_hosts(access: &nsh_engine::Access) -> bool {
+    let restricts =
+        |c: &nsh_core::access::Capabilities| !c.network.hosts.iter().any(|h| h.as_str() == "*");
+    restricts(&access.declared) || access.granted.as_ref().is_some_and(restricts)
+}
+
 /// Returns `true` when `url` targets a loopback host (`localhost`, `127.0.0.0/8`, `[::1]`)
 /// that must bypass system HTTP proxies.
 pub(crate) fn is_loopback_url(url: &str) -> bool {
@@ -536,6 +554,13 @@ fn run(
             .proxy(proxy)
             .build()
             .run()?,
+        (HttpBody::Shared(bytes), _) => builder
+            .body(bytes.bytes())?
+            .with_agent(agent)
+            .configure()
+            .proxy(proxy)
+            .build()
+            .run()?,
         (HttpBody::Stream, Some(chunks)) => {
             let reader = BodyReader {
                 chunks,
@@ -552,7 +577,7 @@ fn run(
                 .build()
                 .run()?
         }
-        _ => builder
+        (HttpBody::Empty, _) | (HttpBody::Stream, None) => builder
             .body(())?
             .with_agent(agent)
             .configure()

@@ -3,6 +3,7 @@ mod controls;
 mod icon;
 mod mailbox;
 mod player;
+mod remote;
 mod seek;
 mod source;
 mod ui;
@@ -104,6 +105,11 @@ impl Video {
         };
         self.mailbox.set_context(ready, window);
         Ok(())
+    }
+    pub(crate) fn set_background(&self, background: bool) {
+        if !self.closed.get() {
+            self.mailbox.set_background(background);
+        }
     }
     pub(crate) fn command(&self, command: Command) -> Result<()> {
         if !self.closed.get()

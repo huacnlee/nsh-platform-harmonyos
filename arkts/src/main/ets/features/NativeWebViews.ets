@@ -88,6 +88,43 @@ function documentStartScriptRules(schemes: string[]): string[] {
   return rules;
 }
 
+function sslErrorMessage(error: SslError): string {
+  switch (error) {
+    case SslError.HostMismatch:
+      return "net::ERR_CERT_COMMON_NAME_INVALID";
+    case SslError.DateInvalid:
+      return "net::ERR_CERT_DATE_INVALID";
+    case SslError.Untrusted:
+      return "net::ERR_CERT_AUTHORITY_INVALID";
+    default:
+      return "net::ERR_CERT_INVALID";
+  }
+}
+
+function sslErrorCode(error: SslError): number {
+  switch (error) {
+    case SslError.HostMismatch:
+      return -200;
+    case SslError.DateInvalid:
+      return -201;
+    case SslError.Untrusted:
+      return -202;
+    default:
+      return -207;
+  }
+}
+
+function noContentResponse(): WebResourceResponse {
+  const response = new WebResourceResponse();
+  response.setResponseCode(204);
+  response.setReasonMessage("No Content");
+  response.setResponseMimeType("text/plain");
+  response.setResponseEncoding("utf-8");
+  response.setResponseData("");
+  response.setResponseIsReady(true);
+  return response;
+}
+
 @Observed
 class WebViewState {
   revealed: boolean = false;
@@ -147,8 +184,20 @@ struct WebViewHost {
         }
         return this.entry.onLoadIntercept(event.data.getRequestUrl());
       })
-      .onPageBegin(() => {
-        this.entry.onPageBegin();
+      .onInterceptRequest((event): WebResourceResponse | null => {
+        if (!event || !event.request.isMainFrame()) {
+          return null;
+        }
+        const method = event.request.getRequestMethod();
+        if (method === "GET" || method === "get") {
+          return null;
+        }
+        return this.entry.onPostIntercept(event.request.getRequestUrl())
+          ? noContentResponse()
+          : null;
+      })
+      .onPageBegin((event) => {
+        this.entry.onPageBegin(event?.url ?? "");
       })
       .onPageVisible((event) => {
         this.entry.onPageVisible(event.url);
@@ -166,21 +215,22 @@ struct WebViewHost {
         this.entry.emit("title");
       })
       .onFocus(() => {
-        this.entry.emit("focus");
+        this.entry.onFocus();
       })
       .onBlur(() => {
-        this.entry.emit("blur");
+        this.entry.onBlur();
       })
       .onErrorReceive((event) => {
         if (event.request.isMainFrame()) {
-          this.entry.onFirstBufferReady();
-          this.entry.emit(
-            "error",
+          this.entry.onMainFrameError(
             event.error.getErrorInfo(),
             event.error.getErrorCode(),
             event.request.getRequestUrl(),
           );
         }
+      })
+      .onSslErrorEvent((event) => {
+        this.entry.onSslError(event);
       })
       .onRenderExited(() => {
         this.entry.onRenderExited();
@@ -253,6 +303,10 @@ class WebEntry {
   private inputTimestamp: number = 0;
   private loading: boolean = false;
   private epoch: number = 0;
+  private failedEpoch: number = -1;
+  private isWebFocused: boolean = false;
+  private leaving: boolean = false;
+  private refusedUrl?: string;
   private sdkBusy: boolean = false;
   private disposePending: boolean = false;
   private closed: boolean = false;
@@ -560,6 +614,8 @@ class WebEntry {
 
   private applySource(): void {
     clearCookiesIfNeeded(this);
+    this.leaving = false;
+    this.refusedUrl = undefined;
     this.appliedLoadGeneration = this.settings.loadGeneration;
     this.sourceApplied = true;
     this.sourceEpoch = this.epoch;
@@ -612,6 +668,10 @@ class WebEntry {
       return;
     }
     const resources = request.getAccessibleResource();
+    let origin = "";
+    try {
+      origin = request.getOrigin() ?? "";
+    } catch {}
     const permissions: Permissions[] = [];
     const grantedResources: string[] = [];
     for (const resource of resources) {
@@ -630,7 +690,7 @@ class WebEntry {
         continue;
       }
       const allowedByCapability = this.context.webMediaAllowed
-        ? this.context.webMediaAllowed(this.settings.targetId, kind)
+        ? this.context.webMediaAllowed(this.settings.targetId, kind, origin)
         : false;
       if (!allowedByCapability) {
         continue;
@@ -743,13 +803,91 @@ class WebEntry {
     if (this.closed || !this.context.isActive()) {
       return true;
     }
-    return this.context.webNavigate(this.settings.targetId, url);
+    if (this.leaving && url === "about:blank") {
+      return false;
+    }
+    const blocked = this.context.webNavigate(this.settings.targetId, url);
+    if (blocked) {
+      this.refusedUrl = url;
+    } else {
+      this.refusedUrl = undefined;
+    }
+    return blocked;
   }
 
-  onPageBegin(): void {
+  onPostIntercept(url: string): boolean {
+    if (this.closed || !this.context.isActive()) {
+      return true;
+    }
+    if (this.refusedUrl === url) {
+      return true;
+    }
+    const blocked = this.context.webNavigate(this.settings.targetId, url);
+    if (blocked) {
+      this.refusedUrl = url;
+    }
+    return blocked;
+  }
+
+  onPageBegin(url: string): void {
+    this.refusedUrl = undefined;
+    if (this.leaving) {
+      if (url !== "about:blank") {
+        try {
+          this.controller.stop();
+          this.controller.loadUrl("about:blank");
+        } catch {}
+      }
+      return;
+    }
+    if (
+      url.length > 0 &&
+      url !== "about:blank" &&
+      this.context.webShows &&
+      !this.context.webShows(this.settings.targetId, url)
+    ) {
+      this.leaving = true;
+      this.loading = false;
+      try {
+        this.controller.stop();
+        this.controller.loadUrl("about:blank");
+      } catch {}
+      return;
+    }
     this.loading = true;
     this.epoch++;
     this.emit("start");
+  }
+
+  onFocus(): void {
+    this.isWebFocused = true;
+    this.emit("focus");
+  }
+
+  onBlur(): void {
+    this.isWebFocused = false;
+    this.emit("blur");
+  }
+
+  onMainFrameError(message: string, code: number, url: string): void {
+    if (this.leaving) {
+      return;
+    }
+    this.failedEpoch = this.epoch;
+    this.onFirstBufferReady();
+    this.emit("error", message, code, url);
+  }
+
+  onSslError(event: SslErrorEvent): void {
+    try {
+      event.handler.handleCancel();
+    } catch {}
+    if (!event.isMainFrame || this.leaving) {
+      return;
+    }
+    this.failedEpoch = this.epoch;
+    this.onFirstBufferReady();
+    this.emit("error", sslErrorMessage(event.error), sslErrorCode(event.error), event.url);
   }
 
   onPageVisible(url: string): void {
@@ -778,19 +916,34 @@ class WebEntry {
     if (this.closed || !this.context.isActive()) {
       return;
     }
+    this.refusedUrl = undefined;
+    if (this.leaving) {
+      this.leaving = false;
+      this.loading = false;
+      try {
+        this.controller.clearHistory();
+      } catch {}
+      this.emit("left");
+      return;
+    }
     this.onFirstBufferReady();
+    if (this.failedEpoch === this.epoch) {
+      this.loading = false;
+      this.emit("state");
+      return;
+    }
     const epoch = this.epoch;
     const script = this.settings.injectedJavascript;
     if (script && this.settings.javaScriptEnabled) {
       this.controller.runJavaScript(script).then(
         () => {
-          if (!this.closed && epoch === this.epoch) {
+          if (!this.closed && !this.leaving && epoch === this.epoch && this.failedEpoch !== epoch) {
             this.loading = false;
             this.emit("finish");
           }
         },
         (error: Error) => {
-          if (!this.closed && epoch === this.epoch) {
+          if (!this.closed && !this.leaving && epoch === this.epoch) {
             this.loading = false;
             this.emit("error", String(error));
           }
@@ -1236,11 +1389,18 @@ class WebEntry {
         this.controller.stop();
       } else if (command.kind === "focus") {
         this.webUIContext().getFocusController().requestFocus(this.webId());
+        try {
+          this.controller.requestFocus();
+        } catch {}
       } else if (command.kind === "blur") {
-        this.webUIContext().getFocusController().clearFocus();
+        if (this.isWebFocused) {
+          this.webUIContext().getFocusController().clearFocus();
+        }
       } else if (command.kind === "load") {
         if (command.url != null) {
           clearCookiesIfNeeded(this);
+          this.leaving = false;
+          this.refusedUrl = undefined;
           this.sourceApplied = true;
           this.sourceEpoch = this.epoch;
           this.controller.loadUrl(command.url, command.headers ?? []);

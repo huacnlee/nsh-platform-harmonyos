@@ -54,12 +54,14 @@ pub(crate) struct Interaction {
     mouse_registered: Cell<bool>,
     axis_registered: Cell<bool>,
     drag_registered: Cell<bool>,
+    last_file_drag_over: Cell<Option<nsh_core::MouseEvent>>,
     opacity: Cell<Option<f32>>,
     applied_opacity: Cell<Option<f32>>,
     label: RefCell<Option<Arc<str>>>,
     applied_label: RefCell<Option<Arc<str>>>,
     long_press: RefCell<Option<(u32, Gesture)>>,
     long_fired: Cell<bool>,
+    pressed_link: Cell<Option<nsh_core::NodeId>>,
     gestures: RefCell<Vec<Gesture>>,
     gesture_values: Cell<GestureValues>,
     applied_gesture_spec: Cell<Option<crate::input::pan::GestureSpec>>,
@@ -95,12 +97,14 @@ impl Default for Interaction {
             mouse_registered: Cell::new(false),
             axis_registered: Cell::new(false),
             drag_registered: Cell::new(false),
+            last_file_drag_over: Cell::new(None),
             opacity: Cell::new(Some(1.0)),
             applied_opacity: Cell::new(Some(1.0)),
             label: RefCell::default(),
             applied_label: RefCell::default(),
             long_press: RefCell::default(),
             long_fired: Cell::new(false),
+            pressed_link: Cell::new(None),
             gestures: RefCell::default(),
             gesture_values: Cell::default(),
             applied_gesture_spec: Cell::default(),
@@ -116,8 +120,26 @@ impl Interaction {
     pub(crate) fn selectable_view(&self) -> bool {
         self.props.borrow().selectable_view
     }
-    pub(crate) fn selection_menu(&self) -> Arc<[nsh_core::desktop::MenuItem]> {
-        self.props.borrow().selection_menu.clone()
+    pub(crate) fn context_menu(&self) -> Option<Arc<[nsh_core::desktop::MenuItem]>> {
+        self.props.borrow().context_menu.clone()
+    }
+    pub(crate) fn is_disabled(&self) -> bool {
+        self.props.borrow().disabled
+    }
+    pub(crate) fn screen_order(&self) -> Option<nsh_core::geometry::Axis> {
+        self.props.borrow().screen_order
+    }
+    pub(crate) fn right_to_left(&self) -> bool {
+        self.props.borrow().right_to_left
+    }
+    pub(crate) fn selection_margins(&self) -> (nsh_core::Points, nsh_core::Points) {
+        self.props.borrow().selection_margins
+    }
+    pub(crate) fn is_hovered(&self) -> bool {
+        self.effective_hovered.get()
+    }
+    pub(crate) fn clear_file_drag_over(&self) {
+        self.last_file_drag_over.set(None);
     }
     pub(crate) fn window_drag(&self) -> Option<bool> {
         self.props.borrow().window_drag
@@ -246,8 +268,19 @@ impl Interaction {
         } else {
             EventKind::MouseLeave
         };
+        let at_rest = owner.pointer_at_rest.get();
+        if hovered && at_rest && self.mask().first_move() {
+            owner
+                .at_rest_entered
+                .borrow_mut()
+                .push(Rc::downgrade(owner));
+        }
         if self.mask().contains(kind) {
-            owner.emit(kind, owner.mouse_payload(x, y, None));
+            let mut payload = owner.mouse_payload(x, y, None);
+            if let EventPayload::Mouse(ref mut ev) = payload {
+                ev.at_rest = at_rest;
+            }
+            owner.emit(kind, payload);
         }
         Ok(())
     }
@@ -270,7 +303,7 @@ impl Interaction {
     pub(crate) fn key_content(&self) -> Option<nsh_core::NodeId> {
         self.props.borrow().key_content
     }
-    pub(crate) fn tab_after(&self) -> Option<nsh_core::NodeId> {
+    pub(crate) fn tab_after(&self) -> Option<nsh_core::TabAfter> {
         self.props.borrow().tab_after
     }
     pub(crate) fn is_focus_stop(&self) -> bool {
@@ -279,19 +312,19 @@ impl Interaction {
     pub(crate) fn focusable_prop(&self) -> Option<bool> {
         self.props.borrow().focusable
     }
-    pub(crate) fn types_into_input(&self) -> bool {
-        let props = self.props.borrow();
-        !props.accessibility.state.disabled && props.key_capture.types_into_input()
+    pub(crate) fn types_into_input(&self, owner: &Node) -> bool {
+        !owner.is_disabled() && self.props.borrow().key_capture.types_into_input()
     }
     pub(crate) fn key_interest(
         &self,
+        owner: &Node,
         kind: EventKind,
         stroke: Option<&nsh_core::keymap::Keystroke>,
     ) -> (bool, bool) {
-        let props = self.props.borrow();
-        if props.accessibility.state.disabled {
+        if owner.is_disabled() {
             return (false, false);
         }
+        let props = self.props.borrow();
         (
             self.mask().contains(kind),
             props.key_capture.captures_key(stroke),
@@ -309,8 +342,7 @@ impl Interaction {
             return false;
         }
         let props = self.props.borrow();
-        !props.accessibility.state.disabled
-            && (props.focusable == Some(true) || self.focus_wrapped.get())
+        !owner.is_disabled() && (props.focusable == Some(true) || self.focus_wrapped.get())
     }
     pub(crate) fn wrapper_key_focusable(&self, owner: &Node) -> bool {
         self.needs_focus_wrapper(owner)
@@ -330,14 +362,12 @@ impl Interaction {
             return Ok(false);
         }
         if focused {
-            if !owner.visible_in_tree() {
+            if !owner.visible_in_tree() || owner.is_disabled() {
                 return Ok(false);
             }
-            let props = self.props.borrow();
-            if props.focusable == Some(false) || props.accessibility.state.disabled {
+            if self.props.borrow().focusable == Some(false) {
                 return Ok(false);
             }
-            drop(props);
             self.focus_wrapped.set(true);
         }
         if !focused && !self.needs_focus_wrapper(owner) && owner.wrapper.borrow().is_none() {
@@ -440,6 +470,8 @@ impl Interaction {
             && (owner.id == nsh_core::ROOT_ID
                 || owner.kind == nsh_core::ViewKind::Modal
                 || owner.selectable()
+                || owner.text_listens(EventKind::PressDown)
+                || owner.text_listens(EventKind::PressUp)
                 || click
                 || events.contains(EventKind::PressDown)
                 || events.contains(EventKind::PressUp)
@@ -480,12 +512,28 @@ impl Interaction {
                                     owner.interaction.long_fired.set(false);
                                     if owner.press_feedback_allowed() {
                                         owner.interaction.state(&owner, state::PRESSED, true)?;
-                                        if mask.contains(EventKind::PressDown) {
-                                            owner.emit(
-                                                EventKind::PressDown,
-                                                owner.press_payload(x, y),
-                                            );
+                                        owner.interaction.pressed_link.set(owner.text_link_at(
+                                            EventKind::PressUp,
+                                            x,
+                                            y,
+                                        ));
+                                        if mask.contains(EventKind::PressDown)
+                                            || owner.text_listens(EventKind::PressDown)
+                                        {
+                                            owner.press(EventKind::PressDown, x, y);
                                         }
+                                    }
+                                }
+                                UIInputAction::Move => {
+                                    if owner.interaction.states.get() & state::PRESSED != 0
+                                        && owner
+                                            .touches
+                                            .borrow_mut()
+                                            .cancel_moved_press(owner.id, &input)
+                                    {
+                                        owner.interaction.release_press(&owner, true, || {
+                                            owner.press_payload(x, y)
+                                        })?;
                                     }
                                 }
                                 UIInputAction::Up | UIInputAction::Cancel => {
@@ -495,15 +543,12 @@ impl Interaction {
                                             .borrow_mut()
                                             .record_down(owner.key_window_id(), &input);
                                     }
-                                    owner.interaction.state(&owner, state::PRESSED, false)?;
-                                    if in_clip
-                                        && owner.press_feedback_allowed()
-                                        && mask.contains(EventKind::PressUp)
-                                    {
-                                        owner.emit(EventKind::PressUp, owner.press_payload(x, y));
-                                    }
+                                    owner.interaction.release_press(
+                                        &owner,
+                                        in_clip && owner.press_feedback_allowed(),
+                                        || owner.press_payload(x, y),
+                                    )?;
                                 }
-                                _ => {}
                             }
                         }
                         Ok(())
@@ -557,6 +602,7 @@ impl Interaction {
         }
         let mouse = !blocked
             && (is_surface_root
+                || events.first_move()
                 || events.contains(EventKind::MouseMove)
                 || (hover && !is_surface_root));
         if self.mouse_registered.replace(mouse) != mouse {
@@ -593,6 +639,8 @@ impl Interaction {
                             let desktop = owner.platform.get().os.is_desktop();
                             match input.mouse_action() {
                                 UIMouseEventAction::Move => {
+                                    let surface = owner.key_surface_root();
+                                    surface.note_pointer_moved((wx, wy), &surface);
                                     if is_root {
                                         owner.touches.borrow_mut().aux_clicks.move_pointer(
                                             &owner.id,
@@ -768,6 +816,7 @@ impl Interaction {
         }
         let file_drop = !blocked
             && (events.contains(EventKind::FileDragEnter)
+                || events.contains(EventKind::FileDragOver)
                 || events.contains(EventKind::FileDragLeave)
                 || events.contains(EventKind::FileDrop));
         if self.drag_registered.replace(file_drop) != file_drop {
@@ -778,7 +827,13 @@ impl Interaction {
                         if let Some(owner) = weak_enter.upgrade()
                             && let Some(drag) = event.drag_event()
                         {
+                            if owner.dialogs_visible() {
+                                return Ok(());
+                            }
+                            owner.interaction.last_file_drag_over.set(None);
                             let _ = drag.set_suggested_drop_operation(DropOperation::Copy);
+                            *owner.active_file_drag_target.borrow_mut() =
+                                Some(Rc::downgrade(&owner));
                             if owner.interaction.mask().contains(EventKind::FileDragEnter) {
                                 let (uris, links) = extract_drag_items(&drag);
                                 let payload = if links.is_empty() {
@@ -796,13 +851,94 @@ impl Interaction {
                         Ok(())
                     })
                 });
+                let weak_move = Rc::downgrade(owner);
+                owner.native.borrow_mut().on_drag_move(move |event| {
+                    callback(|| {
+                        if let Some(owner) = weak_move.upgrade()
+                            && let Some(drag) = event.drag_event()
+                        {
+                            if owner.dialogs_visible() {
+                                let was_active = owner
+                                    .active_file_drag_target
+                                    .borrow()
+                                    .as_ref()
+                                    .and_then(std::rc::Weak::upgrade)
+                                    .is_some_and(|t| t.id == owner.id);
+                                if was_active {
+                                    owner.active_file_drag_target.borrow_mut().take();
+                                    owner.interaction.last_file_drag_over.set(None);
+                                    if owner.interaction.mask().contains(EventKind::FileDragLeave) {
+                                        owner.emit(EventKind::FileDragLeave, EventPayload::None);
+                                    }
+                                }
+                                return Ok(());
+                            }
+                            let _ = drag.set_suggested_drop_operation(DropOperation::Copy);
+                            let was_active = owner
+                                .active_file_drag_target
+                                .borrow()
+                                .as_ref()
+                                .and_then(std::rc::Weak::upgrade)
+                                .is_some_and(|t| t.id == owner.id);
+                            if !was_active {
+                                owner.interaction.last_file_drag_over.set(None);
+                                *owner.active_file_drag_target.borrow_mut() =
+                                    Some(Rc::downgrade(&owner));
+                                if owner.interaction.mask().contains(EventKind::FileDragEnter) {
+                                    let (uris, links) = extract_drag_items(&drag);
+                                    let payload = if links.is_empty() {
+                                        EventPayload::FileDrop(uris)
+                                    } else {
+                                        EventPayload::FileContents(Box::new(
+                                            nsh_core::FileContents::new(
+                                                Vec::new(),
+                                                Vec::new(),
+                                                None,
+                                            )
+                                            .with_uris(uris)
+                                            .with_links(links),
+                                        ))
+                                    };
+                                    owner.emit(EventKind::FileDragEnter, payload);
+                                }
+                            }
+                            if owner.interaction.mask().contains(EventKind::FileDragOver) {
+                                let ev = drag_mouse_event(&owner, &drag);
+                                if nsh_core::input::file_drag_moved(
+                                    &owner.interaction.last_file_drag_over,
+                                    ev,
+                                ) {
+                                    owner.emit(EventKind::FileDragOver, EventPayload::Mouse(ev));
+                                }
+                            }
+                        }
+                        Ok(())
+                    })
+                });
                 let weak_leave = Rc::downgrade(owner);
                 owner.native.borrow_mut().on_drag_leave(move |_| {
                     callback(|| {
-                        if let Some(owner) = weak_leave.upgrade()
-                            && owner.interaction.mask().contains(EventKind::FileDragLeave)
-                        {
-                            owner.emit(EventKind::FileDragLeave, EventPayload::None);
+                        if let Some(owner) = weak_leave.upgrade() {
+                            owner.interaction.last_file_drag_over.set(None);
+                            let was_active = {
+                                let mut slot = owner.active_file_drag_target.borrow_mut();
+                                if slot
+                                    .as_ref()
+                                    .and_then(std::rc::Weak::upgrade)
+                                    .is_some_and(|t| t.id == owner.id)
+                                {
+                                    slot.take();
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if was_active
+                                && !owner.dialogs_visible()
+                                && owner.interaction.mask().contains(EventKind::FileDragLeave)
+                            {
+                                owner.emit(EventKind::FileDragLeave, EventPayload::None);
+                            }
                         }
                         Ok(())
                     })
@@ -813,32 +949,35 @@ impl Interaction {
                         if let Some(owner) = weak_drop.upgrade()
                             && let Some(drag) = event.drag_event()
                         {
+                            owner.interaction.last_file_drag_over.set(None);
+                            let was_active = {
+                                let mut slot = owner.active_file_drag_target.borrow_mut();
+                                if slot
+                                    .as_ref()
+                                    .and_then(std::rc::Weak::upgrade)
+                                    .is_some_and(|t| t.id == owner.id)
+                                {
+                                    slot.take();
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if owner.dialogs_visible() {
+                                let _ = drag.set_drag_result(DragResult::Failed);
+                                return Ok(());
+                            }
                             let (uris, links) = extract_drag_items(&drag);
                             if !uris.is_empty() || !links.is_empty() {
                                 let _ = drag.set_drag_result(DragResult::Successful);
                                 if owner.interaction.mask().contains(EventKind::FileDrop) {
-                                    let scale = owner.effective_scale();
-                                    let surface = owner.key_surface_root();
-                                    let origin = surface
-                                        .native
-                                        .borrow()
-                                        .layout_position_in_window()
-                                        .map(|offset| (offset.x, offset.y))
-                                        .unwrap_or((0, 0));
-                                    let page_position = nsh_core::Point::new(
-                                        nsh_core::Points(
-                                            (drag.touch_point_x_to_window() - origin.0 as f32)
-                                                / scale,
-                                        ),
-                                        nsh_core::Points(
-                                            (drag.touch_point_y_to_window() - origin.1 as f32)
-                                                / scale,
-                                        ),
-                                    );
+                                    let page_position = drag_page_position(&owner, &drag);
+                                    let modifiers = live_drag_modifiers(&owner);
                                     let payload = if links.is_empty() {
                                         EventPayload::FileDropAt {
                                             uris,
                                             page_position,
+                                            modifiers,
                                         }
                                     } else {
                                         EventPayload::FileContents(Box::new(
@@ -848,19 +987,27 @@ impl Interaction {
                                                 Some(page_position),
                                             )
                                             .with_uris(uris)
-                                            .with_links(links),
+                                            .with_links(links)
+                                            .with_modifiers(modifiers),
                                         ))
                                     };
                                     owner.emit(EventKind::FileDrop, payload);
                                 }
+                            }
+                            if was_active
+                                && owner.interaction.mask().contains(EventKind::FileDragLeave)
+                            {
+                                owner.emit(EventKind::FileDragLeave, EventPayload::None);
                             }
                         }
                         Ok(())
                     })
                 });
             } else {
+                self.last_file_drag_over.set(None);
                 let mut native = owner.native.borrow_mut();
                 native.off_event(E::OnDragEnter)?;
+                native.off_event(E::OnDragMove)?;
                 native.off_event(E::OnDragLeave)?;
                 native.off_event(E::OnDrop)?;
             }
@@ -873,6 +1020,7 @@ impl Interaction {
             .map_or(0, |ms| ms.clamp(1.0, i32::MAX as f32) as u32);
         let wants_long = !blocked
             && (owner.selectable()
+                || owner.interaction.selectable_view()
                 || events.contains(EventKind::LongPress)
                 || owner.text_listens(EventKind::LongPress));
         if self.long_press.borrow().as_ref().map(|(delay, _)| *delay) != wants_long.then_some(delay)
@@ -919,10 +1067,14 @@ impl Interaction {
         let selection_changed = old_props.selectable_view != props.selectable_view;
         let selection_doc_changed = old_props.selection_document != props.selection_document
             || old_props.document_line != props.document_line;
+        let menu_changed = old_props.context_menu != props.context_menu;
+        let disabled_changed = old_props.disabled != props.disabled;
+        let a11y_label_or_hidden_changed = old_props.accessibility.label
+            != props.accessibility.label
+            || old_props.accessibility.hidden != props.accessibility.hidden;
         let pointer_changed = old_props.pointer_events != props.pointer_events;
         let window_control_changed = old_props.window_control != props.window_control;
-        let focusable_changed = old_props.focusable != props.focusable
-            || old_props.accessibility.state.disabled != props.accessibility.state.disabled;
+        let focusable_changed = old_props.focusable != props.focusable || disabled_changed;
         let long_press_delay_changed = old_props.long_press_delay != props.long_press_delay;
         let pan_activation_changed = old_props.pan_activation != props.pan_activation;
         owner.wrapper_semantics_reset();
@@ -972,9 +1124,17 @@ impl Interaction {
             &old_props.accessibility,
             &props.accessibility,
         )?;
-        let disabled = props.accessibility.state.disabled;
+        let disabled = props.disabled;
         let native_id = props.native_id.clone();
         *self.props.borrow_mut() = props;
+        if owner.is_disabled() != owner.applied_disabled.get() {
+            owner.refresh_disabled_subtree()?;
+            if owner.is_disabled() {
+                owner.clear_focus_within()?;
+            }
+        } else if disabled_changed && disabled {
+            owner.clear_focus_within()?;
+        }
         if let Some(scroll) = owner.scroll.borrow().as_ref() {
             owner
                 .scroll_watchers
@@ -985,9 +1145,25 @@ impl Interaction {
         self.state(owner, state::DISABLED, disabled)?;
         self.apply_label(owner)?;
         self.apply_opacity(owner)?;
+        if menu_changed
+            && let Some(active) = owner
+                .selected_text
+                .borrow()
+                .as_ref()
+                .and_then(std::rc::Weak::upgrade)
+        {
+            active.update_wrapper()?;
+        }
+        if a11y_label_or_hidden_changed {
+            notify_parent_text_spoken_changed(owner);
+        }
         if pointer_changed {
             self.pointer_internal(owner, self.inherited_block.get(), true)?;
-        } else if window_control_changed || focusable_changed || long_press_delay_changed {
+        } else if window_control_changed
+            || focusable_changed
+            || long_press_delay_changed
+            || selection_changed
+        {
             self.events(owner, self.events.get())?;
         }
         if pan_activation_changed {
@@ -1000,9 +1176,18 @@ impl Interaction {
         }
         self.sync_key_focus(owner)
     }
-    pub(crate) fn label(&self, owner: &Node, label: Option<Arc<str>>) -> Result<()> {
-        self.props.borrow_mut().accessibility.label = label;
-        self.apply_label(owner)
+    pub(crate) fn label(&self, owner: &Rc<Node>, label: Option<Arc<str>>) -> Result<()> {
+        self.props.borrow_mut().accessibility.label = label.clone();
+        let mut spec = owner.accessibility_state.spec.borrow().clone();
+        spec.label = label;
+        owner.accessibility_state.configure(owner, &spec);
+        self.apply_label(owner)?;
+        if let Some(input) = owner.input.borrow().as_ref() {
+            input.update();
+        }
+        owner.update_wrapper()?;
+        notify_parent_text_spoken_changed(owner);
+        Ok(())
     }
     pub(crate) fn text(&self, owner: &Node, text: &Arc<str>) -> Result<()> {
         *self.label.borrow_mut() = (!text.is_empty()).then(|| text.clone());
@@ -1597,6 +1782,29 @@ impl Interaction {
     pub(crate) fn hovered(&self) -> bool {
         self.states.get() & state::HOVERED != 0
     }
+    /// A text span has no native view. Its PressUp belongs to the link
+    /// that received Down, even if the pointer has since left the link.
+    pub(crate) fn release_press(
+        &self,
+        owner: &Node,
+        notify_owner: bool,
+        payload: impl FnOnce() -> EventPayload,
+    ) -> Result<()> {
+        if self.states.get() & state::PRESSED == 0 {
+            return Ok(());
+        }
+        self.state(owner, state::PRESSED, false)?;
+        if let Some(link) = self.pressed_link.take() {
+            if owner.active.get() {
+                owner
+                    .control
+                    .dispatch_event(link, EventKind::PressUp, payload());
+            }
+        } else if notify_owner && self.mask().contains(EventKind::PressUp) {
+            owner.emit(EventKind::PressUp, payload());
+        }
+        Ok(())
+    }
     pub(crate) fn state(&self, owner: &Node, bit: u16, enabled: bool) -> Result<()> {
         let old = self.states.get();
         let next = if enabled { old | bit } else { old & !bit };
@@ -1773,6 +1981,7 @@ pub(crate) fn test_hover(
     (wx, wy): (f32, f32),
     desktop: bool,
 ) -> Result<()> {
+    root.note_pointer_moved((wx, wy), root);
     root.touches
         .borrow_mut()
         .record_pointer_for(root.key_window_id(), (wx, wy));
@@ -1838,6 +2047,7 @@ pub(crate) fn test_right_click(
     wy: f32,
     desktop: bool,
 ) -> Result<()> {
+    root.note_pointer_moved((wx, wy), root);
     root.touches
         .borrow_mut()
         .record_pointer_for(root.key_window_id(), (wx, wy));
@@ -1978,6 +2188,9 @@ fn update_desktop_pointer_cursor(root: &Rc<Node>, x: f32, y: f32) -> Result<()> 
 }
 
 fn blur_desktop_focus_on_empty_press(root: &Rc<Node>, x: f32, y: f32) -> Result<()> {
+    if root.focused_text_link.get().is_some() {
+        let _ = root.set_focused_text_link(None);
+    }
     let focused = root.key_focus.borrow().upgrade().or_else(|| {
         root.dispatcher
             .upgrade()
@@ -2148,9 +2361,82 @@ fn axis_modifiers(owner: &Node, input: &ArkUIInputEvent) -> nsh_core::keymap::Mo
     modifiers
 }
 
+fn notify_parent_text_spoken_changed(owner: &Node) {
+    let mut parent = owner.parent_node.borrow().upgrade();
+    while let Some(node) = parent {
+        if node.kind == nsh_core::ViewKind::Text {
+            if let Some(spoken) = node.spoken_text() {
+                let shown: Arc<str> = Arc::from(spoken);
+                node.accessibility_state.text(&node, &shown);
+                let _ = node.interaction.text(&node, &shown);
+            }
+            node.accessibility_state.changed(&node);
+            break;
+        }
+        parent = node.parent_node.borrow().upgrade();
+    }
+}
+
+fn live_drag_modifiers(owner: &Node) -> nsh_core::keymap::Modifiers {
+    let env = owner.platform.get();
+    if env.os.is_desktop() && !env.window_state.is_some_and(|s| s.focused) {
+        return nsh_core::keymap::Modifiers::default();
+    }
+    owner.host.modifiers()
+}
+
+fn drag_page_position(
+    owner: &Rc<Node>,
+    drag: &ohos_arkui_binding::api::drag::DragEvent<'_>,
+) -> nsh_core::Point<nsh_core::Points> {
+    let scale = owner.effective_scale();
+    let surface = owner.key_surface_root();
+    let origin = surface
+        .native
+        .borrow()
+        .layout_position_in_window()
+        .map(|offset| (offset.x, offset.y))
+        .unwrap_or((0, 0));
+    nsh_core::Point::new(
+        nsh_core::Points((drag.touch_point_x_to_window() - origin.0 as f32) / scale),
+        nsh_core::Points((drag.touch_point_y_to_window() - origin.1 as f32) / scale),
+    )
+}
+
+fn drag_mouse_event(
+    owner: &Rc<Node>,
+    drag: &ohos_arkui_binding::api::drag::DragEvent<'_>,
+) -> nsh_core::MouseEvent {
+    let page = drag_page_position(owner, drag);
+    let surface = owner.key_surface_root();
+    let (lx, ly) = owner
+        .input_in_root(&surface)
+        .ok()
+        .flatten()
+        .and_then(|matrix| crate::render::geometry::local_point(&matrix.0, (page.x.0, page.y.0)))
+        .unwrap_or((page.x.0, page.y.0));
+    let button = owner
+        .platform
+        .get()
+        .os
+        .is_desktop()
+        .then_some(nsh_core::MouseButton::Left);
+    nsh_core::MouseEvent::new(
+        nsh_core::Point::new(nsh_core::Points(lx), nsh_core::Points(ly)),
+        page,
+        live_drag_modifiers(owner),
+        button,
+    )
+}
+
 pub(crate) fn handle_axis_event(owner: &Rc<Node>, input: &ArkUIInputEvent) -> Result<()> {
     use crate::input::wheel::{AxisAction, AxisDispatch, AxisEventKey, AxisInput, AxisNode};
     let surface = owner.key_surface_root();
+    if surface.dialogs_visible() {
+        surface.cancel_active_input_for_dialog();
+        let _ = input.axis_set_propagation(false);
+        return Ok(());
+    }
     let scale = owner.effective_scale();
     let surface_origin = surface
         .native
@@ -2260,6 +2546,7 @@ pub(crate) fn handle_axis_event(owner: &Rc<Node>, input: &ArkUIInputEvent) -> Re
     let axis_input = AxisInput {
         key,
         time_ms: input.event_time() as f64 / 1_000_000.0,
+        at: nsh_core::Point::new(nsh_core::Points(sx), nsh_core::Points(sy)),
         action,
         is_mouse,
         vx,
@@ -2280,9 +2567,178 @@ pub(crate) fn handle_axis_event(owner: &Rc<Node>, input: &ArkUIInputEvent) -> Re
                 .is_some_and(|node| node.visible_in_tree())
         });
 
+    let mut propagate = outcome.propagate;
+
+    // Reset touchpad cross-scroll on Begin/End/Cancel or idle expiration *before*
+    // filtering zero `(vx, vy)` deltas, and end drag phases on participating scrollers.
+    if !is_mouse && pinch_scale.is_none() {
+        let ended_cross = surface
+            .axis_routers
+            .borrow_mut()
+            .entry(surface.id)
+            .or_default()
+            .reset_touchpad_cross_if_needed(action, axis_input.time_ms);
+        for scroller_id in ended_cross {
+            if let Some(node) = surface.node_by_id(scroller_id)
+                && let Some(scroller) = node.scroll.borrow().as_ref()
+            {
+                scroller.wheel_drag_end()?;
+            }
+        }
+    }
+
+    // When no JS `onWheel` / `onPinch` listener consumed the event, drive
+    // mouse-wheel `smoothWheel` / `wheelMomentum` / `wheelLineHeight` via
+    // `wheel_glide::Glide` (#8418, #7863) and 2-finger diagonal touchpad
+    // scrolling across perpendicular nested `Scroller`s via `CrossScroll` (#7881).
+    if propagate && pinch_scale.is_none() && !modifiers.ctrl {
+        let mut scrollers = Vec::new();
+        for node in &chain {
+            if let Some(n) = surface.node_by_id(node.id) {
+                if matches!(
+                    n.kind,
+                    nsh_core::ViewKind::WebView | nsh_core::ViewKind::Input
+                ) && scrollers.is_empty()
+                {
+                    break;
+                }
+                if n.scroll.borrow().is_some() {
+                    scrollers.push(node.id);
+                }
+            }
+        }
+        if !scrollers.is_empty()
+            && let Some(delta) = crate::services::desktop::wheel_delta_from_axis(
+                vx,
+                vy,
+                is_mouse,
+                scale,
+                modifiers.shift && !modifiers.ctrl,
+            )
+        {
+            let now = surface.animator.now();
+            if is_mouse {
+                if let nsh_core::WheelDelta::Lines(lines) = delta {
+                    let delta_pts =
+                        nsh_core::Point::new(nsh_core::Points(lines.x), nsh_core::Points(lines.y));
+                    let target_id = surface
+                        .axis_routers
+                        .borrow_mut()
+                        .entry(surface.id)
+                        .or_default()
+                        .resolve_mouse_scroll(
+                            axis_input.time_ms,
+                            delta_pts,
+                            scrollers,
+                            |&id| {
+                                surface
+                                    .node_by_id(id)
+                                    .and_then(|n| n.scroll.borrow().as_ref()?.wheel_axis())
+                            },
+                            |&id| {
+                                surface.node_by_id(id).is_some_and(|n| {
+                                    n.scroll
+                                        .borrow()
+                                        .as_ref()
+                                        .is_some_and(|s| s.can_wheel_move(delta_pts, true))
+                                })
+                            },
+                            |id| {
+                                surface.node_by_id(id).is_some_and(|n| {
+                                    n.visible_in_tree() && n.scroll.borrow().is_some()
+                                })
+                            },
+                        );
+                    if let Some(target_id) = target_id
+                        && let Some(target_node) = surface.node_by_id(target_id)
+                        && let Some(scroller) = target_node.scroll.borrow().as_ref()
+                    {
+                        let notches = nsh_core::scroll::wheel_glide::Notches::new(
+                            lines.x.abs().max(lines.y.abs()),
+                            axis_input.time_ms,
+                        );
+                        if scroller.wheel_scroll(delta_pts, Some(notches), now)? {
+                            propagate = false;
+                        }
+                    }
+                }
+            } else if let nsh_core::WheelDelta::Points(delta_pts) = delta {
+                let cross_route = surface
+                    .axis_routers
+                    .borrow_mut()
+                    .entry(surface.id)
+                    .or_default()
+                    .route_touchpad_cross(
+                        action,
+                        axis_input.time_ms,
+                        delta_pts,
+                        scrollers,
+                        |&id| {
+                            surface
+                                .node_by_id(id)
+                                .and_then(|n| n.scroll.borrow().as_ref()?.wheel_axis())
+                        },
+                        |&id, by| {
+                            surface.node_by_id(id).is_some_and(|n| {
+                                n.scroll
+                                    .borrow()
+                                    .as_ref()
+                                    .is_some_and(|s| s.can_wheel_move(by, false))
+                            })
+                        },
+                        |&id| {
+                            surface
+                                .node_by_id(id)
+                                .and_then(|n| n.scroll.borrow().as_ref().map(|s| s.scroll_share()))
+                                .unwrap_or(nsh_core::input::ScrollShare::Axis)
+                        },
+                        |id| {
+                            surface
+                                .node_by_id(id)
+                                .is_some_and(|n| n.visible_in_tree() && n.scroll.borrow().is_some())
+                        },
+                    );
+                if let Some(route) = cross_route {
+                    if let Some(ended_id) = route.ended
+                        && let Some(ended_node) = surface.node_by_id(ended_id)
+                        && let Some(scroller) = ended_node.scroll.borrow().as_ref()
+                    {
+                        scroller.wheel_drag_end()?;
+                    }
+                    if let Some(started_id) = route.started
+                        && let Some(started_node) = surface.node_by_id(started_id)
+                        && let Some(scroller) = started_node.scroll.borrow().as_ref()
+                        && scroller.handles_software_wheel()
+                    {
+                        scroller.wheel_drag_begin()?;
+                    }
+                    let mut handled = false;
+                    if route.step.own != nsh_core::Point::default()
+                        && let Some(primary_node) = surface.node_by_id(route.primary)
+                        && let Some(scroller) = primary_node.scroll.borrow().as_ref()
+                    {
+                        handled |= scroller.wheel_scroll(route.step.own, None, now)?;
+                    }
+                    if let Some((across_id, by)) = route.step.across
+                        && let Some(across_node) = surface.node_by_id(across_id)
+                        && let Some(scroller) = across_node.scroll.borrow().as_ref()
+                    {
+                        if route.step.joins && scroller.handles_software_wheel() {
+                            scroller.wheel_drag_begin()?;
+                        }
+                        handled |= scroller.wheel_scroll(by, None, now)?;
+                    }
+                    if handled {
+                        propagate = false;
+                    }
+                }
+            }
+        }
+    }
+
     // HarmonyOS defaults `OH_ArkUI_AxisEvent_SetPropagation` to `false`; always
     // set it explicitly so unconsumed wheels still bubble to parent `Scroll` views.
-    let _ = input.axis_set_propagation(outcome.propagate);
+    let _ = input.axis_set_propagation(propagate);
 
     if let Some(dispatch) = outcome.dispatch
         && let Some(target) = match dispatch {

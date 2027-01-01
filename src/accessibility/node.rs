@@ -28,7 +28,7 @@ pub(crate) fn configure(owner: &Rc<Node>, old: &Accessibility, new: &Accessibili
             | R::Option => Some(K::Button),
             R::Image => Some(K::Image),
             R::Search | R::Textbox => Some(K::TextInput),
-            R::Adjustable | R::Scrollbar => Some(K::Slider),
+            R::Adjustable | R::Scrollbar | R::Splitter => Some(K::Slider),
             R::Checkbox | R::Switch => Some(K::Checkbox),
             R::Radio => Some(K::Radio),
             R::Progressbar => Some(K::Progress),
@@ -61,22 +61,52 @@ pub(crate) fn configure(owner: &Rc<Node>, old: &Accessibility, new: &Accessibili
     drop(native);
     if old.value != new.value || old.state != new.state {
         apply_value(owner, new)?;
+        if old.value != new.value
+            && owner.take_a11y_step_if_matches(owner)
+            && let Some(spoken) = crate::accessibility::value::spoken_value_for_locale(
+                new,
+                owner.spoken_locale().as_str(),
+            )
+            && !spoken.is_empty()
+        {
+            let _ = owner
+                .host
+                .accessibility_live(owner.dispatcher.clone(), spoken, true);
+        }
     }
     if old.actions != new.actions {
-        let actions = new.actions.iter().fold(0, |mask, a| {
-            mask | match a.name.as_ref() {
-                "activate" => 1,
-                "longpress" => 2,
-                "cut" => 4,
-                "copy" => 8,
-                "paste" => 16,
-                _ => 0,
-            }
-        });
-        owner
-            .native
-            .borrow()
-            .set_u32_attribute(A::AccessibilityActions, actions)?;
+        apply_actions(owner, new)?;
+    }
+    owner.ensure_wrapper()
+}
+
+pub(crate) fn sync_text_links(owner: &Rc<Node>) -> Result<()> {
+    let spec = owner.accessibility_state.spec.borrow().clone();
+    apply_actions(owner, &spec)
+}
+
+fn apply_actions(owner: &Rc<Node>, new: &Accessibility) -> Result<()> {
+    let mut actions = new.actions.iter().fold(0u32, |mask, a| {
+        mask | match a.name.as_ref() {
+            "activate" => 1,
+            "longpress" => 2,
+            "cut" => 4,
+            "copy" => 8,
+            "paste" => 16,
+            _ => 0,
+        }
+    });
+    if actions & 1 == 0
+        && !owner.interaction.mask().contains(EventKind::Press)
+        && owner.single_pressable_text_link().is_some()
+    {
+        actions |= 1;
+    }
+    owner
+        .native
+        .borrow()
+        .set_u32_attribute(A::AccessibilityActions, actions)?;
+    if actions != 0 {
         let weak = Rc::downgrade(owner);
         owner
             .native
@@ -91,14 +121,29 @@ pub(crate) fn configure(owner: &Rc<Node>, old: &Accessibility, new: &Accessibili
                         16 => "paste",
                         _ => return,
                     };
-                    owner.emit(
-                        EventKind::AccessibilityAction,
-                        EventPayload::Map(vec![("actionName", PayloadValue::Str(name.into()))]),
-                    );
+                    let registered = owner
+                        .accessibility_state
+                        .spec
+                        .borrow()
+                        .actions
+                        .iter()
+                        .any(|a| a.name.as_ref() == name);
+                    if registered {
+                        owner.emit(
+                            EventKind::AccessibilityAction,
+                            EventPayload::Map(vec![("actionName", PayloadValue::Str(name.into()))]),
+                        );
+                    } else if action == 1
+                        && let Some(link_id) = owner.single_pressable_text_link()
+                    {
+                        owner
+                            .control
+                            .dispatch_event(link_id, EventKind::Press, EventPayload::None);
+                    }
                 }
             });
     }
-    owner.ensure_wrapper()
+    Ok(())
 }
 
 pub(crate) fn apply_value(owner: &Node, new: &Accessibility) -> Result<()> {

@@ -15,6 +15,7 @@ import { UIContext } from "@ohos.arkui.UIContext";
 import deviceInfo from "@ohos.deviceInfo";
 import display from "@ohos.display";
 import i18n from "@ohos.i18n";
+import image from "@ohos.multimedia.image";
 import pointer from "@ohos.multimodalInput.pointer";
 import {
   CameraDriver,
@@ -340,7 +341,7 @@ interface NshNativeModule {
   nshWebControllerAttached(targetId: number, nativeTag: string): boolean;
   nshWebNavigate(targetId: number, url: string): boolean;
   nshWebDownloadAllowed(targetId: number, url: string): boolean;
-  nshWebMediaAllowed(targetId: number, kind: string): boolean;
+  nshWebMediaAllowed(targetId: number, kind: string, origin?: string): boolean;
   nshWebEvent(event: WebEventPayload): boolean;
 }
 
@@ -662,12 +663,12 @@ class ComponentRuntimeContext implements NshRuntimeContext {
   webDownloadAllowed(targetId: number, url: string): boolean {
     return this.isActive() && this.mod.nshWebDownloadAllowed(targetId, url);
   }
-  webMediaAllowed(targetId: number, kind: string): boolean {
+  webMediaAllowed(targetId: number, kind: string, origin?: string): boolean {
     if (!this.active) {
       return false;
     }
     try {
-      return this.mod.nshWebMediaAllowed(targetId, kind);
+      return this.mod.nshWebMediaAllowed(targetId, kind, origin);
     } catch {
       return false;
     }
@@ -680,6 +681,24 @@ class ComponentRuntimeContext implements NshRuntimeContext {
       return this.mod.nshWebNavigate(targetId, url);
     } catch {
       return true;
+    }
+  }
+  webShows(targetId: number, url: string): boolean {
+    if (!this.active) {
+      return false;
+    }
+    try {
+      return this.mod.nshWebEvent({
+        targetId,
+        phase: "shows",
+        url,
+        title: "",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      });
+    } catch {
+      return false;
     }
   }
 
@@ -734,6 +753,11 @@ class HostLifecycleListener extends AbilityLifecycleCallback {
   onAbilityContinue(_ability: UIAbility): void {}
 }
 
+interface CustomCursor {
+  map: image.PixelMap;
+  focus: number;
+}
+
 class HostSession {
   private static readonly windows: Map<string, HostSession> = new Map();
   private readonly windowName: string;
@@ -767,6 +791,8 @@ class HostSession {
   private readonly plugin: NshPlugin = new NshPlugin();
   private closed: boolean = false;
   private savedPointerVisible?: boolean;
+  private verticalTextCursorMap?: image.PixelMap;
+  private verticalTextCursorPx: number = 0;
   private savedBars?: window.SystemBarProperties;
   private savedStatusVisible: boolean = true;
   private savedNavigationVisible: boolean = true;
@@ -1503,6 +1529,12 @@ class HostSession {
       this.reduceMotionHandler = undefined;
     }
 
+    if (this.verticalTextCursorMap !== undefined) {
+      this.verticalTextCursorMap.release().catch((): void => {});
+      this.verticalTextCursorMap = undefined;
+      this.verticalTextCursorPx = 0;
+    }
+
     try {
       this.customIme.close();
     } catch {}
@@ -1739,6 +1771,90 @@ class HostSession {
       });
   }
 
+  private ensureVerticalTextCursor(): CustomCursor | undefined {
+    let density = 2;
+    try {
+      const d = display.getDefaultDisplaySync().densityPixels;
+      if (Number.isFinite(d) && d > 0) {
+        density = d;
+      }
+    } catch {}
+    const side = Math.max(24, Math.min(96, Math.round(24 * density)));
+    if (this.verticalTextCursorMap !== undefined && this.verticalTextCursorPx === side) {
+      return { map: this.verticalTextCursorMap, focus: Math.floor(side / 2) };
+    }
+    if (this.verticalTextCursorMap !== undefined) {
+      this.verticalTextCursorMap.release().catch((): void => {});
+      this.verticalTextCursorMap = undefined;
+    }
+    // 90°-rotated horizontal I-beam: crisp dark stem + serifs with a 1px white halo.
+    const buf = new ArrayBuffer(side * side * 4);
+    const px = new Uint8Array(buf);
+    const mid = Math.floor(side / 2);
+    const stroke = Math.max(1, Math.round(side / 24));
+    const halo = stroke;
+    const xStart = Math.round(side * 0.2);
+    const xEnd = side - 1 - xStart;
+    const serifHalf = Math.max(3, Math.round(side * 0.22));
+    const put = (x: number, y: number, r: number, g: number, b: number, a: number): void => {
+      if (x < 0 || y < 0 || x >= side || y >= side) {
+        return;
+      }
+      const off = (y * side + x) * 4;
+      px[off] = r;
+      px[off + 1] = g;
+      px[off + 2] = b;
+      px[off + 3] = a;
+    };
+    const isStem = (x: number, y: number, pad: number): boolean => {
+      const onBar =
+        x >= xStart - pad &&
+        x <= xEnd + pad &&
+        Math.abs(y - mid) <= Math.floor(stroke / 2) + pad;
+      const onLeftSerif =
+        Math.abs(x - xStart) <= Math.floor(stroke / 2) + pad &&
+        Math.abs(y - mid) <= serifHalf + pad;
+      const onRightSerif =
+        Math.abs(x - xEnd) <= Math.floor(stroke / 2) + pad &&
+        Math.abs(y - mid) <= serifHalf + pad;
+      return onBar || onLeftSerif || onRightSerif;
+    };
+    for (let y = 0; y < side; y++) {
+      for (let x = 0; x < side; x++) {
+        if (isStem(x, y, 0)) {
+          put(x, y, 0x18, 0x18, 0x18, 0xff);
+        } else if (isStem(x, y, halo)) {
+          put(x, y, 0xff, 0xff, 0xff, 0xff);
+        }
+      }
+    }
+    try {
+      const map = image.createPixelMapSync(buf, {
+        size: { width: side, height: side },
+        srcPixelFormat: image.PixelMapFormat.RGBA_8888,
+        pixelFormat: image.PixelMapFormat.RGBA_8888,
+        alphaType: image.AlphaType.PREMUL,
+      });
+      this.verticalTextCursorMap = map;
+      this.verticalTextCursorPx = side;
+      return { map, focus: mid };
+    } catch {
+      return undefined;
+    }
+  }
+
+  private resolvePlatformWindowId(windowId?: number): number | undefined {
+    if (windowId !== undefined) {
+      return this.desktop?.platformWindowId(windowId);
+    }
+    try {
+      const id = this.mainWindow.getWindowProperties().id;
+      return typeof id === "number" && id > 0 ? id : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   private updateCursor(name: string, windowId?: number): void {
     try {
       const controller = this.runtimeContext.getUIContext().getCursorController();
@@ -1752,6 +1868,22 @@ class HostSession {
       if (this.savedPointerVisible !== undefined) {
         pointer.setPointerVisibleSync(this.savedPointerVisible);
         this.savedPointerVisible = undefined;
+      }
+      if (name === "vertical-text") {
+        const platformId = this.resolvePlatformWindowId(windowId);
+        const custom = platformId !== undefined ? this.ensureVerticalTextCursor() : undefined;
+        if (platformId !== undefined && custom !== undefined) {
+          try {
+            pointer.setCustomCursorSync(platformId, custom.map, custom.focus, custom.focus);
+            return;
+          } catch {}
+        }
+        if (windowId !== undefined) {
+          this.desktop?.updateWindowCursor(windowId, pointer.PointerStyle.TEXT_CURSOR);
+        } else {
+          controller.setCursor(pointer.PointerStyle.TEXT_CURSOR);
+        }
+        return;
       }
       let style: pointer.PointerStyle;
       switch (name) {
@@ -2261,6 +2393,44 @@ class HostSession {
       }
       return;
     }
+    if (command.kind === "photos-pick-video") {
+      const requestId = command.openId ?? 0;
+      if (this.photos) {
+        this.photos
+          .pickVideo(requestId, (reply: PhotosReadReply): void => {
+            if (!this.closed) {
+              try {
+                this.mod.nshPhotosReadResult(this.sessionId, requestId, reply);
+              } catch (error) {
+                console.error(`NSH photos pickVideo delivery: ${String(error)}`);
+                try {
+                  this.mod.nshPhotosReadResult(this.sessionId, requestId, {
+                    errorKind: "failed",
+                    errorMessage: String(error),
+                  });
+                } catch {}
+              }
+            }
+          })
+          .catch((error: Error): void => {
+            console.error(`NSH photos pickVideo: ${error}`);
+            if (!this.closed) {
+              try {
+                this.mod.nshPhotosReadResult(this.sessionId, requestId, {
+                  errorKind: "failed",
+                  errorMessage: String(error),
+                });
+              } catch {}
+            }
+          });
+      } else if (!this.closed) {
+        this.mod.nshPhotosReadResult(this.sessionId, requestId, {
+          errorKind: "unavailable",
+          errorMessage: "there is no picker of the photo library's videos here",
+        });
+      }
+      return;
+    }
     if (command.kind === "push-register") {
       if (this.push) {
         this.push
@@ -2399,6 +2569,7 @@ class HostSession {
         finishOpen(false);
         return;
       }
+      const isMailto = /^mailto:/i.test(url);
       this.abilityContext
         .openLink(url)
         .then((): void => finishOpen(true))
@@ -2412,7 +2583,19 @@ class HostSession {
               uri: url,
             })
             .then((): void => finishOpen(true))
-            .catch((): void => finishOpen(false));
+            .catch((): void => {
+              if (this.closed || !isMailto) {
+                finishOpen(false);
+                return;
+              }
+              this.abilityContext
+                .startAbility({
+                  action: "ohos.want.action.sendToData",
+                  uri: url,
+                })
+                .then((): void => finishOpen(true))
+                .catch((): void => finishOpen(false));
+            });
         });
       return;
     }

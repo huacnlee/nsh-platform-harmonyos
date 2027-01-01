@@ -83,23 +83,7 @@ impl Device {
             }
             None => bail!("multiple hdc devices: select one with --device ID"),
         };
-        let key: String = serial
-            .as_bytes()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        let locks = std::env::temp_dir().join("nsh-harmonyos-device-locks");
-        fs::create_dir_all(&locks)?;
-        let mut lock = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(locks.join(key))?;
-        lock.try_lock()
-            .with_context(|| format!("hdc device {serial} is already used by another test run"))?;
-        lock.set_len(0)?;
-        writeln!(lock, "{}", std::process::id())?;
+        let lock = acquire_device_lock(&serial)?;
         fs::create_dir_all(&artifacts)?;
         let mut device = Self {
             hdc,
@@ -478,6 +462,119 @@ impl Commands {
         String::from_utf8(bytes)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
     }
+}
+
+fn device_locks_dir() -> PathBuf {
+    device_locks_dir_from(
+        std::env::var_os("NSH_HOME").as_deref(),
+        #[cfg(windows)]
+        std::env::var_os("USERPROFILE").as_deref(),
+        #[cfg(not(windows))]
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+fn device_locks_dir_from(nsh_home: Option<&OsStr>, user_home: Option<&OsStr>) -> PathBuf {
+    if let Some(home) = nsh_home.filter(|v| !v.is_empty()) {
+        return crate::paths::join_all(Path::new(home), ["cache", "harmonyos-device-locks"]);
+    }
+    if let Some(home) = user_home.filter(|v| !v.is_empty()) {
+        return crate::paths::join_all(
+            Path::new(home),
+            [".nsh", "cache", "harmonyos-device-locks"],
+        );
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: `getuid` has no preconditions and always succeeds.
+        let uid = unsafe { libc::getuid() };
+        std::env::temp_dir().join(format!("nsh-harmonyos-device-locks-{uid}"))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join("nsh-harmonyos-device-locks")
+    }
+}
+
+fn acquire_device_lock(serial: &str) -> anyhow::Result<File> {
+    let locks = device_locks_dir();
+    acquire_device_lock_in(&locks, serial)
+}
+
+fn acquire_device_lock_in(locks: &Path, serial: &str) -> anyhow::Result<File> {
+    if let Some(parent) = locks.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating lock parent {}", parent.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(locks) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("creating device lock dir {}", locks.display()));
+            }
+        }
+        let meta = fs::symlink_metadata(locks)
+            .with_context(|| format!("inspecting device lock dir {}", locks.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            bail!(
+                "device lock path {} must be a directory, not a symbolic link",
+                locks.display()
+            );
+        }
+        // SAFETY: `getuid` has no preconditions and always succeeds.
+        let uid = unsafe { libc::getuid() };
+        if meta.uid() != uid {
+            bail!(
+                "device lock directory {} is not owned by the current user",
+                locks.display()
+            );
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            fs::set_permissions(locks, fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("setting permissions on {}", locks.display()))?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(locks)
+            .with_context(|| format!("creating device lock dir {}", locks.display()))?;
+        let meta = fs::symlink_metadata(locks)
+            .with_context(|| format!("inspecting device lock dir {}", locks.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            bail!(
+                "device lock path {} must be a directory, not a symbolic link",
+                locks.display()
+            );
+        }
+    }
+
+    let key: String = serial
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let lock_path = locks.join(key);
+    let mut opts = File::options();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut lock = opts
+        .open(&lock_path)
+        .with_context(|| format!("opening device lock {}", lock_path.display()))?;
+    lock.try_lock()
+        .with_context(|| format!("hdc device {serial} is already used by another test run"))?;
+    lock.set_len(0)?;
+    writeln!(lock, "{}", std::process::id())?;
+    Ok(lock)
 }
 
 fn quote(value: &str) -> anyhow::Result<String> {
@@ -896,5 +993,76 @@ dumpLayout                                                               get the
             Ok(None)
         );
         assert!(resolve_screencap_display_flag(false, true, dual_secondary).is_err());
+    }
+
+    #[test]
+    fn device_locks_dir_prefers_nsh_home_then_user_home_then_uid_temp() {
+        assert_eq!(
+            device_locks_dir_from(Some(OsStr::new("/srv/nsh")), Some(OsStr::new("/home/u"))),
+            crate::paths::join_all(Path::new("/srv/nsh"), ["cache", "harmonyos-device-locks"])
+        );
+        assert_eq!(
+            device_locks_dir_from(Some(OsStr::new("")), Some(OsStr::new("/home/u"))),
+            crate::paths::join_all(
+                Path::new("/home/u"),
+                [".nsh", "cache", "harmonyos-device-locks"]
+            )
+        );
+        let fallback = device_locks_dir_from(None, None);
+        assert!(fallback.starts_with(std::env::temp_dir()), "{fallback:?}");
+        assert!(
+            fallback
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("nsh-harmonyos-device-locks"),
+            "{fallback:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn device_lock_enforces_0700_and_refuses_symlinks() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let root = std::env::temp_dir().join(format!(
+            "nsh-hm-devlock-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+
+        // Symlinked lock directory is refused.
+        let sym_dir = root.join("sym-locks");
+        symlink(&outside, &sym_dir).unwrap();
+        assert!(acquire_device_lock_in(&sym_dir, "dev-1").is_err());
+
+        // Real lock directory is created with 0700 permissions.
+        let locks = root.join("locks");
+        let lock1 = acquire_device_lock_in(&locks, "dev-1").unwrap();
+        let mode = fs::symlink_metadata(&locks).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        // Second concurrent lock on same serial fails.
+        assert!(acquire_device_lock_in(&locks, "dev-1").is_err());
+        drop(lock1);
+
+        // Symlinked lock file is refused via O_NOFOLLOW.
+        let key: String = "dev-sym"
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let target = outside.join("victim");
+        fs::write(&target, "untouched").unwrap();
+        symlink(&target, locks.join(&key)).unwrap();
+        assert!(acquire_device_lock_in(&locks, "dev-sym").is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

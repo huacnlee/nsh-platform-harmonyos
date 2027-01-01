@@ -19,6 +19,7 @@ use crate::{
         HarmonyMeta, OhpmDep, Permission, PlatformProviders, UsedScene, is_safe_locale_qualifier,
         permission_reason_key, provider_ohpm_package, split_provider_specifier,
     },
+    output_dir,
     paths::{join_all, join_relative},
     prune::{DeclaredCapabilities, HostFeatures},
     sdk::{ApiLevel, Arch},
@@ -130,8 +131,12 @@ pub(crate) struct AppConfig {
     web_camera: bool,
     /// `"appearance"`: `"light"`, `"dark"`, or `"system"`.
     appearance: Option<String>,
-    /// Validated `assets/nsh-updater.json` payload when `nsh.json` configures `"updater"`.
+    /// Validated `assets/nsh-updater.json` payload when `nsh.json` configures
+    /// `"updater"` and/or `"extensions"`.
     pub(crate) updater_json: Option<Vec<u8>>,
+    /// Verified `<app>/extensions/*.nshpkg` packages shipped inside the HAP rawfile
+    /// (`assets/extensions/<name>`).
+    pub(crate) shipped_extensions: Vec<(String, PathBuf)>,
     /// HarmonyOS packaging declarations from `nsh.json` `"harmonyos"` merged
     /// with crates' `[package.metadata.nsh.harmonyos]`.
     pub(crate) harmonyos: HarmonyMeta,
@@ -141,6 +146,18 @@ pub(crate) struct AppConfig {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UpdaterPackagesInput {
     roots: Vec<String>,
+    source: Option<nsh_updater::PackageSource>,
+    #[serde(default)]
+    allow_http: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExtensionsInput {
+    api: String,
+    #[serde(default)]
+    roots: Vec<String>,
+    source: Option<nsh_updater::PackageSource>,
 }
 
 #[derive(serde::Deserialize)]
@@ -148,6 +165,9 @@ struct UpdaterPackagesInput {
 struct UpdaterInput {
     github: Option<String>,
     url: Option<String>,
+    source: Option<nsh_updater::UpdateSource>,
+    #[serde(default)]
+    allow_http: bool,
     #[serde(default)]
     channels: BTreeMap<String, String>,
     public_key: Option<String>,
@@ -173,33 +193,147 @@ fn sanitize_bundle_segment(raw: &str) -> String {
     }
 }
 
+const SHIPPED_EXTENSIONS_DIR: &str = "extensions";
+
+#[cfg(test)]
 fn build_updater_config_bytes(
     json: &Value,
     id: &str,
+    manifest_id: Option<&str>,
     name: &str,
     version: &str,
     build: u64,
 ) -> anyhow::Result<Option<Vec<u8>>> {
-    let Some(raw) = json.get("updater").filter(|v| !v.is_null()) else {
-        return Ok(None);
+    let runtime = build_updater_runtime_config(json, id, manifest_id, name, version, build)?;
+    runtime
+        .as_ref()
+        .map(|cfg| Ok(serde_json::to_vec(cfg)?))
+        .transpose()
+}
+
+fn build_updater_runtime_config(
+    json: &Value,
+    id: &str,
+    manifest_id: Option<&str>,
+    name: &str,
+    version: &str,
+    build: u64,
+) -> anyhow::Result<Option<nsh_updater::Config>> {
+    let raw_updater = json.get("updater").filter(|v| !v.is_null());
+    let raw_extensions = json.get("extensions").filter(|v| !v.is_null());
+    let extensions = match raw_extensions {
+        Some(raw) => {
+            let parsed: ExtensionsInput =
+                serde_json::from_value(raw.clone()).context("nsh.json extensions")?;
+            let mut ext = nsh_updater::Extensions::default();
+            ext.api = parsed
+                .api
+                .parse()
+                .map_err(|e: String| anyhow::anyhow!("nsh.json: extensions.api: {e}"))?;
+            ext.roots = parsed.roots.iter().map(|r| r.trim().to_owned()).collect();
+            ext.source = parsed.source;
+            Some(ext)
+        }
+        None => None,
     };
-    let parsed: UpdaterInput = serde_json::from_value(raw.clone()).context("nsh.json updater")?;
+    let parsed_updater = match raw_updater {
+        Some(raw) => {
+            Some(serde_json::from_value::<UpdaterInput>(raw.clone()).context("nsh.json updater")?)
+        }
+        None => None,
+    };
+    if parsed_updater.is_none() && extensions.is_none() {
+        return Ok(None);
+    }
     let mut runtime = nsh_updater::Config::default();
     runtime.id = id.to_owned();
+    runtime.manifest_id = manifest_id.filter(|m| *m != id).map(str::to_owned);
     runtime.version = version.to_owned();
     runtime.name = Some(name.to_owned());
-    runtime.github = parsed.github;
-    runtime.url = parsed.url;
-    runtime.channels = parsed.channels;
-    runtime.public_key = parsed.public_key;
     runtime.build = Some(build);
-    runtime.packages = parsed.packages.map(|pkgs| {
-        let mut out = nsh_updater::Packages::default();
-        out.roots = pkgs.roots.iter().map(|r| r.trim().to_owned()).collect();
-        out
-    });
+    runtime.extensions = extensions;
+    if let Some(parsed) = parsed_updater {
+        runtime.github = parsed.github;
+        runtime.url = parsed.url;
+        runtime.source = parsed.source;
+        runtime.allow_http = parsed.allow_http;
+        runtime.channels = parsed.channels;
+        runtime.public_key = parsed.public_key;
+        runtime.packages = parsed.packages.map(|pkgs| {
+            let mut out = nsh_updater::Packages::default();
+            out.roots = pkgs.roots.iter().map(|r| r.trim().to_owned()).collect();
+            out.source = pkgs.source;
+            out.allow_http = pkgs.allow_http;
+            out
+        });
+    }
     runtime.validate().context("nsh.json")?;
-    Ok(Some(serde_json::to_vec(&runtime)?))
+    Ok(Some(runtime))
+}
+
+fn collect_shipped_extensions(
+    app: &Path,
+    runtime: Option<&nsh_updater::Config>,
+) -> anyhow::Result<Vec<(String, PathBuf)>> {
+    let dir = app.join(SHIPPED_EXTENSIONS_DIR);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Ok(Vec::new());
+    };
+    let mut packages: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "nshpkg"))
+        .collect();
+    packages.sort();
+    if packages.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(nsh_updater::Config {
+        id,
+        extensions: Some(extensions),
+        ..
+    }) = runtime
+    else {
+        bail!(
+            "{}: the app ships extension packages but declares no extension API (nsh.json \"extensions\")",
+            dir.display()
+        );
+    };
+    let mut trust = nsh_package::TrustStore::new();
+    for root in &extensions.roots {
+        trust.add_root(nsh_package::PublicKey::from_base64(root)?);
+    }
+    let mut out = Vec::with_capacity(packages.len());
+    for package in packages {
+        let bytes = fs::read(&package).with_context(|| format!("read {}", package.display()))?;
+        let file = package.display();
+        let verified = trust
+            .verify(&bytes, "")
+            .with_context(|| format!("{file}: the app's extensions.roots refuse it"))?;
+        let Some(extension) = &verified.extension else {
+            bail!("{file} is a package of an app, not an extension");
+        };
+        if &extension.host != id {
+            bail!(
+                "{file} is an extension of {}, the app is {id}",
+                extension.host
+            );
+        }
+        if !extensions.api.accepts(extension.api) {
+            bail!(
+                "{file} is built for API {}, which the app's API {} does not run",
+                extension.api,
+                extensions.api
+            );
+        }
+        let name = package
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("an extension package has no name")?
+            .to_owned();
+        out.push((name, package));
+    }
+    Ok(out)
 }
 
 /// Whether `capabilities.webview.media` grants `kind` (`"microphone"`, `"camera"`).
@@ -482,7 +616,8 @@ impl AppConfig {
         let name = json["name"]
             .as_str()
             .map_or_else(|| dir_name.clone(), str::to_owned);
-        let id = json["id"].as_str().map_or_else(
+        let raw_id = json["id"].as_str();
+        let id = raw_id.map_or_else(
             || format!("com.example.{}", sanitize_bundle_segment(&dir_name)),
             str::to_owned,
         );
@@ -492,7 +627,13 @@ impl AppConfig {
             Some(mode @ ("light" | "dark" | "system")) => Some(mode.to_owned()),
             _ => None,
         };
-        let updater_json = build_updater_config_bytes(json, &id, &name, &version, build)?;
+        let updater_runtime =
+            build_updater_runtime_config(json, &id, raw_id, &name, &version, build)?;
+        let shipped_extensions = collect_shipped_extensions(app, updater_runtime.as_ref())?;
+        let updater_json = updater_runtime
+            .as_ref()
+            .map(|cfg| Ok::<_, anyhow::Error>(serde_json::to_vec(cfg)?))
+            .transpose()?;
         let capabilities = DeclaredCapabilities::from_json(json);
         Ok(AppConfig {
             name,
@@ -511,6 +652,7 @@ impl AppConfig {
             web_camera: web_media(json, "camera"),
             appearance,
             updater_json,
+            shipped_extensions,
             harmonyos,
         })
     }
@@ -641,6 +783,7 @@ fn read_sign_config_file(
     target_product: &str,
 ) -> anyhow::Result<BTreeMap<String, Option<String>>> {
     let sign_config_path = join_all(project_dir, [".sign", "sign-config.json5"]);
+    output_dir::check(project_dir, &sign_config_path)?;
     let text = match fs::read_to_string(&sign_config_path) {
         Ok(text) => text,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
@@ -718,6 +861,7 @@ fn read_preserved_signing(
 ) -> anyhow::Result<PreservedSigning> {
     let sign_file = read_sign_config_file(project_dir, target_product)?;
     let profile_path = project_dir.join("build-profile.json5");
+    output_dir::check(project_dir, &profile_path)?;
 
     let mut signing_configs = Vec::new();
     let mut profile_names = BTreeSet::new();
@@ -832,7 +976,7 @@ fn read_preserved_signing(
     }
 
     if product_signing_config.is_none() && !preserve_omitted_product_signing {
-        product_signing_config = read_managed_manifest(project_dir)
+        product_signing_config = read_managed_manifest(project_dir)?
             .skipped_signing_config
             .filter(|name| sign_file.contains_key(name) || profile_names.contains(name));
     }
@@ -1225,11 +1369,11 @@ fn preset_utd_for_extension(ext: &str) -> Option<&'static str> {
         "pptx" => Some("org.openxmlformats.presentationml.presentation"),
         "epub" => Some("org.idpf.epub-container"),
         "png" => Some("general.png"),
-        "jpg" | "jpeg" | "jpe" => Some("general.jpeg"),
+        "jpg" | "jpeg" | "jpe" | "jfif" | "pjpeg" | "pjp" => Some("general.jpeg"),
         "gif" => Some("general.gif"),
         "webp" => Some("org.webmproject.webp"),
-        "bmp" => Some("com.microsoft.bmp"),
-        "svg" => Some("general.svg"),
+        "bmp" | "dib" => Some("com.microsoft.bmp"),
+        "svg" | "svgz" => Some("general.svg"),
         "ico" => Some("com.microsoft.ico"),
         "tif" | "tiff" => Some("general.tiff"),
         "heic" => Some("general.heic"),
@@ -1534,12 +1678,29 @@ fn ability_skills_value(
         }));
     }
     if !schemes.is_empty() {
-        let uris: Vec<Value> = schemes.iter().map(|s| json!({ "scheme": s })).collect();
-        skills.push(json!({
-            "entities": ["entity.system.browsable"],
-            "actions": ["ohos.want.action.viewData"],
-            "uris": uris,
-        }));
+        let mut custom_uris = Vec::new();
+        let mut has_mailto = false;
+        for s in schemes {
+            if s.eq_ignore_ascii_case("mailto") {
+                has_mailto = true;
+            } else {
+                custom_uris.push(json!({ "scheme": s }));
+            }
+        }
+        if !custom_uris.is_empty() {
+            skills.push(json!({
+                "entities": ["entity.system.browsable"],
+                "actions": ["ohos.want.action.viewData"],
+                "uris": custom_uris,
+            }));
+        }
+        if has_mailto {
+            skills.push(json!({
+                "entities": ["entity.system.browsable"],
+                "actions": ["ohos.want.action.viewData", "ohos.want.action.sendToData"],
+                "uris": [{ "scheme": "mailto" }],
+            }));
+        }
     }
     if !links.is_empty() {
         let mut uris = Vec::new();
@@ -1937,23 +2098,61 @@ fn fnv1a_32(input: &str) -> u32 {
     hash
 }
 
-fn copy_ohpm_dir(from: &Path, to: &Path) -> anyhow::Result<()> {
+const OHPM_COPY_SKIP: &[&str] = &[
+    "oh_modules",
+    "node_modules",
+    "build",
+    ".hvigor",
+    ".git",
+    ".nsh",
+    "target",
+];
+
+fn copy_ohpm_dir(from: &Path, out: &Path, to: &Path) -> anyhow::Result<()> {
+    output_dir::ensure_links_stay_inside_skipping(from, from, OHPM_COPY_SKIP)?;
+    let mut active = std::collections::HashSet::new();
+    if let Ok(canonical) = dunce::canonicalize(from) {
+        active.insert(canonical);
+    }
+    copy_ohpm_dir_checked(from, out, to, &mut active)
+}
+
+fn copy_ohpm_dir_checked(
+    from: &Path,
+    out: &Path,
+    to: &Path,
+    active: &mut std::collections::HashSet<PathBuf>,
+) -> anyhow::Result<()> {
+    output_dir::check(out, to)?;
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let name = entry.file_name();
-        if matches!(
-            name.to_str(),
-            Some("oh_modules" | "node_modules" | "build" | ".hvigor" | ".git" | ".nsh" | "target")
-        ) {
+        let ft = entry.file_type()?;
+        if !ft.is_symlink() && name.to_str().is_some_and(|n| OHPM_COPY_SKIP.contains(&n)) {
             continue;
         }
         let path = entry.path();
         let target = to.join(&name);
-        if path.is_dir() {
-            copy_ohpm_dir(&path, &target)?;
+        if ft.is_dir() {
+            let canonical = dunce::canonicalize(&path)?;
+            if active.insert(canonical.clone()) {
+                copy_ohpm_dir_checked(&path, out, &target, active)?;
+                active.remove(&canonical);
+            }
+        } else if ft.is_symlink() {
+            let meta = fs::metadata(&path)?;
+            if meta.is_dir() {
+                let canonical = dunce::canonicalize(&path)?;
+                if active.insert(canonical.clone()) {
+                    copy_ohpm_dir_checked(&path, out, &target, active)?;
+                    active.remove(&canonical);
+                }
+            } else {
+                output_dir::copy(&path, out, &target)?;
+            }
         } else {
-            fs::copy(&path, target)?;
+            output_dir::copy(&path, out, &target)?;
         }
     }
     Ok(())
@@ -2110,6 +2309,7 @@ fn validate_platform_providers(
 }
 
 fn ensure_har_module_files(
+    out: &Path,
     dest_root: &Path,
     src_root: &Path,
     pkg: &str,
@@ -2117,14 +2317,16 @@ fn ensure_har_module_files(
 ) -> anyhow::Result<String> {
     let build_profile = dest_root.join("build-profile.json5");
     if !build_profile.exists() {
-        write_file(
+        output_dir::write(
+            out,
             &build_profile,
             b"{ \"apiType\": \"stageMode\", \"buildOption\": {}, \"targets\": [{ \"name\": \"default\" }] }\n",
         )?;
     }
     let hvigorfile = dest_root.join("hvigorfile.ts");
     if !hvigorfile.exists() {
-        write_file(
+        output_dir::write(
+            out,
             &hvigorfile,
             b"import { harTasks } from \"@ohos/hvigor-ohos-plugin\";\nexport default { system: harTasks, plugins: [] };\n",
         )?;
@@ -2138,7 +2340,7 @@ fn ensure_har_module_files(
         "{{ \"module\": {{ \"name\": \"{}\", \"type\": \"har\", \"deviceTypes\": [\"default\", \"tablet\", \"2in1\"] }} }}\n",
         json_text(default_name),
     );
-    write_file(&module_json, content.as_bytes())?;
+    output_dir::write(out, &module_json, content.as_bytes())?;
     Ok(default_name.to_owned())
 }
 
@@ -2186,8 +2388,7 @@ fn stage_ohpm_dependencies(
                         .context("local ohpm package has no file name")?
                         .to_string_lossy()
                         .into_owned();
-                    fs::create_dir_all(&dest_root)?;
-                    fs::copy(src, dest_root.join(&file_name)).with_context(|| {
+                    output_dir::copy(src, out, &dest_root.join(&file_name)).with_context(|| {
                         format!(
                             "copying harmonyos.dependencies.{pkg} from {}",
                             src.display()
@@ -2195,7 +2396,7 @@ fn stage_ohpm_dependencies(
                     })?;
                     format!("file:../nshm-deps/{folder}/{file_name}")
                 } else if src.is_dir() {
-                    copy_ohpm_dir(src, &dest_root).with_context(|| {
+                    copy_ohpm_dir(src, out, &dest_root).with_context(|| {
                         format!(
                             "copying harmonyos.dependencies.{pkg} from {}",
                             src.display()
@@ -2203,7 +2404,7 @@ fn stage_ohpm_dependencies(
                     })?;
                     let default_mod_name = format!("nshm_{hash:08x}");
                     let mod_name =
-                        ensure_har_module_files(&dest_root, src, pkg, &default_mod_name)?;
+                        ensure_har_module_files(out, &dest_root, src, pkg, &default_mod_name)?;
                     if let Some(other) = seen_module_names.get(&mod_name) {
                         bail!(
                             "harmonyos.dependencies.{pkg}: HAR module name `{mod_name}` collides with {other} in build-profile.json5"
@@ -2303,7 +2504,7 @@ pub(crate) fn write(
             config.web_camera && contents.host_features.webview,
             system_quit,
         );
-    let prev_managed = read_managed_manifest(out);
+    let prev_managed = read_managed_manifest(out)?;
     let current_managed = ManagedManifest {
         version: MANAGED_MANIFEST_VERSION,
         ability_sources: config.harmonyos.ability_sources.keys().cloned().collect(),
@@ -2333,9 +2534,7 @@ pub(crate) fn write(
         &["AppScope", "resources", "base", "media"],
     ] {
         let path = join_all(out, stale.iter().copied());
-        if path.exists() {
-            fs::remove_dir_all(&path).with_context(|| format!("removing {}", path.display()))?;
-        }
+        output_dir::remove(out, &path)?;
     }
 
     let stale_entry_strings = join_all(
@@ -2350,10 +2549,7 @@ pub(crate) fn write(
             "string.json",
         ],
     );
-    if stale_entry_strings.exists() {
-        fs::remove_file(&stale_entry_strings)
-            .with_context(|| format!("removing {}", stale_entry_strings.display()))?;
-    }
+    output_dir::remove_file(out, &stale_entry_strings)?;
     let stale_launch_icon = join_all(
         out,
         [
@@ -2366,10 +2562,7 @@ pub(crate) fn write(
             "start_window_icon.png",
         ],
     );
-    if stale_launch_icon.exists() {
-        fs::remove_file(&stale_launch_icon)
-            .with_context(|| format!("removing {}", stale_launch_icon.display()))?;
-    }
+    output_dir::remove_file(out, &stale_launch_icon)?;
     cleanup_stale_ability_sources(
         out,
         &prev_managed.ability_sources,
@@ -2471,14 +2664,14 @@ pub(crate) fn write(
                 .as_deref()
                 .context("build-profile.json5 template was not rendered")?;
             validate_build_profile(text, &preserved_signing, "default")?;
-            write_file_atomic(&target, text.as_bytes())?;
+            output_dir::write(out, &target, text.as_bytes())?;
             continue;
         }
         let out_bytes = match rendered {
             Some(text) => text.into_bytes(),
             None => bytes.to_vec(),
         };
-        write_file(&target, &out_bytes)?;
+        output_dir::write(out, &target, &out_bytes)?;
     }
     for (locale, content) in &localized_entry_strings {
         let target = join_all(
@@ -2493,7 +2686,7 @@ pub(crate) fn write(
                 "string.json",
             ],
         );
-        write_file(&target, content.as_bytes())?;
+        output_dir::write(out, &target, content.as_bytes())?;
     }
     if let Some(dark_bg) = &staged_launch.dark_background {
         let dark_color = join_all(
@@ -2512,7 +2705,7 @@ pub(crate) fn write(
             "{{\n  \"color\": [\n    {{\n      \"name\": \"start_window_background\",\n      \"value\": \"{}\"\n    }}\n  ]\n}}\n",
             json_text(dark_bg)
         );
-        write_file(&dark_color, dark_json.as_bytes())?;
+        output_dir::write(out, &dark_color, dark_json.as_bytes())?;
     }
     if let Some(base_icon) = &staged_launch.base_icon {
         let target = join_all(
@@ -2527,7 +2720,7 @@ pub(crate) fn write(
                 "start_window_icon.png",
             ],
         );
-        write_file(&target, base_icon)?;
+        output_dir::write(out, &target, base_icon)?;
     }
     if let Some(dark_icon) = &staged_launch.dark_icon {
         let target = join_all(
@@ -2542,7 +2735,7 @@ pub(crate) fn write(
                 "start_window_icon.png",
             ],
         );
-        write_file(&target, dark_icon)?;
+        output_dir::write(out, &target, dark_icon)?;
     }
     if let Some(stage_ets) = ability_stage_source {
         let stage_path = join_all(
@@ -2556,32 +2749,33 @@ pub(crate) fn write(
                 "EntryAbilityStage.ets",
             ],
         );
-        write_file(&stage_path, stage_ets.as_bytes())?;
+        output_dir::write(out, &stage_path, stage_ets.as_bytes())?;
     }
     for (dest_rel, bytes) in &staged_ability_sources {
         let dest = join_relative(join_all(out, ["entry", "src", "main"]), dest_rel);
-        write_file(&dest, bytes)?;
+        output_dir::write(out, &dest, bytes)?;
     }
     for (name, bytes) in &staged_icon.files {
         let target = join_all(out, ["AppScope", "resources", "base", "media", name]);
-        write_file(&target, bytes)?;
+        output_dir::write(out, &target, bytes)?;
     }
     let nsh_dir = out.join("nsh");
-    write_arkts_package(&nsh_dir, contents.runtime_os, contents.host_features)?;
+    write_arkts_package(out, &nsh_dir, contents.runtime_os, contents.host_features)?;
 
     let libs = join_all(out, ["entry", "libs", contents.arch.abi()]);
-    fs::create_dir_all(&libs)?;
-    fs::copy(contents.library, libs.join(crate::runner::LIBRARY))
+    output_dir::copy(contents.library, out, &libs.join(crate::runner::LIBRARY))
         .with_context(|| format!("copying {}", contents.library.display()))?;
 
     let rawfile = join_all(out, ["entry", "src", "main", "resources", "rawfile"]);
+    output_dir::check(out, &rawfile)?;
     fs::create_dir_all(&rawfile)?;
     if let Some(utd_json) = file_artifacts.custom_utd_json {
         let utd_path = join_all(&rawfile, ["arkdata", "utd", "utd.json5"]);
-        write_file(&utd_path, utd_json.as_bytes())?;
+        output_dir::write(out, &utd_path, utd_json.as_bytes())?;
     }
     if let Some(runtime_file_types_json) = file_artifacts.runtime_file_types_json {
-        write_file(
+        output_dir::write(
+            out,
             &rawfile.join("nsh-file-types.json"),
             runtime_file_types_json.as_bytes(),
         )?;
@@ -2589,7 +2783,7 @@ pub(crate) fn write(
     for name in ["app.json", "capabilities.json"] {
         let source = contents.build.join(name);
         if source.is_file() {
-            fs::copy(&source, rawfile.join(name))?;
+            output_dir::copy(&source, out, &rawfile.join(name))?;
         }
     }
     if contents.build.is_dir() {
@@ -2606,19 +2800,27 @@ pub(crate) fn write(
                     _ => false,
                 };
                 if keep {
-                    fs::copy(&path, rawfile.join(file_name))?;
+                    output_dir::copy(&path, out, &rawfile.join(file_name))?;
                 }
             }
         }
     }
     let assets = contents.build.join("assets");
     if assets.is_dir() {
-        copy_dir(&assets, &rawfile.join("assets"))?;
+        copy_dir(&assets, out, &rawfile.join("assets"))?;
     }
     if let Some(updater_bytes) = &config.updater_json {
-        write_file(
+        output_dir::write(
+            out,
             &join_all(&rawfile, ["assets", nsh_updater::CONFIG_ASSET]),
             updater_bytes,
+        )?;
+    }
+    for (file_name, source) in &config.shipped_extensions {
+        output_dir::copy(
+            source,
+            out,
+            &join_all(&rawfile, ["assets", SHIPPED_EXTENSIONS_DIR, file_name]),
         )?;
     }
     write_managed_manifest(out, &current_managed)?;
@@ -2643,12 +2845,13 @@ struct ManagedManifest {
     skipped_signing_config: Option<String>,
 }
 
-fn read_managed_manifest(out: &Path) -> ManagedManifest {
+fn read_managed_manifest(out: &Path) -> anyhow::Result<ManagedManifest> {
     let path = out.join(MANAGED_MANIFEST);
-    fs::read_to_string(&path)
+    output_dir::check(out, &path)?;
+    Ok(fs::read_to_string(&path)
         .ok()
         .and_then(|text| serde_json::from_str::<ManagedManifest>(&text).ok())
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
 fn write_managed_manifest(out: &Path, manifest: &ManagedManifest) -> anyhow::Result<()> {
@@ -2658,17 +2861,13 @@ fn write_managed_manifest(out: &Path, manifest: &ManagedManifest) -> anyhow::Res
         && manifest.localized_strings.is_empty()
         && manifest.skipped_signing_config.is_none()
     {
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err).with_context(|| format!("removing {}", path.display())),
-        }
+        output_dir::remove_file(out, &path)?;
         return Ok(());
     }
     let mut json =
         serde_json::to_string_pretty(manifest).context("serializing .nsh-managed.json")?;
     json.push('\n');
-    write_file_atomic(&path, json.as_bytes())
+    output_dir::write(out, &path, json.as_bytes())
 }
 
 fn is_safe_managed_ability_path(rel: &str) -> bool {
@@ -2711,9 +2910,10 @@ fn cleanup_stale_ability_sources(
             continue;
         }
         let path = join_relative(&entry_main, stale_rel);
+        output_dir::check(out, &path)?;
         match fs::symlink_metadata(&path) {
             Ok(meta) if !meta.is_dir() => {
-                fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+                output_dir::remove_file(out, &path)?;
             }
             Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -2726,6 +2926,7 @@ fn cleanup_stale_ability_sources(
             if parent == ets_root || !parent.starts_with(&ets_root) {
                 break;
             }
+            output_dir::check(out, parent)?;
             if fs::remove_dir(parent).is_err() {
                 break;
             }
@@ -2749,9 +2950,10 @@ fn cleanup_stale_localized_strings(
             &resources_root,
             [stale_locale.as_str(), "element", "string.json"],
         );
+        output_dir::check(out, &path)?;
         match fs::symlink_metadata(&path) {
             Ok(meta) if !meta.is_dir() => {
-                fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+                output_dir::remove_file(out, &path)?;
             }
             Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -2764,6 +2966,7 @@ fn cleanup_stale_localized_strings(
             if parent == resources_root || !parent.starts_with(&resources_root) {
                 break;
             }
+            output_dir::check(out, parent)?;
             if fs::remove_dir(parent).is_err() {
                 break;
             }
@@ -2824,6 +3027,7 @@ fn target_points_to_nshm_deps(target: &Path) -> bool {
 
 fn cleanup_stale_entry_oh_modules(out: &Path, removed_deps: &BTreeSet<&str>) -> anyhow::Result<()> {
     let oh_modules = join_all(out, ["entry", "oh_modules"]);
+    output_dir::check(out, &oh_modules)?;
     if !oh_modules.is_dir() {
         return Ok(());
     }
@@ -2832,6 +3036,14 @@ fn cleanup_stale_entry_oh_modules(out: &Path, removed_deps: &BTreeSet<&str>) -> 
         for seg in pkg.split('/') {
             path.push(seg);
         }
+        if pkg.starts_with('@')
+            && let Some(scope_dir) = path.parent()
+            && scope_dir != oh_modules
+        {
+            output_dir::check(out, scope_dir)?;
+        }
+        // `link_packages` installs package leaves as symlinks under `oh_modules`;
+        // `remove_path_entry` unlinks the leaf symlink itself without following it.
         remove_path_entry(&path)?;
         if pkg.starts_with('@')
             && let Some(scope_dir) = path.parent()
@@ -2914,7 +3126,12 @@ fn is_missing_nshm_deps_path(lock_dir: &Path, raw: &str) -> bool {
     is_nshm_dep && !join_relative(lock_dir, rel).exists()
 }
 
-fn reconcile_ohpm_lockfile(lock_path: &Path, removed_deps: &BTreeSet<&str>) -> anyhow::Result<()> {
+fn reconcile_ohpm_lockfile(
+    out: &Path,
+    lock_path: &Path,
+    removed_deps: &BTreeSet<&str>,
+) -> anyhow::Result<()> {
+    output_dir::check(out, lock_path)?;
     if !lock_path.is_file() {
         return Ok(());
     }
@@ -2978,7 +3195,7 @@ fn reconcile_ohpm_lockfile(lock_path: &Path, removed_deps: &BTreeSet<&str>) -> a
     let mut updated = serde_json::to_string_pretty(&root)
         .with_context(|| format!("serializing {}", lock_path.display()))?;
     updated.push('\n');
-    write_file_atomic(lock_path, updated.as_bytes())
+    output_dir::write(out, lock_path, updated.as_bytes())
 }
 
 fn reconcile_ohpm_state(
@@ -2993,14 +3210,16 @@ fn reconcile_ohpm_state(
         .collect();
     cleanup_stale_entry_oh_modules(out, &removed_deps)?;
     reconcile_ohpm_lockfile(
+        out,
         &join_all(out, ["entry", "oh-package-lock.json5"]),
         &removed_deps,
     )?;
-    reconcile_ohpm_lockfile(&out.join("oh-package-lock.json5"), &removed_deps)?;
+    reconcile_ohpm_lockfile(out, &out.join("oh-package-lock.json5"), &removed_deps)?;
     Ok(())
 }
 
 fn write_arkts_package(
+    out: &Path,
     nsh_dir: &Path,
     runtime_os: RuntimeOs,
     host: HostFeatures,
@@ -3033,15 +3252,17 @@ fn write_arkts_package(
         if skip {
             continue;
         }
-        write_file(&join_relative(nsh_dir, path), bytes)?;
+        output_dir::write(out, &join_relative(nsh_dir, path), bytes)?;
     }
     let providers_source = render_platform_providers(runtime_os, host);
-    write_file(
+    output_dir::write(
+        out,
         &join_relative(nsh_dir, "src/main/ets/providers/PlatformProviders.ets"),
         providers_source.as_bytes(),
     )?;
     let features_source = render_nsh_features(host);
-    write_file(
+    output_dir::write(
+        out,
         &join_relative(nsh_dir, "src/main/ets/core/NshFeatures.ets"),
         features_source.as_bytes(),
     )?;
@@ -3496,16 +3717,6 @@ fn render_nsh_features(host: HostFeatures) -> String {
     body
 }
 
-fn write_file_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("json5.tmp.{}", std::process::id()));
-    fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
-    Ok(())
-}
-
 fn render_template(template: &str, substitutions: &[(&str, String)]) -> String {
     let mut out = String::with_capacity(template.len() + 256);
     let mut rest = template;
@@ -3529,22 +3740,47 @@ fn render_template(template: &str, substitutions: &[(&str, String)]) -> String {
     out
 }
 
-fn write_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+fn copy_dir(from: &Path, out: &Path, to: &Path) -> anyhow::Result<()> {
+    output_dir::ensure_links_stay_inside(from, from)?;
+    let mut active = std::collections::HashSet::new();
+    if let Ok(canonical) = dunce::canonicalize(from) {
+        active.insert(canonical);
     }
-    fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))
+    copy_dir_checked(from, out, to, &mut active)
 }
 
-fn copy_dir(from: &Path, to: &Path) -> anyhow::Result<()> {
+fn copy_dir_checked(
+    from: &Path,
+    out: &Path,
+    to: &Path,
+    active: &mut std::collections::HashSet<PathBuf>,
+) -> anyhow::Result<()> {
+    output_dir::check(out, to)?;
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
+        let path = entry.path();
         let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir(&entry.path(), &target)?;
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            let canonical = dunce::canonicalize(&path)?;
+            if active.insert(canonical.clone()) {
+                copy_dir_checked(&path, out, &target, active)?;
+                active.remove(&canonical);
+            }
+        } else if ft.is_symlink() {
+            let meta = fs::metadata(&path)?;
+            if meta.is_dir() {
+                let canonical = dunce::canonicalize(&path)?;
+                if active.insert(canonical.clone()) {
+                    copy_dir_checked(&path, out, &target, active)?;
+                    active.remove(&canonical);
+                }
+            } else {
+                output_dir::copy(&path, out, &target)?;
+            }
         } else {
-            fs::copy(entry.path(), target)?;
+            output_dir::copy(&path, out, &target)?;
         }
     }
     Ok(())
@@ -7946,6 +8182,276 @@ mod tests {
             crate_idx < app_all_idx && app_all_idx < app_slot_idx,
             "unexpected provider registration order:\n{stage}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))
+    }
+
+    #[test]
+    fn writes_mailto_scheme_with_send_to_data_and_new_image_utds_and_updater_replaces() {
+        // #8927: extended image UTDs.
+        assert_eq!(preset_utd_for_extension("jfif"), Some("general.jpeg"));
+        assert_eq!(preset_utd_for_extension("pjpeg"), Some("general.jpeg"));
+        assert_eq!(preset_utd_for_extension("pjp"), Some("general.jpeg"));
+        assert_eq!(preset_utd_for_extension("dib"), Some("com.microsoft.bmp"));
+        assert_eq!(preset_utd_for_extension("svgz"), Some("general.svg"));
+
+        // #8936: `mailto` gets `viewData` + `sendToData` while custom schemes stay on `viewData`.
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-hm-mailto-updater-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let app = dir.join("app");
+        let build = dir.join("build");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&build).unwrap();
+        let library = dir.join("lib.so");
+        fs::write(&library, b"\x7fELF").unwrap();
+
+        let nsh_json = json!({
+            "name": "MailApp",
+            "id": "com.example.mailapp",
+            "version": "1.0.0",
+            "schemes": ["myapp", "mailto"],
+            "updater": {
+                "github": "acme/mailapp",
+                "replaces": ["com.example.oldmail"]
+            }
+        });
+        let config = AppConfig::from_json(&app, &nsh_json).unwrap();
+        assert_eq!(config.schemes, vec!["myapp", "mailto"]);
+
+        // #8402: `manifest_id` is omitted when identical, populated when raw id differs.
+        let same_updater =
+            nsh_updater::Config::parse(config.updater_json.as_ref().unwrap()).unwrap();
+        assert_eq!(same_updater.id, "com.example.mailapp");
+        assert_eq!(same_updater.manifest_id, None);
+        let diff_bytes = build_updater_config_bytes(
+            &nsh_json,
+            "com.example.mail_app",
+            Some("com.example.mail-app"),
+            "MailApp",
+            "1.0.0",
+            1,
+        )
+        .unwrap()
+        .unwrap();
+        let diff_updater = nsh_updater::Config::parse(&diff_bytes).unwrap();
+        assert_eq!(diff_updater.id, "com.example.mail_app");
+        assert_eq!(
+            diff_updater.manifest_id.as_deref(),
+            Some("com.example.mail-app")
+        );
+
+        let out = dir.join("out");
+        let contents = Contents {
+            arch: Arch::Arm64,
+            library: &library,
+            build: &build,
+            release: true,
+            runtime_os: RuntimeOs::HarmonyOs,
+            min_api: ApiLevel::Api20,
+            compile_api: MIN_API,
+            host_features: HostFeatures::all(),
+        };
+        write(&out, &config, &contents).unwrap();
+        let module: Value = serde_json::from_str(
+            &fs::read_to_string(join_all(&out, ["entry", "src", "main", "module.json5"])).unwrap(),
+        )
+        .unwrap();
+        let skills = module["module"]["abilities"][0]["skills"]
+            .as_array()
+            .unwrap();
+        assert!(
+            skills.contains(&json!({
+                "entities": ["entity.system.browsable"],
+                "actions": ["ohos.want.action.viewData"],
+                "uris": [{ "scheme": "myapp" }],
+            })),
+            "{skills:?}"
+        );
+        assert!(
+            skills.contains(&json!({
+                "entities": ["entity.system.browsable"],
+                "actions": ["ohos.want.action.viewData", "ohos.want.action.sendToData"],
+                "uris": [{ "scheme": "mailto" }],
+            })),
+            "{skills:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn project_write_refuses_symlinked_output_subdirs_and_escaping_asset_links() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-hm-symlink-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let app = dir.join("app");
+        let build = dir.join("build");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(build.join("assets")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), "keep").unwrap();
+        let library = dir.join("lib.so");
+        fs::write(&library, b"\x7fELF").unwrap();
+        let config =
+            AppConfig::from_json(&app, &json!({ "name": "Safe", "id": "com.example.safe" }))
+                .unwrap();
+        let contents = Contents {
+            arch: Arch::Arm64,
+            library: &library,
+            build: &build,
+            release: true,
+            runtime_os: RuntimeOs::HarmonyOs,
+            min_api: ApiLevel::Api20,
+            compile_api: MIN_API,
+            host_features: HostFeatures::all(),
+        };
+
+        // #8879: symlinked `out/nsh` refuses removal/overwrite of outside directory.
+        let out_sym = dir.join("out-sym");
+        fs::create_dir_all(&out_sym).unwrap();
+        symlink(&outside, out_sym.join("nsh")).unwrap();
+        assert!(write(&out_sym, &config, &contents).is_err());
+        assert_eq!(
+            fs::read_to_string(outside.join("keep.txt")).unwrap(),
+            "keep"
+        );
+
+        // #9044: dangling symlink inside `build/assets` pointing outside is refused on copy.
+        let out_clean = dir.join("out-clean");
+        symlink(
+            outside.join("missing.txt"),
+            join_all(&build, ["assets", "escape.txt"]),
+        )
+        .unwrap();
+        assert!(write(&out_clean, &config, &contents).is_err());
+        assert!(!outside.join("missing.txt").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn packages_extensions_without_updater_and_verifies_shipped_nshpkg() {
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-hm-extensions-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let app = dir.join("app");
+        let build = dir.join("build");
+        let out = dir.join("out");
+        fs::create_dir_all(app.join("extensions")).unwrap();
+        fs::create_dir_all(&build).unwrap();
+        let library = dir.join("lib.so");
+        fs::write(&library, b"\x7fELF").unwrap();
+
+        let root = nsh_package::SecretKey::generate().unwrap();
+        let release = nsh_package::SecretKey::generate().unwrap();
+        let cert = nsh_package::certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
+        let write_pkg = |file: &str, host: &str, api: (u32, u32)| {
+            let pkg_contents = nsh_package::Contents::new(
+                nsh_package::App {
+                    id: "com.example.host.tools".into(),
+                    name: "Tools".into(),
+                    version: "1.0.0".into(),
+                    build: 1,
+                },
+                "export default () => {}",
+            )
+            .extension(nsh_package::Extension::new(
+                host,
+                nsh_package::ApiVersion::new(api.0, api.1),
+            ));
+            let path = join_all(&app, ["extensions", file]);
+            fs::write(
+                &path,
+                nsh_package::build(&pkg_contents, &release, &cert).unwrap(),
+            )
+            .unwrap();
+            path
+        };
+
+        let tools = write_pkg("tools.nshpkg", "com.example.host", (1, 2));
+        // Shipping an extension without `"extensions"` in `nsh.json` must fail.
+        assert!(
+            AppConfig::from_json(
+                &app,
+                &json!({ "name": "Host", "id": "com.example.host", "version": "1.0.0" }),
+            )
+            .is_err()
+        );
+
+        let nsh_json = json!({
+            "name": "Host",
+            "id": "com.example.host",
+            "version": "1.0.0",
+            "extensions": {
+                "api": "1.4",
+                "roots": [root.public().to_base64()]
+            }
+        });
+        let config = AppConfig::from_json(&app, &nsh_json).unwrap();
+        let runtime = nsh_updater::Config::parse(config.updater_json.as_ref().unwrap()).unwrap();
+        let ext_cfg = runtime.extensions.as_ref().expect("extensions emitted");
+        assert_eq!(ext_cfg.api, nsh_package::ApiVersion::new(1, 4));
+        assert_eq!(
+            config.shipped_extensions,
+            vec![("tools.nshpkg".into(), tools)]
+        );
+
+        let contents = Contents {
+            arch: Arch::Arm64,
+            library: &library,
+            build: &build,
+            release: true,
+            runtime_os: RuntimeOs::HarmonyOs,
+            min_api: ApiLevel::Api20,
+            compile_api: MIN_API,
+            host_features: HostFeatures::all(),
+        };
+        write(&out, &config, &contents).unwrap();
+        let raw_assets = join_all(
+            &out,
+            ["entry", "src", "main", "resources", "rawfile", "assets"],
+        );
+        assert!(raw_assets.join(nsh_updater::CONFIG_ASSET).is_file());
+        assert!(
+            join_all(&raw_assets, ["extensions", "tools.nshpkg"]).is_file(),
+            "verified shipped extension must be copied into rawfile/assets/extensions"
+        );
+
+        // Wrong host or newer API must fail verification.
+        let wrong_host = write_pkg("wrong.nshpkg", "com.example.other", (1, 2));
+        assert!(AppConfig::from_json(&app, &nsh_json).is_err());
+        fs::remove_file(wrong_host).unwrap();
+
+        let newer_api = write_pkg("newer.nshpkg", "com.example.host", (1, 5));
+        assert!(AppConfig::from_json(&app, &nsh_json).is_err());
+        fs::remove_file(newer_api).unwrap();
 
         let _ = fs::remove_dir_all(&dir);
     }

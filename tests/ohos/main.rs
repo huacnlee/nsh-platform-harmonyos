@@ -3,6 +3,7 @@
 extern crate self as ohos_arkui_binding;
 use native_ownership::{common, component, event, render, types};
 mod native_ownership;
+mod upgrade_012_core;
 
 #[path = "../../src/accessibility/selection.rs"]
 mod accessibility_selection;
@@ -40,9 +41,12 @@ mod scroll_motion;
 mod selection;
 #[path = "../../src/render/shader/navigation.rs"]
 mod shader_navigation;
+#[path = "../../src/media/video/remote.rs"]
+mod video_remote;
 #[path = "../../src/media/video/seek.rs"]
 #[allow(dead_code)]
 mod video_seek;
+
 #[cfg(unix)]
 #[path = "../../src/media/video/source.rs"]
 mod video_source;
@@ -173,6 +177,7 @@ mod share;
 
 mod services {
     pub(crate) use super::desktop;
+    pub(crate) use super::net;
 }
 
 #[path = "../../src/input/pan.rs"]
@@ -185,6 +190,8 @@ mod wheel;
 
 #[path = "../../src/render/canvas_cache.rs"]
 mod canvas_cache;
+
+mod upgrade_012_services;
 
 #[test]
 fn target_env_ohos_only_in_lib_rs() {
@@ -632,19 +639,19 @@ function sliceBetween(src, from, until) {
   timers.shift()();
   assert.equal(blurs, 1);
 
-  // 2. NativeMobileMenus.ets: rejected openMenu never emits open; late dismissal does not close second menu.
+  // 2. NativeMobileMenus.ets: rejected openPopup never emits open; late dismissal does not close second menu.
   const menuSrc = readEts('core/NativeMobileMenus');
-  const Menu = new Function('Placement', 'ComponentContent', 'wrapBuilder', 'mobileMenuBuilder',
+  const Menu = new Function('Placement', 'ThemeColorMode', 'BlurStyle', 'resolvePopupSurfaceColor', 'ComponentContent', 'wrapBuilder', 'mobileMenuBuilder',
     stripTypeScriptTypes('class Menu {\n' +
       sliceBetween(menuSrc, '  protected openPopup(', '  testIsAnimating(): boolean {\n    return !this.closed') +
       sliceBetween(menuSrc.slice(menuSrc.indexOf('export class NativeContextMenu')), '  protected anchorFrameNode()', '  private parsePoint(') +
       '\n}') + '\nreturn Menu;'
-  )({ BottomLeft: 0 }, class { dispose() {} }, noop, noop);
-  const makeMenu = (openMenu) => {
+  )({ BottomLeft: 0 }, { SYSTEM: 0, LIGHT: 1, DARK: 2 }, { COMPONENT_ULTRA_THICK: 1 }, () => '#f2ffffff', class { dispose() {} }, noop, noop);
+  const makeMenu = (openPopup) => {
     const events = [];
     const menu = Object.assign(new Menu(), {
-      ui: { getPromptAction: () => ({ openMenu, closeMenu: async () => {} }) },
-      node: { getUniqueId: () => 1 }, closed: false, disabled: false, items: [{ id: 'a' }],
+      ui: { getPromptAction: () => ({ openPopup, updatePopup: async () => {}, closePopup: async () => {} }) },
+      node: { getUniqueId: () => 1 }, closed: false, disabled: false, colorMode: 0, items: [{ id: 'a' }],
       generation: 0, closingLeases: new Set(), isOpenRequested: true,
       context: { emit: (name) => events.push(name) },
     });
@@ -665,7 +672,7 @@ function sliceBetween(src, from, until) {
   m2.menu.isOpenRequested = true;
   m2.menu.openPopup();
   await tick();
-  cbs[0].onDisappear();
+  cbs[0].onStateChange({ isVisible: false });
   await tick();
   assert.deepEqual({ events: m2.events, requested: m2.menu.isOpenRequested, live: m2.menu.testIsOpen() },
     { events: ['open', 'open'], requested: true, live: true });

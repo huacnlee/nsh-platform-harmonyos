@@ -268,6 +268,8 @@ impl Clipboard {
         id: u32,
     ) -> napi_ohos::Result<()> {
         self.enqueue(move || {
+            let stage_host = Arc::clone(&host);
+            let stage_route = route.clone();
             read_with_fallback(
                 &host,
                 route,
@@ -281,13 +283,34 @@ impl Clipboard {
                     }
                     true
                 },
-                |data, d| {
+                move |data, d| {
                     let files = extract_file_uris(data);
+                    if files.is_empty() {
+                        send_has(d, id, false);
+                        return;
+                    }
+                    let all_directly_readable = files.iter().all(|uri| {
+                        crate::input::editor_state::file_uri_to_local_path(uri).is_some_and(
+                            |path| {
+                                std::fs::metadata(&path).is_ok_and(|m| m.is_file() || m.is_dir())
+                            },
+                        )
+                    });
+                    if !all_directly_readable {
+                        if stage_host
+                            .system
+                            .submit_stage_clipboard_files(&stage_host, stage_route, id, files)
+                            .is_err()
+                        {
+                            send_has(d, id, false);
+                        }
+                        return;
+                    }
                     send_event(
                         d,
                         vec![
                             ("id", PayloadValue::Number(f64::from(id))),
-                            ("has", PayloadValue::Bool(!files.is_empty())),
+                            ("has", PayloadValue::Bool(true)),
                             ("files", PayloadValue::Str(files.join("\n"))),
                         ],
                     );

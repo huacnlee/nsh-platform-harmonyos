@@ -4,12 +4,14 @@ use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
 
-use nsh_core::{Command, EventKind, EventPayload, PayloadValue, WebProps, WebSource};
+use nsh_core::{
+    Command, EventKind, EventPayload, PayloadValue, WebProps, WebSource, web_resource::AppPage,
+};
 use nsh_engine::{Access, EngineControl};
 use ohos_arkui_binding::{
     component::{
@@ -18,6 +20,7 @@ use ohos_arkui_binding::{
     },
     types::{
         advanced::{LengthMetricUnit, NodeDirtyFlag},
+        attribute::ArkUINodeAttributeType as A,
         event::NodeEventType,
     },
 };
@@ -30,6 +33,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::{
     web_downloads,
     web_evaluation::{EvalGuard, Evaluations, JsDone, ScriptHost, abort_payload},
+    web_policy::{
+        allows_app_load, allows_navigation, build_document_start_script, cors_origin_for_page,
+        is_script_address, may_capture_origin, new_bridge_token, site_of,
+    },
 };
 use crate::{
     app::{runtime::Dispatcher, session::Services},
@@ -45,7 +52,6 @@ use crate::{
 };
 
 const SCHEME: &str = "nsh-asset";
-const BRIDGE: &str = "window.nsh = window.nsh || { postMessage: function (data) { window.__nshNative.postMessage(String(data)); } };";
 
 static SCHEME_REGISTERED: OnceLock<()> = OnceLock::new();
 static ARKWEB_INITIALIZED: AtomicBool = AtomicBool::new(false);
@@ -102,13 +108,23 @@ pub(crate) fn on_eval_result(target_id: u32, key: &str, envelope: &str) {
     }
 }
 
-struct AssetReply(Option<ResourceHandle>);
+struct AssetReply {
+    handle: Option<ResourceHandle>,
+    allow_origin: Option<String>,
+}
 
 // SAFETY: ArkWeb owns the underlying `ArkWeb_ResourceHandler` across threads until `finish()`
 // is called once by the asset worker or `Drop`.
 unsafe impl Send for AssetReply {}
 
 impl AssetReply {
+    fn new(handle: ResourceHandle, allow_origin: Option<String>) -> Self {
+        Self {
+            handle: Some(handle),
+            allow_origin,
+        }
+    }
+
     fn respond(self, status: u16, mime_type: &str, body: &[u8]) {
         self.respond_with_headers(status, mime_type, &[], body);
     }
@@ -120,16 +136,23 @@ impl AssetReply {
         extra_headers: &[(&str, &str)],
         body: &[u8],
     ) {
-        if let Some(handle) = self.0.take() {
-            send_response(&handle, status, mime_type, extra_headers, body);
+        if let Some(handle) = self.handle.take() {
+            send_response(
+                &handle,
+                status,
+                mime_type,
+                self.allow_origin.as_deref(),
+                extra_headers,
+                body,
+            );
         }
     }
 }
 
 impl Drop for AssetReply {
     fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            send_response(&handle, 503, "text/plain; charset=utf-8", &[], &[]);
+        if let Some(handle) = self.handle.take() {
+            send_response(&handle, 503, "text/plain; charset=utf-8", None, &[], &[]);
         }
     }
 }
@@ -138,6 +161,7 @@ fn send_response(
     handle: &ResourceHandle,
     status: u16,
     mime_type: &str,
+    allow_origin: Option<&str>,
     extra_headers: &[(&str, &str)],
     body: &[u8],
 ) {
@@ -145,7 +169,10 @@ fn send_response(
     response.set_mime_type(mime_type);
     response.set_header("content-type", mime_type, true);
     response.set_header("content-length", &body.len().to_string(), true);
-    response.set_header("access-control-allow-origin", "*", true);
+    if let Some(origin) = allow_origin {
+        response.set_header("access-control-allow-origin", origin, true);
+        response.set_header("vary", "Origin", true);
+    }
     for &(name, value) in extra_headers {
         response.set_header(name, value, true);
     }
@@ -184,6 +211,11 @@ struct Route {
     assets: Arc<dyn StreamAssets>,
     host: Arc<Services>,
     url_schemes: Vec<nsh_core::web_resource::WebUrlScheme>,
+    bridge_token: String,
+    app_page: RefCell<AppPage>,
+    opened_sites: RefCell<FxHashSet<String>>,
+    current_page_url: Arc<Mutex<String>>,
+    leaving: Arc<AtomicBool>,
     defer_downloads: Cell<bool>,
     proxy: RefCell<Option<WebProxy>>,
     web: RefCell<Option<Web>>,
@@ -372,6 +404,7 @@ impl WebView {
         native
             .borrow()
             .set_length_metric_unit(LengthMetricUnit::Vp)?;
+        native.borrow().set_bool_attribute(A::Clip, true)?;
         {
             let weak = node.clone();
             native
@@ -406,6 +439,11 @@ impl WebView {
         let mut route = None;
         let mut route_ref = None;
         if owner.host.check().is_ok() {
+            let bridge_token = new_bridge_token().map_err(|_| {
+                crate::render::node::Error::Unsupported(
+                    "CSPRNG unavailable for WebView bridge token",
+                )
+            })?;
             let attachment = NativeAttachment::new(&native)?;
             let id = attachment.id();
             let entry = Rc::new(Route {
@@ -417,6 +455,11 @@ impl WebView {
                 assets: owner.assets.clone(),
                 host: owner.host.clone(),
                 url_schemes: Vec::new(),
+                bridge_token,
+                app_page: RefCell::new(AppPage::default()),
+                opened_sites: RefCell::default(),
+                current_page_url: Arc::new(Mutex::new(String::new())),
+                leaving: Arc::new(AtomicBool::new(false)),
                 defer_downloads: Cell::new(false),
                 proxy: RefCell::new(None),
                 web: RefCell::new(None),
@@ -674,14 +717,22 @@ impl WebView {
                         )
                     })
                     .unwrap_or_default();
-                if !node.access.allows_webviews()
-                    || (!load.src.starts_with("asset:/")
-                        && !has_custom_scheme(&load.src, &schemes)
-                        && !node.access.allows_webview_in(
-                            &load.src,
-                            allow_origin.as_ref(),
-                            allow_navigation.as_ref(),
-                        ))
+                let unregistered_scheme =
+                    nsh_core::web_resource::served_scheme(&load.src, &schemes)
+                        .filter(|scheme| !CustomProtocol::is_protocol_registered(scheme));
+                if let Some(scheme) = unregistered_scheme {
+                    log::warn!(
+                        "OHOS WebView custom scheme `{scheme}` was not registered before ArkWeb initialization"
+                    );
+                }
+                if unregistered_scheme.is_some()
+                    || !allows_app_load(
+                        &node.access,
+                        &load.src,
+                        &schemes,
+                        allow_origin.as_ref(),
+                        allow_navigation.as_ref(),
+                    )
                 {
                     node.control.dispatch_event(
                         node.id,
@@ -699,12 +750,19 @@ impl WebView {
                     );
                     return Ok(());
                 }
+                let loaded_url = asset_url(&load.src);
+                *route.app_page.borrow_mut() = AppPage::opened(&load.src, &schemes);
+                if let Some(site) = site_of(&loaded_url) {
+                    route.opened_sites.borrow_mut().insert(site);
+                }
+                *route.current_page_url.lock().unwrap() = loaded_url.clone();
+                route.leaving.store(false, Ordering::Release);
                 self.terminated.set(false);
                 self.evaluations.navigated();
                 WebCommand {
                     target_id,
                     kind: "load".into(),
-                    url: Some(asset_url(&load.src)),
+                    url: Some(loaded_url),
                     headers: Some(
                         load.headers
                             .into_iter()
@@ -819,6 +877,9 @@ impl WebView {
                 )
             })
             .unwrap_or_default();
+        let bridge_token = new_bridge_token().map_err(|_| {
+            crate::render::node::Error::Unsupported("CSPRNG unavailable for WebView bridge token")
+        })?;
         let entry = Rc::new(Route {
             node: self.node.clone(),
             dispatcher: node.dispatcher.clone(),
@@ -828,6 +889,11 @@ impl WebView {
             assets: node.assets.clone(),
             host: node.host.clone(),
             url_schemes,
+            bridge_token,
+            app_page: RefCell::new(AppPage::default()),
+            opened_sites: RefCell::default(),
+            current_page_url: Arc::new(Mutex::new(String::new())),
+            leaving: Arc::new(AtomicBool::new(false)),
             defer_downloads: Cell::new(defer_downloads),
             proxy: RefCell::new(None),
             web: RefCell::new(None),
@@ -867,19 +933,33 @@ impl WebView {
         if !props.url_schemes.is_empty() {
             register_url_schemes(&props.url_schemes);
         }
-        if !node.access.allows_webviews()
-            || matches!(
-                &props.source,
-                WebSource::Uri(uri)
-                    if !uri.starts_with("asset:/")
-                        && !has_custom_scheme(uri, &props.url_schemes)
-                        && !node.access.allows_webview_in(
+        let source_denied = !node.access.allows_webviews()
+            || match &props.source {
+                WebSource::Uri(uri) => {
+                    let unregistered =
+                        nsh_core::web_resource::served_scheme(uri, &props.url_schemes)
+                            .is_some_and(|scheme| !CustomProtocol::is_protocol_registered(scheme));
+                    unregistered
+                        || !allows_app_load(
+                            &node.access,
                             uri,
+                            &props.url_schemes,
                             props.allow_origin.as_ref(),
                             props.allow_navigation.as_ref(),
                         )
-            )
-        {
+                }
+                WebSource::Html {
+                    base_url: Some(base_url),
+                    ..
+                } => {
+                    let unregistered =
+                        nsh_core::web_resource::served_scheme(base_url, &props.url_schemes)
+                            .is_some_and(|scheme| !CustomProtocol::is_protocol_registered(scheme));
+                    unregistered || is_script_address(base_url)
+                }
+                WebSource::None | WebSource::Html { base_url: None, .. } => false,
+            };
+        if source_denied {
             node.control.dispatch_event(
                 node.id,
                 EventKind::Error,
@@ -950,10 +1030,31 @@ impl WebView {
                 base_url.as_deref().map(asset_url),
             ),
         };
-        let document_start_script = props
-            .injected_js_before
-            .as_ref()
-            .map_or_else(|| BRIDGE.to_owned(), |script| format!("{BRIDGE}\n{script}"));
+        let bridge_token = if let Some(route) = self.route_ref.borrow().as_ref() {
+            if (source_changed || new_document) && props.source != WebSource::None {
+                *route.app_page.borrow_mut() = AppPage::shown(&props.source, &props.url_schemes);
+            }
+            if source_changed {
+                route.leaving.store(false, Ordering::Release);
+                let page_url = url
+                    .as_deref()
+                    .or(html_base_url.as_deref())
+                    .unwrap_or("about:blank");
+                if let Some(site) = site_of(page_url) {
+                    route.opened_sites.borrow_mut().insert(site);
+                }
+                *route.current_page_url.lock().unwrap() = page_url.to_owned();
+            }
+            route.bridge_token.clone()
+        } else {
+            new_bridge_token().map_err(|_| {
+                crate::render::node::Error::Unsupported(
+                    "CSPRNG unavailable for WebView bridge token",
+                )
+            })?
+        };
+        let document_start_script =
+            build_document_start_script(&bridge_token, props.injected_js_before.as_deref());
         let settings = WebSettings {
             target_id,
             window_id,
@@ -1096,13 +1197,20 @@ pub(crate) fn on_controller_attached(target_id: u32, native_tag: &str) -> napi_o
             route.assets.clone(),
             route.host.clone(),
             &route.url_schemes,
+            route.current_page_url.clone(),
         )?;
         let control = node.control.clone();
         let node_id = node.id;
         let eval_dispatcher = route.dispatcher.clone();
+        let post_token = route.bridge_token.clone();
+        let eval_token = route.bridge_token.clone();
+        let leaving = route.leaving.clone();
         let proxy = WebProxyBuilder::new(native_tag.to_owned(), "__nshNative".to_owned())
             .add_method("postMessage", move |_tag, args| {
-                if let Some(data) = args.first() {
+                if !leaving.load(Ordering::Acquire)
+                    && args.first().is_some_and(|token| token == &post_token)
+                    && let Some(data) = args.get(1)
+                {
                     control.dispatch_event(
                         node_id,
                         EventKind::Message,
@@ -1111,7 +1219,8 @@ pub(crate) fn on_controller_attached(target_id: u32, native_tag: &str) -> napi_o
                 }
             })
             .add_method("evalResult", move |_tag, args| {
-                if let (Some(key), Some(envelope)) = (args.first(), args.get(1))
+                if args.first().is_some_and(|token| token == &eval_token)
+                    && let (Some(key), Some(envelope)) = (args.get(1), args.get(2))
                     && let Some(dispatcher) = eval_dispatcher.upgrade()
                 {
                     dispatcher.send(crate::app::runtime::Message::WebEvalResult {
@@ -1136,8 +1245,10 @@ fn install_asset_protocol(
     assets: Arc<dyn StreamAssets>,
     host: Arc<Services>,
     url_schemes: &[nsh_core::web_resource::WebUrlScheme],
+    current_page_url: Arc<Mutex<String>>,
 ) -> napi_ohos::Result<()> {
     let handler = CustomProtocolHandler::new();
+    let asset_page_url = current_page_url.clone();
     handler.on_request_start(move |request, request_handle| {
         let url = request.url();
         let range_header = request
@@ -1147,7 +1258,8 @@ fn install_asset_protocol(
         let name = asset_name_from_url(&url);
         let assets = assets.clone();
         let permit = host.reserve_load();
-        let responder = AssetReply(Some(request_handle));
+        let allow_origin = cors_origin_for_page(&asset_page_url.lock().unwrap());
+        let responder = AssetReply::new(request_handle, allow_origin);
         let job = move || {
             let result = permit.map_err(|e| e.to_string()).and_then(|_permit| {
                 name.as_deref()
@@ -1230,10 +1342,12 @@ fn install_asset_protocol(
         scheme_handler.on_request_stop(move |request| {
             stop_cancels.stop(request.user_token(), request.as_id());
         });
+        let scheme_page_url = current_page_url.clone();
         scheme_handler.on_request_start(move |request, request_handle| {
             let url = request.url();
             let method = request.method();
-            let responder = AssetReply(Some(request_handle));
+            let allow_origin = cors_origin_for_page(&scheme_page_url.lock().unwrap());
+            let responder = AssetReply::new(request_handle, allow_origin);
             let req_id = active_cancels.allocate_id();
             let _ = request.set_user_token(req_id);
             let done_cancels = active_cancels.clone();
@@ -1291,7 +1405,7 @@ pub(crate) fn on_navigate(target_id: u32, url: &str) -> napi_ohos::Result<bool> 
         let allowed = allows_navigation(
             &route.access,
             url,
-            &route.url_schemes,
+            &route.app_page.borrow(),
             route.allow_origin.borrow().as_ref(),
             route.allow_navigation.borrow().as_ref(),
         );
@@ -1316,6 +1430,77 @@ pub(crate) fn on_navigate(target_id: u32, url: &str) -> napi_ohos::Result<bool> 
     })
 }
 
+fn on_shows(target_id: u32, url: &str) -> napi_ohos::Result<bool> {
+    NativeAttachment::dispatch(target_id, || {
+        let Some(route) = ROUTES.with(|routes| routes.borrow().get(&target_id).cloned()) else {
+            return false;
+        };
+        let Some(node) = route.node.upgrade() else {
+            return false;
+        };
+        if node
+            .dispatcher
+            .upgrade()
+            .is_none_or(|d| !d.live.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return false;
+        }
+        if is_script_address(url) {
+            route.leaving.store(true, Ordering::Release);
+            node.control.dispatch_event(
+                node.id,
+                EventKind::Error,
+                EventPayload::Map(vec![
+                    (
+                        "message",
+                        PayloadValue::Str("WebView navigation is not granted".into()),
+                    ),
+                    (
+                        "code",
+                        PayloadValue::Str(nsh_core::element::codes::ACCESS_DENIED.into()),
+                    ),
+                    ("url", PayloadValue::Str(url.to_owned())),
+                ]),
+            );
+            return false;
+        }
+        if url == "about:blank" {
+            return true;
+        }
+        let opened = site_of(url).is_some_and(|site| route.opened_sites.borrow().contains(&site));
+        let allowed = opened
+            || allows_navigation(
+                &route.access,
+                url,
+                &route.app_page.borrow(),
+                route.allow_origin.borrow().as_ref(),
+                route.allow_navigation.borrow().as_ref(),
+            );
+        if allowed {
+            *route.current_page_url.lock().unwrap() = url.to_owned();
+            true
+        } else {
+            route.leaving.store(true, Ordering::Release);
+            node.control.dispatch_event(
+                node.id,
+                EventKind::Error,
+                EventPayload::Map(vec![
+                    (
+                        "message",
+                        PayloadValue::Str("WebView navigation is not granted".into()),
+                    ),
+                    (
+                        "code",
+                        PayloadValue::Str(nsh_core::element::codes::ACCESS_DENIED.into()),
+                    ),
+                    ("url", PayloadValue::Str(url.to_owned())),
+                ]),
+            );
+            false
+        }
+    })
+}
+
 pub(crate) fn download_allowed(target_id: u32, _url: &str) -> napi_ohos::Result<bool> {
     NativeAttachment::dispatch(target_id, || {
         let Some(route) = ROUTES.with(|routes| routes.borrow().get(&target_id).cloned()) else {
@@ -1334,7 +1519,11 @@ pub(crate) fn download_allowed(target_id: u32, _url: &str) -> napi_ohos::Result<
     })
 }
 
-pub(crate) fn media_allowed(target_id: u32, kind: &str) -> napi_ohos::Result<bool> {
+pub(crate) fn media_allowed(
+    target_id: u32,
+    kind: &str,
+    origin: Option<&str>,
+) -> napi_ohos::Result<bool> {
     NativeAttachment::dispatch(target_id, || {
         use nsh_core::access::WebMedia;
         let media = match kind {
@@ -1361,8 +1550,25 @@ pub(crate) fn media_allowed(target_id: u32, kind: &str) -> napi_ohos::Result<boo
                 target: "js",
                 "web view {kind} capture is not granted: add it to capabilities.webview.media"
             );
+            return false;
         }
-        granted
+        let current_page = route.current_page_url.lock().unwrap().clone();
+        let origin_allowed = may_capture_origin(
+            &route.access,
+            origin,
+            &current_page,
+            &route.app_page.borrow(),
+            route.allow_origin.borrow().as_ref(),
+            route.allow_navigation.borrow().as_ref(),
+        );
+        if !origin_allowed {
+            log::warn!(
+                target: "js",
+                "web view {kind} capture from origin {:?} is not granted for this web view",
+                origin.unwrap_or("")
+            );
+        }
+        origin_allowed
     })
 }
 
@@ -1437,6 +1643,9 @@ fn finish_download_sink(target_id: u32, download_id: &str) {
 }
 
 pub(crate) fn on_event(event: WebEvent) -> napi_ohos::Result<bool> {
+    if event.phase == "shows" {
+        return on_shows(event.target_id, &event.url);
+    }
     if matches!(event.phase.as_str(), "download-end" | "web-reply") {
         return Ok(dispatch_download_lifecycle(event));
     }
@@ -1467,6 +1676,10 @@ pub(crate) fn on_event(event: WebEvent) -> napi_ohos::Result<bool> {
         match event.phase.as_str() {
             "ready" => {
                 route.on_ready();
+            }
+            "left" => {
+                route.leaving.store(false, Ordering::Release);
+                *route.current_page_url.lock().unwrap() = "about:blank".into();
             }
             "render-exited" => {
                 if let Some(web) = node.web.borrow().as_ref() {
@@ -1575,21 +1788,18 @@ pub(crate) fn on_event(event: WebEvent) -> napi_ohos::Result<bool> {
                 }
             }
             "error" => {
-                node.control.dispatch_event(
-                    node.id,
-                    EventKind::Error,
-                    EventPayload::Map(vec![
-                        (
-                            "message",
-                            PayloadValue::Str(event.message.clone().unwrap_or_default()),
-                        ),
-                        (
-                            "code",
-                            PayloadValue::Number(f64::from(event.code.unwrap_or_default())),
-                        ),
-                        ("url", PayloadValue::Str(event.url.clone())),
-                    ]),
-                );
+                let mut fields = vec![
+                    (
+                        "message",
+                        PayloadValue::Str(event.message.clone().unwrap_or_default()),
+                    ),
+                    ("url", PayloadValue::Str(event.url.clone())),
+                ];
+                if let Some(code) = event.code {
+                    fields.push(("code", PayloadValue::Number(f64::from(code))));
+                }
+                node.control
+                    .dispatch_event(node.id, EventKind::Error, EventPayload::Map(fields));
                 node.control
                     .dispatch_event(node.id, EventKind::NavigationStateChange, state());
             }
@@ -1722,33 +1932,6 @@ fn asset_name_from_url(url: &str) -> Option<String> {
         .decode_utf8()
         .ok()
         .map(|s| s.into_owned())
-}
-
-fn has_custom_scheme(url: &str, schemes: &[nsh_core::web_resource::WebUrlScheme]) -> bool {
-    let Some((scheme, _)) = url.split_once(':') else {
-        return false;
-    };
-    schemes
-        .iter()
-        .any(|s| s.scheme().eq_ignore_ascii_case(scheme))
-}
-
-fn allows_navigation(
-    access: &Access,
-    url: &str,
-    schemes: &[nsh_core::web_resource::WebUrlScheme],
-    allow_origin: Option<&nsh_core::access::WebOrigin>,
-    allow_navigation: Option<&nsh_core::access::WebHosts>,
-) -> bool {
-    // ArkWeb represents loadData's already-authorized inline HTML as a data
-    // URL in onLoadIntercept. It is not an additional network capability.
-    (access.allows_webviews()
-        && (url.is_empty()
-            || url == "about:srcdoc"
-            || url.starts_with("data:text/html;")
-            || url.starts_with("nsh-asset://app/")
-            || has_custom_scheme(url, schemes)))
-        || access.allows_webview_in(url, allow_origin, allow_navigation)
 }
 
 #[cfg(test)]

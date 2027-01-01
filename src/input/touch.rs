@@ -198,6 +198,14 @@ impl Touches {
             input.pointer_window_x_by_index(0),
             input.pointer_window_y_by_index(0),
         );
+        self.record_primary_down(window_id, event_time_ns, window);
+    }
+    pub(crate) fn record_primary_down(
+        &mut self,
+        window_id: nsh_core::NodeId,
+        event_time_ns: i64,
+        window: (f32, f32),
+    ) {
         self.record_pointer_for(window_id, window);
         // Deduplicate a single Down event bubbling across child -> root, while
         // still advancing if an earlier Up/Cancel was consumed by a native child.
@@ -206,6 +214,9 @@ impl Touches {
         {
             return;
         }
+        // A child can receive Down before it bubbles to the surface.
+        self.suppressed_presses.clear();
+        self.suppressed_keyboard_presses.clear();
         self.down_recorded = true;
         self.last_down_time_ns = Some(event_time_ns);
         let _ = advance_clicks(
@@ -215,6 +226,28 @@ impl Touches {
             TOUCH_MULTI_TAP_MS,
             TOUCH_MULTI_TAP_DISTANCE_VP,
         );
+    }
+    pub(crate) fn cancel_moved_press(
+        &mut self,
+        id: nsh_core::NodeId,
+        input: &ArkUIInputEvent,
+    ) -> bool {
+        use nsh_core::{Point, Points};
+        let Some(start) = &self.last_tap else {
+            return false;
+        };
+        let at = Point::new(
+            Points(input.pointer_window_x_by_index(0)),
+            Points(input.pointer_window_y_by_index(0)),
+        );
+        if nsh_core::input::within_press_slop(
+            Point::new(Points(start.window.0), Points(start.window.1)),
+            at,
+        ) {
+            return false;
+        }
+        self.suppressed_presses.push(id);
+        true
     }
     pub(crate) fn clicks(&self) -> u32 {
         match (self.last_tap.as_ref(), self.last_mouse_press.as_ref()) {
@@ -349,10 +382,6 @@ impl Touches {
             }
             self.modifiers = root.host.modifiers();
             self.keyboard_tap = None;
-            if count == 1 {
-                self.suppressed_presses.clear();
-                self.suppressed_keyboard_presses.clear();
-            }
         }
         let mut surface = root.clone();
         loop {
@@ -641,6 +670,48 @@ impl Touches {
             && let Some(node) = self.activated.take().and_then(|n| n.upgrade())
         {
             block(&node, false)?;
+        }
+        Ok(())
+    }
+    /// A responder granted on Move ends the presses on active hit paths up
+    /// to the responder. Unrelated fingers and siblings keep their presses.
+    pub(crate) fn end_presses(&mut self, responder: nsh_core::NodeId) -> Result<()> {
+        for finger in &self.fingers {
+            let Some(mut node) = finger.node.upgrade() else {
+                continue;
+            };
+            if !node.is_descendant_of(responder) {
+                continue;
+            }
+            let point = &finger.point;
+            let mut local = (point.location.x.0, point.location.y.0);
+            loop {
+                self.suppressed_presses.push(node.id);
+                if let Some(input) = node.input.borrow().as_ref() {
+                    input.end_press();
+                }
+                node.interaction.release_press(&node, true, || {
+                    EventPayload::Press(nsh_core::PressEvent {
+                        position: nsh_core::Point::new(
+                            nsh_core::Points(local.0),
+                            nsh_core::Points(local.1),
+                        ),
+                        page_position: point.page,
+                        modifiers: self.modifiers,
+                        clicks: self.clicks(),
+                    })
+                })?;
+                if node.id == responder {
+                    break;
+                }
+                let Some(parent) = node.parent_node.borrow().upgrade() else {
+                    break;
+                };
+                local =
+                    crate::render::geometry::page_point(&node.input_to_parent(&parent)?.0, local)
+                        .unwrap_or(local);
+                node = parent;
+            }
         }
         Ok(())
     }
@@ -959,7 +1030,10 @@ impl Touches {
         }
         let target = hit(root, local, &nsh_core::Matrix::IDENTITY)?;
         if let Some(target) = target.as_ref()
-            && target.selectable()
+            && (target.selectable()
+                || crate::text::selection::area::Area::root(target)
+                    .interaction
+                    .selectable_view())
             && let Some(point) = target
                 .input_in_root(root)?
                 .and_then(|m| crate::render::geometry::local_point(&m.0, local))
@@ -972,6 +1046,10 @@ impl Touches {
                     .as_ref()
                     .and_then(Weak::upgrade);
                 let owner = owner.unwrap_or_else(|| target.clone());
+                let owner_start = owner
+                    .input_in_root(root)?
+                    .and_then(|m| crate::render::geometry::local_point(&m.0, local))
+                    .unwrap_or(point);
                 let immediate = clicks >= 2 || extend;
                 let blocked = if immediate {
                     self.claim_selection(&owner)?
@@ -982,7 +1060,7 @@ impl Touches {
                     owner: Rc::downgrade(&owner),
                     root_id: root.id,
                     finger,
-                    start: point,
+                    start: owner_start,
                     moved: immediate,
                     desktop: true,
                     mouse_driven,
@@ -1306,6 +1384,22 @@ impl Touches {
             self.suppressed_presses.clear();
             let local = (input.pointer_x_by_index(0), input.pointer_y_by_index(0));
             let target = hit(root, local, &nsh_core::Matrix::IDENTITY)?;
+            // A horizontal slider or a vertical splitter bar (dragged sideways)
+            // claims horizontal edge drags and must not be stolen by back-swipe (#9013).
+            let mut splitter_check = target.clone();
+            while let Some(node) = splitter_check {
+                if !node.is_disabled() {
+                    let spec = node.accessibility_state.spec.borrow();
+                    if (spec.role == nsh_core::AccessibilityRole::Splitter
+                        && spec.orientation != Some(nsh_core::geometry::Axis::Horizontal))
+                        || (spec.role == nsh_core::AccessibilityRole::Adjustable
+                            && spec.orientation == Some(nsh_core::geometry::Axis::Horizontal))
+                    {
+                        return Ok(false);
+                    }
+                }
+                splitter_check = node.parent_node.borrow().upgrade();
+            }
             let mut parent = target.clone();
             while let Some(node) = parent {
                 if let Some(screen) = node.screen.borrow().as_ref()

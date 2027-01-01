@@ -18,8 +18,8 @@
    # rustup target add armv7-unknown-linux-ohos x86_64-unknown-linux-ohos
    ```
 
-2. **安装正式版 `nsh` CLI（`0.11`），添加鸿蒙平台 nshm**：
-   这个平台跟随 NSH 的正式发布版本（`0.11`），直接安装[正式版](https://nsh.dev/docs/installation) `nsh`（或执行 `nsh update`）：
+2. **安装正式版 `nsh` CLI（`0.12`），添加鸿蒙平台 nshm**：
+   这个平台跟随 NSH 的正式发布版本（`0.12`），直接安装[正式版](https://nsh.dev/docs/installation) `nsh`（或执行 `nsh update`）：
    ```sh
    curl -fsSL https://nsh.dev/install.sh | sh
    ```
@@ -63,7 +63,7 @@ my-app/
   "version": "1.0.0",
   "build": 1,
   "dependencies": {
-    "nsh-platform-harmonyos": "0.11"
+    "nsh-platform-harmonyos": "0.12"
   }
 }
 ```
@@ -121,7 +121,7 @@ my-rust-app/
   "rust": ".",
   "root": "App",
   "dependencies": {
-    "nsh-platform-harmonyos": "0.11"
+    "nsh-platform-harmonyos": "0.12"
   }
 }
 ```
@@ -140,8 +140,8 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
-nsh-core = "0.11"
-nsh-base = "0.11"
+nsh-core = "0.12"
+nsh-base = "0.12"
 ```
 
 **`src/lib.rs`**：
@@ -188,7 +188,7 @@ pub fn App() -> impl IntoElement {
   "build": 1,
   "rust": ["./crates/native"],
   "dependencies": {
-    "nsh-platform-harmonyos": "0.11"
+    "nsh-platform-harmonyos": "0.12"
   }
 }
 ```
@@ -343,7 +343,7 @@ nsh build ./nsh-app/App.tsx --release --out ./entry/src/main/resources/rawfile
 ### 2.4 在 `EntryAbility` 与页面中挂载 `NshSurface`
 
 1. **在 `EntryAbility.ets` 中转发通知点击事件（可选）**：
-   `@nsh/harmonyos` 直接适配标准的 `UIAbility`，无需继承特定基类。若应用使用了本地通知，可在 `onCreate` 与 `onNewWant` 中调用 `onNotificationWant(want)`：
+   `@nsh/harmonyos` 直接适配标准的 `UIAbility`，无需继承特定基类。若应用使用了本地通知，可在 `onCreate` 与 `onNewWant` 中调用 `onNotificationWant(want, this.context)`：
    ```ts
    import { UIAbility, Want } from '@kit.AbilityKit';
    import { onNotificationWant } from '@nsh/harmonyos';

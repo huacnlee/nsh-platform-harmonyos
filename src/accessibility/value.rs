@@ -25,7 +25,9 @@ pub(crate) fn role_str(role: AccessibilityRole) -> &'static str {
         AccessibilityRole::Checkbox => "checkbox",
         AccessibilityRole::Switch => "switch",
         AccessibilityRole::Radio => "radio",
-        AccessibilityRole::Adjustable | AccessibilityRole::Scrollbar => "slider",
+        AccessibilityRole::Adjustable
+        | AccessibilityRole::Scrollbar
+        | AccessibilityRole::Splitter => "slider",
         AccessibilityRole::Image => "image",
         AccessibilityRole::Link => "link",
         AccessibilityRole::List | AccessibilityRole::Listbox => "list",
@@ -286,6 +288,48 @@ pub(crate) fn spoken_value_for_locale(
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
+/// Splices inline child spoken labels into `source` in place of `\u{FFFC}`
+/// placeholders. Tracks attachment and child indices separately so zero-height
+/// synthetic inline padding attachments do not consume a child view index, while
+/// hidden real attachments still advance `child_idx` so subsequent visible child
+/// labels stay aligned (#7953).
+pub(crate) fn splice_spoken_text(
+    source: &nsh_core::AttributedText,
+    child_labels: &[Option<&str>],
+) -> String {
+    let mut out = String::with_capacity(source.text.len());
+    let mut utf16 = 0u32;
+    let mut attachment_idx = 0usize;
+    let mut child_idx = 0usize;
+    for ch in source.text.chars() {
+        let hidden = source.hidden_at(utf16);
+        if ch == '\u{FFFC}' {
+            let spacer = source
+                .attachments
+                .get(attachment_idx)
+                .is_some_and(|a| a.height <= nsh_core::Points::ZERO);
+            attachment_idx += 1;
+            if !spacer {
+                let idx = child_idx;
+                child_idx += 1;
+                if !hidden
+                    && let Some(Some(spoken)) = child_labels.get(idx)
+                    && !spoken.is_empty()
+                {
+                    if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                        out.push(' ');
+                    }
+                    out.push_str(spoken);
+                }
+            }
+        } else if !hidden {
+            out.push(ch);
+        }
+        utf16 += ch.len_utf16() as u32;
+    }
+    out
+}
+
 pub(crate) fn owns_semantics(spec: &Accessibility) -> bool {
     wrapper_semantics(spec, cfg!(feature = "api-23"), cfg!(feature = "api-26"))
 }
@@ -371,6 +415,7 @@ mod tests {
         assert_eq!(role_str(AccessibilityRole::MenuItemRadio), "menuitem");
         assert_eq!(role_str(AccessibilityRole::Listbox), "list");
         assert_eq!(role_str(AccessibilityRole::Option), "button");
+        assert_eq!(role_str(AccessibilityRole::Splitter), "slider");
     }
 
     #[test]
@@ -549,5 +594,58 @@ mod tests {
         spec.state.current = None;
         spec.state.invalid = false;
         assert_eq!(spoken_value(&spec), None);
+    }
+
+    #[test]
+    fn splice_spoken_text_skips_zero_height_padding_without_shifting_children() {
+        let mut source = nsh_core::AttributedText {
+            text: "A \u{FFFC} B \u{FFFC} C \u{FFFC} D".into(),
+            attachments: vec![
+                // Synthetic inline padding spacer (zero height, no child view).
+                nsh_core::TextAttachment {
+                    index: 2,
+                    width: nsh_core::Points(8.0),
+                    height: nsh_core::Points::ZERO,
+                },
+                // Hidden real inline child attachment (consumes child_labels[0]).
+                nsh_core::TextAttachment {
+                    index: 6,
+                    width: nsh_core::Points(16.0),
+                    height: nsh_core::Points(16.0),
+                },
+                // Visible real inline child attachment (consumes child_labels[1]).
+                nsh_core::TextAttachment {
+                    index: 10,
+                    width: nsh_core::Points(16.0),
+                    height: nsh_core::Points(16.0),
+                },
+            ],
+            ..Default::default()
+        };
+        let visible_style = nsh_core::ResolvedTextStyle::default();
+        let hidden_style = nsh_core::ResolvedTextStyle {
+            hidden: true,
+            ..Default::default()
+        };
+        source.spans = vec![
+            nsh_core::TextSpan {
+                start: 0,
+                end: 6,
+                style: visible_style,
+            },
+            nsh_core::TextSpan {
+                start: 6,
+                end: 7,
+                style: hidden_style,
+            },
+            nsh_core::TextSpan {
+                start: 7,
+                end: 13,
+                style: visible_style,
+            },
+        ];
+
+        let spoken = splice_spoken_text(&source, &[Some("HiddenChild"), Some("Badge")]);
+        assert_eq!(spoken, "A  B  C Badge D");
     }
 }

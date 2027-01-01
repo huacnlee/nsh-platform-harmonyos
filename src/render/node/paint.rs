@@ -417,7 +417,11 @@ impl Node {
             if !has_area
                 || (self.canvas.borrow().is_none()
                     && self.text_drawing.borrow().is_none()
-                    && self.selection.range.get().is_none())
+                    && self.selection.range.get().is_none()
+                    && !self
+                        .focused_text_link
+                        .get()
+                        .is_some_and(|(tid, _)| tid == self.id))
             {
                 return;
             }
@@ -512,8 +516,58 @@ impl Node {
             }
         }
         self.draw_selection(canvas, true);
+        if let Some((tid, link_id)) = self.focused_text_link.get()
+            && tid == self.id
+        {
+            self.draw_focused_text_link(canvas, link_id, scale);
+        }
         if shifted {
             canvas.restore();
+        }
+    }
+
+    fn draw_focused_text_link(&self, canvas: &PaintCanvas, link_id: nsh_core::NodeId, scale: f32) {
+        let raster = self.raster.borrow();
+        let Some(native) = raster
+            .as_ref()
+            .and_then(|layout| layout.0.downcast_ref::<NativeText>())
+        else {
+            return;
+        };
+        let Some((_, rects)) = native
+            .links
+            .iter()
+            .find(|(link, _)| link.node == link_id && link.focus_stop)
+        else {
+            return;
+        };
+        if rects.is_empty() {
+            return;
+        }
+        let content = self.content.get();
+        let dark = self
+            .appearance
+            .get()
+            .resolve(self.platform.get().color_scheme)
+            == nsh_engine::ColorScheme::Dark;
+        let ring_color = self.theme.borrow().color("primary", dark);
+        let mut pen = ohos_drawing_binding::Pen::new();
+        pen.set_color(ring_color);
+        pen.set_width((2.0 * scale).max(1.0));
+        pen.set_anti_alias(true);
+        let pad = 1.5 * scale;
+        let radius = 3.0 * scale;
+        for r in rects {
+            let rect = ohos_drawing_binding::Rect::new(
+                (content.x + r[0]) * scale - pad,
+                (content.y + r[1]) * scale - pad,
+                (content.x + r[2]) * scale + pad,
+                (content.y + r[3]) * scale + pad,
+            );
+            let round = ohos_drawing_binding::RoundRect::new(&rect, radius, radius);
+            canvas.attach_pen(&pen);
+            canvas.draw_round_rect(&round);
+            canvas.detach_pen();
         }
     }
 }

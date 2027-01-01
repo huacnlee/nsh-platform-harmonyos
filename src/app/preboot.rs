@@ -67,6 +67,7 @@ pub(crate) enum WaitReady {
 #[derive(Default)]
 pub(crate) struct BufferedOutput {
     pub(crate) batches: VecDeque<MountBatch>,
+    pub(crate) main_thread_tasks: VecDeque<nsh_engine::MainThreadTask>,
     pub(crate) errors: Vec<String>,
     pub(crate) frame_requested: bool,
     pub(crate) pending_chunks: Vec<String>,
@@ -159,6 +160,19 @@ impl<D> MountGate<D> {
         }
     }
 
+    pub(crate) fn on_main_thread(
+        &self,
+        task: nsh_engine::MainThreadTask,
+        send_live: impl FnOnce(&D, nsh_engine::MainThreadTask),
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut state.mode {
+            Mode::Buffering(buffered) => buffered.main_thread_tasks.push_back(task),
+            Mode::Live(target) => send_live(target, task),
+            Mode::Closed => drop(task),
+        }
+    }
+
     #[cfg(feature = "dev")]
     pub(crate) fn on_hot_failed(&self, send_live: impl FnOnce(&D)) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -166,6 +180,13 @@ impl<D> MountGate<D> {
             Mode::Buffering(buffered) => buffered.hot_failed = true,
             Mode::Live(target) => send_live(target),
             Mode::Closed => {}
+        }
+    }
+
+    pub(crate) fn on_installed_extension_assets(&self, send_live: impl FnOnce(&D)) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Mode::Live(target) = &state.mode {
+            send_live(target);
         }
     }
 

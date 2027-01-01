@@ -75,3 +75,10 @@ test("WebView.evaluate resolves JSON and promises and enforces error codes", asy
   const app = await open("./WebEvaluate.tsx");
   await app.waitFor("Eval: pass", { timeout: 15000 });
 });
+
+test("accessibilityState.disabled alone allows WebView focus", async () => {
+  const app = await open("./WebFocus.tsx");
+  await app.waitFor("ready");
+  await app.press("id:focus");
+  await app.waitFor("focused");
+});

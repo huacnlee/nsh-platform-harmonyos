@@ -1036,6 +1036,18 @@ pub(crate) fn reconcile<'a>(stacks: impl Iterator<Item = &'a Rc<Node>>) -> Resul
                 if entering || top_changed {
                     state.show()?;
                 }
+                if top_changed
+                    && let Some(selected) = stack
+                        .selected_text
+                        .borrow()
+                        .as_ref()
+                        .and_then(Weak::upgrade)
+                {
+                    if !selected.visible_in_tree() {
+                        selected.selection.menu.set(false);
+                    }
+                    selected.update_wrapper()?;
+                }
             }
         }
     }

@@ -307,7 +307,8 @@ class EditorModifier implements AttributeModifier<TextInputAttribute | TextAreaA
       .placeholderColor(argbColor(s.placeholderColor))
       .caretColor(argbColor(s.caretColor))
       .selectedBackgroundColor(argbColor(s.selectionColor))
-      .enabled(s.accessibility?.disabled !== true)
+      .enabled(s.disabled !== true)
+      .focusable(s.disabled !== true)
       .enableKeyboardOnFocus(s.editable)
       .enablePreviewText(s.editable)
       .barState(BarState.Off)
@@ -353,7 +354,9 @@ class EditorModifier implements AttributeModifier<TextInputAttribute | TextAreaA
     node.fontFeature(s.fontFeature ?? "");
     node.letterSpacing(`${s.letterSpacing ?? 0}vp`);
     if (s.multiline && !s.secure) {
-      (node as TextAreaAttribute).type(areaType(s.keyboard));
+      const area = node as TextAreaAttribute;
+      area.type(areaType(s.keyboard));
+      area.lineHeight(s.lineHeight && s.lineHeight > 0 ? s.lineHeight : undefined);
     } else {
       (node as TextInputAttribute)
         .type(inputType(s.keyboard))
@@ -377,7 +380,21 @@ class EditorSystemMenu implements EditMenuOptions {
         item.id.equals(TextMenuItemId.SELECT_ALL),
     );
   }
-  onMenuItemClick(_menuItem: TextMenuItem, _range: TextRange): boolean {
+  onMenuItemClick(menuItem: TextMenuItem, _range: TextRange): boolean {
+    if (this.entry.settings.testClipboard === true) {
+      if (menuItem.id.equals(TextMenuItemId.COPY)) {
+        this.entry.emit("edit-action", "copy");
+        return true;
+      }
+      if (menuItem.id.equals(TextMenuItemId.CUT)) {
+        this.entry.emit("edit-action", "cut");
+        return true;
+      }
+      if (menuItem.id.equals(TextMenuItemId.PASTE)) {
+        this.entry.emit("edit-action", "paste");
+        return true;
+      }
+    }
     // The system performs Cut, Copy, Paste and Select All natively; the
     // native input reports the result through onChange/onPaste.
     return false;
@@ -794,10 +811,10 @@ class EditorEntry {
         this.settings.targetId,
         this.node.getFrameNode(),
       );
+      this.attached = accepted;
       if (!accepted || this.closed) {
         throw new Error("Native editor target is no longer live");
       }
-      this.attached = true;
     } catch (error) {
       this.dispose();
       throw new Error(String(error));
@@ -852,11 +869,44 @@ class EditorEntry {
         }
       }
     }
+    const wasDisabled = this.settings.disabled === true;
     this.settings = settings;
     if (this.isSink() && this.preview.length === 0 && this.text.length === 0) {
       this.text = SINK_PAD;
     }
-    this.refresh();
+    const enabledNow = wasDisabled && this.settings.disabled !== true;
+    this.refresh(enabledNow);
+    if (this.settings.disabled === true && this.focused) {
+      this.focusRequested = false;
+      this.stopEditingAndForceBlur();
+    } else if (enabledNow) {
+      const wantFocus =
+        this.focusRequested ||
+        (!this.focusedOnce && this.settings.autoFocus && this.appearedPending);
+      if (wantFocus) {
+        setTimeout((): void => {
+          if (
+            this.closed ||
+            !this.attached ||
+            !this.context.isActive() ||
+            this.settings.disabled === true
+          ) {
+            return;
+          }
+          if (
+            this.focusRequested ||
+            (!this.focusedOnce && this.settings.autoFocus && this.appearedPending)
+          ) {
+            this.focusedOnce = true;
+            this.focusRequested = false;
+            this.requestEditorFocus();
+            if (!this.focused) {
+              this.emit("focus");
+            }
+          }
+        }, 0);
+      }
+    }
   }
   displayText(): string {
     if (this.testComposing && this.preview.length > 0 && !this.isSink()) {
@@ -865,7 +915,7 @@ class EditorEntry {
     }
     return this.text;
   }
-  private refresh(): void {
+  private refresh(deferAutoFocus: boolean = false): void {
     this.updating = true;
     this.sdkBusy = true;
     try {
@@ -880,7 +930,9 @@ class EditorEntry {
         this.disposePending = false;
         this.release();
       }
-      this.autoFocus();
+      if (!deferAutoFocus) {
+        this.autoFocus();
+      }
     }
     this.scheduleSize();
   }
@@ -892,9 +944,7 @@ class EditorEntry {
     }
   }
   canEdit(): boolean {
-    return (
-      this.updating || (this.settings.editable && this.settings.accessibility?.disabled !== true)
-    );
+    return this.updating || (this.settings.editable && this.settings.disabled !== true);
   }
   private planEdit(
     start: number,
@@ -1029,12 +1079,13 @@ class EditorEntry {
       if (event.button !== MouseButton.Left) {
         return;
       }
-      if (this.settings.accessibility?.disabled !== true) {
-        this.pressActive = true;
-        this.pressMoved = false;
-        this.pressDownX = event.x;
-        this.pressDownY = event.y;
+      if (this.settings.disabled === true) {
+        return;
       }
+      this.pressActive = true;
+      this.pressMoved = false;
+      this.pressDownX = event.x;
+      this.pressDownY = event.y;
       const now = Date.now();
       const dx = event.x - this.lastClickX;
       const dy = event.y - this.lastClickY;
@@ -1098,7 +1149,7 @@ class EditorEntry {
       const maxH = this.editorHeight();
       if (
         shouldPress &&
-        this.settings.accessibility?.disabled !== true &&
+        this.settings.disabled !== true &&
         event.x >= 0 &&
         event.y >= 0 &&
         (maxW <= 0 || event.x <= maxW) &&
@@ -1116,12 +1167,15 @@ class EditorEntry {
     const touch = event.touches.length > 0 ? event.touches[0] : undefined;
     if (event.type === TouchType.Down) {
       if (touch && event.touches.length === 1) {
-        if (this.settings.accessibility?.disabled !== true) {
-          this.pressActive = true;
+        if (this.settings.disabled === true) {
+          this.pressActive = false;
           this.pressMoved = false;
-          this.pressDownX = touch.x;
-          this.pressDownY = touch.y;
+          return;
         }
+        this.pressActive = true;
+        this.pressMoved = false;
+        this.pressDownX = touch.x;
+        this.pressDownY = touch.y;
         const now = Date.now();
         const dx = touch.x - this.lastClickX;
         const dy = touch.y - this.lastClickY;
@@ -1183,7 +1237,7 @@ class EditorEntry {
       if (
         shouldPress &&
         touch &&
-        this.settings.accessibility?.disabled !== true &&
+        this.settings.disabled !== true &&
         touch.x >= 0 &&
         touch.y >= 0 &&
         (maxW <= 0 || touch.x <= maxW) &&
@@ -1349,6 +1403,10 @@ class EditorEntry {
       .catch((): void => {});
   }
   private pasteFromShortcut(): void {
+    if (this.settings.testClipboard === true) {
+      this.emit("edit-action", "paste");
+      return;
+    }
     if (!hasClipboardData()) {
       return;
     }
@@ -1397,6 +1455,10 @@ class EditorEntry {
   }
   paste(text: string, event: PasteEvent): void {
     event.preventDefault?.();
+    if (this.settings.testClipboard === true) {
+      this.emit("edit-action", "paste");
+      return;
+    }
     // Synchronous fast path when no Paste listener is attached and default
     // paste mode only needs the plain text ArkUI already supplied.
     if (!this.settings.reportPaste && !this.settings.listensPaste && !this.isSink()) {
@@ -1755,7 +1817,12 @@ class EditorEntry {
         rawLines !== undefined && rawLines !== null && Number.isFinite(rawLines) && rawLines > 0
           ? rawLines
           : 1;
-      const lineHeight = height > 0 ? height / lines : this.settings.fontSize * 1.2;
+      const lineHeight =
+        height > 0
+          ? height / lines
+          : this.settings.lineHeight && this.settings.lineHeight > 0
+            ? this.settings.lineHeight
+            : this.settings.fontSize * 1.2;
       let x = ui.px2vp(caret.x);
       let y = ui.px2vp(caret.y);
       if (this.settings.multiline && !this.settings.secure) {
@@ -2105,7 +2172,13 @@ class EditorEntry {
     this.autoFocus();
   }
   private autoFocus(): void {
-    if (this.sdkBusy || !this.attached || this.closed || !this.context.isActive()) {
+    if (
+      this.sdkBusy ||
+      !this.attached ||
+      this.closed ||
+      !this.context.isActive() ||
+      this.settings.disabled === true
+    ) {
       return;
     }
     if (
@@ -2118,6 +2191,9 @@ class EditorEntry {
     }
   }
   private requestEditorFocus(): void {
+    if (this.settings.disabled === true) {
+      return;
+    }
     const id = `nsh-editor-${this.settings.targetId}`;
     try {
       if (this.context.requestFocus) {
@@ -2130,10 +2206,16 @@ class EditorEntry {
   command(command: EditorCommand): void {
     if (command.kind === "focus") {
       this.focusRequested = true;
+      if (this.settings.disabled === true) {
+        return;
+      }
       this.requestEditorFocus();
       if (!this.focused) {
         this.emit("focus");
       }
+    } else if (command.kind === "endPress") {
+      this.pressActive = false;
+      this.pressMoved = false;
     } else if (command.kind === "blur") {
       this.focusRequested = false;
       this.stopEditingAndForceBlur();
@@ -2221,7 +2303,7 @@ class EditorEntry {
         this.scheduleSize();
       }
     } else if (command.kind === "copy" || command.kind === "cut") {
-      if (this.isSink()) {
+      if (this.isSink() || this.settings.testClipboard === true) {
         this.emit("edit-action", command.kind);
         return;
       }
@@ -2474,6 +2556,11 @@ class EditorEntry {
       return;
     }
     if (action === "paste") {
+      if (this.settings.testClipboard === true) {
+        this.closeEditMenu();
+        this.emit("edit-action", "paste");
+        return;
+      }
       // Start reading while the paste button's temporary security grant is active,
       // before disposing the overlay ComponentContent.
       const dataPromise = startClipboardRead(this.settings.pasteMaxSize ?? undefined);
@@ -2499,7 +2586,7 @@ class EditorEntry {
     if (this.closed || !this.context.isActive()) {
       return;
     }
-    const hasClip = hasClipboardData();
+    const hasClip = this.settings.testClipboard === true || hasClipboardData();
     const filtered = actions.filter((a: string): boolean => a !== "paste" || hasClip);
     if (filtered.length === 0) {
       return;
@@ -2569,10 +2656,11 @@ class EditorEntry {
     this.closed = true;
     try {
       if (!this.retired) {
-        if (!cleanup.retireNativeNode(this.settings.targetId)) {
+        if (cleanup.retireNativeNode(this.settings.targetId)) {
+          this.retired = true;
+        } else if (this.attached) {
           throw new Error("Native editor retirement was rejected");
         }
-        this.retired = true;
       }
       if (this.sdkBusy) {
         this.disposePending = true;
@@ -2632,7 +2720,13 @@ export class NativeEditors implements EditorsDriver {
       const until = Date.now() + Math.min(3, timeLeft / 1000000);
       try {
         for (const state of this.pending.values()) {
-          this.create(state, context);
+          try {
+            this.create(state, context);
+          } catch (error) {
+            console.warn(
+              `[NSH] Deferred editor ${state.targetId} creation skipped: ${String(error)}`,
+            );
+          }
           if (Date.now() >= until || !context.isActive()) break;
         }
       } finally {

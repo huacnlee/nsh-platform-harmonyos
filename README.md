@@ -24,7 +24,7 @@ NSH's gallery on OpenHarmony 7.0 (API 26), in an emulator.
 ## Usage
 
 The platform is an [nshm](https://nsh.dev/docs/nshm#platform-nshm) that provides the `harmonyos` target. It follows
-NSH's releases (`0.11`), so use a matching [stable](https://nsh.dev/docs/installation) `nsh` release (`0.11`). In the
+NSH's releases (`0.12`), so use a matching [stable](https://nsh.dev/docs/installation) `nsh` release (`0.12`). In the
 app's directory:
 
 ```sh
@@ -103,9 +103,27 @@ errors and timeouts fail the test; interrupts stop the host and remove that
 session's reverse forward. On `2in1`/PC desktop devices, the test agent also
 supports multi-window targeting and screenshots, window resizing (`setViewport`),
 mouse hover/right-click, drag-and-drop, hardware shortcuts, and held modifier
-keys; phone/tablet tests fill the device screen and reject `setViewport`. An
-unqualified `nsh test` still runs headless; this command runs
-TypeScript tests, while Rust unit tests remain `cargo test` on the computer.
+keys. Phone and tablet tests fill the device screen and reject `setViewport`.
+Without `--target` or `--attach`, `nsh test` runs headless. Run Rust unit tests with `cargo test` on the computer.
+
+Hosts built with `--api 26` support holding a touch across steps in the main window.
+`dragAndHold` rests for the requested `hold`, moves and keeps the finger down until `drop()`.
+This example checks both a responder taking over on movement and a stationary hold.
+
+```sh
+nsh test examples/testing/Responder.tsx --target harmonyos --device <ID> --api 26 < examples/testing/Responder.steps
+```
+
+To drive a running development session, run the second command in another terminal.
+
+```sh
+nsh dev examples/counter-tsx --target harmonyos --device <ID> --api 26 --port 8792
+echo 'await app.press("+1"); await app.screenshot("counter.png")' | nsh test examples/counter-tsx/App.tsx --attach=8792
+```
+
+Attached steps use the app's live data and clipboard, operate in the main window and capture the NSH surface.
+The app stays open with its current state after the test. Use the dedicated `--target harmonyos` host for system
+dialogs and separate windows.
 
 ## Using nshm & HarmonyOS package metadata
 
@@ -205,15 +223,26 @@ existing HarmonyOS project; [docs/architecture.md](docs/architecture.md) describ
   scroll views and lists with pull to refresh, text inputs, gestures and the responder system, the native animation
   graph, navigation stacks with HarmonyOS's headers, modals and sheets, popups, video, web views, accessibility,
   signed packages, `nsh dev` (feature `dev`), plus desktop multi-window, menus and tray support on `2in1`/PC devices.
-- All 21 tests in `examples/testing` passed with NSH `0.11.0` on HarmonyOS API 26 (`2in1` device, plus phone compatibility mode verification).
+- All 24 tests in `examples/testing` passed with NSH `0.12.0` on HarmonyOS API 26 (phone emulator, phone and `2in1`).
 
 ### Platform limitations
 
+- On desktop, `nsh dev` offers **Update ready · Reload**. Use `--auto-reload` to apply updates automatically.
+  Phone and tablet hosts apply updates automatically. A direct LAN connection with a specific non-loopback `--host`
+  requires `--without-token`. The default USB tunnel uses `hdc rport`.
+- Hosts built with `--api 20` or `--api 23` do not support `--attach`. On these builds `dragAndHold` requires desktop mouse input.
+- ArkUI uses the normal keyboard for `keyboardType="ascii-capable"`. The input method controls spelling.
+  There is no independent `spellCheck` switch in this backend.
+- NSH checks the initial URL of each `AudioPlayer` source. AVPlayer streams remote audio directly and follows
+  redirects without further NSH host checks. Grant only audio hosts whose redirects you trust. For authenticated
+  playback, use a directly playable URL. AVPlayer may omit cookies set by a redirect.
+- With restricted network hosts, `Video` checks each redirect before fetching the target. For HLS, AVPlayer
+  reopens the final playlist URL and loads variants and segments directly. NSH cannot check those requests.
 - **Hardware surfaces inside texture exports**: Embedded separate hardware surfaces (`Video` / `ArkWeb` `XComponent`s) inside GPU texture exports or `Scene` captures depend on system surface composition support.
 
 ## Following NSH
 
-The platform builds against NSH's released `0.11` crates on crates.io (to test a local NSH checkout, add a
+The platform builds against NSH's released `0.12` crates on crates.io (to test a local NSH checkout, add a
 `[patch.crates-io]` section pointing at it). Mount items, the text engine and events are NSH's protocol and grow
 with each release; a new NSH may add mount items this backend skips until it handles them (`render/mount.rs`).
 

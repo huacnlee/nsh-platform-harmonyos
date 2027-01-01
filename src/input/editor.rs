@@ -132,6 +132,10 @@ impl Input {
                 }
             }
         }
+        if kind == "select-all" {
+            let _ = self.select_all();
+            return;
+        }
         let command =
             if kind == "return" && self.config.borrow().submit() == SubmitBehavior::Newline {
                 "return-newline"
@@ -156,12 +160,14 @@ impl Input {
         }
         if ctrl && !alt && !cmd {
             match (key_code, shift) {
-                (2017, false) => self.command("select-all", 0, 0),
-                (2019, false) => self.command("copy", 0, 0),
+                (2017, false) => {
+                    let _ = self.select_all();
+                }
+                (2019, false) => self.menu_action("copy"),
                 (2038, false) => {
                     let _ = self.paste_from_clipboard_for_test();
                 }
-                (2040, false) => self.command("cut", 0, 0),
+                (2040, false) => self.menu_action("cut"),
                 (2041, false) => self.command("redo", 0, 0),
                 (2042, false) => self.command("undo", 0, 0),
                 (2042, true) => self.command("redo", 0, 0),
@@ -331,12 +337,95 @@ impl Input {
             && config.caret_hidden
             && argb(config.style.color) == 0
     }
+    pub(crate) fn is_secure(&self) -> bool {
+        self.config.borrow().secure
+    }
+    pub(crate) fn end_press(&self) {
+        self.command("endPress", 0, 0);
+    }
     pub(crate) fn select_all(&self) -> Result<()> {
+        {
+            let mut state = self.state.borrow_mut();
+            let len = nsh_core::text_edit::byte_to_utf16(&state.text, state.text.len());
+            state.set_selection(0, len);
+        }
         self.command("select-all", 0, 0);
         Ok(())
     }
     pub(crate) fn menu_action(&self, action: &str) {
+        #[cfg(feature = "dev")]
+        if matches!(action, "copy" | "cut")
+            && let Some(owner) = self.owner.upgrade().filter(|_| !self.closed.get())
+            && let Some(cb) = &owner.test_clipboard
+        {
+            let _ = self.copy_or_cut_to_test_clipboard(cb.as_ref(), action == "cut");
+            return;
+        }
         self.command(action, 0, 0);
+    }
+    #[cfg(feature = "dev")]
+    fn copy_or_cut_to_test_clipboard(
+        &self,
+        clipboard: &dyn nsh_core::clipboard::ClipboardBackend,
+        cut: bool,
+    ) -> Result<()> {
+        let (secure, editable) = {
+            let config = self.config.borrow();
+            (config.secure, config.editable)
+        };
+        if secure {
+            return Ok(());
+        }
+        let selected = self.state.borrow().selected_text();
+        if selected.is_empty() {
+            return Ok(());
+        }
+        clipboard.set_text(Some(selected));
+        if cut && editable {
+            self.insert_text(String::new())?;
+        }
+        Ok(())
+    }
+    #[cfg(feature = "dev")]
+    fn paste_from_test_clipboard(
+        &self,
+        clipboard: &dyn nsh_core::clipboard::ClipboardBackend,
+    ) -> Result<()> {
+        let (report_only, paste_max_size) = {
+            let config = self.config.borrow();
+            (
+                config.paste_behavior == nsh_core::PasteBehavior::Report,
+                config.paste_max_size,
+            )
+        };
+        let (text, html) = match clipboard.item() {
+            Some(item) => (item.text, item.html),
+            None => (String::new(), None),
+        };
+        let (image, image_too_large) = match clipboard.image() {
+            Some(img) => {
+                let len = nsh_core::platform::clipboard::decode_data_uri(&img.url)
+                    .map(|(_, bytes)| bytes.len() as u64);
+                match (paste_max_size, len) {
+                    (Some(max), Some(actual)) if actual > max => (None, Some(actual)),
+                    _ => (Some(img.url), None),
+                }
+            }
+            None => (None, None),
+        };
+        if text.is_empty() && html.is_none() && image.is_none() && image_too_large.is_none() {
+            return Ok(());
+        }
+        self.complete_paste(
+            text,
+            html,
+            None,
+            editor_state::PastedFilesPayload::new(None),
+            image,
+            image_too_large,
+            report_only,
+            self.paste_edit_gen(),
+        )
     }
     pub(crate) fn frame_moved(&self) {
         if !self.closed.get() && self.state.borrow().is_focused() && self.is_ime_cursor_sink() {
@@ -347,6 +436,10 @@ impl Input {
         let Some(owner) = self.owner.upgrade().filter(|_| !self.closed.get()) else {
             return Ok(());
         };
+        #[cfg(feature = "dev")]
+        if let Some(cb) = &owner.test_clipboard {
+            return self.paste_from_test_clipboard(cb.as_ref());
+        }
         let config = self.config.borrow();
         owner.host.system.paste_to_input(
             &owner.host,
@@ -363,6 +456,9 @@ impl Input {
         let Some(owner) = self.owner.upgrade().filter(|_| !self.closed.get()) else {
             return Ok(());
         };
+        if let Some(cb) = &owner.test_clipboard {
+            return self.paste_from_test_clipboard(cb.as_ref());
+        }
         let config = self.config.borrow();
         owner.host.system.paste_to_input_for_test(
             &owner.host,
@@ -403,6 +499,14 @@ impl Input {
                 if event.text == "paste" {
                     self.paste_from_clipboard()?;
                 } else {
+                    #[cfg(feature = "dev")]
+                    if matches!(event.text.as_str(), "copy" | "cut")
+                        && !owner.interaction.mask().contains(EventKind::EditAction)
+                        && let Some(cb) = &owner.test_clipboard
+                    {
+                        self.copy_or_cut_to_test_clipboard(cb.as_ref(), event.text == "cut")?;
+                        return owner.flush_arkui();
+                    }
                     owner.emit(
                         EventKind::EditAction,
                         EventPayload::Map(vec![("action", PayloadValue::Str(event.text))]),
@@ -494,6 +598,10 @@ impl Input {
                 );
             }
             "focus" => {
+                if owner.is_disabled() {
+                    self.focus(false)?;
+                    return Ok(());
+                }
                 if !self.state.borrow_mut().focus(true) {
                     return Ok(());
                 }
@@ -552,13 +660,18 @@ impl Input {
                     },
                 );
             }
-            "selection" => owner.emit(
-                EventKind::SelectionChange,
-                EventPayload::Map(vec![
-                    ("start", PayloadValue::Number(event.start as f64)),
-                    ("end", PayloadValue::Number(event.end as f64)),
-                ]),
-            ),
+            "selection" => {
+                self.state
+                    .borrow_mut()
+                    .set_selection(event.start, event.end);
+                owner.emit(
+                    EventKind::SelectionChange,
+                    EventPayload::Map(vec![
+                        ("start", PayloadValue::Number(event.start as f64)),
+                        ("end", PayloadValue::Number(event.end as f64)),
+                    ]),
+                );
+            }
             "size" => owner.emit(
                 EventKind::ContentSizeChange,
                 EventPayload::Map(vec![
@@ -769,6 +882,21 @@ impl Input {
             config.style.font_feature_settings,
             config.style.font_variant,
         );
+        let multiline = config.multiline && !config.secure;
+        let line_height = if multiline && config.style.line_height.0 > 0.0 {
+            crate::text::typography::round_input_line_height_for_scale(
+                config.style.line_height,
+                owner.scale.get(),
+            )
+            .0 as f64
+        } else {
+            0.0
+        };
+        let disabled = owner.is_disabled();
+        #[cfg(feature = "dev")]
+        let test_clipboard = owner.test_clipboard.is_some();
+        #[cfg(not(feature = "dev"))]
+        let test_clipboard = false;
         owner.editor_update(EditorSettings {
             below_viewport: false,
             accessibility: Some(EditorAccessibility {
@@ -786,7 +914,7 @@ impl Input {
             }),
             target_id,
             window_id,
-            multiline: config.multiline && !config.secure,
+            multiline,
             secure: config.secure,
             text: self.state.borrow().text.clone(),
             count: self.state.borrow().count,
@@ -811,9 +939,12 @@ impl Input {
             }),
             selection_color: argb(selection),
             editable: config.editable,
+            disabled,
             auto_correct,
+            line_height,
             report_paste: config.paste_behavior == nsh_core::PasteBehavior::Report,
             listens_paste: owner.interaction.mask().contains(EventKind::Paste),
+            test_clipboard,
             paste_max_size: config.paste_max_size.map(|m| m as f64),
             edit_actions: Some(owner.interaction.mask().contains(EventKind::EditAction)),
             select_text_on_focus: config.select_text_on_focus,
@@ -959,7 +1090,12 @@ impl Input {
         Ok(())
     }
     pub(crate) fn selection(&self, start: u32, end: u32) -> Result<()> {
-        let (start, end) = editor_state::selection(&self.state.borrow().text, start, end);
+        let (start, end) = {
+            let mut state = self.state.borrow_mut();
+            let (s, e) = editor_state::selection(&state.text, start, end);
+            state.set_selection(s as u32, e as u32);
+            (s, e)
+        };
         self.command("selection", start as u32, end as u32);
         Ok(())
     }

@@ -33,9 +33,12 @@ pub(crate) struct EditorSettings {
     pub caret_color: u32,
     pub selection_color: u32,
     pub editable: bool,
+    pub disabled: bool,
     pub auto_correct: bool,
+    pub line_height: f64,
     pub report_paste: bool,
     pub listens_paste: bool,
+    pub test_clipboard: bool,
     pub paste_max_size: Option<f64>,
     pub edit_actions: Option<bool>,
     pub select_text_on_focus: bool,
@@ -138,6 +141,9 @@ pub(crate) struct MenuItem {
     pub name: String,
     pub label: String,
     pub kind: String,
+    pub enabled: Option<bool>,
+    pub destructive: Option<bool>,
+    pub icon: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -530,8 +536,10 @@ pub(crate) fn nsh_view_action(action: MenuAction) -> Result<bool> {
             crate::render::node::callback(|| {
                 if action.kind.as_deref() == Some("focus") {
                     if action.action == "focus" {
-                        owner.emit(nsh_core::EventKind::Focus, nsh_core::EventPayload::None);
-                        accepted = true;
+                        if !owner.is_disabled() {
+                            owner.emit(nsh_core::EventKind::Focus, nsh_core::EventPayload::None);
+                            accepted = true;
+                        }
                     } else if action.action == "blur" {
                         owner.emit(nsh_core::EventKind::Blur, nsh_core::EventPayload::None);
                         accepted = true;
@@ -545,13 +553,20 @@ pub(crate) fn nsh_view_action(action: MenuAction) -> Result<bool> {
                     accepted = owner.selection_action(&action)?;
                 } else {
                     let spec = owner.accessibility_state.spec.borrow();
-                    if !spec.hidden && !spec.state.disabled && owner.visible_in_tree() {
+                    if !spec.hidden
+                        && !spec.state.disabled
+                        && !owner.is_disabled()
+                        && owner.visible_in_tree()
+                    {
                         let registered = spec
                             .actions
                             .iter()
                             .any(|item| item.name.as_ref() == action.action);
                         drop(spec);
                         if registered {
+                            if matches!(action.action.as_str(), "increment" | "decrement") {
+                                owner.record_a11y_step(owner.id);
+                            }
                             owner.emit(
                                 nsh_core::EventKind::AccessibilityAction,
                                 nsh_core::EventPayload::Map(vec![(
@@ -567,6 +582,15 @@ pub(crate) fn nsh_view_action(action: MenuAction) -> Result<bool> {
                                 .contains(nsh_core::EventKind::Press)
                         {
                             owner.emit(nsh_core::EventKind::Press, nsh_core::EventPayload::None);
+                            accepted = true;
+                        } else if action.action == "activate"
+                            && let Some(link_id) = owner.single_pressable_text_link()
+                        {
+                            owner.control.dispatch_event(
+                                link_id,
+                                nsh_core::EventKind::Press,
+                                nsh_core::EventPayload::None,
+                            );
                             accepted = true;
                         }
                     }
@@ -599,6 +623,10 @@ pub(crate) fn nsh_web_download_allowed(target_id: u32, url: String) -> napi_ohos
 }
 
 #[napi]
-pub(crate) fn nsh_web_media_allowed(target_id: u32, kind: String) -> napi_ohos::Result<bool> {
-    crate::media::webview::media_allowed(target_id, &kind)
+pub(crate) fn nsh_web_media_allowed(
+    target_id: u32,
+    kind: String,
+    origin: Option<String>,
+) -> napi_ohos::Result<bool> {
+    crate::media::webview::media_allowed(target_id, &kind, origin.as_deref())
 }

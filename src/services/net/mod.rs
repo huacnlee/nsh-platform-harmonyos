@@ -8,8 +8,7 @@ use std::sync::Arc;
 use nsh_engine::Network;
 
 use self::transport::{NetRuntime, UreqNetwork};
-#[allow(unused_imports)]
-pub(crate) use self::transport::{SystemProxy, is_loopback_url};
+pub(crate) use self::transport::{SystemProxy, local_file_url_path, restricts_hosts};
 
 impl SystemProxy {
     pub(crate) fn read() -> Result<Self, Box<dyn std::error::Error>> {

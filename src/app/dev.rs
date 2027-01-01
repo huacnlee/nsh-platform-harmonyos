@@ -27,6 +27,7 @@ pub(crate) struct Session {
     pub(crate) limits: Option<nsh_engine::Limits>,
     pub(crate) running: Option<(u64, u64)>,
     pub(crate) origin: String,
+    host_token: Option<String>,
     token: u64,
     queue: Weak<Queue>,
 }
@@ -49,6 +50,15 @@ impl Session {
         {
             return Err(error("development server must be a ws:// or wss:// URL"));
         }
+        let host_token = url
+            .query_pairs()
+            .find(|(k, _)| k == nsh_dev::protocol::HOST_TOKEN_QUERY)
+            .map(|(_, v)| v.into_owned())
+            .filter(|v| !v.is_empty());
+        log::info!(
+            "OHOS dev client connecting to {}",
+            nsh_dev::protocol::shown_url(&address)
+        );
         let mut origin = url.clone();
         origin
             .set_scheme(if url.scheme() == "wss" {
@@ -73,6 +83,8 @@ impl Session {
             .filter_map(|set| set.specifier().map(str::to_owned))
             .collect();
         info.tests = true;
+        info.attach = cfg!(feature = "api-26");
+        info.reload_prompt = is_desktop;
         let fast_model: Arc<Mutex<Option<Arc<nsh_testing::agent::Model>>>> = Arc::default();
         let fast_model_cb = fast_model.clone();
         let weak_client: Arc<Mutex<Weak<DevClient>>> = Arc::default();
@@ -110,6 +122,7 @@ impl Session {
             limits: None,
             running: None,
             origin: origin.to_string(),
+            host_token,
             queue,
             token,
         })
@@ -135,6 +148,8 @@ impl Session {
         .with_url_schemes(url_schemes)
         .with_app_id(app_id.as_deref());
         bundle.source_map = map.map(Into::into);
+        // Never let `nsh dev` read `/assets/nsh-updater.json` from the dev server.
+        bundle.updater_config = Some(Default::default());
         if let Some(window) = window.as_deref() {
             let value: serde_json::Value = serde_json::from_str(window).map_err(error)?;
             bundle.main_window =
@@ -155,6 +170,7 @@ impl Session {
             bundle,
             Arc::new(Assets {
                 origin: self.origin.clone(),
+                host_token: self.host_token.clone(),
             }),
         );
         app.limits = self.limits;
@@ -164,6 +180,7 @@ impl Session {
 }
 struct Assets {
     origin: String,
+    host_token: Option<String>,
 }
 impl crate::services::assets::StreamAssets for Assets {}
 impl nsh_engine::Assets for Assets {
@@ -178,6 +195,11 @@ impl nsh_engine::Assets for Assets {
             .map_err(|_| "invalid asset URL")?
             .pop_if_empty()
             .extend(name.split('/'));
+        if let Some(token) = &self.host_token {
+            target
+                .query_pairs_mut()
+                .append_pair(nsh_dev::protocol::HOST_TOKEN_QUERY, token);
+        }
         let mut response = ureq::get(target.as_str())
             .call()
             .map_err(|e| e.to_string())?;
@@ -276,13 +298,6 @@ impl Overlay {
                 .borrow()
                 .set_length_metric_unit(LengthMetricUnit::Vp)?;
             connection.borrow().id("nsh-dev-connection")?;
-            connection
-                .borrow()
-                .set_i32_attribute(A::HitTestBehavior, HitTestMode::None.into())?;
-            connection.borrow().set_string_attribute(
-                A::TextContent,
-                "Development server disconnected · reconnecting…",
-            )?;
             connection
                 .borrow()
                 .set_u32_attribute(A::FontColor, 0xffffffff)?;
@@ -447,17 +462,29 @@ impl Overlay {
         self.text.borrow().width(width)?;
         Ok(())
     }
-    pub(crate) fn connection(&self, disconnected: bool) {
+    pub(crate) fn banner(&self, text: &str, reload: Option<&Arc<DevClient>>) {
         use ohos_arkui_binding::{
-            component::attribute::ArkUICommonAttribute,
-            types::attribute::ArkUINodeAttributeType as A,
+            component::attribute::{ArkUICommonAttribute, ArkUIEvent},
+            types::{attribute::ArkUINodeAttributeType as A, view::HitTestMode},
         };
         crate::render::node::callback(|| {
-            if self.connection.borrow().is_owned() {
-                self.connection
-                    .borrow()
-                    .set_i32_attribute(A::Visibility, i32::from(!disconnected))?;
+            let mut banner = self.connection.borrow_mut();
+            if let Some(client) = reload {
+                let client = Arc::downgrade(client);
+                banner.on_click(move || {
+                    if let Some(client) = client.upgrade() {
+                        client.reload();
+                    }
+                });
             }
+            let hit = if reload.is_some() {
+                HitTestMode::Default
+            } else {
+                HitTestMode::None
+            };
+            banner.set_i32_attribute(A::HitTestBehavior, hit.into())?;
+            banner.set_string_attribute(A::TextContent, text)?;
+            banner.set_i32_attribute(A::Visibility, i32::from(text.is_empty()))?;
             Ok(())
         });
     }

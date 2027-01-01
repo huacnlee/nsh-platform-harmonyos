@@ -27,9 +27,12 @@ export interface EditorSettings {
   caretColor: number;
   selectionColor: number;
   editable: boolean;
+  disabled?: boolean;
   autoCorrect: boolean;
+  lineHeight?: number;
   reportPaste: boolean;
   listensPaste: boolean;
+  testClipboard?: boolean;
   pasteMaxSize?: number | null;
   editActions?: boolean;
   selectTextOnFocus: boolean;
@@ -185,6 +188,11 @@ export interface WebEventPayload {
   y?: number;
 }
 
+export interface NotificationActionWire {
+  id: string;
+  label: string;
+}
+
 export interface SystemReply {
   has?: boolean;
   denied?: boolean;
@@ -200,6 +208,7 @@ export interface SystemReply {
   shown?: boolean;
   opened?: boolean;
   pressed?: string;
+  action?: string;
   error?: string;
   code?: string;
   phase?: string;
@@ -215,6 +224,10 @@ export interface SystemRequest {
   title?: string;
   body?: string;
   silent?: boolean;
+  actions?: NotificationActionWire[];
+  iconRgba?: Uint8Array;
+  iconWidth?: number;
+  iconHeight?: number;
   count?: number;
   maxBytes?: number;
   ask?: boolean;
@@ -249,6 +262,7 @@ export interface NotificationReply extends SystemReply {
   permission?: string;
   shown?: boolean;
   pressed?: string;
+  action?: string;
 }
 
 export interface SpeechReply extends SystemReply {
@@ -290,6 +304,10 @@ export interface PhotosReadReply {
   name?: string;
   width?: number;
   height?: number;
+  orientation?: number;
+  durationMs?: number;
+  mimeType?: string;
+  cancelled?: boolean;
   errorCode?: number;
   errorKind?: string;
   errorMessage?: string;
@@ -374,8 +392,9 @@ export interface NshRuntimeContext {
   viewAction(action: MenuActionPayload): boolean;
   webControllerAttached(targetId: number, nativeTag: string): boolean;
   webNavigate(targetId: number, url: string): boolean;
+  webShows?(targetId: number, url: string): boolean;
   webDownloadAllowed(targetId: number, url: string): boolean;
-  webMediaAllowed?(targetId: number, kind: string): boolean;
+  webMediaAllowed?(targetId: number, kind: string, origin?: string): boolean;
   webEvent(event: WebEventPayload): boolean;
 }
 
@@ -399,6 +418,7 @@ export interface ClipboardDriver {
     maxBytes?: number,
   ): Promise<ClipboardReply>;
   openPastedUris(payloadJson: string, live: () => boolean): Promise<ClipboardReply>;
+  stageUris(uris: string[], live: () => boolean): Promise<ClipboardReply>;
   closePastedFiles(pastedFiles?: string): void;
   cancel(key: number): void;
   close(): void;
@@ -406,8 +426,18 @@ export interface ClipboardDriver {
 
 export interface NotificationsDriver {
   permission(ask: boolean): Promise<NotificationReply>;
-  show(name: string, title: string, body: string, silent?: boolean): Promise<NotificationReply>;
+  show(
+    name: string,
+    title: string,
+    body: string,
+    silent?: boolean,
+    actions?: NotificationActionWire[],
+    iconRgba?: Uint8Array,
+    iconWidth?: number,
+    iconHeight?: number,
+  ): Promise<NotificationReply>;
   cancel(name: string): Promise<void>;
+  cancelAll(): Promise<void>;
   badge(count: number): Promise<void>;
   listen(listener?: (reply: NotificationReply) => void): void;
   close(): void;
@@ -479,6 +509,7 @@ export interface PhotosDriver {
     reply: (result: PhotosReadReply) => void,
   ): Promise<void>;
   load(requestId: number, id: string, reply: (result: PhotosReadReply) => void): Promise<void>;
+  pickVideo(requestId: number, reply: (result: PhotosReadReply) => void): Promise<void>;
   close(): void;
 }
 

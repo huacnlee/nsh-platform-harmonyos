@@ -24,6 +24,7 @@ pub(crate) struct ControlBatch<W> {
     pub(crate) context_retired: bool,
     pub(crate) window: Option<WindowChange<W>>,
     pub(crate) context_ready: Option<bool>,
+    pub(crate) background: Option<bool>,
     pub(crate) config: Option<(Box<VideoProps>, u64)>,
     pub(crate) toggles: u32,
     pub(crate) seek: Option<f64>,
@@ -35,6 +36,7 @@ impl<W> ControlBatch<W> {
             && !self.context_retired
             && self.window.is_none()
             && self.context_ready.is_none()
+            && self.background.is_none()
             && self.config.is_none()
             && self.toggles == 0
             && self.seek.is_none()
@@ -46,6 +48,7 @@ struct State<W> {
     config: Option<(Box<VideoProps>, u64)>,
     context_retired: bool,
     context_ready: Option<bool>,
+    background: Option<bool>,
     window: Option<WindowChange<W>>,
     seek: Option<f64>,
     pending_toggles: u32,
@@ -60,6 +63,7 @@ impl<W> Default for State<W> {
             config: None,
             context_retired: false,
             context_ready: None,
+            background: None,
             window: None,
             seek: None,
             pending_toggles: 0,
@@ -76,6 +80,7 @@ impl<W> State<W> {
             || self.context_retired
             || self.window.is_some()
             || self.context_ready.is_some()
+            || self.background.is_some()
             || self.config.is_some()
             || self.pending_toggles > 0
             || self.seek.is_some()
@@ -154,6 +159,16 @@ impl<W: RawWindow> VideoMailbox<W> {
         self.ready.notify_one();
     }
 
+    pub(crate) fn set_background(&self, background: bool) {
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return;
+        }
+        state.background = Some(background);
+        drop(state);
+        self.ready.notify_one();
+    }
+
     pub(crate) fn set_window(&self, window: Option<W>) {
         let mut state = self.state.lock().unwrap();
         if state.closed {
@@ -227,11 +242,24 @@ impl<W: RawWindow> VideoMailbox<W> {
         self.ready.notify_all();
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn wait_and_take(&self, timeout: Duration) -> ControlBatch<W> {
+        self.wait_and_take_opt(Some(timeout))
+    }
+
+    pub(crate) fn wait_and_take_opt(&self, timeout: Option<Duration>) -> ControlBatch<W> {
         let mut state = self.state.lock().unwrap();
-        if !state.has_pending() && !timeout.is_zero() {
-            let (next, _) = self.ready.wait_timeout(state, timeout).unwrap();
-            state = next;
+        if !state.has_pending() {
+            match timeout {
+                None => {
+                    state = self.ready.wait(state).unwrap();
+                }
+                Some(duration) if !duration.is_zero() => {
+                    let (next, _) = self.ready.wait_timeout(state, duration).unwrap();
+                    state = next;
+                }
+                Some(_) => {}
+            }
         }
         state.woken = false;
         ControlBatch {
@@ -239,6 +267,7 @@ impl<W: RawWindow> VideoMailbox<W> {
             context_retired: std::mem::replace(&mut state.context_retired, false),
             window: state.window.take(),
             context_ready: state.context_ready.take(),
+            background: state.background.take(),
             config: state.config.take(),
             toggles: std::mem::replace(&mut state.pending_toggles, 0),
             seek: state.seek.take(),

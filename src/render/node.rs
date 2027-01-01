@@ -154,6 +154,7 @@ pub(crate) struct Node {
     pub(crate) retained_children: RefCell<Vec<Weak<Node>>>,
     backface_away: Cell<bool>,
     pub(crate) interaction: Interaction,
+    pub(crate) applied_disabled: Cell<bool>,
     pub(crate) style: RefCell<Box<ViewStyle>>,
     pub(crate) animated_opacity: Cell<Option<f32>>,
     applied: Cell<AppliedStyle>,

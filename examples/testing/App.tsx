@@ -17,6 +17,8 @@ function App() {
       <Text>{`Scheme: ${colorScheme()}`}</Text>
       <Input
         testID="draft"
+        keyboardType="ascii-capable"
+        spellCheck={false}
         value={draft()}
         onChange={({ value }) => draft.set(value)}
         onSubmit={({ text }) => action.set(`submit ${text}`)}

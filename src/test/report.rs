@@ -41,9 +41,13 @@ impl Report {
             TestStatus::Failed => "✗",
             TestStatus::Skipped | TestStatus::Todo => "−",
         };
-        println!("{symbol} {}: {}", file.display(), result.name);
+        println!(
+            "{symbol} {}: {}",
+            file.display(),
+            nsh_dev::terminal::message(&result.name)
+        );
         if let Some(message) = &failure {
-            eprintln!("{message}");
+            eprintln!("{}", nsh_dev::terminal::message(message));
             let path = work
                 .join("artifacts")
                 .join(format!("failure-{}.png", self.count()));
@@ -69,7 +73,11 @@ impl Report {
         let _ = fs::remove_file(crate::paths::join_all(work, ["artifacts", "last.png"]));
     }
     pub(super) fn error(&mut self, file: &Path, message: &str) {
-        eprintln!("✗ {}: {message}", file.display());
+        eprintln!(
+            "✗ {}: {}",
+            file.display(),
+            nsh_dev::terminal::message(message)
+        );
         self.suites
             .entry(file.display().to_string())
             .or_default()

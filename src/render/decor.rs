@@ -1,9 +1,7 @@
 //! Cached background paints and outlines; geometry comes from the shared core.
 use std::{cell::RefCell, sync::Arc};
 
-use nsh_core::{
-    BorderStyle, Gradient, GradientKind, GradientSize, Points, Size as CoreSize, ViewStyle,
-};
+use nsh_core::{BorderStyle, Gradient, GradientKind, Points, Size as CoreSize, ViewStyle};
 use ohos_arkui_binding::types::view::BlendMode as ArkUiBlendMode;
 use ohos_drawing_binding::{
     Brush, Canvas, ClipOperation, CornerPosition, Filter, MaskFilter, Matrix, Path, PathDirection,
@@ -986,7 +984,12 @@ pub(crate) fn gradient(g: &Gradient, size: Size) -> Brush {
     let shader = match g.kind {
         GradientKind::Radial { circle, size, x, y } => {
             let (cx, cy) = (x.0 * w, y.0 * h);
-            let (rx, ry) = radii(circle, size, cx, cy, w, h);
+            let r = size.radii(
+                circle,
+                nsh_core::Point::new(x, y),
+                CoreSize::new(Points(w), Points(h)),
+            );
+            let (rx, ry) = (r.width.0, r.height.0);
             let matrix = Matrix::from_affine(rx.max(0.01), 0.0, 0.0, ry.max(0.01), cx, cy);
             ShaderEffect::two_point_conical_gradient(
                 (0.0, 0.0),
@@ -1028,31 +1031,4 @@ pub(crate) fn gradient(g: &Gradient, size: Size) -> Brush {
         brush.set_shader_effect(shader.as_ref());
     }
     brush
-}
-
-fn radii(circle: bool, size: GradientSize, cx: f32, cy: f32, w: f32, h: f32) -> (f32, f32) {
-    let near = (cx.abs().min((w - cx).abs()), cy.abs().min((h - cy).abs()));
-    let far = (cx.abs().max((w - cx).abs()), cy.abs().max((h - cy).abs()));
-    if circle {
-        let r = match size {
-            GradientSize::ClosestSide => near.0.min(near.1),
-            GradientSize::FarthestSide => far.0.max(far.1),
-            GradientSize::ClosestCorner => near.0.hypot(near.1),
-            GradientSize::FarthestCorner => far.0.hypot(far.1),
-        };
-        (r, r)
-    } else {
-        match size {
-            GradientSize::ClosestSide => near,
-            GradientSize::FarthestSide => far,
-            GradientSize::ClosestCorner => (
-                near.0 * std::f32::consts::SQRT_2,
-                near.1 * std::f32::consts::SQRT_2,
-            ),
-            GradientSize::FarthestCorner => (
-                far.0 * std::f32::consts::SQRT_2,
-                far.1 * std::f32::consts::SQRT_2,
-            ),
-        }
-    }
 }

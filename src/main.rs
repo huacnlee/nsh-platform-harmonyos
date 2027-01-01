@@ -23,6 +23,7 @@ mod embedded {
 }
 mod module_meta;
 mod nshm;
+mod output_dir;
 mod paths;
 mod project;
 mod prune;
@@ -30,11 +31,13 @@ mod runner;
 mod sdk;
 mod sign;
 mod test;
+mod test_input;
 
 use std::{
     env,
     ffi::OsString,
     fs,
+    net::Ipv4Addr,
     path::{Path, PathBuf},
     process::{Command, ExitCode},
 };
@@ -49,8 +52,8 @@ nsh-platform-harmonyos: run Native Shell apps on HarmonyOS and OpenHarmony
 Usage (through nsh, which finds this program on PATH):
   nsh package [APP] --target harmonyos [--arch ARCH] [--api LEVEL] [--out DIR] [--runtime-os OS]
   nsh run [APP] --target harmonyos [--arch ARCH] [--api LEVEL] [--device ID] [--release]
-  nsh dev [APP] --target harmonyos [--arch ARCH] [--api LEVEL] [--device ID] [--port PORT] [--release]
-  nsh test [PATH] --target harmonyos [--arch ARCH] [--api LEVEL] [--device ID] [--filter NAME] [--bail [N]] [--retry N] [--junit FILE] [--uinput-display MODE]
+  nsh dev [APP] --target harmonyos [--arch ARCH] [--api LEVEL] [--device ID] [--port PORT] [--host IP] [--limits [LIMITS]] [--auto-reload] [--without-token] [--release]
+  nsh test [PATH...] --target harmonyos [--arch ARCH] [--api LEVEL] [--device ID] [--filter NAME] [--bail [N]] [--retry N] [--junit FILE] [--uinput-display MODE]
 
 Commands:
   package   Build the app into a DevEco Studio project (default: .nsh/out/harmonyos),
@@ -70,6 +73,10 @@ Options:
                          armv7a or x86_64 (default for `run`, `dev` and `test`: the device's)
       --device ID        The device `hdc` installs on (hdc list targets)
       --port PORT        Dev server port for `dev` (default: first free from 8790)
+      --host IP          IPv4 address to bind the dev server
+      --limits [LIMITS]  Forward VM limits (`memory=128MB,call=500ms`) to `nsh dev`
+      --auto-reload      Apply each dev build automatically without reload prompt
+      --without-token    Disable host token authentication on the dev server
       --release          Build the native library optimized (`package` always does)
       --debug            Build it unoptimized (faster to build)
       --no-hap           Write the project only, without building the HAP
@@ -104,6 +111,10 @@ struct Options {
     arch: Option<sdk::Arch>,
     device: Option<String>,
     port: Option<u16>,
+    host: Option<Ipv4Addr>,
+    limits: Option<String>,
+    auto_reload: bool,
+    without_token: bool,
     release: Option<bool>,
     hap: bool,
     verbose: bool,
@@ -114,6 +125,19 @@ impl Options {
     /// Architecture `package` builds: `arm64` unless `--arch` names another.
     fn package_arch(&self) -> sdk::Arch {
         self.arch.unwrap_or(sdk::Arch::Arm64)
+    }
+
+    /// Positional test paths (defaulting to `.` when omitted).
+    pub(crate) fn test_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        if let Some(first) = &self.app {
+            paths.push(first.clone());
+        }
+        paths.extend(self.test.extra_paths.iter().cloned());
+        if paths.is_empty() {
+            paths.push(PathBuf::from("."));
+        }
+        paths
     }
 }
 
@@ -134,6 +158,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> anyhow::Result<Options> {
                 options.command = text_arg(raw_arg, "command")?;
             } else if options.app.is_none() {
                 options.app = Some(raw_arg.into());
+            } else if options.command == "test" {
+                options.test.extra_paths.push(raw_arg.into());
             } else {
                 bail!("unexpected argument {raw_arg:?}\n\n{USAGE}");
             }
@@ -190,6 +216,33 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> anyhow::Result<Options> {
                         .context("--port must be a port number")?,
                 );
             }
+            Some("--host") => {
+                options.host = Some(
+                    text_arg(value("--host")?, "--host")?
+                        .parse()
+                        .context("--host must be an IPv4 address")?,
+                );
+            }
+            Some("--limits") => {
+                let raw = inline
+                    .take()
+                    .or_else(|| args.next_if(|v| !v.to_string_lossy().starts_with('-')));
+                let spec = match raw {
+                    Some(v) => text_arg(v, "--limits")?,
+                    None => String::new(),
+                };
+                nsh_core::js::HostLimits::parse(&spec)
+                    .map_err(|e| anyhow::anyhow!("invalid --limits: {e}"))?;
+                options.limits = Some(spec);
+            }
+            Some("--auto-reload") => {
+                no_value("--auto-reload", &inline)?;
+                options.auto_reload = true;
+            }
+            Some("--without-token") => {
+                no_value("--without-token", &inline)?;
+                options.without_token = true;
+            }
             Some("--release") => {
                 no_value("--release", &inline)?;
                 options.release = Some(true);
@@ -241,6 +294,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> anyhow::Result<Options> {
             }
             _ if options.command.is_empty() => options.command = text_arg(raw_arg, "command")?,
             _ if options.app.is_none() => options.app = Some(raw_arg.into()),
+            _ if options.command == "test" => options.test.extra_paths.push(raw_arg.into()),
             _ => bail!("unexpected argument {raw_arg:?}\n\n{USAGE}"),
         }
     }
@@ -272,6 +326,14 @@ fn run(options: anyhow::Result<Options>) -> anyhow::Result<()> {
             "--filter, --bail, --retry, --trace, --junit and --uinput-display are options of test"
         );
     }
+    if !matches!(options.command.as_str(), "dev" | "help")
+        && (options.host.is_some()
+            || options.limits.is_some()
+            || options.auto_reload
+            || options.without_token)
+    {
+        bail!("--host, --limits, --auto-reload and --without-token are options of dev");
+    }
     match options.command.as_str() {
         "" | "help" => println!("{USAGE}"),
         "version" => println!("nsh-platform-harmonyos {}", env!("CARGO_PKG_VERSION")),
@@ -279,7 +341,11 @@ fn run(options: anyhow::Result<Options>) -> anyhow::Result<()> {
             let app = app_dir(&options)?;
             let out = match &options.out {
                 Some(out) => out.clone(),
-                None => join_all(&app, [".nsh", "out", "harmonyos"]),
+                None => {
+                    output_dir::ensure_no_symlinks(&app, Path::new(".nsh/out/harmonyos"))
+                        .context(".nsh/out/harmonyos must be a directory of the project; use --out to write elsewhere")?;
+                    join_all(&app, [".nsh", "out", "harmonyos"])
+                }
             };
             let config = package(
                 &app,
@@ -317,6 +383,7 @@ fn run(options: anyhow::Result<Options>) -> anyhow::Result<()> {
                      Rust \"root\" has no bundle. Run it with nsh run --target harmonyos"
                 );
             }
+            output_dir::ensure_no_symlinks(&app, Path::new(".nsh/harmonyos/project"))?;
             let out = join_all(&app, [".nsh", "harmonyos", "project"]);
             let release = options.release.unwrap_or(false);
             let deveco = sdk::DevEco::find();
@@ -354,6 +421,7 @@ fn run(options: anyhow::Result<Options>) -> anyhow::Result<()> {
                     options.device.as_deref(),
                     port,
                     release,
+                    &options,
                 )?;
             } else {
                 install(
@@ -455,6 +523,8 @@ fn package(
             base.api,
         );
     }
+    output_dir::ensure_no_symlinks(app, Path::new(".nsh/harmonyos/build"))?;
+    output_dir::ensure_no_symlinks(app, Path::new(".nsh/harmonyos/runner"))?;
     let work = join_all(app, [".nsh", "harmonyos"]);
     let build = work.join("build");
     let rust_root = is_rust_app(app);
@@ -596,6 +666,8 @@ fn package(
 /// Removes stale generated `rust-app` entry directories before invoking `nsh build`
 /// so switching between Rust root and TSX never reuses stale artifacts.
 fn clear_stale_generated_rust_apps(app: &Path) -> anyhow::Result<()> {
+    output_dir::ensure_no_symlinks(app, Path::new(".nsh/rust-describe/rust-app"))?;
+    output_dir::ensure_no_symlinks(app, Path::new(".nsh/rust/rust-app"))?;
     clear_build_dir(&join_all(app, [".nsh", "rust-describe", "rust-app"]))?;
     clear_build_dir(&join_all(app, [".nsh", "rust", "rust-app"]))?;
     Ok(())
@@ -950,9 +1022,60 @@ fn clear_dev_forward(hdc: &Path, device: Option<&str>, port: u16) {
     }
 }
 
+fn dev_server_args(app: &Path, port: u16, release: bool, options: &Options) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "dev".into(),
+        app.as_os_str().to_owned(),
+        "--server-only".into(),
+        "--port".into(),
+        port.to_string().into(),
+    ];
+    if release {
+        args.push("--release".into());
+    }
+    if let Some(host) = options.host {
+        args.push("--host".into());
+        args.push(host.to_string().into());
+    }
+    if let Some(limits) = &options.limits {
+        if limits.is_empty() {
+            args.push("--limits".into());
+        } else {
+            args.push(format!("--limits={limits}").into());
+        }
+    }
+    if options.auto_reload {
+        args.push("--auto-reload".into());
+    }
+    if options.without_token {
+        args.push("--without-token".into());
+    }
+    args
+}
+
+/// Resolves whether `dev` should tunnel over `hdc rport` (`true`) or connect
+/// directly to `--host <ip>` over LAN (`false`), returning `(use_rport, dev_url)`.
+fn resolve_dev_connection(port: u16, options: &Options) -> anyhow::Result<(bool, String)> {
+    if let Some(ip) = options.host
+        && !ip.is_loopback()
+        && !ip.is_unspecified()
+    {
+        if !options.without_token {
+            bail!(
+                "--host {ip} connects the device directly over the LAN without an hdc rport \
+                 tunnel, which cannot pass the dev server's host token; omit --host to use \
+                 hdc rport, or pass --without-token to allow direct LAN connection"
+            );
+        }
+        return Ok((false, format!("ws://{ip}:{port}/ws")));
+    }
+    Ok((true, format!("ws://127.0.0.1:{port}/ws")))
+}
+
 /// Installs the development HAP, forwards `port` from the device to this
-/// machine (`hdc rport`), launches the ability with `nsh.devUrl`, and runs
-/// `nsh dev --server-only`.
+/// machine (`hdc rport`) when tunneling over loopback, launches the ability
+/// with `nsh.devUrl`, and runs `nsh dev --server-only`.
+#[allow(clippy::too_many_arguments)]
 fn dev(
     deveco: &sdk::DevEco,
     app: &Path,
@@ -961,54 +1084,52 @@ fn dev(
     device: Option<&str>,
     port: u16,
     release: bool,
+    options: &Options,
 ) -> anyhow::Result<()> {
+    let (use_rport, dev_url) = resolve_dev_connection(port, options)?;
     let hdc = deveco
         .hdc()
         .context("hdc was not found: it comes with DevEco Studio's SDK (toolchains)")?;
-    let hdc_command = || {
+    if use_rport {
         let mut cmd = Command::new(&hdc);
         if let Some(device) = device {
             cmd.args(["-t", device]);
         }
-        cmd
-    };
-    let node = format!("tcp:{port}");
-    clear_dev_forward(&hdc, device, port);
-    let rport = hdc_command()
-        .args(["rport", &node, &node])
-        .output()
-        .context("running hdc rport")?;
-    let rport_text = String::from_utf8_lossy(&rport.stdout);
-    if !rport.status.success() || rport_text.contains("[Fail]") {
-        bail!(
-            "hdc could not forward port {port}: {}{}",
-            rport_text.trim(),
-            String::from_utf8_lossy(&rport.stderr).trim()
-        );
-    }
-    let dev_url = format!("ws://127.0.0.1:{port}/ws");
-    if let Err(err) = install(deveco, hap, bundle, device, Some(&dev_url)) {
+        let node = format!("tcp:{port}");
         clear_dev_forward(&hdc, device, port);
+        let rport = cmd
+            .args(["rport", &node, &node])
+            .output()
+            .context("running hdc rport")?;
+        let rport_text = String::from_utf8_lossy(&rport.stdout);
+        if !rport.status.success() || rport_text.contains("[Fail]") {
+            bail!(
+                "hdc could not forward port {port}: {}{}",
+                rport_text.trim(),
+                String::from_utf8_lossy(&rport.stderr).trim()
+            );
+        }
+    }
+    if let Err(err) = install(deveco, hap, bundle, device, Some(&dev_url)) {
+        if use_rport {
+            clear_dev_forward(&hdc, device, port);
+        }
         return Err(err);
     }
-    let cleanup_hdc = hdc.clone();
-    let cleanup_device = device.map(str::to_owned);
-    let _ = ctrlc::set_handler(move || {
-        clear_dev_forward(&cleanup_hdc, cleanup_device.as_deref(), port);
-        std::process::exit(130);
-    });
-    let mut server = Command::new(nsh());
-    server
-        .arg("dev")
-        .arg(app)
-        .arg("--server-only")
-        .arg("--port")
-        .arg(port.to_string());
-    if release {
-        server.arg("--release");
+    if use_rport {
+        let cleanup_hdc = hdc.clone();
+        let cleanup_device = device.map(str::to_owned);
+        let _ = ctrlc::set_handler(move || {
+            clear_dev_forward(&cleanup_hdc, cleanup_device.as_deref(), port);
+            std::process::exit(130);
+        });
     }
+    let mut server = Command::new(nsh());
+    server.args(dev_server_args(app, port, release, options));
     let status = server.status().context("running nsh dev --server-only");
-    clear_dev_forward(&hdc, device, port);
+    if use_rport {
+        clear_dev_forward(&hdc, device, port);
+    }
     let status = status?;
     if !status.success() {
         bail!("nsh dev exited with {status}");
@@ -1289,6 +1410,81 @@ mod tests {
         let dashed_app = parse(args("package -- --weird-app")).unwrap();
         assert_eq!(dashed_app.command, "package");
         assert_eq!(dashed_app.app, Some("--weird-app".into()));
+    }
+
+    #[test]
+    fn dev_and_run_flags_and_multi_path_test_args_parse_and_forward() {
+        let dev_opts = parse(args(
+            "dev examples/counter --port 8792 --host 127.0.0.1 --limits memory=128MB,call=500ms --auto-reload --without-token",
+        ))
+        .unwrap();
+        assert_eq!(dev_opts.host, Some(Ipv4Addr::LOCALHOST));
+        assert_eq!(dev_opts.limits.as_deref(), Some("memory=128MB,call=500ms"));
+        assert!(dev_opts.auto_reload);
+        assert!(dev_opts.without_token);
+        let forwarded = dev_server_args(Path::new("/app"), 8792, true, &dev_opts);
+        assert_eq!(
+            forwarded,
+            vec![
+                OsString::from("dev"),
+                OsString::from("/app"),
+                OsString::from("--server-only"),
+                OsString::from("--port"),
+                OsString::from("8792"),
+                OsString::from("--release"),
+                OsString::from("--host"),
+                OsString::from("127.0.0.1"),
+                OsString::from("--limits=memory=128MB,call=500ms"),
+                OsString::from("--auto-reload"),
+                OsString::from("--without-token"),
+            ]
+        );
+
+        let bare_limits = parse(args("dev examples/counter --limits")).unwrap();
+        assert_eq!(bare_limits.limits.as_deref(), Some(""));
+        assert!(!bare_limits.auto_reload);
+        assert!(parse(args("dev --auto-reload=false")).is_err());
+        assert!(
+            dev_server_args(Path::new("/app"), 8790, false, &bare_limits)
+                .contains(&OsString::from("--limits"))
+        );
+
+        assert!(parse(args("dev --host not-an-ip")).is_err());
+        assert!(parse(args("dev --limits bogus=1")).is_err());
+        assert!(run(parse(args("package --without-token"))).is_err());
+        assert!(run(parse(args("test --auto-reload"))).is_err());
+        // Static `run` rejects dev-server-only flags (#17).
+        assert!(run(parse(args("run examples/counter --limits"))).is_err());
+        assert!(run(parse(args("run examples/counter --host 127.0.0.1"))).is_err());
+        assert!(run(parse(args("run examples/counter --auto-reload"))).is_err());
+        assert!(run(parse(args("run examples/counter --auto-reload=false"))).is_err());
+        assert!(run(parse(args("run examples/counter --without-token"))).is_err());
+
+        // Non-loopback `--host` requires `--without-token` and skips `hdc rport` (#18).
+        let lan_with_token = parse(args("dev --host 192.168.1.5")).unwrap();
+        assert!(resolve_dev_connection(8790, &lan_with_token).is_err());
+        let lan_open = parse(args("dev --host 192.168.1.5 --without-token")).unwrap();
+        assert_eq!(
+            resolve_dev_connection(8790, &lan_open).unwrap(),
+            (false, "ws://192.168.1.5:8790/ws".to_owned())
+        );
+        let loopback = parse(args("dev --host 127.0.0.1")).unwrap();
+        assert_eq!(
+            resolve_dev_connection(8790, &loopback).unwrap(),
+            (true, "ws://127.0.0.1:8790/ws".to_owned())
+        );
+        let wildcard = parse(args("dev --host 0.0.0.0")).unwrap();
+        assert_eq!(
+            resolve_dev_connection(8790, &wildcard).unwrap(),
+            (true, "ws://127.0.0.1:8790/ws".to_owned())
+        );
+
+        let multi = parse(args("test a.test.tsx b.test.tsx --filter smoke")).unwrap();
+        assert_eq!(
+            multi.test_paths(),
+            vec![PathBuf::from("a.test.tsx"), PathBuf::from("b.test.tsx")]
+        );
+        assert!(parse(args("package a b")).is_err());
     }
 
     #[test]

@@ -75,6 +75,7 @@ impl Node {
             retained_children: RefCell::default(),
             backface_away: Cell::new(false),
             interaction: Interaction::default(),
+            applied_disabled: Cell::new(false),
             style: RefCell::new(Box::default()),
             animated_opacity: Cell::new(None),
             applied_clip_path: RefCell::default(),

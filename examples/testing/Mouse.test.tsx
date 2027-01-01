@@ -21,6 +21,8 @@ test("shortcuts preserve pointer focus until a navigation key", async () => {
   await app.keyboard.press("ctrl+c");
   await app.keyboard.press("ctrl+k");
   await app.waitFor("text:/shortcut/");
+  await app.keyboard.press("ctrl+alt+shift+k");
+  await app.waitFor("text:/shortcut,chord/");
   expect(app.shows("Modality: pointer")).toBe(true);
   await app.keyboard.press("shift+right");
   await app.waitFor("Modality: keyboard");

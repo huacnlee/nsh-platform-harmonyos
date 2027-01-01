@@ -72,6 +72,15 @@ export class NativeSystem {
               )
             : { has: false },
         );
+      } else if (request.op === "stage-clipboard-uris") {
+        reply(
+          this.clipboard
+            ? await this.clipboard.stageUris(
+                request.paths ?? [],
+                () => !this.closed && this.active.has(key),
+              )
+            : { has: false },
+        );
       } else if (request.op === "notification-permission") {
         reply(
           this.notifications
@@ -86,12 +95,21 @@ export class NativeSystem {
                 request.title ?? "",
                 request.body ?? "",
                 request.silent ?? false,
+                request.actions,
+                request.iconRgba,
+                request.iconWidth,
+                request.iconHeight,
               )
             : { shown: false },
         );
       } else if (request.op === "notification-close") {
         if (this.notifications) {
           await this.notifications.cancel(request.name ?? "");
+        }
+        reply({} as SystemReply);
+      } else if (request.op === "notification-close-all") {
+        if (this.notifications) {
+          await this.notifications.cancelAll();
         }
         reply({} as SystemReply);
       } else if (request.op === "notification-badge") {
@@ -109,11 +127,38 @@ export class NativeSystem {
       } else if (request.op === "file-open-path") {
         const path = request.uri ?? "";
         const uri = path.includes("://") ? path : fileUri.getUriFromPath(path);
-        await this.context.startAbility({
-          action: "ohos.want.action.viewData",
-          uri,
-          flags: wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION,
-        });
+        const candidates = request.paths ?? [];
+        let opened = false;
+        let lastError: Object | undefined = undefined;
+        for (let i = 0; i < candidates.length; i++) {
+          try {
+            await this.context.startAbility({
+              action: "ohos.want.action.viewData",
+              uri,
+              type: candidates[i],
+              flags: wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION,
+            });
+            opened = true;
+            break;
+          } catch (error) {
+            lastError = error as Object;
+          }
+        }
+        if (!opened) {
+          try {
+            await this.context.startAbility({
+              action: "ohos.want.action.viewData",
+              uri,
+              flags: wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION,
+            });
+            opened = true;
+          } catch (error) {
+            lastError = error as Object;
+          }
+        }
+        if (!opened && lastError !== undefined) {
+          throw lastError instanceof Error ? lastError : new Error(String(lastError));
+        }
         reply({} as SystemReply);
       } else if (request.op === "file-reveal-path") {
         const path = request.uri ?? "";

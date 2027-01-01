@@ -36,6 +36,10 @@ pub(crate) struct PhotosReadReply {
     pub name: Option<String>,
     pub width: Option<i32>,
     pub height: Option<i32>,
+    pub orientation: Option<i32>,
+    pub duration_ms: Option<f64>,
+    pub mime_type: Option<String>,
+    pub cancelled: Option<bool>,
     pub error_code: Option<i32>,
     pub error_kind: Option<String>,
     pub error_message: Option<String>,
@@ -117,27 +121,31 @@ pub(crate) fn handle_change_event() {
 
 #[cfg(feature = "photos")]
 mod extra {
-    use std::sync::{
-        Arc, LazyLock, Mutex, Once, Weak,
-        atomic::{AtomicBool, Ordering},
+    use std::{
+        path::PathBuf,
+        sync::{
+            Arc, LazyLock, Mutex, Once, Weak,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Duration,
     };
 
     use nsh_core::{
         ImageData,
         geometry::{DevicePixels, Size},
-        picker::{PickRequest, PickedFile, file_name, sniff},
+        picker::{PickRequest, PickedFile, file_name, mime_for_file, sniff},
     };
     use nsh_extra::photos::{
         Access, AccessFuture, Asset, MAX_RECENT, PhotoRequest, PhotosBackend, PhotosError,
-        PhotosFuture, notify_change, set_backend,
+        PhotosFuture, PickedVideo, notify_change, set_backend,
     };
 
     use super::{
         PhotosAssetItem, PhotosReadReply,
         core::{
             CancellableFuture, OnceFuture, OnceSender, PhotosAccessState, PhotosErrorKind,
-            PhotosRegistry, RawAsset, normalize_asset, resolve_access_state,
-            thumbnail_within_bounds,
+            PhotosRegistry, RawAsset, copy_and_map_picked_video, normalize_asset,
+            normalize_asset_dimensions, resolve_access_state, thumbnail_within_bounds,
         },
     };
     use crate::{
@@ -150,8 +158,26 @@ mod extra {
 
     static REGISTER: Once = Once::new();
     static PHOTOS_ASKED: AtomicBool = AtomicBool::new(false);
+    static PICKING_VIDEO: AtomicBool = AtomicBool::new(false);
     static REGISTRY: LazyLock<Mutex<PhotosRegistry<PendingRequest>>> =
         LazyLock::new(Mutex::default);
+
+    struct VideoPickGuard;
+
+    impl VideoPickGuard {
+        fn acquire() -> Option<Self> {
+            PICKING_VIDEO
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .ok()
+                .map(|_| Self)
+        }
+    }
+
+    impl Drop for VideoPickGuard {
+        fn drop(&mut self) {
+            PICKING_VIDEO.store(false, Ordering::Release);
+        }
+    }
 
     enum PendingRequest {
         Access {
@@ -169,12 +195,20 @@ mod extra {
             cancelled: Arc<AtomicBool>,
             sender: OnceSender<Result<PickedFile, PhotosError>>,
         },
+        PickVideo {
+            _guard: VideoPickGuard,
+            cache_dir: PathBuf,
+            cancelled: Arc<AtomicBool>,
+            sender: OnceSender<Result<Option<PickedVideo>, PhotosError>>,
+        },
     }
 
     impl PendingRequest {
         fn mark_cancelled(&self) {
             match self {
-                Self::Thumbnail { cancelled, .. } | Self::Load { cancelled, .. } => {
+                Self::Thumbnail { cancelled, .. }
+                | Self::Load { cancelled, .. }
+                | Self::PickVideo { cancelled, .. } => {
                     cancelled.store(true, Ordering::Release);
                 }
                 Self::Access { .. } | Self::Recent(_) => {}
@@ -187,6 +221,11 @@ mod extra {
             PhotosErrorKind::Denied(msg) => PhotosError::denied(msg),
             PhotosErrorKind::NotFound(msg) => PhotosError::not_found(msg),
             PhotosErrorKind::Unavailable(msg) => PhotosError::unavailable(msg),
+            PhotosErrorKind::NoSpace(msg) => {
+                let mut err = PhotosError::failed(msg);
+                err.code = Some("ENOSPC".into());
+                err
+            }
             PhotosErrorKind::Failed(msg) => PhotosError::failed(msg),
         }
     }
@@ -257,6 +296,20 @@ mod extra {
         }
     }
 
+    /// Marks an in-flight `pickVideo()` cancelled without releasing `VideoPickGuard`:
+    /// ArkTS still owns the open `PhotoViewPicker` and will send a terminal reply
+    /// (or close the session) once the picker dismisses, which drops `_guard`.
+    fn cancel_pick_video_request(request_id: u32, cancelled: &AtomicBool, host: &Weak<Services>) {
+        cancelled.store(true, Ordering::Release);
+        if let Some(host) = host.upgrade() {
+            let _ = host.send_host_command(HostCommand {
+                kind: "photos-cancel".into(),
+                open_id: Some(request_id),
+                ..Default::default()
+            });
+        }
+    }
+
     fn active_photos_session() -> Result<Arc<Services>, PhotosError> {
         let host = session::any_active_session(false)
             .map_err(|_| PhotosError::unavailable("there is no photo library to read here"))?;
@@ -279,7 +332,12 @@ mod extra {
             return None;
         }
         let (fd, name) = handle.into_parts();
-        let file = File::from(fd);
+        let mut file = File::from(fd);
+        if let Err(err) = crate::services::system::rewind_picked_file(&mut file) {
+            return Some(Err(PhotosError::failed(format!(
+                "the photo cannot be read: {err}"
+            ))));
+        }
         let metadata = file.metadata().ok();
         if metadata
             .as_ref()
@@ -554,6 +612,56 @@ mod extra {
                 cancel_read_request(request_id, &cancelled, &cancel_host);
             }))
         }
+
+        fn pick_video(&self) -> PhotosFuture<Option<PickedVideo>> {
+            let Ok(host) = session::any_active_session(true) else {
+                return Box::pin(std::future::ready(Err(PhotosError::unavailable(
+                    "there is no picker of the photo library's videos here",
+                ))));
+            };
+            let Some(guard) = VideoPickGuard::acquire() else {
+                return Box::pin(std::future::ready(Err(PhotosError::failed(
+                    "a video picker is already open",
+                ))));
+            };
+            let (sender, future) = OnceFuture::channel(|| {
+                Err(PhotosError::failed(
+                    "the video picker went away without an answer",
+                ))
+            });
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let cache_dir = host.cache_directory();
+            let Some(request_id) = ({
+                let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+                reg.insert(
+                    host.session_id(),
+                    PendingRequest::PickVideo {
+                        _guard: guard,
+                        cache_dir,
+                        cancelled: cancelled.clone(),
+                        sender,
+                    },
+                )
+            }) else {
+                return Box::pin(std::future::ready(Err(PhotosError::failed(
+                    "photo library request queue exhausted",
+                ))));
+            };
+            if let Err(err) = host.send_host_command(HostCommand {
+                kind: "photos-pick-video".into(),
+                open_id: Some(request_id),
+                ..Default::default()
+            }) {
+                cancel_request(request_id);
+                return Box::pin(std::future::ready(Err(PhotosError::failed(
+                    err.to_string(),
+                ))));
+            }
+            let cancel_host = Arc::downgrade(&host);
+            Box::pin(CancellableFuture::new(future, move || {
+                cancel_pick_video_request(request_id, &cancelled, &cancel_host);
+            }))
+        }
     }
 
     pub(super) fn on_session_created(
@@ -678,7 +786,9 @@ mod extra {
             reg.take_matching(session_id, request_id, |entry| {
                 matches!(
                     entry,
-                    PendingRequest::Thumbnail { .. } | PendingRequest::Load { .. }
+                    PendingRequest::Thumbnail { .. }
+                        | PendingRequest::Load { .. }
+                        | PendingRequest::PickVideo { .. }
                 )
             })
         };
@@ -804,6 +914,90 @@ mod extra {
                     }
                 } else {
                     sender.send(Err(PhotosError::failed("the photo returned no image data")));
+                }
+            }
+            PendingRequest::PickVideo {
+                _guard,
+                cache_dir,
+                cancelled,
+                sender,
+            } => {
+                // Release the picker-shown lock now that the system picker has closed.
+                drop(_guard);
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                if reply.cancelled == Some(true) {
+                    sender.send(Ok(None));
+                    return;
+                }
+                if has_error {
+                    let mapped = PhotosErrorKind::from_wire(
+                        reply.error_code,
+                        reply.error_kind.as_deref(),
+                        reply.error_message.as_deref(),
+                        "the video cannot be read",
+                    );
+                    sender.send(Err(to_photos_error(mapped)));
+                    return;
+                }
+                let Some(fd) = reply.fd else {
+                    sender.send(Err(PhotosError::failed("the video returned no file data")));
+                    return;
+                };
+                let name = reply
+                    .name
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "video.mp4".into());
+                let handle = match (PickedDescriptor { fd, name }).retain() {
+                    Ok(handle) => handle,
+                    Err(err) => {
+                        sender.send(Err(PhotosError::failed(format!(
+                            "the video cannot be read: {err}"
+                        ))));
+                        return;
+                    }
+                };
+                let raw_w = reply.width.unwrap_or(0);
+                let raw_h = reply.height.unwrap_or(0);
+                let orientation = reply.orientation.unwrap_or(0);
+                let duration_ms = reply
+                    .duration_ms
+                    .filter(|d| d.is_finite() && *d >= 0.0)
+                    .map_or(0u64, |d| d.round() as u64);
+                let hint_mime = reply
+                    .mime_type
+                    .filter(|m| m.starts_with("video/") && !m.chars().any(char::is_control));
+                let Ok(pool) = crate::services::executor::Executor::photos() else {
+                    sender.send(Err(PhotosError::failed("photo worker unavailable")));
+                    return;
+                };
+                if let Err(err) = pool.submit(move || {
+                    if cancelled.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let (owned_fd, name) = handle.into_parts();
+                    let mut source = std::fs::File::from(owned_fd);
+                    let modified = source.metadata().ok().and_then(|m| m.modified().ok());
+                    let dir = cache_dir.join("nsh-picked-videos");
+                    match copy_and_map_picked_video(&mut source, &dir, &cancelled) {
+                        Ok(None) => {}
+                        Ok(Some(data)) => {
+                            let mime =
+                                hint_mime.unwrap_or_else(|| mime_for_file(&name, &data).to_owned());
+                            let (w, h) = normalize_asset_dimensions(raw_w, raw_h, orientation);
+                            let mut picked = PickedFile::new(name, mime, data);
+                            picked.size = Size::new(DevicePixels(w), DevicePixels(h));
+                            picked.last_modified = modified;
+                            sender.send(Ok(Some(PickedVideo::new(
+                                picked,
+                                Duration::from_millis(duration_ms),
+                            ))));
+                        }
+                        Err(err) => sender.send(Err(to_photos_error(err))),
+                    }
+                }) {
+                    log::warn!("OHOS photos video worker rejected job: {err}");
                 }
             }
             PendingRequest::Access { .. } | PendingRequest::Recent(_) => {}

@@ -47,6 +47,14 @@ fn apply_scrollbar_margin(
     Ok(())
 }
 
+const WHEEL_IDLE_MS: f64 = 150.0;
+
+#[derive(Clone, Copy)]
+struct WheelGlideState {
+    glide: nsh_core::scroll::wheel_glide::Glide,
+    target: Point<Points>,
+}
+
 pub(crate) struct Scroller {
     pub(crate) native: NativeNode,
     pub(crate) wrapper: NativeNode,
@@ -88,6 +96,8 @@ pub(crate) struct Scroller {
     zoom: Cell<f32>,
     zoom_start: Cell<f32>,
     zoom_motion: Cell<Option<ZoomMotion>>,
+    wheel_glide: RefCell<Option<WheelGlideState>>,
+    wheel_idle_deadline: Cell<Option<f64>>,
     pinch_focal: Cell<(f32, f32)>,
     centering: Cell<(f32, f32)>,
     pinch_position: Cell<(f32, f32)>,
@@ -100,10 +110,251 @@ pub(crate) struct Scroller {
 impl Scroller {
     #[cfg(feature = "dev")]
     pub(crate) fn test_animating(&self) -> bool {
-        self.phases.get() != [0; 2] || self.zoom_motion.get().is_some()
+        self.phases.get() != [0; 2]
+            || self.zoom_motion.get().is_some()
+            || self.wheel_glide.borrow().is_some()
+            || self.wheel_idle_deadline.get().is_some()
     }
     pub(crate) fn is_scrolling(&self) -> bool {
-        self.phases.get() != [0; 2]
+        self.phases.get() != [0; 2] || self.wheel_glide.borrow().is_some()
+    }
+    pub(crate) fn is_horizontal(&self) -> bool {
+        self.horizontal.get()
+    }
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.behavior.borrow().enabled && !self.blocked.get()
+    }
+    pub(crate) fn scroll_share(&self) -> nsh_core::input::ScrollShare {
+        self.behavior.borrow().scroll_share()
+    }
+    pub(crate) fn wheel_axis(&self) -> Option<bool> {
+        if self.behavior.borrow().zooms() {
+            None
+        } else {
+            Some(self.horizontal.get())
+        }
+    }
+    pub(crate) fn has_software_wheel(&self) -> bool {
+        self.wheel_glide.borrow().is_some() || self.wheel_idle_deadline.get().is_some()
+    }
+    pub(crate) fn cancel_wheel_glide(&self) {
+        self.wheel_glide.borrow_mut().take();
+        self.wheel_idle_deadline.set(None);
+    }
+    fn native_scroll_limits(&self) -> (f32, f32) {
+        let size = self.size.get();
+        let viewport = self.viewport_size.get();
+        let inset = self.behavior.borrow().content_inset;
+        let zoom = self.zoom.get();
+        (
+            native_max_offset(
+                size.width,
+                zoom,
+                viewport.width,
+                inset.left.0,
+                inset.right.0,
+            ),
+            native_max_offset(
+                size.height,
+                zoom,
+                viewport.height,
+                inset.top.0,
+                inset.bottom.0 + self.keyboard_bottom_inset.get(),
+            ),
+        )
+    }
+    fn wheel_line_scale(&self) -> (f32, f32) {
+        let line_height = self.behavior.borrow().wheel_line_height.0;
+        let viewport = self.viewport_size.get();
+        let line_x = if line_height > 0.0 {
+            line_height
+        } else {
+            viewport.width.max(1.0).powf(2.0 / 3.0)
+        };
+        let line_y = if line_height > 0.0 {
+            line_height
+        } else {
+            viewport.height.max(1.0).powf(2.0 / 3.0)
+        };
+        (line_x, line_y)
+    }
+    pub(crate) fn handles_software_wheel(&self) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        let behavior = self.behavior.borrow();
+        !behavior.zooms() && !behavior.snaps() && !behavior.paging
+    }
+    pub(crate) fn takes_mouse_wheel(&self) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        let behavior = self.behavior.borrow();
+        !behavior.zooms()
+            && !behavior.snaps()
+            && !behavior.paging
+            && (behavior.smooth_wheel
+                || behavior.wheel_momentum
+                || behavior.wheel_line_height.0 > 0.0)
+    }
+    pub(crate) fn wheel_drag_begin(&self) -> Result<()> {
+        self.cancel_wheel_glide();
+        let axis = usize::from(!self.horizontal.get());
+        let mut phases = self.phases.get();
+        if phases[axis] != 1 {
+            phases[axis] = 1;
+            self.update_phases(phases)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn wheel_drag_end(&self) -> Result<()> {
+        let axis = usize::from(!self.horizontal.get());
+        let mut phases = self.phases.get();
+        if phases[axis] == 1 {
+            phases[axis] = 0;
+            self.update_phases(phases)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn can_wheel_move(&self, delta: Point<Points>, is_lines: bool) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        let (sx, sy) = if is_lines {
+            let (lx, ly) = self.wheel_line_scale();
+            (delta.x.0 * lx, delta.y.0 * ly)
+        } else {
+            (delta.x.0, delta.y.0)
+        };
+        let behavior = self.behavior.borrow();
+        let zooms = behavior.zooms();
+        drop(behavior);
+        let (dx, dy) = if zooms {
+            (sx, sy)
+        } else if !self.horizontal.get() {
+            (0.0, sy)
+        } else if sx != 0.0 {
+            (if self.mirrored.get() { -sx } else { sx }, 0.0)
+        } else if is_lines {
+            (sy, 0.0)
+        } else {
+            (0.0, 0.0)
+        };
+        if dx == 0.0 && dy == 0.0 {
+            return false;
+        }
+        let (max_x, max_y) = self.native_scroll_limits();
+        let pos = self.offset.get();
+        let nx = (pos.0 + dx).clamp(0.0_f32.min(pos.0), max_x.max(pos.0));
+        let ny = (pos.1 + dy).clamp(0.0_f32.min(pos.1), max_y.max(pos.1));
+        (nx - pos.0).abs() > 0.5 || (ny - pos.1).abs() > 0.5
+    }
+    /// Drives a mouse-wheel notch (with optional `smoothWheel` / `wheelMomentum`
+    /// glide and `wheelLineHeight` scaling) or a touchpad cross-scroll delta.
+    /// Returns `Ok(true)` when handled directly so the caller suppresses ArkUI
+    /// native axis propagation and prevents double-scrolling.
+    pub(crate) fn wheel_scroll(
+        &self,
+        delta: Point<Points>,
+        notches: Option<nsh_core::scroll::wheel_glide::Notches>,
+        now: f64,
+    ) -> Result<bool> {
+        if !self.is_enabled() {
+            return Ok(false);
+        }
+        if notches.is_some() && !self.takes_mouse_wheel() {
+            return Ok(false);
+        }
+        let Some(owner) = self.owner.upgrade() else {
+            return Ok(false);
+        };
+        let behavior = self.behavior.borrow().clone();
+        if behavior.zooms() || behavior.snaps() || behavior.paging {
+            return Ok(false);
+        }
+        let (dx, dy) = if notches.is_some() {
+            // Mouse wheel: scale lines by `wheelLineHeight` or viewport^(2/3).
+            let (line_x, line_y) = self.wheel_line_scale();
+            (delta.x.0 * line_x, delta.y.0 * line_y)
+        } else {
+            (delta.x.0, delta.y.0)
+        };
+        let d = if !self.horizontal.get() {
+            Point::new(Points(0.0), Points(dy))
+        } else if dx != 0.0 {
+            Point::new(
+                Points(if self.mirrored.get() { -dx } else { dx }),
+                Points(0.0),
+            )
+        } else if notches.is_some() {
+            Point::new(Points(dy), Points(0.0))
+        } else {
+            return Ok(false);
+        };
+        if d.x.0 == 0.0 && d.y.0 == 0.0 {
+            return Ok(false);
+        }
+        let (max_x, max_y) = self.native_scroll_limits();
+        let pos = self.offset.get();
+        let here = Point::new(Points(pos.0), Points(pos.1));
+        let stop = |from: Point<Points>, step: Point<Points>| {
+            let one = |p: f32, delta: f32, max: f32| {
+                (p + delta).clamp(0.0_f32.min(p), max.max(0.0).max(p))
+            };
+            Point::new(
+                Points(one(from.x.0, step.x.0, max_x)),
+                Points(one(from.y.0, step.y.0, max_y)),
+            )
+        };
+        let reduce = owner.platform.get().reduce_motion;
+        if let Some(notches) = notches
+            && !reduce
+            && (behavior.smooth_wheel || behavior.wheel_momentum)
+        {
+            let last = *self.wheel_glide.borrow();
+            let (glide, target) = if behavior.wheel_momentum {
+                nsh_core::scroll::wheel_glide::Glide::notch(
+                    last.map(|s| (s.glide, s.target)),
+                    here,
+                    d,
+                    notches,
+                    now,
+                    stop,
+                )
+            } else {
+                let from = last.map_or(here, |s| s.target);
+                let target = stop(from, d);
+                let glide = match last {
+                    Some(s) if now < s.glide.end() => s.glide.retargeted(s.target, target, now),
+                    _ => nsh_core::scroll::wheel_glide::Glide::new(here, target, now),
+                };
+                (glide, target)
+            };
+            let at = glide.value(target, now);
+            let running = now < glide.end();
+            let moved =
+                (target.x.0 - here.x.0).abs() >= 0.01 || (target.y.0 - here.y.0).abs() >= 0.01;
+            *self.wheel_glide.borrow_mut() = running.then_some(WheelGlideState { glide, target });
+            self.to(at.x.0, at.y.0, false)?;
+            self.report()?;
+            if running || moved || self.wheel_idle_deadline.get().is_some() {
+                self.wheel_idle_deadline.set(Some(now + WHEEL_IDLE_MS));
+                owner.animator.track_scroll(&owner);
+            }
+            return Ok(true);
+        }
+        self.wheel_glide.borrow_mut().take();
+        let target = stop(here, d);
+        let moved = (target.x.0 - here.x.0).abs() >= 0.01 || (target.y.0 - here.y.0).abs() >= 0.01;
+        if moved {
+            self.to(target.x.0, target.y.0, false)?;
+            self.report()?;
+        }
+        if notches.is_some() && (moved || self.wheel_idle_deadline.get().is_some()) {
+            self.wheel_idle_deadline.set(Some(now + WHEEL_IDLE_MS));
+            owner.animator.track_scroll(&owner);
+        }
+        Ok(true)
     }
     pub(crate) fn is_zoomable(&self) -> bool {
         let behavior = self.behavior.borrow();
@@ -231,6 +482,8 @@ impl Scroller {
             zoom: Cell::new(1.0),
             zoom_start: Cell::new(1.0),
             zoom_motion: Cell::new(None),
+            wheel_glide: RefCell::new(None),
+            wheel_idle_deadline: Cell::new(None),
             pinch_focal: Cell::new((0.0, 0.0)),
             centering: Cell::new((0.0, 0.0)),
             pinch_position: Cell::new((0.0, 0.0)),
@@ -308,6 +561,7 @@ impl Scroller {
                         if phase == 1 {
                             scroll.snap_limit.set(None);
                             scroll.zoom_motion.set(None);
+                            scroll.cancel_wheel_glide();
                             scroll.owed.set((0.0, 0.0));
                         }
                         let behavior = scroll.behavior.borrow();
@@ -783,6 +1037,10 @@ impl Scroller {
         Ok(())
     }
     pub(crate) fn host_stop_scrolling(&self) -> Result<()> {
+        let had_software_wheel =
+            self.wheel_glide.borrow().is_some() || self.wheel_idle_deadline.get().is_some();
+        let had_native_phase = self.phases.get() != [0; 2];
+        self.cancel_wheel_glide();
         let stopped = (|| {
             let (x, y) = self
                 .read_native_offset()?
@@ -793,10 +1051,24 @@ impl Scroller {
         // ArkUI can suppress OnScrollStop when an animation is aborted. Close
         // our observed phase even if stopping or reporting the native node fails.
         let settled = self.update_phases([0; 2]);
+        if had_software_wheel
+            && !had_native_phase
+            && self.phases.get() == [0; 2]
+            && let Some(owner) = self.owner.upgrade()
+        {
+            if let Some(value) = self.scroll_value.get() {
+                owner.animator.settle(value);
+            }
+            let (x, y) = self.nsh_offset();
+            owner.emit(
+                EventKind::ScrollEnd,
+                EventPayload::Scroll(Point::new(Points(x), Points(y))),
+            );
+        }
         stopped.and(settled)
     }
     pub(crate) fn suspend(&self) -> Result<()> {
-        if self.phases.get() != [0; 2] {
+        if self.phases.get() != [0; 2] || self.has_software_wheel() {
             self.host_stop_scrolling()?;
         }
         // NSH zoom motion keeps its existing clock/lifecycle. This only stops
@@ -918,6 +1190,16 @@ impl Scroller {
             native.reset_attribute(A::ScrollSnap)?;
         }
         drop(native);
+        if !behavior.enabled
+            || (!behavior.smooth_wheel
+                && !behavior.wheel_momentum
+                && behavior.wheel_line_height.0 <= 0.0)
+            || behavior.snaps()
+            || behavior.paging
+            || behavior.zooms()
+        {
+            self.wheel_glide.borrow_mut().take();
+        }
         *self.behavior.borrow_mut() = behavior.clone();
         self.snap_limit.set(None);
         self.configure_axes()?;
@@ -928,6 +1210,7 @@ impl Scroller {
     }
     pub(crate) fn command_to(&self, x: f32, y: f32, animated: bool) -> Result<()> {
         self.corrections.set(self.corrections.get().wrapping_add(1));
+        self.wheel_glide.borrow_mut().take();
         self.owed.set((0.0, 0.0));
         // Native ScrollOffset is 0-based (Padding shifts content by inset.lead)
         // and accepts overscroll positions. Convert NSH coords (`-lead` at rest)
@@ -968,7 +1251,11 @@ impl Scroller {
         // As ScrollView/UIScrollView do, let the native offset callback report
         // programmatic moves. Reporting here as well sends intermediate positions
         // back to synchronized peers before ArkUI finishes the current frame.
-        self.to(x, y, animated && self.zoom_offset.get().is_none())?;
+        let start_animated = animated && self.zoom_offset.get().is_none();
+        self.to(x, y, start_animated)?;
+        if start_animated && self.phases.get() != [0; 2] {
+            self.wheel_idle_deadline.set(None);
+        }
 
         Ok(())
     }
@@ -1053,6 +1340,11 @@ impl Scroller {
     }
     pub(crate) fn by(&self, dx: f32, dy: f32) -> Result<()> {
         self.corrections.set(self.corrections.get().wrapping_add(1));
+        if let Some(state) = self.wheel_glide.borrow_mut().as_mut() {
+            let d = Point::new(Points(dx), Points(dy));
+            state.glide = state.glide.shifted(d);
+            state.target = Point::new(Points(state.target.x.0 + dx), Points(state.target.y.0 + dy));
+        }
         if let Some(mut motion) = self.zoom_motion.get() {
             motion.from.offset.0 += dx;
             motion.from.offset.1 += dy;
@@ -1424,6 +1716,7 @@ impl Scroller {
         }
 
         if let Some(owner) = self.owner.upgrade() {
+            owner.mark_pointer_at_rest();
             owner.shaders.invalidate_visibility();
             if owner.scene_active() {
                 owner.invalidate_scene();
@@ -1484,6 +1777,7 @@ impl Scroller {
     pub(crate) fn dispose(&self) -> Result<()> {
         self.phases.set([0; 2]);
         self.zoom_motion.set(None);
+        self.cancel_wheel_glide();
         let _ = self.content.borrow_mut().off_event(E::OnAxis);
         use ohos_arkui_binding::component::attribute::ArkUIGesture;
         if let Some(gesture) = self.pinch.borrow_mut().take()
@@ -1820,7 +2114,7 @@ impl Scroller {
         }
     }
     pub(crate) fn tick(&self, now: f64) -> Result<bool> {
-        if self.phases.get() != [0; 2]
+        if (self.phases.get() != [0; 2] || self.has_software_wheel())
             && self
                 .owner
                 .upgrade()
@@ -1828,8 +2122,48 @@ impl Scroller {
         {
             self.suspend()?;
         }
+        let mut glide_running = false;
+        let glide = *self.wheel_glide.borrow();
+        if let Some(state) = glide {
+            let reduce = self
+                .owner
+                .upgrade()
+                .is_none_or(|owner| owner.platform.get().reduce_motion);
+            let (at, running) = if reduce || now >= state.glide.end() {
+                (state.target, false)
+            } else {
+                (state.glide.value(state.target, now), true)
+            };
+            if !running {
+                *self.wheel_glide.borrow_mut() = None;
+            }
+            self.to(at.x.0, at.y.0, false)?;
+            self.report()?;
+            glide_running = running;
+        }
+        let mut wheel_waiting = false;
+        if !glide_running && let Some(deadline) = self.wheel_idle_deadline.get() {
+            if now >= deadline {
+                self.wheel_idle_deadline.set(None);
+                self.report()?;
+                if self.phases.get() == [0; 2]
+                    && let Some(owner) = self.owner.upgrade()
+                {
+                    if let Some(value) = self.scroll_value.get() {
+                        owner.animator.settle(value);
+                    }
+                    let (x, y) = self.nsh_offset();
+                    owner.emit(
+                        EventKind::ScrollEnd,
+                        EventPayload::Scroll(Point::new(Points(x), Points(y))),
+                    );
+                }
+            } else {
+                wheel_waiting = true;
+            }
+        }
         let Some(mut motion) = self.zoom_motion.get() else {
-            return Ok(self.phases.get() != [0; 2]);
+            return Ok(glide_running || wheel_waiting || self.phases.get() != [0; 2]);
         };
         let (frame, running) = if self
             .owner
@@ -1844,7 +2178,7 @@ impl Scroller {
         // arrive between VSync callbacks, whose timestamps include delivery lag.
         self.zoom_motion.set(running.then_some(motion));
         self.apply_zoom(frame)?;
-        Ok(running || self.phases.get() != [0; 2])
+        Ok(running || glide_running || wheel_waiting || self.phases.get() != [0; 2])
     }
     fn apply_zoom(&self, frame: ZoomFrame) -> Result<()> {
         let Some(owner) = self.owner.upgrade() else {
@@ -2189,6 +2523,7 @@ impl Scroller {
         // Start as programmatic animation; ordinary Start may instead be a drag
         // and gets its phase from DidScroll. Never infer a start from success.
         if self.applying_offset.get() {
+            self.wheel_idle_deadline.set(None);
             let mut phases = self.phases.get();
             if phases[axis] == 0 {
                 phases[axis] = 2;

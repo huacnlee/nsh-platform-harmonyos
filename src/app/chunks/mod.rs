@@ -122,6 +122,88 @@ impl ResourceChunks {
     }
 }
 
+/// Result of loading a HAP rawfile bundle and resolving any active OTA package
+/// and installed/shipped extensions.
+pub(crate) struct LoadedResourceBundle {
+    pub(crate) bundle: Bundle,
+    pub(crate) assets: Option<Arc<dyn crate::services::assets::StreamAssets>>,
+    pub(crate) is_package: bool,
+}
+
+#[cfg(feature = "js")]
+fn extract_shipped_extensions(
+    host: &Services,
+    chunks: &ResourceChunks,
+) -> Option<std::path::PathBuf> {
+    let raw_dir = format!("{}assets/extensions", chunks.prefix);
+    let entries: Vec<String> = host
+        .list_raw_dir(&raw_dir)
+        .into_iter()
+        .filter(|path| path.ends_with(".nshpkg"))
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    let stage = host.cache_directory().join("shipped-extensions");
+    if let Err(err) = std::fs::create_dir_all(&stage) {
+        log::warn!("OHOS shipped extensions: cannot create staging dir: {err}");
+        return None;
+    }
+    let mut keep = std::collections::HashSet::new();
+    for raw_path in entries {
+        let Some(file_name) = raw_path.rsplit('/').next() else {
+            continue;
+        };
+        if file_name.is_empty() || file_name.contains('\0') || file_name.contains('\\') {
+            continue;
+        }
+        match host.resource(&raw_path) {
+            Ok(bytes) => {
+                let dest = stage.join(file_name);
+                if let Err(err) = std::fs::write(&dest, &bytes) {
+                    log::warn!("OHOS shipped extensions: cannot stage {file_name}: {err}");
+                } else {
+                    keep.insert(file_name.to_owned());
+                }
+            }
+            Err(err) => {
+                log::warn!("OHOS shipped extensions: cannot read {raw_path}: {err}");
+            }
+        }
+    }
+    if let Ok(existing) = std::fs::read_dir(&stage) {
+        for entry in existing.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && !keep.contains(name)
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    (!keep.is_empty()).then_some(stage)
+}
+
+#[cfg(feature = "js")]
+fn extension_asset_dirs(bundle: &Bundle) -> Vec<crate::services::assets::AssetDirectory> {
+    bundle
+        .extensions
+        .iter()
+        .filter_map(|ext| ext.assets.as_deref())
+        .filter_map(
+            |path| match crate::services::assets::AssetDirectory::from_path(path) {
+                Ok(dir) => Some(dir),
+                Err(err) => {
+                    log::warn!(
+                        "OHOS extension assets unusable at {}: {err}",
+                        path.display()
+                    );
+                    None
+                }
+            },
+        )
+        .collect()
+}
+
 /// Reads a HAP rawfile entry (`bundle.nshc` or `bundle.js`), preloads its
 /// companion `app.json`, `capabilities.json` and static chunks, and resolves
 /// any newer signed package accepted by `nsh/updater`.
@@ -132,10 +214,7 @@ pub(crate) fn load_resource_bundle(
     granted: Option<nsh_engine::Capabilities>,
     has_custom_assets: bool,
     is_live: impl Fn() -> bool,
-) -> napi_ohos::Result<(
-    Bundle,
-    Option<Arc<dyn crate::services::assets::StreamAssets>>,
-)> {
+) -> napi_ohos::Result<LoadedResourceBundle> {
     let cancelled = || napi_ohos::Error::from_reason("surface load was cancelled");
     if !is_live() {
         return Err(cancelled());
@@ -161,35 +240,79 @@ pub(crate) fn load_resource_bundle(
     let updater = chunks.read_optional("assets/nsh-updater.json");
     #[cfg(feature = "js")]
     {
+        let profile = nsh_engine::host_profile(&crate::ui_sets());
         let package = if !has_custom_assets {
             nsh_engine::updates::package_to_run(
                 &mut bundle,
                 updater,
                 Some(&host.data_directory()),
-                &nsh_engine::host_profile(&crate::ui_sets()),
+                &profile,
             )
         } else {
-            bundle.updater_config = updater.map(Arc::from);
+            // External asset directories never inherit the installed app's updater config (#8372).
+            bundle.updater_config = Some(Default::default());
             None
         };
-        if let Some(run) = package {
+        let shipped = (!has_custom_assets)
+            .then(|| extract_shipped_extensions(host, chunks))
+            .flatten();
+        if let Some(mut run) = package {
             match crate::services::assets::AssetDirectory::from_path(&run.assets) {
                 Ok(dir) => {
-                    let assets: Arc<dyn crate::services::assets::StreamAssets> = Arc::new(
-                        crate::services::assets::HostAssets::new(host.clone(), Some(dir)),
+                    nsh_engine::updates::extensions_to_run(
+                        &mut run.bundle,
+                        shipped.as_deref(),
+                        Some(&host.data_directory()),
+                        &profile,
                     );
-                    return Ok((run.bundle, Some(assets)));
+                    let ext_dirs = extension_asset_dirs(&run.bundle);
+                    let assets: Arc<dyn crate::services::assets::StreamAssets> =
+                        Arc::new(crate::services::assets::HostAssets::for_bundle(
+                            host.clone(),
+                            Some(dir),
+                            ext_dirs,
+                        ));
+                    return Ok(LoadedResourceBundle {
+                        bundle: run.bundle,
+                        assets: Some(assets),
+                        is_package: true,
+                    });
                 }
                 Err(err) => {
                     log::warn!("cannot set the package's assets, running the app's own: {err}");
                 }
             }
         }
+        if !has_custom_assets {
+            nsh_engine::updates::extensions_to_run(
+                &mut bundle,
+                shipped.as_deref(),
+                Some(&host.data_directory()),
+                &profile,
+            );
+            let ext_dirs = extension_asset_dirs(&bundle);
+            let assets: Arc<dyn crate::services::assets::StreamAssets> = Arc::new(
+                crate::services::assets::HostAssets::for_bundle(host.clone(), None, ext_dirs),
+            );
+            return Ok(LoadedResourceBundle {
+                bundle,
+                assets: Some(assets),
+                is_package: false,
+            });
+        }
     }
     #[cfg(not(feature = "js"))]
     {
-        let _ = (host, has_custom_assets);
-        bundle.updater_config = updater.map(Arc::from);
+        let _ = host;
+        bundle.updater_config = if has_custom_assets {
+            Some(Default::default())
+        } else {
+            updater.map(Arc::from)
+        };
     }
-    Ok((bundle, None))
+    Ok(LoadedResourceBundle {
+        bundle,
+        assets: None,
+        is_package: false,
+    })
 }

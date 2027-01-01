@@ -5,6 +5,7 @@ import image from "@ohos.multimedia.image";
 import {
   colorFilterForArgb,
   rasterizeSvgPixelMap,
+  resolvePopupSurfaceColor,
   resolveSystemThemeColor,
   TabBarContext,
 } from "./NativeTabBar";
@@ -25,6 +26,7 @@ interface MobileMenuItemWire {
   checked?: boolean;
   disabled?: boolean;
   destructive?: boolean;
+  closeOnSelect?: boolean;
   items?: MobileMenuItemWire[];
   inline?: boolean;
   singleSelection?: boolean;
@@ -33,10 +35,12 @@ interface MobileMenuItemWire {
 interface MobileMenuItem {
   id: string;
   label: string;
+  svgKey?: string;
   svgPixelMap?: image.PixelMap;
   checked?: boolean;
   disabled: boolean;
   destructive: boolean;
+  closeOnSelect: boolean;
   items: MobileMenuItem[];
   inline: boolean;
   singleSelection: boolean;
@@ -59,7 +63,7 @@ interface MobileMenuContentParams {
   items: MobileMenuItem[];
   singleSelection: boolean;
   colorMode: ThemeColorMode;
-  onSelect: (id: string) => void;
+  onSelect: (id: string, closeOnSelect: boolean) => void;
 }
 
 interface MobileMenuLease {
@@ -71,6 +75,8 @@ interface MobileMenuLease {
   selected: boolean;
   disappeared: boolean;
   unmounted: boolean;
+  disposed: boolean;
+  appliedColor: string;
 }
 
 export interface MobileMenuHost {
@@ -118,6 +124,31 @@ function flattenMenuGroups(
   return groups;
 }
 
+interface VisibleLevelEntry {
+  item: MobileMenuItem;
+  sectionKey: string;
+}
+
+function visibleLevelEntriesWithSection(
+  items: MobileMenuItem[],
+  sectionAncestry: string[] = [],
+): VisibleLevelEntry[] {
+  const out: VisibleLevelEntry[] = [];
+  for (const item of items) {
+    if (item.inline && item.items.length > 0) {
+      const nextAncestry = sectionAncestry.slice();
+      nextAncestry.push(JSON.stringify([item.id, item.label]));
+      const nested = visibleLevelEntriesWithSection(item.items, nextAncestry);
+      for (const child of nested) {
+        out.push(child);
+      }
+    } else {
+      out.push({ item, sectionKey: JSON.stringify(sectionAncestry) });
+    }
+  }
+  return out;
+}
+
 function visibleLevelEntries(items: MobileMenuItem[]): MobileMenuItem[] {
   const out: MobileMenuItem[] = [];
   for (const item of items) {
@@ -133,8 +164,239 @@ function visibleLevelEntries(items: MobileMenuItem[]): MobileMenuItem[] {
   return out;
 }
 
+interface MobileSubMenuStep {
+  id: string;
+  label: string;
+  index: number;
+  sectionKey?: string;
+}
+
+interface ResolvedMenuLevel {
+  title?: string;
+  backLabel?: string;
+  items: MobileMenuItem[];
+  singleSelection: boolean;
+  activePath: MobileSubMenuStep[];
+}
+
+interface MobileMenuRenderRow {
+  kind: "back" | "title" | "divider" | "header" | "item";
+  key: string;
+  label: string;
+  item?: MobileMenuItem;
+  singleSelection: boolean;
+  stepIndex: number;
+  sectionKey: string;
+}
+
 function menuItemKey(item: MobileMenuItem, singleSelection: boolean, index: number): string {
-  return `${index}:${item.id}:${item.label}:${singleSelection ? 1 : 0}:${item.checked === true ? 1 : item.checked === false ? 0 : -1}:${item.disabled ? 1 : 0}:${item.destructive ? 1 : 0}:${item.items.length}`;
+  return JSON.stringify([
+    index,
+    item.id,
+    item.label,
+    singleSelection ? 1 : 0,
+    item.checked === true ? 1 : item.checked === false ? 0 : -1,
+    item.disabled ? 1 : 0,
+    item.destructive ? 1 : 0,
+    item.closeOnSelect ? 1 : 0,
+    item.svgKey ?? "",
+    item.svgPixelMap !== undefined ? 1 : 0,
+    item.items.length,
+  ]);
+}
+
+function resolveMenuLevel(
+  rootTitle: string | undefined,
+  rootItems: MobileMenuItem[],
+  rootSingle: boolean,
+  path: MobileSubMenuStep[],
+): ResolvedMenuLevel {
+  let title: string | undefined = rootTitle;
+  let backLabel: string | undefined = undefined;
+  let items: MobileMenuItem[] = rootItems;
+  let singleSelection: boolean = rootSingle;
+  const activePath: MobileSubMenuStep[] = [];
+  for (let i = 0; i < path.length; i++) {
+    const step = path[i];
+    const entries = visibleLevelEntriesWithSection(items);
+    let matched: VisibleLevelEntry | undefined = undefined;
+    let matchedIdx = -1;
+    if (step.id.length > 0) {
+      // Named submenu IDs are authoritative: never re-bind a removed ID to another item by label.
+      for (let j = 0; j < entries.length; j++) {
+        const entry = entries[j];
+        if (!entry.item.disabled && entry.item.items.length > 0 && entry.item.id === step.id) {
+          matched = entry;
+          matchedIdx = j;
+          break;
+        }
+      }
+    } else {
+      const expectedSection = step.sectionKey ?? "[]";
+      let matchCount = 0;
+      let candidate: VisibleLevelEntry | undefined = undefined;
+      let candidateIdx = -1;
+      for (let j = 0; j < entries.length; j++) {
+        const entry = entries[j];
+        if (
+          !entry.item.disabled &&
+          entry.item.items.length > 0 &&
+          entry.item.id.length === 0 &&
+          entry.item.label === step.label &&
+          entry.sectionKey === expectedSection
+        ) {
+          matchCount += 1;
+          candidate = entry;
+          candidateIdx = j;
+        }
+      }
+      // Only re-bind an anonymous submenu when its (sectionKey, label) identity is unique;
+      // truncate to the parent level if ambiguous instead of switching to another submenu.
+      if (matchCount === 1 && candidate !== undefined) {
+        matched = candidate;
+        matchedIdx = candidateIdx;
+      }
+    }
+    if (matched === undefined) {
+      break;
+    }
+    activePath.push({
+      id: matched.item.id,
+      label: matched.item.label,
+      index: matchedIdx,
+      sectionKey: matched.sectionKey,
+    });
+    backLabel = matched.item.label;
+    title = undefined;
+    items = matched.item.items;
+    singleSelection = matched.item.singleSelection;
+  }
+  return { title, backLabel, items, singleSelection, activePath };
+}
+
+function buildMobileMenuRows(level: ResolvedMenuLevel): MobileMenuRenderRow[] {
+  const rows: MobileMenuRenderRow[] = [];
+  const depth = level.activePath.length;
+  if (depth > 0 && level.backLabel !== undefined) {
+    rows.push({
+      kind: "back",
+      key: JSON.stringify(["back", depth, level.backLabel]),
+      label: level.backLabel,
+      singleSelection: false,
+      stepIndex: -1,
+      sectionKey: "[]",
+    });
+    rows.push({
+      kind: "divider",
+      key: `backdiv:${depth}`,
+      label: "",
+      singleSelection: false,
+      stepIndex: -1,
+      sectionKey: "[]",
+    });
+  } else if (level.title !== undefined && level.title.length > 0) {
+    rows.push({
+      kind: "title",
+      key: JSON.stringify(["title", level.title]),
+      label: level.title,
+      singleSelection: false,
+      stepIndex: -1,
+      sectionKey: "[]",
+    });
+    rows.push({
+      kind: "divider",
+      key: "titlediv",
+      label: "",
+      singleSelection: false,
+      stepIndex: -1,
+      sectionKey: "[]",
+    });
+  }
+  const visibleEntries = visibleLevelEntriesWithSection(level.items);
+  const groups = flattenMenuGroups(level.items, level.singleSelection);
+  let visibleIdx = 0;
+  for (let g = 0; g < groups.length; g++) {
+    const group = groups[g];
+    if (g > 0) {
+      rows.push({
+        kind: "divider",
+        key: `div:${depth}:${g}`,
+        label: "",
+        singleSelection: false,
+        stepIndex: -1,
+        sectionKey: "[]",
+      });
+    }
+    if (group.header !== undefined && group.header.length > 0) {
+      rows.push({
+        kind: "header",
+        key: JSON.stringify(["hdr", depth, g, group.header]),
+        label: group.header,
+        singleSelection: group.singleSelection,
+        stepIndex: -1,
+        sectionKey: "[]",
+      });
+    }
+    for (let i = 0; i < group.items.length; i++) {
+      const item = group.items[i];
+      const sectionKey =
+        visibleIdx < visibleEntries.length ? visibleEntries[visibleIdx].sectionKey : "[]";
+      rows.push({
+        kind: "item",
+        key: JSON.stringify([
+          "row",
+          depth,
+          g,
+          visibleIdx,
+          menuItemKey(item, group.singleSelection, i),
+        ]),
+        label: item.label,
+        item,
+        singleSelection: group.singleSelection,
+        stepIndex: visibleIdx,
+        sectionKey,
+      });
+      visibleIdx += 1;
+    }
+  }
+  return rows;
+}
+
+function estimateLabelWidthVp(text: string): number {
+  let width = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0;
+    width += cp > 0x2e7f ? 17 : 9.5;
+  }
+  return width;
+}
+
+function estimateMobileMenuWidth(level: ResolvedMenuLevel): number {
+  let maxVp = 188;
+  if (level.title !== undefined && level.title.length > 0) {
+    maxVp = Math.max(maxVp, Math.ceil(estimateLabelWidthVp(level.title) + 40));
+  }
+  if (level.backLabel !== undefined && level.backLabel.length > 0) {
+    maxVp = Math.max(maxVp, Math.ceil(estimateLabelWidthVp(level.backLabel) + 68));
+  }
+  const groups = flattenMenuGroups(level.items, level.singleSelection);
+  for (let g = 0; g < groups.length; g++) {
+    const group = groups[g];
+    if (group.header !== undefined && group.header.length > 0) {
+      maxVp = Math.max(maxVp, Math.ceil(estimateLabelWidthVp(group.header) + 40));
+    }
+    for (let i = 0; i < group.items.length; i++) {
+      const item = group.items[i];
+      const leading = item.svgPixelMap !== undefined ? 32 : 0;
+      const trailing =
+        item.items.length > 0 || group.singleSelection || item.checked !== undefined ? 32 : 0;
+      const needed = Math.ceil(40 + leading + estimateLabelWidthVp(item.label) + trailing);
+      if (needed > maxVp) {
+        maxVp = needed;
+      }
+    }
+  }
+  return Math.max(188, Math.min(320, maxVp));
 }
 
 function resolveMenuIconFilter(
@@ -159,142 +421,274 @@ struct MobileMenuSubView {
   @Require @Param items: MobileMenuItem[];
   @Param singleSelection: boolean = false;
   @Require @Param colorMode: ThemeColorMode;
-  @Require @Param onSelect: (id: string) => void;
+  @Require @Param onSelect: (id: string, closeOnSelect: boolean) => void;
+  @Local subPath: MobileSubMenuStep[] = [];
+  @Local pressedKey: string = "";
 
-  @Builder
-  private subMenuBuilder(children: MobileMenuItem[], singleSelection: boolean) {
-    MobileMenuSubView({
-      ui: this.ui,
-      items: children,
-      singleSelection,
-      colorMode: this.colorMode,
-      onSelect: this.onSelect,
-    });
+  @Computed
+  get resolvedLevel(): ResolvedMenuLevel {
+    return resolveMenuLevel(this.title, this.items, this.singleSelection, this.subPath);
   }
 
-  @Builder
-  private customActionRow(item: MobileMenuItem, singleSelection: boolean) {
-    Row({ space: 8 }) {
-      if (item.svgPixelMap !== undefined) {
-        Image(item.svgPixelMap)
-          .width(24)
-          .height(24)
-          .objectFit(ImageFit.Contain)
-          .colorFilter(resolveMenuIconFilter(this.ui, this.colorMode, item.destructive));
-      }
-      Text(item.label)
-        .fontSize($r("sys.float.Body_L"))
-        .fontWeight(FontWeight.Medium)
-        .fontColor(item.destructive ? $r("sys.color.warning") : $r("sys.color.font_primary"))
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .layoutWeight(1);
-      if (singleSelection) {
-        SymbolGlyph(
-          item.checked === true
-            ? $r("sys.symbol.checkmark_circle_fill")
-            : $r("sys.symbol.circle"),
-        )
-          .fontSize("24vp")
-          .fontColor([
-            item.checked === true
-              ? $r("sys.color.comp_background_emphasize")
-              : $r("sys.color.icon_fourth"),
-          ]);
-      } else if (item.checked !== undefined) {
-        Row() {
-          if (item.checked === true) {
-            SymbolGlyph($r("sys.symbol.checkmark"))
-              .fontSize("24vp")
-              .fontColor([$r("sys.color.icon_primary")]);
-          }
+  @Computed
+  get menuRows(): MobileMenuRenderRow[] {
+    return buildMobileMenuRows(this.resolvedLevel);
+  }
+
+  @Computed
+  get menuWidth(): number {
+    return estimateMobileMenuWidth(this.resolvedLevel);
+  }
+
+  @Monitor("items")
+  onItemsChanged(): void {
+    if (this.subPath.length === 0) {
+      return;
+    }
+    const normalized = resolveMenuLevel(
+      this.title,
+      this.items,
+      this.singleSelection,
+      this.subPath,
+    ).activePath;
+    let changed = normalized.length !== this.subPath.length;
+    if (!changed) {
+      for (let i = 0; i < normalized.length; i++) {
+        if (
+          normalized[i].id !== this.subPath[i].id ||
+          normalized[i].label !== this.subPath[i].label ||
+          normalized[i].index !== this.subPath[i].index ||
+          normalized[i].sectionKey !== this.subPath[i].sectionKey
+        ) {
+          changed = true;
+          break;
         }
-        .width(24)
-        .height(24)
-        .justifyContent(FlexAlign.Center)
-        .alignItems(VerticalAlign.Center);
       }
     }
-    .width("100%")
-    .constraintSize({ minHeight: 48 })
-    .padding({
-      left: $r("sys.float.padding_level6"),
-      right: $r("sys.float.padding_level6"),
-      top: $r("sys.float.padding_level4"),
-      bottom: $r("sys.float.padding_level4"),
-    })
-    .alignItems(VerticalAlign.Center)
-    .opacity(item.disabled ? $r("sys.float.interactive_disable") : 1.0);
+    if (changed) {
+      this.subPath = normalized;
+    }
   }
 
   build() {
-    Menu() {
-      if (this.title !== undefined && this.title.length > 0) {
-        MenuItem({ content: this.title })
-          .enabled(false)
-          .contentFont({ size: $r("sys.float.Subtitle_S"), weight: FontWeight.Medium })
-          .contentFontColor($r("sys.color.font_secondary"));
-      }
-      ForEach(
-        flattenMenuGroups(this.items, this.singleSelection),
-        (group: FlattenedMenuGroup, groupIndex: number) => {
-          MenuItemGroup(group.header !== undefined ? { header: group.header } : undefined) {
-            ForEach(
-              group.items,
-              (item: MobileMenuItem, index: number) => {
-                if (item.items.length > 0) {
-                  MenuItem({
-                    content: item.label,
-                    builder: !item.disabled
-                      ? (): void => {
-                          this.subMenuBuilder(item.items, item.singleSelection);
-                        }
-                      : undefined,
-                  })
-                    .enabled(!item.disabled)
-                    .contentFontColor(
-                      item.destructive ? $r("sys.color.warning") : $r("sys.color.font_primary"),
-                    );
-                } else if (item.svgPixelMap !== undefined || group.singleSelection) {
-                  MenuItem(this.customActionRow(item, group.singleSelection))
-                    .enabled(!item.disabled)
-                    .onClick((): void => {
-                      if (!item.disabled) {
-                        this.onSelect(item.id);
-                      }
-                    });
-                } else if (item.destructive) {
-                  MenuItem({ content: item.label })
-                    .selected(item.checked === true)
-                    .selectIcon(item.checked !== undefined)
-                    .enabled(!item.disabled)
-                    .contentFontColor($r("sys.color.warning"))
-                    .onClick((): void => {
-                      if (!item.disabled) {
-                        this.onSelect(item.id);
-                      }
-                    });
-                } else {
-                  MenuItem({ content: item.label })
-                    .selected(item.checked === true)
-                    .selectIcon(item.checked !== undefined)
-                    .enabled(!item.disabled)
-                    .onClick((): void => {
-                      if (!item.disabled) {
-                        this.onSelect(item.id);
-                      }
-                    });
+    Scroll() {
+      Column() {
+        ForEach(
+          this.menuRows,
+          (row: MobileMenuRenderRow) => {
+            if (row.kind === "back") {
+              Row({ space: 6 }) {
+                SymbolGlyph($r("sys.symbol.chevron_left"))
+                  .fontSize("20vp")
+                  .fontColor([$r("sys.color.icon_secondary")]);
+                Text(row.label)
+                  .fontSize($r("sys.float.Subtitle_S"))
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r("sys.color.font_secondary"))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .layoutWeight(1);
+              }
+              .width("100%")
+              .constraintSize({ minHeight: 44 })
+              .padding({
+                left: $r("sys.float.padding_level6"),
+                right: $r("sys.float.padding_level6"),
+                top: $r("sys.float.padding_level3"),
+                bottom: $r("sys.float.padding_level3"),
+              })
+              .borderRadius($r("sys.float.corner_radius_level4"))
+              .backgroundColor(
+                this.pressedKey === row.key
+                  ? $r("sys.color.interactive_click")
+                  : Color.Transparent,
+              )
+              .alignItems(VerticalAlign.Center)
+              .onTouch((event: TouchEvent): void => {
+                if (event.type === TouchType.Down) {
+                  this.pressedKey = row.key;
+                } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+                  if (this.pressedKey === row.key) {
+                    this.pressedKey = "";
+                  }
                 }
-              },
-              (item: MobileMenuItem, index: number): string =>
-                menuItemKey(item, group.singleSelection, index),
-            );
-          };
-        },
-        (group: FlattenedMenuGroup, groupIndex: number): string =>
-          `mg:${groupIndex}:${group.header ?? ""}:${group.singleSelection ? 1 : 0}`,
-      );
-    }.constraintSize({ minWidth: 180, maxWidth: 320 });
+              })
+              .onClick((): void => {
+                if (this.pressedKey === row.key) {
+                  this.pressedKey = "";
+                }
+                const activePath = this.resolvedLevel.activePath;
+                this.subPath = activePath.slice(0, Math.max(0, activePath.length - 1));
+              });
+            } else if (row.kind === "title") {
+              Row() {
+                Text(row.label)
+                  .fontSize($r("sys.float.Subtitle_S"))
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r("sys.color.font_secondary"))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis });
+              }
+              .width("100%")
+              .constraintSize({ minHeight: 36 })
+              .padding({
+                left: $r("sys.float.padding_level6"),
+                right: $r("sys.float.padding_level6"),
+                top: $r("sys.float.padding_level3"),
+                bottom: $r("sys.float.padding_level3"),
+              })
+              .alignItems(VerticalAlign.Center);
+            } else if (row.kind === "divider") {
+              Divider()
+                .color($r("sys.color.comp_divider"))
+                .strokeWidth("1px")
+                .margin({
+                  left: $r("sys.float.padding_level6"),
+                  right: $r("sys.float.padding_level6"),
+                  top: 2,
+                  bottom: 2,
+                });
+            } else if (row.kind === "header") {
+              Row() {
+                Text(row.label)
+                  .fontSize($r("sys.float.Caption_L"))
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r("sys.color.font_secondary"))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis });
+              }
+              .width("100%")
+              .constraintSize({ minHeight: 32 })
+              .padding({
+                left: $r("sys.float.padding_level6"),
+                right: $r("sys.float.padding_level6"),
+                top: $r("sys.float.padding_level3"),
+                bottom: $r("sys.float.padding_level3"),
+              })
+              .alignItems(VerticalAlign.Center);
+            } else if (row.item !== undefined) {
+              Row({ space: 8 }) {
+                if (row.item.svgPixelMap !== undefined) {
+                  Image(row.item.svgPixelMap)
+                    .width(24)
+                    .height(24)
+                    .objectFit(ImageFit.Contain)
+                    .colorFilter(resolveMenuIconFilter(this.ui, this.colorMode, row.item.destructive));
+                }
+                Text(row.item.label)
+                  .fontSize($r("sys.float.Body_L"))
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(
+                    row.item.destructive ? $r("sys.color.warning") : $r("sys.color.font_primary"),
+                  )
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .layoutWeight(1);
+                if (row.item.items.length > 0) {
+                  SymbolGlyph($r("sys.symbol.chevron_right"))
+                    .fontSize("20vp")
+                    .fontColor([$r("sys.color.icon_tertiary")]);
+                } else if (row.singleSelection) {
+                  SymbolGlyph(
+                    row.item.checked === true
+                      ? $r("sys.symbol.checkmark_circle_fill")
+                      : $r("sys.symbol.circle"),
+                  )
+                    .fontSize("24vp")
+                    .fontColor([
+                      row.item.checked === true
+                        ? $r("sys.color.comp_background_emphasize")
+                        : $r("sys.color.icon_fourth"),
+                    ]);
+                } else if (row.item.checked !== undefined) {
+                  Row() {
+                    if (row.item.checked === true) {
+                      SymbolGlyph($r("sys.symbol.checkmark"))
+                        .fontSize("24vp")
+                        .fontColor([$r("sys.color.icon_primary")]);
+                    }
+                  }
+                  .width(24)
+                  .height(24)
+                  .justifyContent(FlexAlign.Center)
+                  .alignItems(VerticalAlign.Center);
+                }
+              }
+              .width("100%")
+              .constraintSize({ minHeight: 48 })
+              .padding({
+                left: $r("sys.float.padding_level6"),
+                right: $r("sys.float.padding_level6"),
+                top: $r("sys.float.padding_level4"),
+                bottom: $r("sys.float.padding_level4"),
+              })
+              .borderRadius($r("sys.float.corner_radius_level4"))
+              .backgroundColor(
+                !row.item.disabled && this.pressedKey === row.key
+                  ? $r("sys.color.interactive_click")
+                  : Color.Transparent,
+              )
+              .alignItems(VerticalAlign.Center)
+              .enabled(!row.item.disabled)
+              .opacity(row.item.disabled ? $r("sys.float.interactive_disable") : 1.0)
+              .accessibilityRole(
+                row.item.items.length > 0
+                  ? AccessibilityRoleType.MENU_ITEM
+                  : row.singleSelection
+                    ? AccessibilityRoleType.RADIO
+                    : row.item.checked !== undefined
+                      ? AccessibilityRoleType.CHECKBOX
+                      : AccessibilityRoleType.MENU_ITEM,
+              )
+              .accessibilityChecked(
+                row.item.items.length === 0 && row.item.checked !== undefined
+                  ? row.item.checked
+                  : undefined,
+              )
+              .onTouch((event: TouchEvent): void => {
+                if (row.item === undefined || row.item.disabled) {
+                  return;
+                }
+                if (event.type === TouchType.Down) {
+                  this.pressedKey = row.key;
+                } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+                  if (this.pressedKey === row.key) {
+                    this.pressedKey = "";
+                  }
+                }
+              })
+              .onClick((): void => {
+                const target = row.item;
+                if (target === undefined || target.disabled) {
+                  return;
+                }
+                if (this.pressedKey === row.key) {
+                  this.pressedKey = "";
+                }
+                if (target.items.length > 0) {
+                  const nextPath = this.resolvedLevel.activePath.slice();
+                  nextPath.push({
+                    id: target.id,
+                    label: target.label,
+                    index: row.stepIndex,
+                    sectionKey: row.sectionKey,
+                  });
+                  this.subPath = nextPath;
+                } else {
+                  this.onSelect(target.id, target.closeOnSelect);
+                }
+              });
+            }
+          },
+          (row: MobileMenuRenderRow): string => row.key,
+        );
+      }
+      .width(this.menuWidth)
+      .padding(4);
+    }
+    .width(this.menuWidth)
+    .constraintSize({ maxHeight: 420 })
+    .scrollBar(BarState.Auto);
   }
 }
 
@@ -404,7 +798,7 @@ abstract class BaseMobileMenu implements MobileMenuHost {
 
   protected abstract anchorFrameNode(): FrameNode | null;
   protected abstract onMenuOpened(): void;
-  protected abstract onMenuSelected(id: string): void;
+  protected abstract onMenuSelected(id: string, closeOnSelect: boolean): void;
   protected abstract onMenuDismissed(selected: boolean): void;
 
   private iconPixelSize(): number {
@@ -440,6 +834,7 @@ abstract class BaseMobileMenu implements MobileMenuHost {
       resolved.push({
         id: typeof wire.id === "string" ? wire.id : "",
         label: typeof wire.label === "string" ? wire.label : "",
+        svgKey: svg,
         svgPixelMap:
           svg !== undefined
             ? rasterizeSvgPixelMap(this.context, svg, maxPx, this.svgCache)
@@ -447,6 +842,7 @@ abstract class BaseMobileMenu implements MobileMenuHost {
         checked: typeof wire.checked === "boolean" ? wire.checked : undefined,
         disabled: wire.disabled === true,
         destructive: wire.destructive === true,
+        closeOnSelect: wire.closeOnSelect !== false,
         items: children,
         inline: wire.inline === true,
         singleSelection: wire.singleSelection === true,
@@ -493,24 +889,10 @@ abstract class BaseMobileMenu implements MobileMenuHost {
     const content = new ComponentContent<MobileMenuContentParams>(
       this.ui,
       wrapBuilder(mobileMenuBuilder),
-      {
-        ui: this.ui,
-        title: this.title,
-        items: this.items,
-        singleSelection: false,
-        colorMode: this.colorMode,
-        onSelect: (id: string): void => {
-          const active = this.lease;
-          if (this.closed || active === undefined || active.generation !== gen) {
-            return;
-          }
-          active.selected = true;
-          this.onMenuSelected(id);
-          this.closeLease(active);
-        },
-      },
+      this.buildContentParams(gen),
       { nestingBuilderSupported: true },
     );
+    const popupColor = this.popupBackgroundColor();
     const lease: MobileMenuLease = {
       generation: gen,
       content,
@@ -520,33 +902,44 @@ abstract class BaseMobileMenu implements MobileMenuHost {
       selected: false,
       disappeared: false,
       unmounted: false,
+      disposed: false,
+      appliedColor: popupColor,
     };
     this.lease = lease;
-    const options: MenuOptions = {
+    const options: PopupCommonOptions = {
       placement: Placement.BottomLeft,
       offset:
         offset !== undefined && offset.x !== undefined && offset.y !== undefined
           ? { x: offset.x, y: offset.y }
           : undefined,
+      targetSpace: 4,
+      enableArrow: false,
+      mask: true,
+      autoCancel: true,
+      focusable: true,
       showInSubWindow: false,
-      backgroundBlurStyleOptions: { colorMode: this.colorMode },
-      onDisappear: (): void => {
-        lease.unmounted = true;
-        this.closingLeases.delete(lease);
-        const wasDisappeared = lease.disappeared;
-        lease.disappeared = true;
-        const selected = lease.selected;
-        if (this.lease === lease) {
-          this.lease = undefined;
-        }
-        this.disposeLeaseContent(lease);
-        if (!wasDisappeared && !this.closed && lease.generation === this.generation) {
-          this.onMenuDismissed(selected);
+      radius: 16,
+      popupColor: popupColor,
+      backgroundBlurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
+      onStateChange: (event: PopupStateChangeParam): void => {
+        if (!event.isVisible) {
+          lease.unmounted = true;
+          this.closingLeases.delete(lease);
+          const wasDisappeared = lease.disappeared;
+          lease.disappeared = true;
+          const selected = lease.selected;
+          if (this.lease === lease) {
+            this.lease = undefined;
+          }
+          this.disposeLeaseContent(lease);
+          if (!wasDisappeared && !this.closed && lease.generation === this.generation) {
+            this.onMenuDismissed(selected);
+          }
         }
       },
     };
     try {
-      lease.opening = this.ui.getPromptAction().openMenu(content, { id: uniqueId }, options);
+      lease.opening = this.ui.getPromptAction().openPopup(content, { id: uniqueId }, options);
       lease.opening
         .then((): void => {
           if (
@@ -588,6 +981,65 @@ abstract class BaseMobileMenu implements MobileMenuHost {
     }
   }
 
+  private buildContentParams(gen: number): MobileMenuContentParams {
+    return {
+      ui: this.ui,
+      title: this.title,
+      items: this.items,
+      singleSelection: false,
+      colorMode: this.colorMode,
+      onSelect: (id: string, closeOnSelect: boolean): void => {
+        const active = this.lease;
+        if (this.closed || active === undefined || active.generation !== gen) {
+          return;
+        }
+        if (closeOnSelect) {
+          active.selected = true;
+          this.onMenuSelected(id, true);
+          this.closeLease(active);
+        } else {
+          this.onMenuSelected(id, false);
+        }
+      },
+    };
+  }
+
+  private popupBackgroundColor(): string {
+    return resolvePopupSurfaceColor(this.ui, this.colorMode);
+  }
+
+  protected refreshOpenPopup(): void {
+    const active = this.lease;
+    if (this.closed || active === undefined || active.closed || active.disappeared) {
+      return;
+    }
+    if (this.disabled || this.items.length === 0) {
+      this.closePopup();
+      return;
+    }
+    try {
+      active.content.update(this.buildContentParams(active.generation));
+      const popupColor = this.popupBackgroundColor();
+      if (popupColor !== active.appliedColor) {
+        active.opening
+          .then((): Promise<void> => {
+            if (this.closed || this.lease !== active || active.closed || active.disappeared) {
+              return Promise.resolve();
+            }
+            return this.ui
+              .getPromptAction()
+              .updatePopup(active.content, { popupColor }, true)
+              .then((): void => {
+                if (this.lease === active && !active.closed && !active.disappeared) {
+                  active.appliedColor = popupColor;
+                }
+              });
+          })
+          .catch((): void => {});
+      }
+    } catch {}
+  }
+
   protected closePopup(): void {
     const active = this.lease;
     if (active !== undefined) {
@@ -611,7 +1063,7 @@ abstract class BaseMobileMenu implements MobileMenuHost {
       .then((): Promise<void> =>
         lease.disappeared || lease.unmounted
           ? Promise.resolve()
-          : this.ui.getPromptAction().closeMenu(lease.content),
+          : this.ui.getPromptAction().closePopup(lease.content),
       )
       .catch((): void => {})
       .finally((): void => {
@@ -639,6 +1091,10 @@ abstract class BaseMobileMenu implements MobileMenuHost {
     if (!lease.closed) {
       lease.closed = true;
     }
+    if (lease.disposed) {
+      return;
+    }
+    lease.disposed = true;
     try {
       lease.content.dispose();
     } catch {}
@@ -697,9 +1153,13 @@ abstract class BaseMobileMenu implements MobileMenuHost {
         if (found.items.length > 0) {
           return `menu item ${JSON.stringify(target)} is a submenu`;
         }
-        active.selected = true;
-        this.onMenuSelected(found.id);
-        this.closeLease(active);
+        if (found.closeOnSelect) {
+          active.selected = true;
+          this.onMenuSelected(found.id, true);
+          this.closeLease(active);
+        } else {
+          this.onMenuSelected(found.id, false);
+        }
         return null;
       }
     }
@@ -720,6 +1180,7 @@ abstract class BaseMobileMenu implements MobileMenuHost {
       return;
     }
     this.colorMode = colorMode;
+    this.refreshOpenPopup();
   }
 
   refresh(): void {}
@@ -776,8 +1237,8 @@ export class NativeMenuButton extends BaseMobileMenu {
 
   protected onMenuOpened(): void {}
 
-  protected onMenuSelected(id: string): void {
-    this.context.emit?.("select", id);
+  protected onMenuSelected(id: string, closeOnSelect: boolean): void {
+    this.context.emit?.(closeOnSelect ? "select" : "selectOpen", id);
   }
 
   protected onMenuDismissed(_selected: boolean): void {}
@@ -820,6 +1281,7 @@ export class NativeMenuButton extends BaseMobileMenu {
       }
     }
     this.releaseEvicted(evicted);
+    this.refreshOpenPopup();
   }
 
   dispose(): void {
@@ -864,9 +1326,13 @@ export class NativeContextMenu extends BaseMobileMenu {
     this.context.emit?.("open", this.touchAt !== undefined ? "touch" : "longPress");
   }
 
-  protected onMenuSelected(id: string): void {
-    this.isOpenRequested = false;
-    this.context.emit?.("select", id);
+  protected onMenuSelected(id: string, closeOnSelect: boolean): void {
+    if (closeOnSelect) {
+      this.isOpenRequested = false;
+      this.context.emit?.("select", id);
+    } else {
+      this.context.emit?.("selectOpen", id);
+    }
   }
 
   protected onMenuDismissed(selected: boolean): void {
@@ -959,6 +1425,8 @@ export class NativeContextMenu extends BaseMobileMenu {
       }
     } else if (!this.isOpenRequested && prevOpen) {
       this.closePopup();
+    } else {
+      this.refreshOpenPopup();
     }
   }
 

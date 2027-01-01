@@ -356,7 +356,7 @@ impl Evaluations {
 
 /// Wraps `nsh_core::platform::web_evaluation::start_script` so a pending
 /// Promise immediately pushes its settled envelope through
-/// `window.__nshNative.evalResult(key, envelope)` when available, while
+/// `window.__nshEvalDone(key, envelope)` when available, while
 /// preserving `globalThis[key]` for fallback polling.
 fn push_start_script(source: &str, key: &str) -> String {
     let inner = script::start_script(source, key);
@@ -364,7 +364,7 @@ fn push_start_script(source: &str, key: &str) -> String {
     // Keep `globalThis[__k]` intact when pushing so a concurrent 25ms fallback
     // `poll_script` never sees a deleted slot before the async IPC arrives.
     format!(
-        "(()=>{{const __r={inner};const __k={key_json};const __c=globalThis[__k];if(__c&&typeof window!==\"undefined\"&&window.__nshNative&&typeof window.__nshNative.evalResult===\"function\"){{let __v=__c.result;if(__v!==null){{try{{window.__nshNative.evalResult(__k,String(__v));}}catch(_){{}}}}else{{Object.defineProperty(__c,\"result\",{{configurable:true,get(){{return __v;}},set(v){{__v=v;if(v!==null&&globalThis[__k]===__c){{try{{window.__nshNative.evalResult(__k,String(v));}}catch(_){{}}}}}}}});}}}}return __r;}})()"
+        "(()=>{{const __r={inner};const __k={key_json};const __c=globalThis[__k];if(__c&&typeof window!==\"undefined\"&&typeof window.__nshEvalDone===\"function\"){{let __v=__c.result;if(__v!==null){{try{{window.__nshEvalDone(__k,String(__v));}}catch(_){{}}}}else{{Object.defineProperty(__c,\"result\",{{configurable:true,get(){{return __v;}},set(v){{__v=v;if(v!==null&&globalThis[__k]===__c){{try{{window.__nshEvalDone(__k,String(v));}}catch(_){{}}}}}}}});}}}}return __r;}})()"
     )
 }
 
@@ -657,7 +657,7 @@ mod tests {
         let h = Harness::new();
         h.evals.start(10, "Promise.resolve(42)", true);
         let (start_js, done) = h.web.pop_script();
-        assert!(start_js.contains("__nshNative.evalResult"));
+        assert!(start_js.contains("__nshEvalDone"));
 
         done(Some(br#""{\"status\":\"pending\"}""#));
         assert!(h.take_replies().is_empty());

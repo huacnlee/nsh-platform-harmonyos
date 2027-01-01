@@ -2,6 +2,7 @@ import { abilityAccessCtrl, bundleManager, common, Permissions } from "@kit.Abil
 import { dataSharePredicates, preferences } from "@kit.ArkData";
 import { fileIo as fs } from "@kit.CoreFileKit";
 import { image } from "@kit.ImageKit";
+import { media } from "@kit.MediaKit";
 import { photoAccessHelper } from "@kit.MediaLibraryKit";
 import {
   PhotosAccessReply,
@@ -18,6 +19,7 @@ const PREF_KEY_ASKED = "asked";
 const PERMISSION_DENIED_CODE = 201;
 const FS_EACCES_CODE = 13900012;
 const FS_INVALID_ARG_CODE = 13900020;
+const FS_ENOSPC_CODE = 13900025;
 const CAPABILITY_UNSUPPORTED_CODE = 801;
 const DEFAULT_THUMBNAIL_QUALITY = 90;
 
@@ -70,10 +72,36 @@ function classifyErrorKind(code?: number): string {
   if (isPermissionDeniedCode(code)) {
     return "denied";
   }
+  if (code === FS_ENOSPC_CODE) {
+    return "enospc";
+  }
   if (code === CAPABILITY_UNSUPPORTED_CODE) {
     return "unavailable";
   }
   return "failed";
+}
+
+function parseMetaNumber(value: string | number | undefined): number {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return Math.trunc(value);
+  }
+  if (typeof value === "string" && value.trim().length > 0) {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) {
+      return Math.trunc(parsed);
+    }
+  }
+  return 0;
+}
+
+function videoNameFromUri(uri: string): string {
+  const withoutQuery = uri.split(/[?#]/)[0];
+  let tail = withoutQuery.split("/").pop() ?? "";
+  try {
+    tail = decodeURIComponent(tail);
+  } catch {}
+  tail = tail.trim();
+  return tail.length > 0 ? tail : "video.mp4";
 }
 
 function detectPhotosAvailable(): boolean {
@@ -818,6 +846,149 @@ export class NativePhotos implements PhotosDriver {
       const name = assetDisplayName(asset, "photo");
       await this.deliverAssetFd(requestId, asset, name, reply);
     } finally {
+      if (requestId > 0) {
+        this.activeRequests.delete(requestId);
+        this.cancelledRequests.delete(requestId);
+      }
+      this.endInFlight();
+    }
+  }
+
+  async pickVideo(requestId: number, reply: (result: PhotosReadReply) => void): Promise<void> {
+    if (this.closed) {
+      reply({ cancelled: true });
+      return;
+    }
+    if (requestId > 0) {
+      this.activeRequests.add(requestId);
+    }
+    this.beginInFlight();
+    let file: fs.File | undefined = undefined;
+    let replied = false;
+    const sendReply = (result: PhotosReadReply): void => {
+      if (!replied) {
+        replied = true;
+        reply(result);
+      }
+    };
+    try {
+      const picker = new photoAccessHelper.PhotoViewPicker();
+      const options = new photoAccessHelper.PhotoSelectOptions();
+      options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.VIDEO_TYPE;
+      options.maxSelectNumber = 1;
+      const result = await picker.select(options);
+      if (this.isRequestCancelled(requestId)) {
+        return;
+      }
+      const uri = result?.photoUris?.[0];
+      if (!uri || uri.length === 0) {
+        sendReply({ cancelled: true });
+        return;
+      }
+      file = await fs.open(uri, fs.OpenMode.READ_ONLY);
+      if (this.isRequestCancelled(requestId)) {
+        return;
+      }
+      let width = 0;
+      let height = 0;
+      let orientation = 0;
+      let durationMs = 0;
+      let mimeType: string | undefined = undefined;
+      let metaFile: fs.File | undefined = undefined;
+      let extractor: media.AVMetadataExtractor | undefined = undefined;
+      try {
+        // Open a dedicated descriptor for AVMetadataExtractor: sharing `file.fd`
+        // advances its kernel file offset to EOF and violates MediaKit's FD exclusivity.
+        metaFile = await fs.open(uri, fs.OpenMode.READ_ONLY);
+        if (this.isRequestCancelled(requestId)) {
+          return;
+        }
+        let metaSize = 0;
+        try {
+          const stat = await fs.stat(metaFile.fd);
+          if (typeof stat?.size === "number" && Number.isFinite(stat.size) && stat.size > 0) {
+            metaSize = stat.size;
+          }
+        } catch {}
+        if (this.isRequestCancelled(requestId)) {
+          return;
+        }
+        extractor = await media.createAVMetadataExtractor();
+        if (this.isRequestCancelled(requestId)) {
+          return;
+        }
+        const fdSrc: media.AVFileDescriptor =
+          metaSize > 0 ? { fd: metaFile.fd, offset: 0, length: metaSize } : { fd: metaFile.fd };
+        extractor.fdSrc = fdSrc;
+        const meta = await extractor.fetchMetadata();
+        width = parseMetaNumber(meta?.videoWidth);
+        height = parseMetaNumber(meta?.videoHeight);
+        orientation = parseMetaNumber(meta?.videoOrientation);
+        durationMs = parseMetaNumber(meta?.duration);
+        if (typeof meta?.mimeType === "string" && meta.mimeType.length > 0) {
+          mimeType = meta.mimeType;
+        }
+      } catch (error) {
+        console.warn(
+          `NSH photos pickVideo metadata: ${extractErrorMessage(error as Object, String(error))}`,
+        );
+      } finally {
+        if (extractor !== undefined) {
+          try {
+            await extractor.release();
+          } catch {}
+        }
+        if (metaFile !== undefined) {
+          try {
+            await fs.close(metaFile);
+          } catch {
+            try {
+              fs.closeSync(metaFile);
+            } catch {}
+          }
+        }
+      }
+      if (this.isRequestCancelled(requestId)) {
+        return;
+      }
+      try {
+        fs.lseek(file.fd, 0, fs.WhenceType.SEEK_SET);
+      } catch {}
+      const name = videoNameFromUri(uri);
+      // Rust duplicates `file.fd` synchronously via `PickedDescriptor::retain()`
+      // before this reply call returns; `finally` always closes ArkTS's descriptor.
+      sendReply({
+        fd: file.fd,
+        name,
+        width,
+        height,
+        orientation,
+        durationMs,
+        mimeType,
+      });
+    } catch (error) {
+      if (!this.isRequestCancelled(requestId)) {
+        const code = extractErrorCode(error as Object);
+        sendReply({
+          errorCode: code,
+          errorKind: classifyErrorKind(code),
+          errorMessage: extractErrorMessage(error as Object, "the video cannot be picked"),
+        });
+      }
+    } finally {
+      // Always deliver a terminal reply after `PhotoViewPicker.select()` closes
+      // (even when the Rust future was dropped/cancelled) so Rust releases its
+      // `VideoPickGuard` only once the system picker has actually dismissed (#15).
+      sendReply({ cancelled: true });
+      if (file !== undefined) {
+        try {
+          await fs.close(file);
+        } catch {
+          try {
+            fs.closeSync(file);
+          } catch {}
+        }
+      }
       if (requestId > 0) {
         this.activeRequests.delete(requestId);
         this.cancelledRequests.delete(requestId);

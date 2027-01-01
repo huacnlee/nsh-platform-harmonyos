@@ -54,6 +54,52 @@ impl Node {
                 .upgrade()
                 .is_none_or(|parent| parent.visible_in_tree())
     }
+    /// Whether `self` or an ancestor up to (not crossing) a `Modal` boundary is disabled.
+    ///
+    /// Maintained top-down in `applied_disabled` across `Props`, `Insert`, and `Remove`
+    /// so every lookup is O(1) using only the immediate parent's `applied_disabled`.
+    pub(crate) fn is_disabled(&self) -> bool {
+        let parent_disabled = self
+            .parent_node
+            .borrow()
+            .upgrade()
+            .is_some_and(|parent| parent.applied_disabled.get());
+        crate::input::intercept::effective_disabled(
+            self.interaction.is_disabled(),
+            self.kind == ViewKind::Modal,
+            parent_disabled,
+        )
+    }
+    /// Refreshes native `<Input>` editors and wrappers inside `self`'s subtree
+    /// (stopping at child `Modal` boundaries) after a `disabled` transition or
+    /// reparent across a disabled boundary.
+    pub(crate) fn refresh_disabled_subtree(self: &Rc<Self>) -> Result<()> {
+        let mut stack: Vec<Rc<Node>> = vec![self.clone()];
+        let mut is_root = true;
+        while let Some(node) = stack.pop() {
+            if !is_root && node.kind == ViewKind::Modal {
+                continue;
+            }
+            is_root = false;
+            let now_disabled = node.is_disabled();
+            if node.applied_disabled.replace(now_disabled) == now_disabled {
+                continue;
+            }
+            if let Some(input) = node.input.borrow().as_ref() {
+                input.update();
+            }
+            if node.wrapper.borrow().is_some() {
+                node.update_wrapper()?;
+            }
+            let children = node.children.borrow();
+            for weak in children.iter() {
+                if let Some(child) = weak.upgrade() {
+                    stack.push(child);
+                }
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn emit(&self, event: EventKind, payload: EventPayload) {
         if self.leaving.get() && event != EventKind::Dismiss {
             return;
@@ -74,6 +120,7 @@ impl Node {
                     });
                 }
                 if event == EventKind::Focus {
+                    let _ = self.set_focused_text_link(None);
                     self.key_focus.replace(self.weak.clone());
                     if let Some(route) = self.dispatcher.upgrade() {
                         route.keyboard.lock().unwrap().custom_ime_attach_failed = None;
@@ -128,6 +175,212 @@ impl Node {
     }
     pub(crate) fn set_events(self: &Rc<Self>, events: EventMask) -> Result<()> {
         self.interaction.events(self, events)
+    }
+    #[cfg(feature = "api-23")]
+    pub(crate) fn pressable_text_links(&self) -> Vec<(nsh_core::TextLink, Vec<[f32; 4]>)> {
+        self.raster
+            .borrow()
+            .as_ref()
+            .and_then(|layout| layout.0.downcast_ref::<NativeText>())
+            .map(|raster| {
+                raster
+                    .links
+                    .iter()
+                    .filter(|(link, boxes)| {
+                        link.events.contains(EventKind::Press) && !boxes.is_empty()
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    pub(crate) fn single_pressable_text_link(&self) -> Option<nsh_core::NodeId> {
+        if self.kind != ViewKind::Text {
+            return None;
+        }
+        let raster = self.raster.borrow();
+        let native = raster.as_ref()?.0.downcast_ref::<NativeText>()?;
+        let mut found = None;
+        for (link, boxes) in &native.links {
+            if link.events.contains(EventKind::Press) && !boxes.is_empty() {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(link.node);
+            }
+        }
+        found
+    }
+    /// Splices visible inline child views' accessible labels into `source`
+    /// in place of `\u{FFFC}` attachment placeholders (#7953).
+    /// Matches `\u{FFFC}` placeholders against `self.children` *before* stripping
+    /// hidden spans so a hidden span's attachment never shifts `child_idx`.
+    pub(crate) fn spliced_spoken_text(&self, source: &nsh_core::AttributedText) -> String {
+        let children: Vec<Rc<Node>> = self
+            .children
+            .borrow()
+            .iter()
+            .filter_map(std::rc::Weak::upgrade)
+            .collect();
+        let child_labels: Vec<Option<String>> = children
+            .iter()
+            .map(|child| {
+                if child.style.borrow().hidden || child.accessibility_state.spec.borrow().hidden {
+                    None
+                } else {
+                    let spoken = child.accessibility_state.label(child);
+                    (!spoken.is_empty()).then_some(spoken)
+                }
+            })
+            .collect();
+        let label_refs: Vec<Option<&str>> = child_labels.iter().map(|s| s.as_deref()).collect();
+        crate::accessibility::value::splice_spoken_text(source, &label_refs)
+    }
+    pub(crate) fn spoken_text(&self) -> Option<String> {
+        let raster = self.raster.borrow();
+        let native = raster.as_ref()?.0.downcast_ref::<NativeText>()?;
+        if native.source.attachments.is_empty() {
+            return Some(native.source.visible_text().into_owned());
+        }
+        Some(self.spliced_spoken_text(&native.source))
+    }
+    /// Scrolls ancestor `Scroller`s so `rect` (in `self`'s local coordinates) is visible.
+    pub(crate) fn scroll_rect_into_view(
+        self: &Rc<Self>,
+        rect: crate::render::geometry::Rect,
+    ) -> Result<()> {
+        let frame = self.frame.get();
+        let (mut rx, mut ry) = (frame.x + rect.x, frame.y + rect.y);
+        let (rw, rh) = (rect.width.max(0.0), rect.height.max(0.0));
+        let mut parent = self.parent_node.borrow().upgrade();
+        for _ in 0..1024 {
+            let Some(ancestor) = parent else {
+                break;
+            };
+            if let Some(scroll) = ancestor.scroll.borrow().as_ref() {
+                let (ox, oy) = scroll.nsh_offset();
+                let (vw, vh) = scroll.current_viewport();
+                let mut nx = ox;
+                let mut ny = oy;
+                if vw > 0.0 {
+                    if rx < ox {
+                        nx = rx;
+                    } else if rx + rw > ox + vw {
+                        nx = (rx + rw - vw).min(rx);
+                    }
+                }
+                if vh > 0.0 {
+                    if ry < oy {
+                        ny = ry;
+                    } else if ry + rh > oy + vh {
+                        ny = (ry + rh - vh).min(ry);
+                    }
+                }
+                if (nx - ox).abs() > 0.5 || (ny - oy).abs() > 0.5 {
+                    scroll.command_to(nx.max(0.0), ny.max(0.0), false)?;
+                }
+                rx -= nx.max(0.0);
+                ry -= ny.max(0.0);
+            }
+            let pf = ancestor.frame.get();
+            rx += pf.x;
+            ry += pf.y;
+            parent = ancestor.parent_node.borrow().upgrade();
+        }
+        Ok(())
+    }
+    /// Returns direct children sorted in visual reading order for `Scroll` and
+    /// `screen_order` containers, honoring `ViewProps.right_to_left` (#8612).
+    pub(crate) fn children_in_reading_order(&self) -> Vec<Rc<Node>> {
+        let mut kids: Vec<Rc<Node>> = self
+            .children
+            .borrow()
+            .iter()
+            .filter_map(std::rc::Weak::upgrade)
+            .collect();
+        if kids.len() < 2 {
+            return kids;
+        }
+        let axis = if let Some(scroller) = self.scroll.borrow().as_ref() {
+            Some(if scroller.is_horizontal() {
+                nsh_core::geometry::Axis::Horizontal
+            } else {
+                nsh_core::geometry::Axis::Vertical
+            })
+        } else {
+            self.interaction.screen_order()
+        };
+        let Some(axis) = axis else {
+            return kids;
+        };
+        if self.interaction.right_to_left() && axis == nsh_core::geometry::Axis::Horizontal {
+            nsh_core::scroll::reading_order(axis, &mut kids, |child| {
+                let f = child.frame.get();
+                nsh_core::Point::new(Points(-(f.x + f.width + 196_608.0)), Points(f.y))
+            });
+        } else {
+            nsh_core::scroll::reading_order(axis, &mut kids, |child| {
+                let f = child.frame.get();
+                nsh_core::Point::new(Points(f.x), Points(f.y))
+            });
+        }
+        kids
+    }
+    /// Blurs any focused node, input, WebView, or inline TextLink within `self`'s
+    /// subtree (not crossing a `Modal` boundary, #7844).
+    pub(crate) fn clear_focus_within(self: &Rc<Self>) -> Result<()> {
+        let within = |candidate: &Node| -> bool {
+            let mut cur = candidate.self_ref();
+            while let Some(node) = cur {
+                if node.id == self.id {
+                    return true;
+                }
+                if node.kind == ViewKind::Modal {
+                    return false;
+                }
+                cur = node.parent_node.borrow().upgrade();
+            }
+            false
+        };
+        if let Some((text_id, _)) = self.focused_text_link.get()
+            && let Some(text_node) = self.node_by_id(text_id)
+            && within(&text_node)
+        {
+            self.set_focused_text_link(None)?;
+        }
+        let focused = self.key_focus.borrow().upgrade();
+        if let Some(focused) = focused
+            && within(&focused)
+        {
+            if let Some(input) = focused.input.borrow().as_ref() {
+                input.focus(false)?;
+            } else if let Some(web) = focused.web.borrow().as_ref() {
+                web.command(nsh_core::Command::Blur)?;
+            } else {
+                let _ = focused.interaction.command_focus(&focused, false)?;
+            }
+        }
+        if let Some(route) = self.dispatcher.upgrade() {
+            let (input_id, keyboard_focused_id) = {
+                let kb = route.keyboard.lock().unwrap();
+                (kb.input, kb.focused)
+            };
+            if let Some(input_id) = input_id
+                && let Some(input_node) = self.node_by_id(input_id)
+                && within(&input_node)
+                && let Some(input) = input_node.input.borrow().as_ref()
+            {
+                input.focus(false)?;
+            }
+            if let Some(focused_id) = keyboard_focused_id
+                && let Some(web_node) = self.node_by_id(focused_id)
+                && within(&web_node)
+                && let Some(web) = web_node.web.borrow().as_ref()
+            {
+                web.command(nsh_core::Command::Blur)?;
+            }
+        }
+        Ok(())
     }
     pub(crate) fn text_listens(&self, event: EventKind) -> bool {
         self.raster
