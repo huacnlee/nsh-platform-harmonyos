@@ -984,23 +984,8 @@ impl Worker {
 }
 
 fn is_hls_response(url: &str, content_type: Option<&str>) -> bool {
-    let path = url.split(['?', '#']).next().unwrap_or(url);
-    if path.to_ascii_lowercase().ends_with(".m3u8") {
-        return true;
-    }
-    let Some(ct) = content_type else {
-        return false;
-    };
-    let mime = ct
-        .split(';')
-        .next()
-        .unwrap_or(ct)
-        .trim()
-        .to_ascii_lowercase();
-    matches!(
-        mime.as_str(),
-        "application/vnd.apple.mpegurl" | "application/x-mpegurl" | "audio/mpegurl"
-    )
+    crate::services::audio_relay::is_hls_playlist_url(url)
+        || crate::services::audio_relay::is_hls_content_type(content_type)
 }
 
 fn read_source_task(
@@ -1018,7 +1003,7 @@ fn read_source_task(
     // `blob:` / `data:` videos staged into `<cache_dir>/media/...`). Do not
     // re-check `access.media_url` here, while still checking every HTTP
     // redirect hop below via `access.media_redirect`.
-    if let Some(path) = nsh_core::access::file_url_path(source)
+    if let Some(path) = crate::services::net::local_file_url_path(source)
         .or_else(|| (source.starts_with('/') && !source.starts_with("//")).then(|| source.into()))
     {
         if !path.is_absolute() {
@@ -1053,12 +1038,16 @@ fn read_source_task(
     }
     let proxy = crate::services::net::SystemProxy::read().map_err(|e| e.to_string())?;
     let mut url = source.to_owned();
+    let mut cookies = Vec::new();
     for hop in 0..=20 {
         if !is_live() {
             return Err("video load was cancelled".into());
         }
-        let mut response = agent
-            .get(&url)
+        let mut req = agent.get(&url);
+        if let Some(header) = crate::services::audio_relay::format_cookie_header(&url, &cookies) {
+            req = req.header("Cookie", header);
+        }
+        let mut response = req
             .config()
             .proxy(proxy.for_url(&url))
             .build()
@@ -1071,7 +1060,14 @@ fn read_source_task(
             if hop == 20 {
                 return Err("too many video redirects".into());
             }
-            url = access.media_redirect(&url, location.to_str().map_err(|e| e.to_string())?)?;
+            let next_url =
+                access.media_redirect(&url, location.to_str().map_err(|e| e.to_string())?)?;
+            crate::services::audio_relay::collect_response_cookies(
+                &url,
+                response.headers(),
+                &mut cookies,
+            );
+            url = next_url;
             continue;
         }
         if !(200..300).contains(&status) {

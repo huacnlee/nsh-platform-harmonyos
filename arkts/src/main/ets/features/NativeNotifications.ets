@@ -166,6 +166,15 @@ function isNotificationMarked(context: common.UIAbilityContext, name: string): b
   }
 }
 
+function isLegacyCleared(context: common.UIAbilityContext): boolean {
+  try {
+    const store = preferences.getPreferencesSync(context, { name: PREFS_NAME });
+    return store.getSync("legacyCleared", false) === true;
+  } catch {
+    return false;
+  }
+}
+
 function setNotificationMarked(context: common.UIAbilityContext, name: string): void {
   try {
     const store = preferences.getPreferencesSync(context, { name: PREFS_NAME });
@@ -238,6 +247,7 @@ export function onNotificationWant(want: Want, context?: common.UIAbilityContext
     if (
       context === undefined ||
       (typeof rawAction === "string" && rawAction.length > 0) ||
+      isLegacyCleared(context) ||
       lookupNotificationId(context, name) <= 0 ||
       isNotificationMarked(context, name)
     ) {
@@ -504,7 +514,16 @@ export class NativeNotifications implements NotificationsDriver {
   private id(name: string): number {
     // A persisted allocation keeps replacement/cancel and cold starts identical,
     // including distinct application IDs whose hashes would collide.
-    return this.allocatePositive31(prefNotificationIdKey(name), "next");
+    const idKey = prefNotificationIdKey(name);
+    const existing = this.settings.getSync(idKey, 0) as number;
+    const numId = this.allocatePositive31(idKey, "next");
+    if (!(typeof existing === "number" && existing > 0 && existing <= MAX_POSITIVE_INT32)) {
+      // Newly allocated 0.12+ IDs are never pre-upgrade notifications, even if
+      // the subsequent publish call is suppressed (e.g. 1600005).
+      this.settings.putSync(prefNotificationMarkedKey(name), true);
+      this.settings.flush().catch((): void => {});
+    }
+    return numId;
   }
 
   private wantRequestCode(slot: string): number {
@@ -538,6 +557,8 @@ export class NativeNotifications implements NotificationsDriver {
   async cancelAll(): Promise<void> {
     await this.enqueue(async (): Promise<void> => {
       await notification.cancelAll();
+      this.settings.putSync("legacyCleared", true);
+      await this.settings.flush();
     });
   }
 

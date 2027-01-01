@@ -782,6 +782,15 @@ fn ancestor_disabled_propagates_to_descendant_inputs_and_stops_at_modal_boundary
     assert!(scroll_rs.contains("const WHEEL_IDLE_MS: f64 = 150.0;"));
     assert!(scroll_rs.contains("EventKind::ScrollEnd"));
     assert!(scroll_rs.contains("if self.phases.get() != [0; 2] || self.has_software_wheel()"));
+    let wheel_drag_begin_fn = scroll_rs
+        .split("pub(crate) fn wheel_drag_begin(")
+        .nth(1)
+        .and_then(|rest| rest.split("pub(crate) fn wheel_drag_end(").next())
+        .expect("wheel_drag_begin function");
+    assert!(
+        wheel_drag_begin_fn.contains("self.cancel_wheel_glide();"),
+        "wheel_drag_begin must cancel pending software mouse-wheel glide/deadline"
+    );
     let command_to_fn = scroll_rs
         .split("pub(crate) fn command_to(")
         .nth(1)
@@ -790,9 +799,10 @@ fn ancestor_disabled_propagates_to_descendant_inputs_and_stops_at_modal_boundary
     assert!(
         command_to_fn.contains("self.wheel_glide.borrow_mut().take();")
             && !command_to_fn.contains("cancel_wheel_glide")
-            && command_to_fn
-                .contains("if start_animated {\n            self.wheel_idle_deadline.set(None);"),
-        "command_to must stop active wheel_glide, clear wheel_idle_deadline only when starting native animated scroll, and preserve it for non-animated scrollTo"
+            && command_to_fn.contains(
+                "self.to(x, y, start_animated)?;\n        if start_animated && self.phases.get() != [0; 2] {\n            self.wheel_idle_deadline.set(None);"
+            ),
+        "command_to must stop active wheel_glide, clear wheel_idle_deadline only when native animated scroll actually started (phases != [0; 2]), and preserve it for non-animated/no-op scrollTo"
     );
     let command_started_fn = scroll_rs
         .split("fn command_started(")

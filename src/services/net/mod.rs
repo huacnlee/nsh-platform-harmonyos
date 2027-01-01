@@ -7,13 +7,16 @@ use std::sync::Arc;
 
 use nsh_engine::Network;
 
-use self::transport::{NetRuntime, UreqNetwork};
 #[allow(unused_imports)]
-pub(crate) use self::transport::{SystemProxy, is_loopback_url, restricts_hosts};
+pub(crate) use self::transport::{
+    LoopbackBypass, SystemProxy, is_loopback_url, local_file_url_path, restricts_hosts,
+};
+use self::transport::{NetRuntime, UreqNetwork};
 
 impl SystemProxy {
     pub(crate) fn read() -> Result<Self, Box<dyn std::error::Error>> {
         let system = ohos_net_connection_binding::get_default_http_proxy()?;
+        let bypass = LoopbackBypass::from_system_proxy(&system.host, &system.exclusion_list);
         let proxy = if system.host.is_empty() {
             None
         } else {
@@ -25,7 +28,7 @@ impl SystemProxy {
             }
             Some(builder.build()?)
         };
-        Ok(Self::from_proxy(proxy))
+        Ok(Self::from_proxy_with_bypass(proxy, bypass))
     }
 }
 

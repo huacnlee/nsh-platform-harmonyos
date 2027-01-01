@@ -18,12 +18,11 @@
 
 use std::{
     io::{self, Read, Write},
-    net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
+    net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    thread::ThreadId,
     time::{Duration, Instant},
 };
 
@@ -45,7 +44,7 @@ const MAX_ACTIVE_CONNECTIONS: usize = 16;
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 const CLIENT_WATCH_SLICE: Duration = Duration::from_millis(150);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
-const CANCEL_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Returns whether `url` has an explicit HLS playlist file extension (`.m3u8`
 /// or `.m3u`). Non-`.m3u8` URLs serving HLS playlists are handled via
@@ -131,7 +130,7 @@ fn client_disconnected(stream: &TcpStream) -> bool {
 }
 
 struct WatchConnector {
-    client: Option<TcpStream>,
+    client: Option<Arc<TcpStream>>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -150,14 +149,14 @@ impl<In: Transport> Connector<In> for WatchConnector {
         chained: Option<In>,
     ) -> Result<Option<Self::Out>, ureq::Error> {
         if self.cancelled.load(Ordering::Acquire)
-            || self.client.as_ref().is_some_and(client_disconnected)
+            || self.client.as_deref().is_some_and(client_disconnected)
         {
             return Err(cancelled_io_err());
         }
         let Some(inner) = chained else {
             return Ok(None);
         };
-        let client = self.client.as_ref().and_then(|s| s.try_clone().ok());
+        let client = self.client.as_ref().map(Arc::clone);
         Ok(Some(WatchTransport {
             inner,
             client,
@@ -168,7 +167,7 @@ impl<In: Transport> Connector<In> for WatchConnector {
 
 struct WatchTransport<In: Transport> {
     inner: In,
-    client: Option<TcpStream>,
+    client: Option<Arc<TcpStream>>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -185,7 +184,7 @@ impl<In: Transport> Transport for WatchTransport<In> {
 
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
         if self.cancelled.load(Ordering::Acquire)
-            || self.client.as_ref().is_some_and(client_disconnected)
+            || self.client.as_deref().is_some_and(client_disconnected)
         {
             return Err(cancelled_io_err());
         }
@@ -194,7 +193,7 @@ impl<In: Transport> Transport for WatchTransport<In> {
 
     fn maybe_await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
         if self.cancelled.load(Ordering::Acquire)
-            || self.client.as_ref().is_some_and(client_disconnected)
+            || self.client.as_deref().is_some_and(client_disconnected)
         {
             return Err(cancelled_io_err());
         }
@@ -212,7 +211,7 @@ impl<In: Transport> Transport for WatchTransport<In> {
         };
         loop {
             if self.cancelled.load(Ordering::Acquire)
-                || self.client.as_ref().is_some_and(client_disconnected)
+                || self.client.as_deref().is_some_and(client_disconnected)
             {
                 return Err(cancelled_io_err());
             }
@@ -252,7 +251,7 @@ impl<In: Transport> Transport for WatchTransport<In> {
 
     fn is_open(&mut self) -> bool {
         !self.cancelled.load(Ordering::Acquire)
-            && !self.client.as_ref().is_some_and(client_disconnected)
+            && !self.client.as_deref().is_some_and(client_disconnected)
             && self.inner.is_open()
     }
 
@@ -495,9 +494,10 @@ impl<In: Transport> Transport for IcyTransport<In> {
 }
 
 fn build_agent(
-    client: Option<TcpStream>,
+    client: Option<Arc<TcpStream>>,
     cancelled: Arc<AtomicBool>,
     raw_compressed: Arc<AtomicBool>,
+    connect_timeout: Duration,
 ) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
@@ -505,7 +505,7 @@ fn build_agent(
         .max_redirects_will_error(false)
         .accept_encoding("identity")
         .max_idle_connections(0)
-        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_connect(Some(connect_timeout))
         .timeout_recv_response(Some(Duration::from_secs(60)))
         .build();
     let connector =
@@ -520,6 +520,10 @@ fn build_agent(
 /// Resolves initial redirect hops of an HLS playlist URL on a cancellable
 /// background thread so `AVPlayer` can open the final granted playlist URL and
 /// resolve relative segment paths against it.
+///
+/// Cookies collected during redirect probes are carried across the probe hops
+/// only (`OH_AVPlayer` opens the final playlist URL directly without relay
+/// cookies).
 pub(crate) fn resolve_hls_playlist_url(
     access: &nsh_engine::Access,
     source: &str,
@@ -533,8 +537,10 @@ pub(crate) fn resolve_hls_playlist_url(
         None,
         Arc::clone(cancelled),
         Arc::new(AtomicBool::new(false)),
+        DEFAULT_CONNECT_TIMEOUT,
     );
     let mut current_url = source.to_owned();
+    let mut cookies = Vec::new();
     let mut use_range = true;
     let mut hop = 0usize;
     while hop <= MAX_REDIRECTS {
@@ -544,6 +550,9 @@ pub(crate) fn resolve_hls_playlist_url(
         let mut req = agent.get(&current_url);
         if use_range {
             req = req.header("Range", "bytes=0-0");
+        }
+        if let Some(header) = format_cookie_header(&current_url, &cookies) {
+            req = req.header("Cookie", header);
         }
         let response = req
             .config()
@@ -561,13 +570,14 @@ pub(crate) fn resolve_hls_playlist_url(
                 .get("location")
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| "audio redirect without a Location".to_owned())?;
-            current_url = access
-                .media_redirect(&current_url, location)
-                .map_err(|_| "audio redirect is not granted by capabilities".to_owned())?;
+            let next_url = access.media_redirect(&current_url, location)?;
+            collect_response_cookies(&current_url, response.headers(), &mut cookies);
+            current_url = next_url;
+            use_range = true;
             hop += 1;
             continue;
         }
-        if use_range && matches!(status, 400 | 405 | 416 | 501) {
+        if use_range && !(200..300).contains(&status) {
             use_range = false;
             continue;
         }
@@ -577,6 +587,235 @@ pub(crate) fn resolve_hls_playlist_url(
         return Ok(current_url);
     }
     Err("no audio response".into())
+}
+
+/// Outcome of fetching restricted remote audio when the system HTTP proxy does
+/// not exclude loopback hosts and `AVPlayer` cannot reach the localhost relay
+/// directly without sending the relay URL and token to the external proxy.
+pub(crate) enum ProxiedAudioOutcome<T> {
+    HlsUrl(String),
+    Staged(T),
+}
+
+const MAX_STAGED_PROXIED_AUDIO_BYTES: u64 = 64 << 20;
+
+/// Downloads a single restricted remote audio request through `proxy`, checking
+/// every redirect hop against `access.media_redirect`, and hands the capped
+/// body reader (`<= 64 MiB`) to `stage` (or returns `HlsUrl` for HLS playlists).
+pub(crate) fn fetch_proxied_audio<T>(
+    access: &nsh_engine::Access,
+    source: &str,
+    proxy: &SystemProxy,
+    cancelled: &Arc<AtomicBool>,
+    stage: impl FnOnce(&str, &mut dyn Read) -> Result<T, String>,
+) -> Result<ProxiedAudioOutcome<T>, String> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err("audio load was cancelled".into());
+    }
+    let agent = build_agent(
+        None,
+        Arc::clone(cancelled),
+        Arc::new(AtomicBool::new(false)),
+        DEFAULT_CONNECT_TIMEOUT,
+    );
+    let mut current_url = source.to_owned();
+    let mut cookies = Vec::new();
+    let mut hop = 0usize;
+    while hop <= MAX_REDIRECTS {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("audio load was cancelled".into());
+        }
+        let mut req = agent.get(&current_url);
+        if let Some(header) = format_cookie_header(&current_url, &cookies) {
+            req = req.header("Cookie", header);
+        }
+        let response = req
+            .config()
+            .proxy(proxy.for_url(&current_url))
+            .build()
+            .call()
+            .map_err(|e| e.to_string())?;
+        let status = response.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hop == MAX_REDIRECTS {
+                return Err("too many audio redirects".into());
+            }
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| "audio redirect without a Location".to_owned())?;
+            let next_url = access.media_redirect(&current_url, location)?;
+            collect_response_cookies(&current_url, response.headers(), &mut cookies);
+            current_url = next_url;
+            hop += 1;
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("audio HTTP status {status}"));
+        }
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        if is_hls_content_type(content_type.as_deref()) {
+            return Ok(ProxiedAudioOutcome::HlsUrl(current_url));
+        }
+        let hint = content_type.as_deref().unwrap_or(&current_url);
+        let mut reader = response
+            .into_body()
+            .into_with_config()
+            .limit(MAX_STAGED_PROXIED_AUDIO_BYTES)
+            .reader();
+        let staged = stage(hint, &mut reader)?;
+        return Ok(ProxiedAudioOutcome::Staged(staged));
+    }
+    Err("no audio response".into())
+}
+
+#[cfg(unix)]
+struct WakeReadFd(libc::c_int);
+
+#[cfg(unix)]
+impl Drop for WakeReadFd {
+    fn drop(&mut self) {
+        // SAFETY: closes owned pipe read fd created in `wake_pipe()`.
+        unsafe {
+            libc::close(self.0);
+        }
+    }
+}
+
+#[cfg(unix)]
+struct WakeWriteFd(libc::c_int);
+
+#[cfg(unix)]
+impl WakeWriteFd {
+    fn wake(&self) {
+        let byte = 1u8;
+        // SAFETY: valid owned non-blocking pipe write fd; EAGAIN/EPIPE simply
+        // mean a wake byte is already queued or the accept loop already exited.
+        unsafe {
+            let _ = libc::write(self.0, (&byte as *const u8).cast::<libc::c_void>(), 1);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for WakeWriteFd {
+    fn drop(&mut self) {
+        // SAFETY: closes owned pipe write fd created in `wake_pipe()`.
+        unsafe {
+            libc::close(self.0);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn wake_pipe() -> io::Result<(WakeReadFd, WakeWriteFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: standard POSIX `pipe` into valid 2-element stack array.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let rx = WakeReadFd(fds[0]);
+    let tx = WakeWriteFd(fds[1]);
+    for fd in [rx.0, tx.0] {
+        // SAFETY: valid newly created pipe fds owned by `rx`/`tx`.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+            let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+    }
+    Ok((rx, tx))
+}
+
+fn accept_next(
+    listener: &TcpListener,
+    #[cfg(unix)] wake_rx: &WakeReadFd,
+    cancelled: &AtomicBool,
+) -> Option<TcpStream> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+
+        loop {
+            if cancelled.load(Ordering::Acquire) {
+                return None;
+            }
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    // BSD/macOS inherits `O_NONBLOCK` from a non-blocking listener.
+                    let _ = stream.set_nonblocking(false);
+                    return Some(stream);
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    let mut pfds = [
+                        libc::pollfd {
+                            fd: listener.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: wake_rx.0,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    // SAFETY: valid stack array of 2 live fds owned by this thread.
+                    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                    if rc < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return None;
+                    }
+                    if pfds[1].revents != 0 {
+                        return None;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    if cancelled.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    // Back off briefly (interruptible via `wake_rx`) to avoid a
+                    // 100% CPU spin if `accept()` fails persistently (e.g. EMFILE).
+                    let mut wake_pfd = libc::pollfd {
+                        fd: wake_rx.0,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: valid 1-element stack pollfd for live wake pipe fd.
+                    let _ = unsafe { libc::poll(&mut wake_pfd, 1, 20) };
+                    if wake_pfd.revents != 0 || cancelled.load(Ordering::Acquire) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        loop {
+            if cancelled.load(Ordering::Acquire) {
+                return None;
+            }
+            match listener.accept() {
+                Ok((stream, _)) => return Some(stream),
+                Err(_) if cancelled.load(Ordering::Acquire) => return None,
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+            }
+        }
+    }
 }
 
 struct ActiveSession {
@@ -590,43 +829,15 @@ struct Sessions {
     cancelled: bool,
     next_id: u64,
     entries: Vec<ActiveSession>,
-    relay_threads: Vec<ThreadId>,
 }
 
 struct ThreadGuard {
-    live_threads: Arc<(Mutex<usize>, Condvar)>,
-    sessions: Arc<Mutex<Sessions>>,
-    tid: ThreadId,
-}
-
-impl ThreadGuard {
-    fn enter(live_threads: Arc<(Mutex<usize>, Condvar)>, sessions: Arc<Mutex<Sessions>>) -> Self {
-        let tid = std::thread::current().id();
-        sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .relay_threads
-            .push(tid);
-        Self {
-            live_threads,
-            sessions,
-            tid,
-        }
-    }
+    live_threads: Arc<AtomicUsize>,
 }
 
 impl Drop for ThreadGuard {
     fn drop(&mut self) {
-        {
-            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = guard.relay_threads.iter().position(|&id| id == self.tid) {
-                guard.relay_threads.swap_remove(pos);
-            }
-        }
-        let (lock, cvar) = &*self.live_threads;
-        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *count = count.saturating_sub(1);
-        cvar.notify_all();
+        self.live_threads.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -666,14 +877,19 @@ fn try_acquire_slot(counter: &Arc<AtomicUsize>, limit: usize) -> Option<SlotGuar
 /// remote sound twice.
 pub(crate) struct RestrictedAudioRelay {
     url: String,
-    addr: SocketAddr,
+    #[cfg(unix)]
+    wake_tx: WakeWriteFd,
+    #[cfg(not(unix))]
+    addr: std::net::SocketAddr,
     cancelled: Arc<AtomicBool>,
     sessions: Arc<Mutex<Sessions>>,
-    live_threads: Arc<(Mutex<usize>, Condvar)>,
+    live_threads: Arc<AtomicUsize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RelayCookie {
+    pub(crate) host: String,
+    pub(crate) path: String,
     pub(crate) name: String,
     pub(crate) value: String,
     pub(crate) secure_only: bool,
@@ -682,18 +898,64 @@ pub(crate) struct RelayCookie {
 #[derive(Clone, Debug)]
 struct ResolvedTarget {
     url: String,
-    cookie_host: Option<String>,
     cookies: Vec<RelayCookie>,
 }
 
 type RedirectErrorCallback = Arc<dyn Fn(String) + Send + Sync>;
 
 impl RestrictedAudioRelay {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn start(
         source: String,
         access: Arc<nsh_engine::Access>,
         proxy: SystemProxy,
         on_redirect_error: Box<dyn Fn(String) + Send + Sync>,
+    ) -> Result<Self, String> {
+        Self::start_with_host(source, access, proxy, "127.0.0.1", on_redirect_error)
+    }
+
+    pub(crate) fn start_with_host(
+        source: String,
+        access: Arc<nsh_engine::Access>,
+        proxy: SystemProxy,
+        loopback_host: &str,
+        on_redirect_error: Box<dyn Fn(String) + Send + Sync>,
+    ) -> Result<Self, String> {
+        Self::start_with_options(
+            source,
+            access,
+            proxy,
+            loopback_host,
+            on_redirect_error,
+            DEFAULT_CONNECT_TIMEOUT,
+        )
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn start_with_connect_timeout(
+        source: String,
+        access: Arc<nsh_engine::Access>,
+        proxy: SystemProxy,
+        on_redirect_error: Box<dyn Fn(String) + Send + Sync>,
+        connect_timeout: Duration,
+    ) -> Result<Self, String> {
+        Self::start_with_options(
+            source,
+            access,
+            proxy,
+            "127.0.0.1",
+            on_redirect_error,
+            connect_timeout,
+        )
+    }
+
+    fn start_with_options(
+        source: String,
+        access: Arc<nsh_engine::Access>,
+        proxy: SystemProxy,
+        loopback_host: &str,
+        on_redirect_error: Box<dyn Fn(String) + Send + Sync>,
+        connect_timeout: Duration,
     ) -> Result<Self, String> {
         let mut token_bytes = [0u8; 16];
         getrandom::fill(&mut token_bytes)
@@ -708,11 +970,18 @@ impl RestrictedAudioRelay {
         let addr = listener
             .local_addr()
             .map_err(|e| format!("failed to read audio relay address: {e}"))?;
-        let url = format!("http://127.0.0.1:{}/{token}/audio", addr.port());
+        #[cfg(unix)]
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("failed to configure audio relay listener: {e}"))?;
+        #[cfg(unix)]
+        let (wake_rx, wake_tx) =
+            wake_pipe().map_err(|e| format!("failed to create audio relay wake pipe: {e}"))?;
+        let url = format!("http://{loopback_host}:{}/{token}/audio", addr.port());
         let expected_prefix = Arc::<str>::from(format!("/{token}/"));
         let cancelled = Arc::new(AtomicBool::new(false));
         let sessions = Arc::new(Mutex::new(Sessions::default()));
-        let live_threads = Arc::new((Mutex::new(1usize), Condvar::new()));
+        let live_threads = Arc::new(AtomicUsize::new(1));
         let resolved_target = Arc::new(Mutex::new(None::<ResolvedTarget>));
         let reported_error = Arc::new(AtomicBool::new(false));
         let pending_handshakes = Arc::new(AtomicUsize::new(0));
@@ -726,18 +995,17 @@ impl RestrictedAudioRelay {
         let spawned = std::thread::Builder::new()
             .name(format!("nsh-ar-{port}"))
             .spawn(move || {
-                let _relay_guard =
-                    ThreadGuard::enter(Arc::clone(&loop_threads), Arc::clone(&loop_sessions));
-                for incoming in listener.incoming() {
-                    if loop_cancel.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let Ok(stream) = incoming else {
-                        if loop_cancel.load(Ordering::Acquire) {
-                            break;
-                        }
-                        continue;
-                    };
+                let _relay_guard = ThreadGuard {
+                    live_threads: Arc::clone(&loop_threads),
+                };
+                #[cfg(unix)]
+                let wake_rx = wake_rx;
+                while let Some(stream) = accept_next(
+                    &listener,
+                    #[cfg(unix)]
+                    &wake_rx,
+                    &loop_cancel,
+                ) {
                     if loop_cancel.load(Ordering::Acquire) {
                         let _ = stream.shutdown(Shutdown::Both);
                         break;
@@ -768,10 +1036,7 @@ impl RestrictedAudioRelay {
                         id
                     };
 
-                    {
-                        let (lock, _) = &*loop_threads;
-                        *lock.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-                    }
+                    loop_threads.fetch_add(1, Ordering::AcqRel);
                     let conn_source = source.clone();
                     let conn_access = Arc::clone(&access);
                     let conn_proxy = proxy.clone();
@@ -786,10 +1051,9 @@ impl RestrictedAudioRelay {
                     let spawned = std::thread::Builder::new()
                         .name(format!("nsh-ac-{port}"))
                         .spawn(move || {
-                            let _thread_guard = ThreadGuard::enter(
-                                Arc::clone(&conn_threads),
-                                Arc::clone(&conn_sessions),
-                            );
+                            let _thread_guard = ThreadGuard {
+                                live_threads: Arc::clone(&conn_threads),
+                            };
                             let _session_guard = SessionGuard {
                                 id: session_id,
                                 sessions: Arc::clone(&conn_sessions),
@@ -808,6 +1072,7 @@ impl RestrictedAudioRelay {
                                 &conn_resolved,
                                 &conn_reported,
                                 &conn_callback,
+                                connect_timeout,
                             );
                         });
                     if spawned.is_err() {
@@ -818,22 +1083,20 @@ impl RestrictedAudioRelay {
                                 guard.entries.swap_remove(pos);
                             }
                         }
-                        let (lock, cvar) = &*loop_threads;
-                        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        *count = count.saturating_sub(1);
-                        cvar.notify_all();
+                        loop_threads.fetch_sub(1, Ordering::AcqRel);
                     }
                 }
             });
         if let Err(e) = spawned {
-            let (lock, cvar) = &*live_threads;
-            *lock.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-            cvar.notify_all();
+            live_threads.store(0, Ordering::Release);
             return Err(format!("failed to spawn audio relay thread: {e}"));
         }
 
         Ok(Self {
             url,
+            #[cfg(unix)]
+            wake_tx,
+            #[cfg(not(unix))]
             addr,
             cancelled,
             sessions,
@@ -847,24 +1110,17 @@ impl RestrictedAudioRelay {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn live_thread_count(&self) -> usize {
-        *self
-            .live_threads
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.live_threads.load(Ordering::Acquire)
     }
 
     pub(crate) fn cancel(&self) {
         if self.cancelled.swap(true, Ordering::AcqRel) {
             return;
         }
-        let current_tid = std::thread::current().id();
-        let (to_shutdown, is_self_thread) = {
+        let to_shutdown = {
             let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             guard.cancelled = true;
-            let is_self = guard.relay_threads.contains(&current_tid);
-            let entries = std::mem::take(&mut guard.entries);
-            (entries, is_self)
+            std::mem::take(&mut guard.entries)
         };
         for mut session in to_shutdown {
             let _ = session.client.shutdown(Shutdown::Both);
@@ -872,12 +1128,10 @@ impl RestrictedAudioRelay {
                 agent.shutdown();
             }
         }
-        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(50));
-        if !is_self_thread {
-            let (lock, cvar) = &*self.live_threads;
-            let count = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = cvar.wait_timeout_while(count, CANCEL_JOIN_TIMEOUT, |c| *c > 0);
-        }
+        #[cfg(unix)]
+        self.wake_tx.wake();
+        #[cfg(not(unix))]
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(5));
     }
 }
 
@@ -1006,7 +1260,46 @@ fn host_of(url: &str) -> Option<String> {
     nsh_core::access::parse_url(url).map(|p| p.host.to_ascii_lowercase())
 }
 
-pub(crate) fn parse_set_cookie(current_url: &str, raw: &str) -> Option<RelayCookie> {
+fn url_path(url: &str) -> &str {
+    let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let no_frag = after_scheme.split('#').next().unwrap_or(after_scheme);
+    let no_query = no_frag.split('?').next().unwrap_or(no_frag);
+    match no_query.find('/') {
+        Some(idx) => &no_query[idx..],
+        None => "/",
+    }
+}
+
+fn default_cookie_path(url: &str) -> String {
+    let path = url_path(url);
+    if !path.starts_with('/') {
+        return "/".to_owned();
+    }
+    match path.rfind('/') {
+        Some(0) | None => "/".to_owned(),
+        Some(idx) => path[..idx].to_owned(),
+    }
+}
+
+fn cookie_path_matches(req_path: &str, cookie_path: &str) -> bool {
+    if req_path == cookie_path {
+        return true;
+    }
+    req_path.starts_with(cookie_path)
+        && (cookie_path.ends_with('/') || req_path.as_bytes().get(cookie_path.len()) == Some(&b'/'))
+}
+
+enum ParsedSetCookie {
+    Set(RelayCookie),
+    Delete {
+        host: String,
+        path: String,
+        name: String,
+    },
+}
+
+fn parse_set_cookie_action(current_url: &str, raw: &str) -> Option<ParsedSetCookie> {
+    let host = host_of(current_url)?;
     let mut parts = raw.split(';');
     let pair = parts.next()?.trim();
     let (name, val) = pair.split_once('=')?;
@@ -1014,37 +1307,83 @@ pub(crate) fn parse_set_cookie(current_url: &str, raw: &str) -> Option<RelayCook
     if name.is_empty() {
         return None;
     }
-    let secure_only = current_url.starts_with("https://")
-        || parts.any(|attr| attr.trim().eq_ignore_ascii_case("secure"));
-    Some(RelayCookie {
-        name: name.to_owned(),
-        value: val.trim().to_owned(),
-        secure_only,
-    })
+    let value = val.trim();
+    let mut path = default_cookie_path(current_url);
+    let mut secure_only = current_url.starts_with("https://");
+    let mut max_age: Option<i64> = None;
+    let mut has_expires = false;
+    for attr in parts {
+        let attr = attr.trim();
+        if attr.eq_ignore_ascii_case("secure") {
+            secure_only = true;
+        } else if let Some((k, v)) = attr.split_once('=') {
+            let k = k.trim();
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("domain") {
+                let domain = v.trim_start_matches('.');
+                if !domain.eq_ignore_ascii_case(&host) {
+                    return None;
+                }
+            } else if k.eq_ignore_ascii_case("path") {
+                if v.starts_with('/') {
+                    path = v.to_owned();
+                }
+            } else if k.eq_ignore_ascii_case("max-age") {
+                if let Ok(secs) = v.parse::<i64>() {
+                    max_age = Some(secs);
+                }
+            } else if k.eq_ignore_ascii_case("expires") {
+                has_expires = true;
+            }
+        }
+    }
+    let deleted = max_age.is_some_and(|secs| secs <= 0)
+        || (max_age.is_none() && has_expires && value.is_empty());
+    if deleted {
+        Some(ParsedSetCookie::Delete {
+            host,
+            path,
+            name: name.to_owned(),
+        })
+    } else {
+        Some(ParsedSetCookie::Set(RelayCookie {
+            host,
+            path,
+            name: name.to_owned(),
+            value: value.to_owned(),
+            secure_only,
+        }))
+    }
 }
 
-pub(crate) fn format_cookie_header(
-    current_url: &str,
-    cookie_host: Option<&str>,
-    cookies: &[RelayCookie],
-) -> Option<String> {
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn parse_set_cookie(current_url: &str, raw: &str) -> Option<RelayCookie> {
+    match parse_set_cookie_action(current_url, raw)? {
+        ParsedSetCookie::Set(cookie) => Some(cookie),
+        ParsedSetCookie::Delete { .. } => None,
+    }
+}
+
+pub(crate) fn format_cookie_header(current_url: &str, cookies: &[RelayCookie]) -> Option<String> {
     if cookies.is_empty() {
         return None;
     }
     let target_host = host_of(current_url)?;
-    if cookie_host != Some(target_host.as_str()) {
-        return None;
-    }
+    let req_path = url_path(current_url);
     let is_https = current_url.starts_with("https://");
     let pairs: Vec<String> = cookies
         .iter()
-        .filter(|c| !c.secure_only || is_https)
+        .filter(|c| {
+            c.host == target_host
+                && (!c.secure_only || is_https)
+                && cookie_path_matches(req_path, &c.path)
+        })
         .map(|c| format!("{}={}", c.name, c.value))
         .collect();
     (!pairs.is_empty()).then(|| pairs.join("; "))
 }
 
-fn collect_same_host_cookies(
+pub(crate) fn collect_response_cookies(
     current_url: &str,
     headers: &ureq::http::HeaderMap,
     cookies: &mut Vec<RelayCookie>,
@@ -1053,13 +1392,20 @@ fn collect_same_host_cookies(
         let Ok(raw) = value.to_str() else {
             continue;
         };
-        let Some(cookie) = parse_set_cookie(current_url, raw) else {
-            continue;
-        };
-        if let Some(existing) = cookies.iter_mut().find(|c| c.name == cookie.name) {
-            *existing = cookie;
-        } else {
-            cookies.push(cookie);
+        match parse_set_cookie_action(current_url, raw) {
+            Some(ParsedSetCookie::Delete { host, path, name }) => {
+                cookies.retain(|c| !(c.host == host && c.path == path && c.name == name));
+            }
+            Some(ParsedSetCookie::Set(cookie)) => {
+                if let Some(existing) = cookies.iter_mut().find(|c| {
+                    c.host == cookie.host && c.path == cookie.path && c.name == cookie.name
+                }) {
+                    *existing = cookie;
+                } else {
+                    cookies.push(cookie);
+                }
+            }
+            None => {}
         }
     }
 }
@@ -1148,6 +1494,7 @@ fn handle_connection(
     resolved_target: &Mutex<Option<ResolvedTarget>>,
     reported_error: &AtomicBool,
     on_redirect_error: &RedirectErrorCallback,
+    connect_timeout: Duration,
 ) {
     let request =
         match read_client_request_with_timeout(&mut stream, cancelled, HEADER_READ_TIMEOUT) {
@@ -1177,12 +1524,16 @@ fn handle_connection(
         return;
     };
 
-    let watch_client = stream.try_clone().ok();
+    let Ok(watch_client) = stream.try_clone().map(Arc::new) else {
+        let _ = write_simple_response(&mut stream, 503, "Service Unavailable");
+        return;
+    };
     let raw_compressed = Arc::new(AtomicBool::new(false));
     let agent = build_agent(
-        watch_client,
+        Some(watch_client),
         Arc::clone(cancelled),
         Arc::clone(&raw_compressed),
+        connect_timeout,
     );
     {
         let mut guard = sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -1196,18 +1547,17 @@ fn handle_connection(
         }
     }
 
-    let (mut current_url, mut cookie_host, mut cookies, mut failed_cached_url) =
-        match resolved_target
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
-            Some(target) => {
-                let redirected = (target.url != source).then(|| target.url.clone());
-                (target.url, target.cookie_host, target.cookies, redirected)
-            }
-            None => (source.to_owned(), host_of(source), Vec::new(), None),
-        };
+    let (mut current_url, mut cookies, mut failed_cached_url) = match resolved_target
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        Some(target) => {
+            let redirected = (target.url != source).then(|| target.url.clone());
+            (target.url, target.cookies, redirected)
+        }
+        None => (source.to_owned(), Vec::new(), None),
+    };
 
     let mut hop = 0usize;
     while hop <= MAX_REDIRECTS {
@@ -1215,7 +1565,7 @@ fn handle_connection(
             return;
         }
         raw_compressed.store(false, Ordering::Release);
-        let cookie_header = format_cookie_header(&current_url, cookie_host.as_deref(), &cookies);
+        let cookie_header = format_cookie_header(&current_url, &cookies);
         let response = if request.is_head {
             let mut req = agent.head(&current_url);
             for (name, value) in &request.forwarded_headers {
@@ -1273,24 +1623,13 @@ fn handle_connection(
             };
             let next_url = match access.media_redirect(&current_url, location) {
                 Ok(url) => url,
-                Err(_) => {
-                    report_redirect_error_once(
-                        reported_error,
-                        on_redirect_error,
-                        "audio redirect is not granted by capabilities".into(),
-                    );
+                Err(err) => {
+                    report_redirect_error_once(reported_error, on_redirect_error, err);
                     let _ = write_simple_response(&mut stream, 403, "Forbidden");
                     return;
                 }
             };
-            let next_host = host_of(&next_url);
-            if next_host == host_of(&current_url) {
-                collect_same_host_cookies(&current_url, response.headers(), &mut cookies);
-                cookie_host = next_host;
-            } else {
-                cookies.clear();
-                cookie_host = next_host;
-            }
+            collect_response_cookies(&current_url, response.headers(), &mut cookies);
             current_url = next_url;
             hop += 1;
             continue;
@@ -1311,27 +1650,24 @@ fn handle_connection(
             };
             if let Some(newer) = replacement {
                 current_url = newer.url;
-                cookie_host = newer.cookie_host;
                 cookies = newer.cookies;
             } else {
+                if let Some(failed_host) = host_of(&failed_url)
+                    && Some(failed_host.as_str()) != host_of(source).as_deref()
+                {
+                    cookies.retain(|c| c.host != failed_host);
+                }
                 current_url = source.to_owned();
-                cookie_host = host_of(&current_url);
-                cookies.clear();
             }
             hop = 0;
             continue;
         }
 
         if (200..300).contains(&status) {
-            let final_host = host_of(&current_url);
-            if final_host != cookie_host {
-                cookies.clear();
-            }
-            collect_same_host_cookies(&current_url, response.headers(), &mut cookies);
+            collect_response_cookies(&current_url, response.headers(), &mut cookies);
             if current_url != source || !cookies.is_empty() {
                 *resolved_target.lock().unwrap_or_else(|e| e.into_inner()) = Some(ResolvedTarget {
                     url: current_url.clone(),
-                    cookie_host: final_host,
                     cookies: cookies.clone(),
                 });
             }
@@ -1341,7 +1677,8 @@ fn handle_connection(
             .headers()
             .get("content-type")
             .and_then(|v| v.to_str().ok());
-        if is_hls_content_type(content_type)
+        if (200..300).contains(&status)
+            && is_hls_content_type(content_type)
             && !current_url.contains('\r')
             && !current_url.contains('\n')
         {

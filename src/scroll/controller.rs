@@ -198,6 +198,7 @@ impl Scroller {
                 || behavior.wheel_line_height.0 > 0.0)
     }
     pub(crate) fn wheel_drag_begin(&self) -> Result<()> {
+        self.cancel_wheel_glide();
         let axis = usize::from(!self.horizontal.get());
         let mut phases = self.phases.get();
         if phases[axis] != 1 {
@@ -1251,10 +1252,10 @@ impl Scroller {
         // programmatic moves. Reporting here as well sends intermediate positions
         // back to synchronized peers before ArkUI finishes the current frame.
         let start_animated = animated && self.zoom_offset.get().is_none();
-        if start_animated {
+        self.to(x, y, start_animated)?;
+        if start_animated && self.phases.get() != [0; 2] {
             self.wheel_idle_deadline.set(None);
         }
-        self.to(x, y, start_animated)?;
 
         Ok(())
     }

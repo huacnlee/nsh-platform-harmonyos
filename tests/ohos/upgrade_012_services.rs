@@ -336,16 +336,73 @@ fn video_and_audio_enforce_012_media_contracts() {
     );
     assert!(player.contains("access.media_redirect("));
     assert!(player.contains("is_hls_response("));
+    assert!(player.contains("is_hls_playlist_url("));
+    assert!(player.contains("format_cookie_header("));
+    assert!(player.contains("collect_response_cookies("));
     assert!(player.contains("AudioSession::Default"));
     assert!(player.contains("playback.prepared && self.paused && !playback.seeking"));
 
     let audio = read_repo_file("src/services/audio.rs");
     let audio_relay = read_repo_file("src/services/audio_relay.rs");
-    assert!(audio_relay.contains(".media_redirect("));
-    assert!(audio_relay.contains("audio redirect is not granted by capabilities"));
+    let system_mod = read_repo_file("src/services/system/mod.rs");
+    assert!(audio_relay.contains("access.media_redirect("));
     assert!(audio.contains("nsh-audio-check"));
     assert!(audio.contains("resolve_hls_playlist_url("));
-    assert!(audio.contains("RestrictedAudioRelay::start("));
+    assert!(audio.contains("RestrictedAudioRelay::start_with_host("));
+    assert!(audio.contains("fetch_proxied_audio("));
+    assert!(
+        !player.contains("nsh_core::access::file_url_path(")
+            && !audio.contains("nsh_core::access::file_url_path(")
+            && !system_mod.contains("nsh_core::access::file_url_path("),
+        "file_url_path callers must go through scheme-guarded net::local_file_url_path"
+    );
+
+    // `local_file_url_path` must only accept `file:` URIs and never treat `asset:/...`
+    // or `http://localhost:...` as local filesystem paths.
+    assert_eq!(crate::net::local_file_url_path("asset:/example.mp4"), None);
+    assert_eq!(
+        crate::net::local_file_url_path("http://localhost:8787/a.mp3"),
+        None
+    );
+    assert_eq!(
+        crate::net::local_file_url_path("https://localhost/video.mp4"),
+        None
+    );
+    assert_eq!(
+        crate::net::local_file_url_path("file:///tmp/a.mp3"),
+        Some(std::path::PathBuf::from("/tmp/a.mp3"))
+    );
+    assert_eq!(
+        crate::net::local_file_url_path("FILE:///tmp/b.mp4"),
+        Some(std::path::PathBuf::from("/tmp/b.mp4"))
+    );
+
+    // OpenHarmony AVPlayer system HTTP proxy loopback bypass classification.
+    use crate::net::LoopbackBypass;
+    assert_eq!(
+        LoopbackBypass::from_system_proxy("", &[] as &[&str]),
+        LoopbackBypass::Ipv4
+    );
+    assert_eq!(
+        LoopbackBypass::from_system_proxy("proxy.corp", &["127.0.0.1"]),
+        LoopbackBypass::Ipv4
+    );
+    assert_eq!(
+        LoopbackBypass::from_system_proxy("proxy.corp", &["foo.bar, 127.*"]),
+        LoopbackBypass::Ipv4
+    );
+    assert_eq!(
+        LoopbackBypass::from_system_proxy("proxy.corp", &["*"]),
+        LoopbackBypass::Ipv4
+    );
+    assert_eq!(
+        LoopbackBypass::from_system_proxy("proxy.corp", &["*.internal, LOCALHOST"]),
+        LoopbackBypass::Localhost
+    );
+    assert_eq!(
+        LoopbackBypass::from_system_proxy("proxy.corp", &["example.com, *.internal"]),
+        LoopbackBypass::Proxied
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1343,8 +1400,8 @@ fn restricted_audio_relay_single_fetch_redirects_and_host_policy() {
             .lock()
             .unwrap()
             .as_deref()
-            .is_some_and(|m| m.contains("not granted")),
-        "redirect failure callback must report capability denial"
+            .is_some_and(|m| m.contains("not granted by capabilities.network")),
+        "redirect failure callback must preserve access.media_redirect error message"
     );
     relay3.cancel();
 
@@ -1415,15 +1472,16 @@ fn restricted_audio_relay_single_fetch_redirects_and_host_policy() {
     assert_eq!(cookie_hits.load(Ordering::Acquire), 3);
     relay4.cancel();
 
-    // 6. HTTPS-origin or Secure cookies are NOT sent on HTTP downgrade on the same host.
+    // 6. HTTPS-origin or Secure cookies are NOT sent on HTTP downgrade on the same host,
+    //    and cross-domain `Domain=` attributes are rejected.
     let https_cookie =
         crate::audio_relay::parse_set_cookie("https://cdn.example.com/start", "tok=secret; Path=/")
             .expect("parse https cookie");
+    assert_eq!(https_cookie.host, "cdn.example.com");
     assert!(https_cookie.secure_only);
     assert_eq!(
         crate::audio_relay::format_cookie_header(
             "https://cdn.example.com/audio.mp3",
-            Some("cdn.example.com"),
             std::slice::from_ref(&https_cookie),
         )
         .as_deref(),
@@ -1432,7 +1490,6 @@ fn restricted_audio_relay_single_fetch_redirects_and_host_policy() {
     assert_eq!(
         crate::audio_relay::format_cookie_header(
             "http://cdn.example.com/audio.mp3",
-            Some("cdn.example.com"),
             std::slice::from_ref(&https_cookie),
         ),
         None,
@@ -1447,10 +1504,25 @@ fn restricted_audio_relay_single_fetch_redirects_and_host_policy() {
     assert_eq!(
         crate::audio_relay::format_cookie_header(
             "http://cdn.example.com/audio.mp3",
-            Some("cdn.example.com"),
             std::slice::from_ref(&secure_flag_cookie),
         ),
         None
+    );
+    assert!(
+        crate::audio_relay::parse_set_cookie(
+            "http://localhost/bounce",
+            "spoof=1; Domain=127.0.0.1; Path=/",
+        )
+        .is_none(),
+        "Host B must not be able to set a cookie for Host A via Domain="
+    );
+    assert!(
+        crate::audio_relay::parse_set_cookie(
+            "http://127.0.0.1/start",
+            "ok=1; Domain=.127.0.0.1; Path=/",
+        )
+        .is_some(),
+        "matching leading-dot Domain= attribute must be accepted"
     );
 
     // 7. `is_hls_playlist_url` checks only the path extension, never query strings.
@@ -1463,6 +1535,50 @@ fn restricted_audio_relay_single_fetch_redirects_and_host_policy() {
     assert!(!crate::audio_relay::is_hls_playlist_url(
         "https://cdn.example.com/track.mp3?m3u8=false"
     ));
+}
+
+fn assert_relay_stopped(relay: &crate::audio_relay::RestrictedAudioRelay, port: u16) {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while relay.live_thread_count() > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for relay threads to exit; live={}",
+            relay.live_thread_count()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let ar_name = format!("nsh-ar-{port}");
+        let ac_name = format!("nsh-ac-{port}");
+        let proc_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let mut lingering = None;
+            if let Ok(entries) = std::fs::read_dir("/proc/self/task") {
+                for entry in entries.flatten() {
+                    if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) {
+                        let name = comm.trim();
+                        if name == ar_name || name == ac_name {
+                            lingering = Some(name.to_owned());
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some(name) = lingering else {
+                break;
+            };
+            assert!(
+                Instant::now() < proc_deadline,
+                "lingering relay thread found after cancel(): {name}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = port;
 }
 
 #[test]
@@ -1638,31 +1754,11 @@ fn restricted_audio_relay_stalled_cleanup_auth_slots_expiry_retry_and_icy() {
     let cancel_start = Instant::now();
     silent_relay.cancel();
     assert!(
-        cancel_start.elapsed() < Duration::from_secs(2),
-        "relay.cancel() took too long: {:?}",
+        cancel_start.elapsed() < Duration::from_millis(50),
+        "relay.cancel() must be non-blocking; took {:?}",
         cancel_start.elapsed()
     );
-    assert_eq!(
-        silent_relay.live_thread_count(),
-        0,
-        "all relay and worker threads must be gone after cancel()"
-    );
-    #[cfg(target_os = "linux")]
-    {
-        let ar_name = format!("nsh-ar-{}", relay_addr.port());
-        let ac_name = format!("nsh-ac-{}", relay_addr.port());
-        if let Ok(entries) = std::fs::read_dir("/proc/self/task") {
-            for entry in entries.flatten() {
-                if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) {
-                    let name = comm.trim();
-                    assert!(
-                        name != ar_name && name != ac_name,
-                        "lingering relay thread found after cancel(): {name}"
-                    );
-                }
-            }
-        }
-    }
+    assert_relay_stopped(&silent_relay, relay_addr.port());
     drop(blocked_clients);
     silent_stop.store(true, Ordering::Release);
     let _ = silent_thread.join();
@@ -1714,7 +1810,7 @@ fn restricted_audio_relay_stalled_cleanup_auth_slots_expiry_retry_and_icy() {
     assert_eq!(valid_resp.body_mut().read_to_vec().unwrap(), b"OK");
     drop(unauth_sockets);
     auth_relay.cancel();
-    assert_eq!(auth_relay.live_thread_count(), 0);
+    assert_relay_stopped(&auth_relay, auth_addr.port());
     let _ = ok_thread.join();
 
     // Trickle header test: sending 1 byte every 40ms must still hit the 220ms total deadline.
@@ -2123,6 +2219,425 @@ fn restricted_audio_relay_stalled_cleanup_auth_slots_expiry_retry_and_icy() {
     );
     c416_relay.cancel();
     let _ = c416_thread.join();
+
+    // 7. Non-blocking `cancel()` while a worker is connecting to a saturated non-accepting
+    //    local TCP socket returns in < 50ms without waiting for `connect_timeout`.
+    #[cfg(unix)]
+    {
+        struct RawFdGuard(libc::c_int);
+        impl Drop for RawFdGuard {
+            fn drop(&mut self) {
+                // SAFETY: closes owned socket fd created in this test.
+                unsafe {
+                    libc::close(self.0);
+                }
+            }
+        }
+
+        let (listen_guard, stalled_port) = unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+            assert!(fd >= 0, "create stalled listener socket");
+            let guard = RawFdGuard(fd);
+            let mut sin: libc::sockaddr_in = std::mem::zeroed();
+            sin.sin_family = libc::AF_INET as libc::sa_family_t;
+            sin.sin_port = 0;
+            sin.sin_addr = libc::in_addr {
+                s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+            };
+            assert_eq!(
+                libc::bind(
+                    fd,
+                    (&sin as *const libc::sockaddr_in).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                ),
+                0,
+                "bind stalled listener"
+            );
+            let mut bound: libc::sockaddr_in = std::mem::zeroed();
+            let mut bound_len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            assert_eq!(
+                libc::getsockname(
+                    fd,
+                    (&mut bound as *mut libc::sockaddr_in).cast::<libc::sockaddr>(),
+                    &mut bound_len,
+                ),
+                0,
+                "getsockname stalled listener"
+            );
+            assert_eq!(libc::listen(fd, 1), 0, "listen(backlog=1)");
+            (guard, u16::from_be(bound.sin_port))
+        };
+
+        // Fill the listener's backlog with non-blocking sockets so subsequent connects stall
+        // (or wait unaccepted without response headers).
+        let mut fillers = Vec::new();
+        for _ in 0..16 {
+            unsafe {
+                let cfd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+                if cfd < 0 {
+                    break;
+                }
+                let flags = libc::fcntl(cfd, libc::F_GETFL);
+                if flags >= 0 {
+                    let _ = libc::fcntl(cfd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+                let mut dst: libc::sockaddr_in = std::mem::zeroed();
+                dst.sin_family = libc::AF_INET as libc::sa_family_t;
+                dst.sin_port = stalled_port.to_be();
+                dst.sin_addr = libc::in_addr {
+                    s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+                };
+                let _ = libc::connect(
+                    cfd,
+                    (&dst as *const libc::sockaddr_in).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                );
+                fillers.push(RawFdGuard(cfd));
+            }
+        }
+
+        let conn_relay = crate::audio_relay::RestrictedAudioRelay::start_with_connect_timeout(
+            format!("http://127.0.0.1:{stalled_port}/stalled.mp3"),
+            make_access(&["127.0.0.1"]),
+            crate::net::SystemProxy::none(),
+            Box::new(|err| panic!("unexpected redirect error: {err}")),
+            Duration::from_millis(600),
+        )
+        .expect("start stalled-connect relay");
+        let (conn_relay_addr, conn_relay_path) = parse_relay_url(conn_relay.url());
+        let mut client = TcpStream::connect(conn_relay_addr).expect("connect stalled-connect");
+        write!(
+            client,
+            "GET {conn_relay_path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        )
+        .expect("write stalled-connect req");
+        std::thread::sleep(Duration::from_millis(30));
+
+        let t0 = Instant::now();
+        conn_relay.cancel();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "cancel() must not block on upstream connect_timeout; took {elapsed:?}"
+        );
+        drop(client);
+        drop(fillers);
+        drop(listen_guard);
+        assert_relay_stopped(&conn_relay, conn_relay_addr.port());
+    }
+
+    // 8. `there-and-back` cross-host redirect bounce preserves Host A's cookie without leaking
+    //    it to Host B and rejects cross-domain `Domain=` cookies planted by Host B.
+    let host_a = TcpListener::bind("127.0.0.1:0").expect("bind host A");
+    let host_a_port = host_a.local_addr().unwrap().port();
+    let host_b = TcpListener::bind("127.0.0.1:0").expect("bind host B");
+    let host_b_port = host_b.local_addr().unwrap().port();
+    let host_b_saw_cookie = Arc::new(AtomicBool::new(false));
+    let host_b_saw_cookie_bg = Arc::clone(&host_b_saw_cookie);
+    let host_b_thread = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = host_b.accept() {
+            let mut req_buf = [0u8; 4096];
+            let n = stream.read(&mut req_buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            if req
+                .lines()
+                .any(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+            {
+                host_b_saw_cookie_bg.store(true, Ordering::Release);
+            }
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{host_a_port}/final\r\nSet-Cookie: spoof=1; Domain=127.0.0.1; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    let host_a_thread = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = host_a.accept() else {
+                break;
+            };
+            let mut req_buf = [0u8; 4096];
+            let n = stream.read(&mut req_buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            let cookie_line = req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+                .unwrap_or("");
+            let resp = if first.starts_with("GET /start ") {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://localhost:{host_b_port}/bounce\r\nSet-Cookie: seen=1; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            } else if first.starts_with("GET /final ")
+                && cookie_line.contains("seen=1")
+                && !cookie_line.contains("spoof=1")
+            {
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 9\r\nConnection: close\r\n\r\nBOUNCE_OK"
+                    .to_owned()
+            } else {
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned()
+            };
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    let bounce_relay = crate::audio_relay::RestrictedAudioRelay::start(
+        format!("http://127.0.0.1:{host_a_port}/start"),
+        make_access(&["127.0.0.1", "localhost"]),
+        crate::net::SystemProxy::none(),
+        Box::new(|err| panic!("unexpected redirect error: {err}")),
+    )
+    .expect("start bounce relay");
+    let (bounce_addr, _) = parse_relay_url(bounce_relay.url());
+    let mut bounce_resp = test_agent
+        .get(bounce_relay.url())
+        .call()
+        .expect("there-and-back relay request");
+    assert_eq!(bounce_resp.status().as_u16(), 200);
+    assert_eq!(bounce_resp.body_mut().read_to_vec().unwrap(), b"BOUNCE_OK");
+    assert!(
+        !host_b_saw_cookie.load(Ordering::Acquire),
+        "Host B must never receive Host A's cookie"
+    );
+    bounce_relay.cancel();
+    assert_relay_stopped(&bounce_relay, bounce_addr.port());
+    let _ = host_a_thread.join();
+    let _ = host_b_thread.join();
+
+    // 9. `resolve_hls_playlist_url` retries without `Range` on non-2xx (e.g. `403`/`406`),
+    //    carries same-host redirect cookies, and preserves canonical `media_redirect` errors.
+    let hls_listener = TcpListener::bind("127.0.0.1:0").expect("bind hls server");
+    let hls_port = hls_listener.local_addr().unwrap().port();
+    let hls_hits = Arc::new(AtomicUsize::new(0));
+    let hls_hits_bg = Arc::clone(&hls_hits);
+    let hls_thread = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = hls_listener.accept() else {
+                break;
+            };
+            hls_hits_bg.fetch_add(1, Ordering::AcqRel);
+            let mut req_buf = [0u8; 4096];
+            let n = stream.read(&mut req_buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            let has_range = req
+                .lines()
+                .any(|l| l.to_ascii_lowercase().starts_with("range:"));
+            let has_cookie = req
+                .lines()
+                .any(|l| l.to_ascii_lowercase().starts_with("cookie:") && l.contains("hls=1"));
+            let resp = if first.starts_with("GET /start.m3u8 ") {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{hls_port}/live.m3u8\r\nSet-Cookie: hls=1; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            } else if first.starts_with("GET /live.m3u8 ") && has_range {
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned()
+            } else if first.starts_with("GET /live.m3u8 ") && has_cookie {
+                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: 7\r\nConnection: close\r\n\r\n#EXTM3U"
+                    .to_owned()
+            } else {
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned()
+            };
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    let hls_cancel = Arc::new(AtomicBool::new(false));
+    let resolved_hls = crate::audio_relay::resolve_hls_playlist_url(
+        &make_access(&["127.0.0.1"]),
+        &format!("http://127.0.0.1:{hls_port}/start.m3u8"),
+        &crate::net::SystemProxy::none(),
+        &hls_cancel,
+    )
+    .expect("resolve HLS playlist after Range 403 fallback with cookie");
+    assert_eq!(
+        resolved_hls,
+        format!("http://127.0.0.1:{hls_port}/live.m3u8")
+    );
+    assert_eq!(hls_hits.load(Ordering::Acquire), 3);
+    let _ = hls_thread.join();
+
+    // Blocked HLS redirect preserves canonical `capabilities.network` error message.
+    let hls_denied_listener = TcpListener::bind("127.0.0.1:0").expect("bind denied hls");
+    let hls_denied_port = hls_denied_listener.local_addr().unwrap().port();
+    let hls_denied_thread = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = hls_denied_listener.accept() {
+            let mut req_buf = [0u8; 2048];
+            let _ = stream.read(&mut req_buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: http://localhost:1/denied.m3u8\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            let _ = stream.flush();
+        }
+    });
+    let denied_hls_err = crate::audio_relay::resolve_hls_playlist_url(
+        &make_access(&["127.0.0.1"]),
+        &format!("http://127.0.0.1:{hls_denied_port}/start.m3u8"),
+        &crate::net::SystemProxy::none(),
+        &hls_cancel,
+    )
+    .expect_err("ungranted HLS redirect must fail");
+    assert!(
+        denied_hls_err.contains("not granted by capabilities.network"),
+        "unexpected HLS redirect denial message: {denied_hls_err}"
+    );
+    let _ = hls_denied_thread.join();
+
+    // 10. Cookie `Path` scoping + `Max-Age <= 0` deletion, `403` with HLS `Content-Type`
+    //     not rewritten to `302`, `fetch_proxied_audio` staged fallback, and `4xx` fallback
+    //     retaining `source` host cookies while dropping expired CDN host cookies.
+    let mut jar = Vec::new();
+    let mut set_headers = ureq::http::HeaderMap::new();
+    set_headers.append(
+        "set-cookie",
+        ureq::http::HeaderValue::from_static("scoped=1; Path=/a/b"),
+    );
+    set_headers.append(
+        "set-cookie",
+        ureq::http::HeaderValue::from_static("implicit=2"),
+    );
+    crate::audio_relay::collect_response_cookies(
+        "http://cdn.example/dir/sub/file.mp3",
+        &set_headers,
+        &mut jar,
+    );
+    assert_eq!(
+        crate::audio_relay::format_cookie_header("http://cdn.example/a/b", &jar).as_deref(),
+        Some("scoped=1")
+    );
+    assert_eq!(
+        crate::audio_relay::format_cookie_header("http://cdn.example/a/b/c", &jar).as_deref(),
+        Some("scoped=1")
+    );
+    assert_eq!(
+        crate::audio_relay::format_cookie_header("http://cdn.example/a/bc", &jar),
+        None,
+        "RFC 6265 path boundary must reject /a/bc for Path=/a/b"
+    );
+    assert_eq!(
+        crate::audio_relay::format_cookie_header("http://cdn.example/dir/sub/other.mp3", &jar)
+            .as_deref(),
+        Some("implicit=2")
+    );
+    assert_eq!(
+        crate::audio_relay::format_cookie_header("http://cdn.example/dir/other.mp3", &jar),
+        None
+    );
+    // Max-Age=0 deletes the matching (host, path, name) cookie.
+    let mut del_headers = ureq::http::HeaderMap::new();
+    del_headers.append(
+        "set-cookie",
+        ureq::http::HeaderValue::from_static("scoped=gone; Path=/a/b; Max-Age=0"),
+    );
+    crate::audio_relay::collect_response_cookies("http://cdn.example/a/b", &del_headers, &mut jar);
+    assert_eq!(
+        crate::audio_relay::format_cookie_header("http://cdn.example/a/b/c", &jar),
+        None,
+        "Max-Age=0 must delete existing cookie"
+    );
+
+    // A 403 response carrying `application/x-mpegurl` MUST remain 403 (never 302 Found).
+    let err_hls_listener = TcpListener::bind("127.0.0.1:0").expect("bind 403 hls");
+    let err_hls_addr = err_hls_listener.local_addr().unwrap();
+    let err_hls_thread = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = err_hls_listener.accept() {
+            let mut req = [0u8; 2048];
+            let _ = stream.read(&mut req);
+            let _ = stream.write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/x-mpegurl\r\nContent-Length: 6\r\nConnection: close\r\n\r\nDENIED",
+            );
+            let _ = stream.flush();
+        }
+    });
+    let err_hls_relay = crate::audio_relay::RestrictedAudioRelay::start(
+        format!("http://{err_hls_addr}/secret"),
+        make_access(&["127.0.0.1"]),
+        crate::net::SystemProxy::none(),
+        Box::new(|err| panic!("unexpected redirect error: {err}")),
+    )
+    .expect("start 403 hls relay");
+    let (err_hls_relay_addr, _) = parse_relay_url(err_hls_relay.url());
+    let mut err_hls_resp = test_agent
+        .get(err_hls_relay.url())
+        .call()
+        .expect("403 hls call");
+    assert_eq!(err_hls_resp.status().as_u16(), 403);
+    assert_eq!(err_hls_resp.body_mut().read_to_vec().unwrap(), b"DENIED");
+    err_hls_relay.cancel();
+    assert_relay_stopped(&err_hls_relay, err_hls_relay_addr.port());
+    let _ = err_hls_thread.join();
+
+    // `fetch_proxied_audio` stages a single redirected request and returns `HlsUrl` for HLS.
+    let staged_listener = TcpListener::bind("127.0.0.1:0").expect("bind proxied stage");
+    let staged_port = staged_listener.local_addr().unwrap().port();
+    let staged_thread = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = staged_listener.accept() else {
+                break;
+            };
+            let mut req_buf = [0u8; 4096];
+            let n = stream.read(&mut req_buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            let has_cookie = req
+                .lines()
+                .any(|l| l.to_ascii_lowercase().starts_with("cookie:") && l.contains("p=1"));
+            let resp = if first.starts_with("GET /start ") {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{staged_port}/audio.mp3\r\nSet-Cookie: p=1; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            } else if first.starts_with("GET /audio.mp3 ") && has_cookie {
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 6\r\nConnection: close\r\n\r\nSTAGED"
+                    .to_owned()
+            } else if first.starts_with("GET /hls ") {
+                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: 7\r\nConnection: close\r\n\r\n#EXTM3U"
+                    .to_owned()
+            } else {
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned()
+            };
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    let stage_cancel = Arc::new(AtomicBool::new(false));
+    let staged_res = crate::audio_relay::fetch_proxied_audio(
+        &make_access(&["127.0.0.1"]),
+        &format!("http://127.0.0.1:{staged_port}/start"),
+        &crate::net::SystemProxy::none(),
+        &stage_cancel,
+        |hint, reader| {
+            let mut out = Vec::new();
+            reader.read_to_end(&mut out).map_err(|e| e.to_string())?;
+            Ok((hint.to_owned(), out))
+        },
+    )
+    .expect("fetch_proxied_audio staged");
+    match staged_res {
+        crate::audio_relay::ProxiedAudioOutcome::Staged((hint, bytes)) => {
+            assert_eq!(hint, "audio/mpeg");
+            assert_eq!(bytes, b"STAGED");
+        }
+        crate::audio_relay::ProxiedAudioOutcome::HlsUrl(_) => panic!("expected staged bytes"),
+    }
+    let hls_outcome = crate::audio_relay::fetch_proxied_audio(
+        &make_access(&["127.0.0.1"]),
+        &format!("http://127.0.0.1:{staged_port}/hls"),
+        &crate::net::SystemProxy::none(),
+        &stage_cancel,
+        |_, _| Ok(()),
+    )
+    .expect("fetch_proxied_audio hls");
+    assert!(matches!(
+        hls_outcome,
+        crate::audio_relay::ProxiedAudioOutcome::HlsUrl(ref url)
+            if url == &format!("http://127.0.0.1:{staged_port}/hls")
+    ));
+    let _ = staged_thread.join();
 }
 
 #[test]
@@ -2144,7 +2659,7 @@ const strippedNotif = stripTypeScriptTypes(
     .replaceAll('export class ', 'class ')
 );
 
-const storeMap = new Map([['id:legacy', 7], ['id:legacy-suppressed', 8], ['id:legacy-action', 9], ['id:legacy-cancel', 10]]);
+const storeMap = new Map([['id:legacy', 7], ['id:legacy-suppressed', 8], ['id:legacy-action', 9], ['id:legacy-cancel', 10], ['id:legacy-after-clear', 11]]);
 const delivered = [];
 let publishShouldFail = null;
 const canceledCalls = [];
@@ -2284,6 +2799,17 @@ const clipHelpers = new Function(
     false
   );
 
+  // Newly allocated 0.12+ ID whose publish fails with 1600005 MUST STILL be marked
+  // immediately in id(name) so it can never be forged as a markless legacy tap:
+  publishShouldFail = { code: 1600005, message: 'Notification slot disabled' };
+  assert.deepEqual(await driver.show('new-suppressed', 'T', 'B'), { shown: false });
+  publishShouldFail = null;
+  assert.equal(storeMap.get('mk:new-suppressed'), true);
+  assert.equal(
+    notifMod.onNotificationWant({ parameters: { 'nsh.notification': 'new-suppressed' } }, ctx),
+    false
+  );
+
   // Suppressed publish (1600005) does NOT mark a still-visible pre-upgrade notification:
   publishShouldFail = { code: 1600005, message: 'Notification slot disabled' };
   assert.deepEqual(await driver.show('legacy-suppressed', 'T', 'B'), { shown: false });
@@ -2294,6 +2820,14 @@ const clipHelpers = new Function(
     true
   );
   assert.deepEqual(delivered[1], { pressed: 'legacy-suppressed' });
+
+  // cancelAll() persists legacyCleared=true, rejecting all remaining pre-upgrade markless taps:
+  await driver.cancelAll();
+  assert.equal(storeMap.get('legacyCleared'), true);
+  assert.equal(
+    notifMod.onNotificationWant({ parameters: { 'nsh.notification': 'legacy-after-clear' } }, ctx),
+    false
+  );
 
   // 0.12.0 show('fresh') marks 'fresh' after publish succeeds so markless Wants are rejected,
   // while matching mark succeeds:

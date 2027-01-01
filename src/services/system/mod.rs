@@ -1154,7 +1154,7 @@ fn sniff_open_path_candidates(path: &std::path::Path) -> Vec<String> {
     use std::io::Read as _;
     let raw = path.to_string_lossy();
     let local_path = if raw.contains("://") {
-        nsh_core::access::file_url_path(&raw)
+        crate::services::net::local_file_url_path(&raw)
     } else {
         Some(path.to_path_buf())
     };
