@@ -1,5 +1,8 @@
-//! Native geometry and system-control bridges for the computer-side test agent.
+//! Native geometry and system controls for NSH tests.
 //! Selectors come from the model; positions come from the views that have actually been mounted.
+
+#[cfg(feature = "api-26")]
+pub(crate) mod attached;
 
 use super::Mounter;
 use nsh_dev::protocol::{SceneQuery, TestStep};
@@ -14,6 +17,7 @@ struct WindowSnapshotWire {
     logical: [f32; 2],
     display_id: Option<u64>,
     desktop: bool,
+    touch: bool,
     display_count: usize,
     primary_display_id: Option<u64>,
 }
@@ -266,6 +270,12 @@ impl Mounter {
             self.touches.borrow_mut().test_adjust_click_time(ms);
             return Ok(Value::Null);
         }
+        #[cfg(feature = "api-26")]
+        if let Some(rest) = spec.strip_prefix("touch:") {
+            let (action, x, y) = serde_json::from_str(rest).map_err(|e| e.to_string())?;
+            self.test_touch(action, x, y)?;
+            return Ok(Value::Null);
+        }
         if let Some(rest) = spec.strip_prefix("press_bezel:") {
             let coords: Vec<f32> = rest
                 .split(',')
@@ -370,6 +380,60 @@ impl Mounter {
             return Ok(json!(self.test_system_control(None, Some(rest))));
         }
         Err(format!("unknown test extension query: {spec}"))
+    }
+
+    #[cfg(feature = "api-26")]
+    fn test_touch(&self, action: crate::test_input::Touch, x: f32, y: f32) -> Result<(), String> {
+        use ohos_arkui_binding::arkui_input_binding::{
+            ArkUIOwnedPointerEvent, UIEventCompetitionStrategy, UIInputAction, UIInputSourceType,
+            UIInputToolType, UIPointerEventAction, UIPointerEventType,
+        };
+        let root = self.node(nsh_core::ROOT_ID).map_err(|e| e.to_string())?;
+        let node = root.mounted();
+        // ArkUI posts from the destination node. Its offset inside a
+        // desktop window is already included during hit testing.
+        let x = x * self.scale.get();
+        let y = y * self.scale.get();
+        use crate::test_input::Touch;
+        let action = match action {
+            Touch::Down => UIInputAction::Down,
+            Touch::Up => UIInputAction::Up,
+            Touch::Move => UIInputAction::Move,
+        };
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: time is writable for the duration of clock_gettime.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) };
+        let timestamp = time.tv_sec * 1_000_000_000 + time.tv_nsec;
+        let handle = node.borrow().raw_handle();
+        let post = || {
+            let mut event = ArkUIOwnedPointerEvent::new(UIPointerEventType::Touch)?;
+            event.set_source_type(UIInputSourceType::TouchScreen)?;
+            event.set_tool_type(UIInputToolType::Finger)?;
+            event.set_action(UIPointerEventAction::Touch(action))?;
+            event.set_event_time(timestamp)?;
+            // ArkUI stores the changed contact separately from its indexed contacts.
+            event.set_changed_finger_id(1)?;
+            event.set_finger_id_by_index(1, 0)?;
+            event.set_changed_window_position(x, y)?;
+            event.set_window_position_by_index(x, y, 0)?;
+            // A new ArkUI event reports all ten contact slots. Record the
+            // one injected finger before dispatch, as for a primary Down.
+            if action == UIInputAction::Down {
+                let scale = self.scale.get();
+                self.touches.borrow_mut().record_primary_down(
+                    root.key_window_id(),
+                    timestamp,
+                    (x / scale, y / scale),
+                );
+            }
+            // SAFETY: the mounted root owns this node on its ArkUI thread.
+            // No node borrow spans dispatch into the input callbacks.
+            unsafe { event.post_to_node(handle, UIEventCompetitionStrategy::Default) }
+        };
+        post().map_err(|e| format!("ArkUI touch dispatch failed: {e:?}"))
     }
 
     fn test_mobile_menu_open(&self) -> bool {
@@ -642,6 +706,8 @@ impl Mounter {
             logical,
             display_id,
             desktop,
+            touch: cfg!(feature = "api-26")
+                && (window == nsh_core::ROOT_ID || self.desktop.hosted_main_window == Some(window)),
             display_count,
             primary_display_id,
         }))

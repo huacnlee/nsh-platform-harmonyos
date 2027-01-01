@@ -1634,12 +1634,14 @@ impl BootedEngine {
         };
         #[cfg(feature = "dev")]
         let test_clipboard = if let Some(testing) = &app.testing {
-            engine_config.data_dir = Some(testing.directory.clone());
-            engine_config.cache = nsh_engine::CacheOptions::at(nsh_engine::CacheLocation::Dir(
-                testing.directory.join("cache"),
-            ));
             testing.model.set_up_engine(&mut engine_config);
-            engine_config.clipboard.clone()
+            testing.directory().and_then(|directory| {
+                engine_config.data_dir = Some(directory.to_owned());
+                engine_config.cache = nsh_engine::CacheOptions::at(nsh_engine::CacheLocation::Dir(
+                    directory.join("cache"),
+                ));
+                engine_config.clipboard.clone()
+            })
         } else {
             None
         };
@@ -2277,12 +2279,19 @@ impl Runtime {
         &self,
         step: nsh_dev::protocol::TestStep,
     ) -> std::result::Result<serde_json::Value, String> {
+        self.test_mount(|mount| mount.test_step(step))
+    }
+
+    #[cfg(feature = "dev")]
+    pub(crate) fn test_mount<T>(
+        &self,
+        run: impl FnOnce(&mut Mounter) -> std::result::Result<T, String>,
+    ) -> std::result::Result<T, String> {
         let mut state = self.state.try_borrow_mut().map_err(|e| e.to_string())?;
-        state
+        run(state
             .mounter
             .as_mut()
-            .ok_or("the test app has no mounted views")?
-            .test_step(step)
+            .ok_or("the test app has no mounted views")?)
     }
     pub(crate) fn resize(&self, size: Size) -> napi_ohos::Result<()> {
         let mut state = self.state.try_borrow_mut().map_err(reentry)?;

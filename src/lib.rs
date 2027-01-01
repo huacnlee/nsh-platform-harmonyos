@@ -20,6 +20,8 @@ mod navigation;
 mod render;
 mod scroll;
 mod services;
+#[cfg(all(feature = "dev", feature = "api-26"))]
+mod test_input;
 mod text;
 
 /// The platform's name: `Environment::platform`, `platform.name` in apps

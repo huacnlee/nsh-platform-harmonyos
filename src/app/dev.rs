@@ -83,6 +83,7 @@ impl Session {
             .filter_map(|set| set.specifier().map(str::to_owned))
             .collect();
         info.tests = true;
+        info.attach = cfg!(feature = "api-26");
         info.reload_prompt = is_desktop;
         let fast_model: Arc<Mutex<Option<Arc<nsh_testing::agent::Model>>>> = Arc::default();
         let fast_model_cb = fast_model.clone();

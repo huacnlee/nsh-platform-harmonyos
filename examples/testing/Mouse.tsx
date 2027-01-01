@@ -4,6 +4,7 @@ function App() {
   const events = signal<string[]>([]);
   const record = (event: string) => events.update((log) => [...log, event]);
   keymap.bind("ctrl+k", () => record("shortcut"));
+  keymap.bind("ctrl+alt+shift+k", () => record("chord"));
   return (
     <View style={{ flex: 1, paddingTop: 64 }} testID={platform.os === "linux" ? "desktop" : "mobile"}>
       <Text>{`Result: ${events().join(",")}`}</Text>

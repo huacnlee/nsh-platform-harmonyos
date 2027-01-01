@@ -117,6 +117,11 @@ pub(crate) enum Message {
         token: u64,
         version: (u64, u64),
     },
+    #[cfg(all(feature = "dev", feature = "api-26"))]
+    TestInput {
+        token: u64,
+        run: Box<dyn FnOnce(&Runtime) + Send>,
+    },
     Size(i32, i32),
     Layout,
     Window(bool),
@@ -381,6 +386,22 @@ impl State {
                     overlay.banner("Development server disconnected · reconnecting…", None);
                 }
             }
+            #[cfg(feature = "api-26")]
+            DevEvent::Attachable => {
+                // Reconnecting to the same development session keeps its mounted tree.
+                let desktop = self.config()?.host.is_desktop();
+                let dev = self.dev.as_mut().unwrap();
+                if dev.testing.is_none() {
+                    let testing = crate::render::mount::testing::attached::start(
+                        self.queue.clone(),
+                        token,
+                        desktop,
+                        Arc::downgrade(&dev.client),
+                    )?;
+                    self.errors.testing(Some(&testing.model));
+                    dev.testing = Some(testing);
+                }
+            }
             DevEvent::Testing => {
                 let testing =
                     crate::app::testing::Session::new(&self.config()?.host.cache_directory())?;
@@ -422,6 +443,21 @@ impl State {
             }
             DevEvent::Step { id, step } => {
                 use nsh_dev::protocol::{SceneQuery, StepOutcome, TestStep};
+                #[cfg(feature = "api-26")]
+                if let Some(dev) = &self.dev
+                    && let Some(testing) = &dev.testing
+                    && let crate::app::testing::Host::Attached(worker) = &testing.host
+                {
+                    if !worker.take(id, step) {
+                        dev.client.step_done(
+                            id,
+                            StepOutcome::Failed {
+                                message: "the attached test agent stopped".into(),
+                            },
+                        );
+                    }
+                    return Ok(());
+                }
                 if matches!(step, TestStep::Quit) {
                     let client = self.dev.as_ref().unwrap().client.clone();
                     let runtime = self.phase.take_runtime();
@@ -1085,6 +1121,15 @@ impl State {
             }
             #[cfg(feature = "dev")]
             Message::Dev { token, event } => self.development(env, token, event),
+            #[cfg(all(feature = "dev", feature = "api-26"))]
+            Message::TestInput { token, run } => {
+                if token == self.dev_generation
+                    && let Some(runtime) = self.phase.runtime()
+                {
+                    run(runtime);
+                }
+                Ok(())
+            }
             #[cfg(feature = "dev")]
             Message::DevReload { token, version } => {
                 if token != self.dev_generation {

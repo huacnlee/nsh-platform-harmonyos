@@ -1,5 +1,5 @@
-//! One test connection's model and isolated filesystem. Input runs on the
-//! computer through hdc; the UI thread only answers short scene queries.
+//! A dedicated test has its own filesystem and a computer-side agent.
+//! An attached agent observes the existing development app in place.
 
 use std::{
     path::{Path, PathBuf},
@@ -77,7 +77,13 @@ pub(crate) fn answer_extended(model: &Model, step: &TestStep) -> Option<Result<V
 
 pub(crate) struct Session {
     pub(crate) model: Arc<Model>,
-    pub(crate) directory: PathBuf,
+    pub(crate) host: Host,
+}
+
+pub(crate) enum Host {
+    Isolated(PathBuf),
+    #[cfg(feature = "api-26")]
+    Attached(nsh_testing::agent::Worker),
 }
 
 impl Session {
@@ -89,20 +95,26 @@ impl Session {
         std::fs::create_dir_all(&directory)?;
         Ok(Arc::new(Self {
             model: Arc::default(),
-            directory,
+            host: Host::Isolated(directory),
         }))
+    }
+
+    pub(crate) fn directory(&self) -> Option<&Path> {
+        match &self.host {
+            Host::Isolated(directory) => Some(directory),
+            #[cfg(feature = "api-26")]
+            Host::Attached(_) => None,
+        }
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir_all(&self.directory)
+        if let Some(directory) = self.directory()
+            && let Err(error) = std::fs::remove_dir_all(directory)
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            log::warn!(
-                "cannot remove test data {}: {error}",
-                self.directory.display()
-            );
+            log::warn!("cannot remove test data {}: {error}", directory.display());
         }
     }
 }

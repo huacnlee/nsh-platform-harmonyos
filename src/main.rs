@@ -31,6 +31,7 @@ mod runner;
 mod sdk;
 mod sign;
 mod test;
+mod test_input;
 
 use std::{
     env,

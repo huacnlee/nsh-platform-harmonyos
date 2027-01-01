@@ -3,7 +3,7 @@
 
 mod keyboard;
 #[cfg(feature = "dev")]
-mod testing;
+pub(crate) mod testing;
 
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
